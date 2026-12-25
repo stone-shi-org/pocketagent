@@ -573,6 +573,87 @@ describe('VaultKnowledgeSettingsSection (PA-332)', () => {
     expect(mockApi.deleteVaultFeedSourceSecret).toHaveBeenCalledWith('vault-s1', 'demo-rss');
   });
 
+  it('displays tokenOriginMismatch warning next to Saved badge and clears it after re-entering token (PA-340/345)', async () => {
+    mockApi.setVaultFeedSourceSecret.mockResolvedValue({
+      ok: true,
+      vaultId: 'vault-s1',
+      sourceId: 'demo-rss',
+      hasAuthToken: true,
+      updatedAt: 1_700_000_000_000,
+    });
+
+    const cfg = makeConfig(true);
+    cfg.config.knowledge!.sources![0]!.hasAuthToken = true;
+    cfg.config.knowledge!.sources![0]!.tokenOriginMismatch = true;
+
+    const props: VaultKnowledgeSettingsSectionProps = {
+      vault: makeVault(),
+      vaultConfig: cfg,
+      refreshNonce: 0,
+      onApiError: vi.fn(),
+      initialCronJobs: [],
+      initialFeedSources: {
+        vaultId: 'vault-s1',
+        encryptionAvailable: true,
+        sources: [
+          {
+            ...cfg.config.knowledge!.sources![0]!,
+            hasAuthToken: true,
+            tokenOriginMismatch: true,
+          },
+        ],
+      },
+    };
+
+    let tree = renderSection(props);
+    const listHtml = renderToStaticMarkup(tree);
+    expect(listHtml).toContain('data-testid="vault-feed-token-saved-demo-rss"');
+    expect(listHtml).toContain('data-testid="vault-feed-token-mismatch-demo-rss"');
+    expect(listHtml).toContain('Bearer token was saved for a different origin — re-enter it');
+
+    // Open Edit Source -> warning also appears next to Saved badge in the secret editor box
+    const editBtn = findElement(tree, (el) => el.props?.['data-testid'] === 'vault-feed-edit-demo-rss');
+    (editBtn!.props!.onClick as () => void)();
+
+    tree = renderSection(props);
+    const editorHtml = renderToStaticMarkup(tree);
+    expect(editorHtml).toContain('data-testid="feed-src-token-saved-badge"');
+    expect(editorHtml).toContain('data-testid="feed-src-token-mismatch-warning"');
+    expect(editorHtml).toContain('Bearer token was saved for a different origin — re-enter it');
+
+    // Re-enter token via Replace -> Save Token clears the mismatch warning
+    const replaceBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'feed-src-token-replace-btn',
+    );
+    (replaceBtn!.props!.onClick as () => void)();
+
+    tree = renderSection(props);
+    const tokenInput = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'feed-src-token-input',
+    );
+    (tokenInput!.props!.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'fresh-origin-token' },
+    });
+
+    tree = renderSection(props);
+    const saveTokenBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'feed-src-token-save-btn',
+    );
+    (saveTokenBtn!.props!.onClick as () => void)();
+    await flushMicrotasks();
+
+    expect(mockApi.setVaultFeedSourceSecret).toHaveBeenCalledWith('vault-s1', 'demo-rss', {
+      token: 'fresh-origin-token',
+    });
+
+    const clearedHtml = renderToStaticMarkup(renderSection(props));
+    expect(clearedHtml).not.toContain('data-testid="feed-src-token-mismatch-warning"');
+    expect(clearedHtml).not.toContain('data-testid="vault-feed-token-mismatch-demo-rss"');
+  });
+
   it('creates, reorders, and deletes Import Categories and adds Collection Routing rules', async () => {
     mockApi.patchVaultConfig.mockResolvedValue(makeConfig(true));
 

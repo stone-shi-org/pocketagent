@@ -41,6 +41,8 @@ const { hookState, mockApi } = vi.hoisted(() => ({
     toggleVaultTask: vi.fn(),
     fetchVaultFeeds: vi.fn(),
     markVaultFeedsSeen: vi.fn(),
+    listVaultImports: vi.fn(),
+    getVaultImportJob: vi.fn(),
   },
 }));
 
@@ -1051,5 +1053,66 @@ describe('KnowledgeHubView (PA-332)', () => {
     const html = renderToStaticMarkup(tree);
     expect(html).toContain('data-testid="knowledge-worktree-lint-git-required"');
     expect(html).toContain('requires a git-backed vault');
+  });
+
+  it('preserves an active running import job across Knowledge Hub tab switches', () => {
+    const runningJob = {
+      jobId: 'job-persist-1',
+      vaultId: 'vault-k1',
+      status: 'running' as const,
+      total: 10,
+      processed: 3,
+      succeeded: 3,
+      failed: 0,
+      skipped: 0,
+      skippedItems: [],
+      downloadedImages: 2,
+      reusedImages: 0,
+      missingImages: 0,
+      landedPaths: [],
+      errors: [],
+      commitShas: [],
+      startedAt: 1_700_000_000_000,
+      finishedAt: null,
+    };
+
+    const props: KnowledgeHubViewProps = {
+      vaultId: 'vault-k1',
+      vault: makeVault(),
+      entries: SAMPLE_ENTRIES,
+      vaultConfig: makeConfig(true),
+      refreshNonce: 0,
+      initialTab: 'imports',
+      initialImportJob: runningJob,
+      onNavigateNote: vi.fn(),
+      onApiError: vi.fn(),
+    };
+
+    // Starting on Imports tab shows running job badge 3/10
+    let tree = renderTree(props);
+    let html = renderToStaticMarkup(tree);
+    expect(html).toContain('3/10');
+
+    // Switch away to Today tab: Imports tab badge STILL preserves 3/10 (job is not dropped)
+    const todayTab = findElement(tree, (el) => el.props?.['data-testid'] === 'knowledge-tab-today');
+    (todayTab!.props!.onClick as () => void)();
+    tree = renderTree(props);
+    html = renderToStaticMarkup(tree);
+    expect(html).toContain('data-testid="knowledge-panel-today"');
+    expect(html).toContain('3/10');
+
+    // Switch back to Imports tab: VaultImportTriageView still receives the active job prop
+    const importsTab = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-tab-imports',
+    );
+    (importsTab!.props!.onClick as () => void)();
+    tree = renderTree(props);
+    const triageEl = findElement(
+      tree,
+      (el) =>
+        Boolean(el.props && 'activeJob' in el.props && 'onActiveJobChange' in el.props),
+    );
+    expect(triageEl?.props?.activeJob).toEqual(runningJob);
   });
 });

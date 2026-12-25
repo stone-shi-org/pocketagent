@@ -177,6 +177,17 @@ export function VaultKnowledgeSettingsSection({
       return map;
     },
   );
+  const [tokenOriginMismatchBySourceId, setTokenOriginMismatchBySourceId] = useState<
+    Record<string, boolean>
+  >(() => {
+    const map: Record<string, boolean> = {};
+    for (const s of initialFeedSources?.sources ?? normalized.sources) {
+      if (s.tokenOriginMismatch !== undefined) {
+        map[s.id] = Boolean(s.tokenOriginMismatch);
+      }
+    }
+    return map;
+  });
 
   const [testingSourceKey, setTestingSourceKey] = useState<string | null>(null);
   const [feedTestResult, setFeedTestResult] = useState<TestVaultFeedResponse | null>(
@@ -230,6 +241,20 @@ export function VaultKnowledgeSettingsSection({
       }
       return changed ? next : prev;
     });
+    setTokenOriginMismatchBySourceId((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const src of normalized.sources) {
+        if (
+          src.tokenOriginMismatch !== undefined &&
+          next[src.id] !== src.tokenOriginMismatch
+        ) {
+          next[src.id] = src.tokenOriginMismatch;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [normalized.sources]);
 
   useEffect(() => {
@@ -249,10 +274,13 @@ export function VaultKnowledgeSettingsSection({
       const res = await api.listVaultFeedSources(vaultId);
       setEncryptionAvailable(res.encryptionAvailable);
       const nextMap: Record<string, boolean> = {};
+      const nextMismatchMap: Record<string, boolean> = {};
       for (const src of res.sources) {
         nextMap[src.id] = src.hasAuthToken;
+        nextMismatchMap[src.id] = Boolean(src.tokenOriginMismatch);
       }
       setSecretStatusBySourceId(nextMap);
+      setTokenOriginMismatchBySourceId(nextMismatchMap);
     } catch {
       // Non-fatal: vaultConfig already populates basic hasAuthToken summaries.
     }
@@ -490,6 +518,7 @@ export function VaultKnowledgeSettingsSection({
       try {
         await api.setVaultFeedSourceSecret(vaultId, validated.source.id, { token: trimmedToken });
         setSecretStatusBySourceId((prev) => ({ ...prev, [validated.source.id]: true }));
+        setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [validated.source.id]: false }));
         setTokenInput('');
         setReplacingToken(false);
         setNotice(`Saved feed source "${validated.source.name}" and encrypted bearer token.`);
@@ -509,6 +538,9 @@ export function VaultKnowledgeSettingsSection({
       } finally {
         setBusyKey(null);
       }
+    } else if (initialFeedSources === undefined) {
+      // URL/origin may have changed on a source with an existing secret; refresh mismatch flags.
+      void loadFeedSourcesMeta();
     }
 
     setEditingSourceIndex(null);
@@ -526,6 +558,7 @@ export function VaultKnowledgeSettingsSection({
     try {
       await api.setVaultFeedSourceSecret(vaultId, sourceId, { token: trimmed });
       setSecretStatusBySourceId((prev) => ({ ...prev, [sourceId]: true }));
+      setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [sourceId]: false }));
       setTokenInput('');
       setReplacingToken(false);
       setNotice(`Saved encrypted bearer token for "${sourceId}".`);
@@ -545,6 +578,7 @@ export function VaultKnowledgeSettingsSection({
     try {
       await api.deleteVaultFeedSourceSecret(vaultId, sourceId);
       setSecretStatusBySourceId((prev) => ({ ...prev, [sourceId]: false }));
+      setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [sourceId]: false }));
       setTokenInput('');
       setReplacingToken(false);
       setNotice(`Cleared bearer token for "${sourceId}".`);
@@ -582,6 +616,7 @@ export function VaultKnowledgeSettingsSection({
     if (updated && secretStatusBySourceId[removed.id] && typeof api.deleteVaultFeedSourceSecret === 'function') {
       void api.deleteVaultFeedSourceSecret(vaultId, removed.id).catch(() => {});
       setSecretStatusBySourceId((prev) => ({ ...prev, [removed.id]: false }));
+      setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [removed.id]: false }));
     }
   };
 
@@ -878,6 +913,11 @@ export function VaultKnowledgeSettingsSection({
   const editingHasSavedToken = Boolean(
     editingExistingSource && secretStatusBySourceId[editingExistingSource.id],
   );
+  const editingTokenOriginMismatch = Boolean(
+    editingExistingSource &&
+      (tokenOriginMismatchBySourceId[editingExistingSource.id] ??
+        editingExistingSource.tokenOriginMismatch),
+  );
   const categoryLabelById = useMemo(
     () => new Map(normalized.categories.map((c) => [c.id, c.label])),
     [normalized.categories],
@@ -1087,6 +1127,9 @@ export function VaultKnowledgeSettingsSection({
           <ul className="knowledge-settings-source-list">
             {normalized.sources.map((src, idx) => {
               const hasToken = Boolean(secretStatusBySourceId[src.id] ?? src.hasAuthToken);
+              const tokenMismatch = Boolean(
+                tokenOriginMismatchBySourceId[src.id] ?? src.tokenOriginMismatch,
+              );
               return (
                 <li
                   key={src.id}
@@ -1125,6 +1168,16 @@ export function VaultKnowledgeSettingsSection({
                         >
                           <Icon name="key" size={11} />
                           <span>Saved</span>
+                        </span>
+                      )}
+                      {hasToken && tokenMismatch && (
+                        <span
+                          className="knowledge-pill tone-warn"
+                          data-testid={`vault-feed-token-mismatch-${src.id}`}
+                          role="alert"
+                        >
+                          <Icon name="alert-triangle" size={11} />
+                          <span>Bearer token was saved for a different origin — re-enter it</span>
                         </span>
                       )}
                       {src.adminUrl && (
@@ -1380,7 +1433,28 @@ export function VaultKnowledgeSettingsSection({
                       <span>Saved</span>
                     </span>
                   )}
+                  {editingHasSavedToken && editingTokenOriginMismatch && !replacingToken && (
+                    <span
+                      className="knowledge-pill tone-warn"
+                      data-testid="feed-src-token-mismatch-warning"
+                      role="alert"
+                    >
+                      <Icon name="alert-triangle" size={11} />
+                      <span>Bearer token was saved for a different origin — re-enter it</span>
+                    </span>
+                  )}
                 </div>
+
+                {editingHasSavedToken && editingTokenOriginMismatch && !replacingToken && (
+                  <div
+                    className="knowledge-secret-mismatch-note"
+                    data-testid="feed-src-token-mismatch-note"
+                    role="status"
+                  >
+                    The saved token is bound to a previous source origin and will not be sent until
+                    re-entered via <strong>Replace</strong>.
+                  </div>
+                )}
 
                 {!encryptionAvailable && (
                   <p className="transport-hint" data-testid="feed-src-encryption-unavailable">

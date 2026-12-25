@@ -6,6 +6,7 @@ import {
   type FetchVaultFeedsResponse,
   type ListVaultImportsResponse,
   type VaultHealthResponse,
+  type VaultImportJobProgressResponse,
   type VaultLearningStatusResponse,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
@@ -45,6 +46,8 @@ export interface KnowledgeHubViewProps extends VirtualViewComponentProps {
   initialFeedResult?: FetchVaultFeedsResponse | null;
   /** Optional initial import triage queue snapshot (tests / SSR). */
   initialImportData?: ListVaultImportsResponse | null;
+  /** Optional initial import materialization job snapshot (tests / SSR). */
+  initialImportJob?: VaultImportJobProgressResponse | null;
 }
 
 const SOURCE_KIND_LABELS: Record<string, string> = {
@@ -94,6 +97,7 @@ export function KnowledgeHubView({
   initialDigest = null,
   initialFeedResult = null,
   initialImportData = null,
+  initialImportJob = null,
 }: KnowledgeHubViewProps): JSX.Element {
   const api = useHostApi();
   const knowledge = useMemo(
@@ -152,6 +156,12 @@ export function KnowledgeHubView({
         }
       : null,
   );
+  // Persisted across Knowledge Hub tab switches so switching away and back never drops a running job.
+  const [activeImportJob, setActiveImportJob] = useState<VaultImportJobProgressResponse | null>(
+    initialImportJob,
+  );
+  const vaultActiveImportJob =
+    activeImportJob && activeImportJob.vaultId === vaultId ? activeImportJob : null;
 
   const loadGenRef = useRef(0);
 
@@ -236,6 +246,48 @@ export function KnowledgeHubView({
       setDigestDoc(null);
     }
   }, [knowledgeEnabled, latestDigestPath, loadDigest, refreshNonce]);
+
+  // Keep polling an active import materialization job while user views another Knowledge Hub tab.
+  useEffect(() => {
+    if (
+      activeTab === 'imports' ||
+      !vaultActiveImportJob ||
+      vaultActiveImportJob.status !== 'running'
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const jobId = vaultActiveImportJob.jobId;
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          const progress = await api.getVaultImportJob(vaultId, jobId);
+          if (cancelled) return;
+          setActiveImportJob(progress);
+          if (progress.status !== 'running') {
+            await onRefreshTree?.();
+          }
+        } catch (err) {
+          if (cancelled) return;
+          if (err instanceof ApiError && err.status === 404) {
+            setActiveImportJob(null);
+            await onRefreshTree?.();
+          }
+        }
+      })();
+    }, 1_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [
+    api,
+    vaultId,
+    activeTab,
+    vaultActiveImportJob?.jobId,
+    vaultActiveImportJob?.status,
+    onRefreshTree,
+  ]);
 
   const digestItems = useMemo(
     () => (digestDoc ? parseDigestChecklistItems(digestDoc.content) : []),
@@ -593,10 +645,12 @@ export function KnowledgeHubView({
                   id: 'imports',
                   label: 'Imports',
                   badge:
-                    importQueueCounts &&
-                    importQueueCounts.pending + importQueueCounts.approved > 0
-                      ? String(importQueueCounts.pending + importQueueCounts.approved)
-                      : null,
+                    vaultActiveImportJob?.status === 'running'
+                      ? `${vaultActiveImportJob.processed}/${vaultActiveImportJob.total}`
+                      : importQueueCounts &&
+                          importQueueCounts.pending + importQueueCounts.approved > 0
+                        ? String(importQueueCounts.pending + importQueueCounts.approved)
+                        : null,
                 },
                 {
                   id: 'health',
@@ -1323,7 +1377,10 @@ export function KnowledgeHubView({
             onTriggerChatPrompt={onTriggerChatPrompt}
             onApiError={onApiError}
             onQueueCountsChange={setImportQueueCounts}
+            activeJob={vaultActiveImportJob}
+            onActiveJobChange={setActiveImportJob}
             initialData={initialImportData}
+            initialJob={initialImportJob}
           />
         )}
 

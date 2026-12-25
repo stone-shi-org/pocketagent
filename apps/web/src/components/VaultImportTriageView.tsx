@@ -4,6 +4,8 @@ import {
   MAX_VAULT_KNOWLEDGE_CATEGORIES,
   VAULT_SETTINGS_VIRTUAL_PATH,
   normalizeVaultKnowledgeConfig,
+  type BatchUpdateVaultImportRefusal,
+  type BatchUpdateVaultImportsResponse,
   type ClassifyVaultImportsResponse,
   type ListVaultImportsQuery,
   type ListVaultImportsResponse,
@@ -23,25 +25,36 @@ import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
   EMPTY_CATEGORY_DRAFT,
+  IMPORT_TRIAGE_PAGE_SIZE,
   buildIngestImportedRawPrompt,
+  canApproveImportItem,
+  canRestoreImportItem,
+  classifyMaterializeJobOutcome,
+  computeNextPageRequest,
   countGithubReposInItem,
   effectiveItemCategory,
   findLandedRawPaths,
   formatCompactCount,
   formatConfidencePct,
+  formatMaterializeSkipReason,
+  formatRefusalReasonLabel,
   formatSyncTimestamp,
   groupHighConfidenceByCategory,
   isSafeHttpUrl,
+  mergeImportPages,
   parseUploadedJsonFeed,
+  planBulkCategoryAction,
+  planImportRefetchPages,
   resolvePostImportCatalogLinks,
   slugifyCategoryId,
+  summarizeBatchUpdateOutcome,
   validateCategoryDraft,
+  type BulkCategoryActionPlan,
   type CategoryDraft,
 } from '../notes/import-triage-helpers.js';
 import { emitVaultConfigChanged } from '../notes/vault-sidebar-bus.js';
 import { Icon } from './Icon.js';
 
-const PAGE_LIMIT = 50;
 const JOB_POLL_INTERVAL_MS = 500;
 const STANDARD_ITEM_TYPES = ['answer', 'article', 'pin', 'zvideo'] as const;
 
@@ -81,6 +94,9 @@ export interface VaultImportTriageViewProps {
   ) => void;
   onApiError: (error: unknown) => void;
   onQueueCountsChange?: (counts: { pending: number; approved: number }) => void;
+  /** Controlled active materialization job lifted into `KnowledgeHubView` so switching tabs preserves progress. */
+  activeJob?: VaultImportJobProgressResponse | null;
+  onActiveJobChange?: (next: VaultImportJobProgressResponse | null) => void;
   /** Optional initial triage response snapshot (tests / SSR). */
   initialData?: ListVaultImportsResponse | null;
   /** Optional initial materialization job snapshot (tests / SSR). */
@@ -91,6 +107,13 @@ export interface VaultImportTriageViewProps {
   initialStatusFilter?: ListVaultImportsStatusFilter;
   /** Optional initial state of the inline + New Category dialog (tests / SSR). */
   initialNewCategoryOpen?: boolean;
+  /** Optional initial bulk confirmation dialog state (tests / SSR). */
+  initialPendingBulkConfirm?: BulkCategoryActionPlan | null;
+  /** Optional initial refusal banner state (tests / SSR). */
+  initialBatchRefusals?: {
+    summary: string;
+    items: BatchUpdateVaultImportRefusal[];
+  } | null;
 }
 
 /**
@@ -108,11 +131,15 @@ export function VaultImportTriageView({
   onTriggerChatPrompt,
   onApiError,
   onQueueCountsChange,
+  activeJob: controlledActiveJob,
+  onActiveJobChange,
   initialData = null,
   initialJob = null,
   initialClassifyResult = null,
   initialStatusFilter = 'pending',
   initialNewCategoryOpen = false,
+  initialPendingBulkConfirm = null,
+  initialBatchRefusals = null,
 }: VaultImportTriageViewProps): JSX.Element {
   const api = useHostApi();
   const hostId = useHostEndpoint().id;
@@ -134,6 +161,16 @@ export function VaultImportTriageView({
     for (const cat of knowledge.categories) map.set(cat.id, cat);
     return map;
   }, [knowledge.categories]);
+  const categoryLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const cat of knowledge.categories) map.set(cat.id, cat.label);
+    return map;
+  }, [knowledge.categories]);
+  const sourceNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const src of knowledge.sources) map.set(src.id, src.name);
+    return map;
+  }, [knowledge.sources]);
   const validCategoryIds = useMemo(
     () => new Set(knowledge.categories.map((c) => c.id)),
     [knowledge.categories],
@@ -147,13 +184,21 @@ export function VaultImportTriageView({
   const [categoryFilter, setCategoryFilter] = useState<string>('');
   const [searchInput, setSearchInput] = useState<string>('');
   const [appliedSearch, setAppliedSearch] = useState<string>('');
-  const [limit, setLimit] = useState<number>(PAGE_LIMIT);
 
-  // Queue data & loading state
+  // Queue data & offset-based pagination state (strictly fixed page size <= 200)
   const [data, setData] = useState<ListVaultImportsResponse | null>(initialData);
+  const [nextOffset, setNextOffset] = useState<number>(() =>
+    initialData ? initialData.offset + initialData.items.length : 0,
+  );
   const [loading, setLoading] = useState<boolean>(initialData === null);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [jobGoneNotice, setJobGoneNotice] = useState<string | null>(null);
+  const [batchRefusals, setBatchRefusals] = useState<{
+    summary: string;
+    items: BatchUpdateVaultImportRefusal[];
+  } | null>(initialBatchRefusals);
 
   // Sync / push / classify / batch action states
   const [syncingKey, setSyncingKey] = useState<string | null>(null);
@@ -165,10 +210,13 @@ export function VaultImportTriageView({
   );
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Selection & bulk category
+  // Selection, bulk category & explicit filter-wide confirmation state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkCategoryId, setBulkCategoryId] = useState<string>(
     () => knowledge.categories[0]?.id ?? IMPORT_CATEGORY_SKIP,
+  );
+  const [pendingBulkConfirm, setPendingBulkConfirm] = useState<BulkCategoryActionPlan | null>(
+    initialPendingBulkConfirm,
   );
 
   // Inline + New Category dialog
@@ -180,13 +228,27 @@ export function VaultImportTriageView({
   const [newCatError, setNewCatError] = useState<string | null>(null);
   const [savingNewCat, setSavingNewCat] = useState<boolean>(false);
 
-  // Materialize job state
+  // Materialize job state (controlled when parent supplies activeJob/onActiveJobChange, else local)
   const [startingMaterialize, setStartingMaterialize] = useState<boolean>(false);
-  const [activeJob, setActiveJob] = useState<VaultImportJobProgressResponse | null>(initialJob);
+  const [uncontrolledJob, setUncontrolledJob] = useState<VaultImportJobProgressResponse | null>(
+    initialJob,
+  );
+  const activeJob = controlledActiveJob !== undefined ? controlledActiveJob : uncontrolledJob;
+  const setActiveJob = useCallback(
+    (next: VaultImportJobProgressResponse | null): void => {
+      if (onActiveJobChange) {
+        onActiveJobChange(next);
+      } else {
+        setUncontrolledJob(next);
+      }
+    },
+    [onActiveJobChange],
+  );
   const [showAllLanded, setShowAllLanded] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const loadGenRef = useRef<number>(0);
+  const loadedCountRef = useRef<number>(initialData?.items.length ?? 0);
 
   // Keep bulkCategoryId pointing at an existing category if categories change
   useEffect(() => {
@@ -205,48 +267,72 @@ export function VaultImportTriageView({
     if (trimmed === appliedSearch) return;
     const timer = setTimeout(() => {
       setAppliedSearch(trimmed);
-      setLimit(PAGE_LIMIT);
+      setPendingBulkConfirm(null);
     }, 250);
     return () => clearTimeout(timer);
   }, [searchInput, appliedSearch]);
 
-  const buildQuery = useCallback(
-    (overrideLimit?: number): ListVaultImportsQuery => ({
+  const buildBaseFilterQuery = useCallback(
+    (): Omit<ListVaultImportsQuery, 'limit' | 'offset'> => ({
       status: statusFilter,
       ...(sourceFilter ? { sourceId: sourceFilter } : {}),
       ...(collectionFilter ? { collection: collectionFilter } : {}),
       ...(itemTypeFilter ? { itemType: itemTypeFilter } : {}),
       ...(categoryFilter ? { category: categoryFilter } : {}),
       ...(appliedSearch ? { q: appliedSearch } : {}),
-      limit: overrideLimit ?? limit,
-      offset: 0,
     }),
-    [statusFilter, sourceFilter, collectionFilter, itemTypeFilter, categoryFilter, appliedSearch, limit],
+    [statusFilter, sourceFilter, collectionFilter, itemTypeFilter, categoryFilter, appliedSearch],
   );
 
   const loadQueue = useCallback(
-    async (opts?: { silent?: boolean; overrideLimit?: number }): Promise<ListVaultImportsResponse | null> => {
+    async (opts?: {
+      silent?: boolean;
+      preserveLoadedWindow?: boolean;
+    }): Promise<ListVaultImportsResponse | null> => {
       const gen = ++loadGenRef.current;
       if (!opts?.silent) setLoading(true);
       setError(null);
       try {
-        const res = await api.listVaultImports(vaultId, buildQuery(opts?.overrideLimit));
-        if (gen !== loadGenRef.current) return null;
-        setData(res);
+        const baseQuery = buildBaseFilterQuery();
+        const targetCount = opts?.preserveLoadedWindow
+          ? Math.max(IMPORT_TRIAGE_PAGE_SIZE, loadedCountRef.current)
+          : IMPORT_TRIAGE_PAGE_SIZE;
+        const pagePlan = planImportRefetchPages(targetCount, IMPORT_TRIAGE_PAGE_SIZE);
+
+        let merged: ListVaultImportsResponse | null = null;
+        let fetchedOffset = 0;
+
+        for (let i = 0; i < pagePlan.length; i++) {
+          const pageReq = pagePlan[i]!;
+          const res = await api.listVaultImports(vaultId, {
+            ...baseQuery,
+            limit: pageReq.limit,
+            offset: pageReq.offset,
+          });
+          if (gen !== loadGenRef.current) return null;
+          merged = mergeImportPages(merged, res, { replace: i === 0 });
+          fetchedOffset = res.offset + res.items.length;
+          if (!res.hasMore || res.items.length === 0) break;
+        }
+
+        if (!merged || gen !== loadGenRef.current) return null;
+        loadedCountRef.current = merged.items.length;
+        setData(merged);
+        setNextOffset(fetchedOffset);
         onQueueCountsChange?.({
-          pending: res.byStatus.pending,
-          approved: res.byStatus.approved,
+          pending: merged.byStatus.pending,
+          approved: merged.byStatus.approved,
         });
         setSelectedIds((prev) => {
           if (prev.size === 0) return prev;
-          const visibleIds = new Set(res.items.map((item) => item.id));
+          const visibleIds = new Set(merged!.items.map((item) => item.id));
           const next = new Set<string>();
           for (const id of prev) {
             if (visibleIds.has(id)) next.add(id);
           }
           return next.size === prev.size ? prev : next;
         });
-        return res;
+        return merged;
       } catch (err) {
         if (gen !== loadGenRef.current) return null;
         onApiError(err);
@@ -256,14 +342,43 @@ export function VaultImportTriageView({
         if (gen === loadGenRef.current) setLoading(false);
       }
     },
-    [api, vaultId, buildQuery, onApiError, onQueueCountsChange],
+    [api, vaultId, buildBaseFilterQuery, onApiError, onQueueCountsChange],
   );
+
+  const handleLoadMore = useCallback(async (): Promise<void> => {
+    if (!data || !data.hasMore || loadingMore || loading) return;
+    const nextReq = computeNextPageRequest(nextOffset, data.total, IMPORT_TRIAGE_PAGE_SIZE);
+    if (!nextReq) return;
+    const gen = loadGenRef.current;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const res = await api.listVaultImports(vaultId, {
+        ...buildBaseFilterQuery(),
+        limit: nextReq.limit,
+        offset: nextReq.offset,
+      });
+      if (gen !== loadGenRef.current) return;
+      setData((prev) => {
+        const merged = mergeImportPages(prev, res);
+        loadedCountRef.current = merged.items.length;
+        return merged;
+      });
+      setNextOffset(res.offset + res.items.length);
+    } catch (err) {
+      if (gen !== loadGenRef.current) return;
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not load more import items.');
+    } finally {
+      if (gen === loadGenRef.current) setLoadingMore(false);
+    }
+  }, [api, vaultId, data, nextOffset, loadingMore, loading, buildBaseFilterQuery, onApiError]);
 
   useEffect(() => {
     void loadQueue({ silent: initialData !== null && loadGenRef.current === 0 });
   }, [loadQueue, refreshNonce]);
 
-  // Poll active materialization job until completion or failure
+  // Poll active materialization job until completion, failure, or 404 recovery
   useEffect(() => {
     if (!activeJob || activeJob.status !== 'running') return;
     let cancelled = false;
@@ -275,16 +390,26 @@ export function VaultImportTriageView({
         if (cancelled) return;
         setActiveJob(progress);
         if (progress.status !== 'running') {
-          await loadQueue({ silent: true });
+          await loadQueue({ silent: true, preserveLoadedWindow: true });
           await onRefreshTree?.();
         }
       } catch (err) {
         if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setActiveJob(null);
+          setJobGoneNotice(
+            'Active import job is no longer available (the server may have restarted). Queue refreshed.',
+          );
+          await loadQueue({ silent: true, preserveLoadedWindow: true });
+          await onRefreshTree?.();
+          return;
+        }
         onApiError(err);
         setError(err instanceof ApiError ? err.message : 'Could not poll materialization job.');
       }
     };
 
+    void poll();
     const timer = setInterval(() => {
       void poll();
     }, JOB_POLL_INTERVAL_MS);
@@ -293,7 +418,45 @@ export function VaultImportTriageView({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [api, vaultId, activeJob?.jobId, activeJob?.status, loadQueue, onRefreshTree, onApiError]);
+  }, [
+    api,
+    vaultId,
+    activeJob?.jobId,
+    activeJob?.status,
+    setActiveJob,
+    loadQueue,
+    onRefreshTree,
+    onApiError,
+  ]);
+
+  const applyBatchOutcomeFeedback = useCallback(
+    (
+      responses: readonly BatchUpdateVaultImportsResponse[],
+      actionPastTense: string,
+      extraNotice?: string,
+    ): void => {
+      const summary = summarizeBatchUpdateOutcome(responses, actionPastTense);
+      if (summary.refusedCount > 0 && summary.refusalSummary) {
+        setBatchRefusals({
+          summary: summary.refusalSummary,
+          items: summary.refused,
+        });
+      } else {
+        setBatchRefusals(null);
+      }
+
+      if (summary.updatedCount > 0) {
+        setNotice(
+          extraNotice ? `${summary.noticeMessage} ${extraNotice}` : summary.noticeMessage,
+        );
+      } else if (summary.refusedCount > 0) {
+        setNotice(null);
+      } else if (extraNotice) {
+        setNotice(extraNotice);
+      }
+    },
+    [],
+  );
 
   const cursorBySourceId = useMemo(() => {
     const map = new Map<string, VaultImportCursor>();
@@ -311,7 +474,6 @@ export function VaultImportTriageView({
       lastError: string | null;
     }> = [];
     const seen = new Set<string>();
-    const sourceNameById = new Map(knowledge.sources.map((s) => [s.id, s.name]));
     const sourceAdminById = new Map(knowledge.sources.map((s) => [s.id, s.adminUrl ?? null]));
 
     for (const c of data?.cursors ?? []) {
@@ -334,7 +496,7 @@ export function VaultImportTriageView({
       });
     }
     return list;
-  }, [data?.cursors, knowledge.sources, lastSyncResponse]);
+  }, [data?.cursors, knowledge.sources, sourceNameById, lastSyncResponse]);
 
   const handleSyncSource = async (
     sourceId: string,
@@ -345,6 +507,7 @@ export function VaultImportTriageView({
     setSyncingKey(`${sourceId}:${mode}`);
     setError(null);
     setNotice(null);
+    setBatchRefusals(null);
     try {
       const res = await api.syncVaultImports(vaultId, {
         sourceId,
@@ -365,14 +528,17 @@ export function VaultImportTriageView({
           `${modeLabel} (${sourceId}): ${res.insertedCount} new`,
           `${res.dedupedCount} deduped`,
         ];
+        if ((res.refilledCount ?? 0) > 0) parts.push(`${res.refilledCount} refilled`);
         if (res.autoSkippedCount > 0) parts.push(`${res.autoSkippedCount} auto-skipped`);
         parts.push(`${res.pagesFetched} ${res.pagesFetched === 1 ? 'page' : 'pages'}`);
         if (mode === 'backfill') {
           parts.push(res.backfillCompleted ? 'backfill complete' : 'more pages remaining');
+        } else if (res.cursor?.incrementalPending) {
+          parts.push('more recent pages pending — click Sync New again');
         }
         setNotice(parts.join(' · '));
       }
-      await loadQueue({ silent: true });
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : `Could not sync "${sourceId}".`);
@@ -388,6 +554,7 @@ export function VaultImportTriageView({
     setUploadingJson(true);
     setError(null);
     setNotice(null);
+    setBatchRefusals(null);
     try {
       const rawText = await file.text();
       const parsed = parseUploadedJsonFeed(rawText, {
@@ -402,10 +569,11 @@ export function VaultImportTriageView({
         `Imported JSON (${res.sourceId}): ${res.insertedCount} new`,
         `${res.dedupedCount} deduped`,
       ];
+      if ((res.refilledCount ?? 0) > 0) parts.push(`${res.refilledCount} refilled`);
       if (res.autoSkippedCount > 0) parts.push(`${res.autoSkippedCount} auto-skipped`);
       if (res.invalidCount > 0) parts.push(`${res.invalidCount} invalid`);
       setNotice(parts.join(' · '));
-      await loadQueue({ silent: true });
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not upload JSON Feed.');
@@ -419,16 +587,20 @@ export function VaultImportTriageView({
     categoryId: string,
   ): Promise<void> => {
     if (busyAction !== null || item.status === 'imported') return;
+    const isSkip = categoryId === IMPORT_CATEGORY_SKIP;
+    if (!isSkip && !canApproveImportItem(item)) return;
     setBusyAction(`item:${item.id}`);
     setError(null);
+    setBatchRefusals(null);
     try {
-      const nextStatus = categoryId === IMPORT_CATEGORY_SKIP ? 'skipped' : 'approved';
-      await api.batchUpdateVaultImports(vaultId, {
+      const nextStatus = isSkip ? 'skipped' : 'approved';
+      const res = await api.batchUpdateVaultImports(vaultId, {
         ids: [item.id],
         chosenCategory: categoryId,
         status: nextStatus,
       });
-      await loadQueue({ silent: true });
+      applyBatchOutcomeFeedback([res], isSkip ? 'Skipped' : 'Approved');
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not update item category.');
@@ -437,16 +609,43 @@ export function VaultImportTriageView({
     }
   };
 
-  const handleCardResetPending = async (item: VaultImportItem): Promise<void> => {
-    if (busyAction !== null || item.status === 'imported') return;
+  const handleCardRestoreToPending = async (item: VaultImportItem): Promise<void> => {
+    if (busyAction !== null || !canRestoreImportItem(item)) return;
     setBusyAction(`item:${item.id}`);
     setError(null);
+    setBatchRefusals(null);
     try {
-      await api.batchUpdateVaultImports(vaultId, {
+      const res = await api.batchUpdateVaultImports(vaultId, {
+        ids: [item.id],
+        status: 'pending',
+        restore: true,
+      });
+      applyBatchOutcomeFeedback(
+        [res],
+        'Restored to Pending',
+        res.updatedCount > 0 ? 'Run Sync New / Backfill or Import JSON to refill content.' : undefined,
+      );
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not restore item to pending.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCardResetPending = async (item: VaultImportItem): Promise<void> => {
+    if (busyAction !== null || item.status !== 'approved') return;
+    setBusyAction(`item:${item.id}`);
+    setError(null);
+    setBatchRefusals(null);
+    try {
+      const res = await api.batchUpdateVaultImports(vaultId, {
         ids: [item.id],
         status: 'pending',
       });
-      await loadQueue({ silent: true });
+      applyBatchOutcomeFeedback([res], 'Moved back to Pending');
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not reset item to pending.');
@@ -463,6 +662,19 @@ export function VaultImportTriageView({
   const allVisibleSelected =
     selectableItems.length > 0 && selectableItems.every((item) => selectedIds.has(item.id));
 
+  const selectedItems = useMemo(
+    () => items.filter((i) => selectedIds.has(i.id) && i.status !== 'imported'),
+    [items, selectedIds],
+  );
+  const selectedApprovableItems = useMemo(
+    () => selectedItems.filter((i) => canApproveImportItem(i)),
+    [selectedItems],
+  );
+  const selectedRestorableItems = useMemo(
+    () => selectedItems.filter((i) => canRestoreImportItem(i)),
+    [selectedItems],
+  );
+
   const highConfidenceGroups = useMemo(
     () => groupHighConfidenceByCategory(items, validCategoryIds, 0.8),
     [items, validCategoryIds],
@@ -474,6 +686,7 @@ export function VaultImportTriageView({
   }, [highConfidenceGroups]);
 
   const toggleSelectItem = (itemId: string): void => {
+    setPendingBulkConfirm(null);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(itemId)) next.delete(itemId);
@@ -483,6 +696,7 @@ export function VaultImportTriageView({
   };
 
   const toggleSelectAllVisible = (): void => {
+    setPendingBulkConfirm(null);
     if (allVisibleSelected) {
       setSelectedIds(new Set());
     } else {
@@ -502,13 +716,13 @@ export function VaultImportTriageView({
   }, [statusFilter, sourceFilter, collectionFilter, itemTypeFilter, categoryFilter, appliedSearch]);
 
   const handleBulkApproveSelected = async (): Promise<void> => {
-    if (busyAction !== null || selectedIds.size === 0) return;
-    const chosenItems = items.filter((i) => selectedIds.has(i.id) && i.status !== 'imported');
-    if (chosenItems.length === 0) return;
+    if (busyAction !== null || selectedItems.length === 0) return;
 
     const grouped = new Map<string, string[]>();
     const uncategorizedIds: string[] = [];
-    for (const item of chosenItems) {
+    const ineligibleCount = selectedItems.length - selectedApprovableItems.length;
+
+    for (const item of selectedApprovableItems) {
       const cat = effectiveItemCategory(item);
       if (cat && cat !== IMPORT_CATEGORY_SKIP && validCategoryIds.has(cat)) {
         const list = grouped.get(cat) ?? [];
@@ -520,40 +734,52 @@ export function VaultImportTriageView({
     }
 
     if (grouped.size === 0) {
-      setError(
-        `${uncategorizedIds.length} selected ${
-          uncategorizedIds.length === 1 ? 'item has' : 'items have'
-        } no category yet — assign one with "Set Category…" or tap a category chip first.`,
-      );
+      if (selectedApprovableItems.length === 0) {
+        setError(
+          'None of the selected items can be approved (deleted upstream or content purged — restore skipped items and re-sync first).',
+        );
+      } else {
+        setError(
+          `${uncategorizedIds.length} selected ${
+            uncategorizedIds.length === 1 ? 'item has' : 'items have'
+          } no category yet — assign one with "Set Category…" or tap a category chip first.`,
+        );
+      }
       return;
     }
 
     setBusyAction('bulk:approve');
     setError(null);
     setNotice(null);
+    setBatchRefusals(null);
     try {
-      let updatedTotal = 0;
+      const responses: BatchUpdateVaultImportsResponse[] = [];
       for (const [catId, ids] of grouped.entries()) {
         const res = await api.batchUpdateVaultImports(vaultId, {
           ids,
           chosenCategory: catId,
           status: 'approved',
         });
-        updatedTotal += res.updatedCount;
+        responses.push(res);
       }
       setSelectedIds(new Set());
+      const notes: string[] = [];
       if (uncategorizedIds.length > 0) {
-        setNotice(
-          `Approved ${updatedTotal} categorized ${
-            updatedTotal === 1 ? 'item' : 'items'
-          }. ${uncategorizedIds.length} uncategorized ${
+        notes.push(
+          `${uncategorizedIds.length} uncategorized ${
             uncategorizedIds.length === 1 ? 'item still needs' : 'items still need'
           } a category.`,
         );
-      } else {
-        setNotice(`Approved ${updatedTotal} ${updatedTotal === 1 ? 'item' : 'items'}.`);
       }
-      await loadQueue({ silent: true });
+      if (ineligibleCount > 0) {
+        notes.push(
+          `${ineligibleCount} ineligible (deleted/purged) ${
+            ineligibleCount === 1 ? 'item was' : 'items were'
+          } omitted.`,
+        );
+      }
+      applyBatchOutcomeFeedback(responses, 'Approved', notes.join(' ') || undefined);
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not approve selected items.');
@@ -567,23 +793,20 @@ export function VaultImportTriageView({
     setBusyAction('bulk:high-conf');
     setError(null);
     setNotice(null);
+    setBatchRefusals(null);
     try {
-      let updatedTotal = 0;
+      const responses: BatchUpdateVaultImportsResponse[] = [];
       for (const [catId, ids] of highConfidenceGroups.entries()) {
         const res = await api.batchUpdateVaultImports(vaultId, {
           ids,
           chosenCategory: catId,
           status: 'approved',
         });
-        updatedTotal += res.updatedCount;
+        responses.push(res);
       }
       setSelectedIds(new Set());
-      setNotice(
-        `Approved ${updatedTotal} high-confidence (>= 80%) ${
-          updatedTotal === 1 ? 'item' : 'items'
-        }.`,
-      );
-      await loadQueue({ silent: true });
+      applyBatchOutcomeFeedback(responses, 'Approved high-confidence (>= 80%)');
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(
@@ -594,27 +817,27 @@ export function VaultImportTriageView({
     }
   };
 
-  const handleBulkSetCategory = async (): Promise<void> => {
-    if (busyAction !== null || !bulkCategoryId) return;
-    const useIds = selectedIds.size > 0;
-    const isSkip = bulkCategoryId === IMPORT_CATEGORY_SKIP;
+  const executeBulkSetCategory = async (plan: BulkCategoryActionPlan): Promise<void> => {
+    if (busyAction !== null) return;
     setBusyAction('bulk:set-category');
+    setPendingBulkConfirm(null);
     setError(null);
     setNotice(null);
+    setBatchRefusals(null);
     try {
       const res = await api.batchUpdateVaultImports(vaultId, {
-        ...(useIds ? { ids: Array.from(selectedIds) } : { filter: currentSelectionFilter }),
-        chosenCategory: bulkCategoryId,
-        ...(isSkip ? { status: 'skipped' } : {}),
+        ...(plan.scope === 'selection'
+          ? { ids: Array.from(selectedIds) }
+          : { filter: currentSelectionFilter }),
+        chosenCategory: plan.targetCategoryId,
+        ...(plan.isDestructiveSkip ? { status: 'skipped' } : {}),
       });
-      const targetLabel = isSkip
-        ? 'Skip'
-        : (categoryById.get(bulkCategoryId)?.label ?? bulkCategoryId);
       setSelectedIds(new Set());
-      setNotice(
-        `Updated ${res.updatedCount} ${res.updatedCount === 1 ? 'item' : 'items'} to "${targetLabel}".`,
+      applyBatchOutcomeFeedback(
+        [res],
+        plan.isDestructiveSkip ? 'Skipped' : `Set category "${plan.targetLabel}" on`,
       );
-      await loadQueue({ silent: true });
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not set category on selection.');
@@ -623,11 +846,46 @@ export function VaultImportTriageView({
     }
   };
 
+  const handleRequestBulkSetCategory = async (): Promise<void> => {
+    if (busyAction !== null || !bulkCategoryId) return;
+    const isSkip = bulkCategoryId === IMPORT_CATEGORY_SKIP;
+    const targetLabel = isSkip
+      ? 'Skip'
+      : (categoryById.get(bulkCategoryId)?.label ?? bulkCategoryId);
+    const hasExtraFilter = Boolean(
+      sourceFilter || collectionFilter || itemTypeFilter || categoryFilter || appliedSearch,
+    );
+    const filteredCount =
+      statusFilter === 'imported'
+        ? 0
+        : statusFilter === 'all' && !hasExtraFilter
+          ? Math.max(0, (data?.total ?? items.length) - (data?.byStatus.imported ?? 0))
+          : (data?.total ?? items.length);
+
+    const plan = planBulkCategoryAction({
+      selectedCount: selectedIds.size,
+      filteredTotal: filteredCount,
+      targetCategoryId: bulkCategoryId,
+      targetLabel,
+      filter: currentSelectionFilter,
+      statusFilter,
+      categoryLabels: categoryLabelById,
+      sourceNames: sourceNameById,
+    });
+    if (!plan) return;
+    if (plan.requiresConfirmation) {
+      setPendingBulkConfirm(plan);
+      return;
+    }
+    await executeBulkSetCategory(plan);
+  };
+
   const handleBulkSkipSelected = async (): Promise<void> => {
     if (busyAction !== null || selectedIds.size === 0) return;
     setBusyAction('bulk:skip');
     setError(null);
     setNotice(null);
+    setBatchRefusals(null);
     try {
       const res = await api.batchUpdateVaultImports(vaultId, {
         ids: Array.from(selectedIds),
@@ -635,11 +893,38 @@ export function VaultImportTriageView({
         status: 'skipped',
       });
       setSelectedIds(new Set());
-      setNotice(`Skipped ${res.updatedCount} ${res.updatedCount === 1 ? 'item' : 'items'}.`);
-      await loadQueue({ silent: true });
+      applyBatchOutcomeFeedback([res], 'Skipped');
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not skip selected items.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBulkRestoreSelected = async (): Promise<void> => {
+    if (busyAction !== null || selectedRestorableItems.length === 0) return;
+    setBusyAction('bulk:restore');
+    setError(null);
+    setNotice(null);
+    setBatchRefusals(null);
+    try {
+      const res = await api.batchUpdateVaultImports(vaultId, {
+        ids: selectedRestorableItems.map((i) => i.id),
+        status: 'pending',
+        restore: true,
+      });
+      setSelectedIds(new Set());
+      applyBatchOutcomeFeedback(
+        [res],
+        'Restored to Pending',
+        res.updatedCount > 0 ? 'Run Sync New / Backfill or Import JSON to refill content.' : undefined,
+      );
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not restore selected items.');
     } finally {
       setBusyAction(null);
     }
@@ -657,7 +942,7 @@ export function VaultImportTriageView({
         ...(collectionFilter ? { collection: collectionFilter } : {}),
       });
       setClassifyResult(res);
-      await loadQueue({ silent: true });
+      await loadQueue({ silent: true, preserveLoadedWindow: true });
     } catch (err) {
       onApiError(err);
       setError(
@@ -675,13 +960,14 @@ export function VaultImportTriageView({
     setStartingMaterialize(true);
     setError(null);
     setNotice(null);
+    setJobGoneNotice(null);
     setShowAllLanded(false);
     try {
       const started = await api.materializeVaultImports(vaultId, {});
       const progress = await api.getVaultImportJob(vaultId, started.jobId);
       setActiveJob(progress);
       if (progress.status !== 'running') {
-        await loadQueue({ silent: true });
+        await loadQueue({ silent: true, preserveLoadedWindow: true });
         await onRefreshTree?.();
       }
     } catch (err) {
@@ -721,6 +1007,7 @@ export function VaultImportTriageView({
     setSavingNewCat(true);
     setNewCatError(null);
     setError(null);
+    setBatchRefusals(null);
     try {
       const nextCategories = [...knowledge.categories, validated.category];
       const updated = await api.patchVaultConfig(vaultId, {
@@ -731,18 +1018,19 @@ export function VaultImportTriageView({
       emitVaultConfigChanged({ hostId, vaultId });
 
       if (newCatAssignItemId) {
-        await api.batchUpdateVaultImports(vaultId, {
+        const res = await api.batchUpdateVaultImports(vaultId, {
           ids: [newCatAssignItemId],
           chosenCategory: validated.category.id,
           status: 'approved',
         });
-        await loadQueue({ silent: true });
+        applyBatchOutcomeFeedback(
+          [res],
+          `Created "${validated.category.label}" and assigned`,
+        );
+        await loadQueue({ silent: true, preserveLoadedWindow: true });
+      } else {
+        setNotice(`Created category "${validated.category.label}" (${validated.category.folder}/).`);
       }
-      setNotice(
-        `Created category "${validated.category.label}" (${validated.category.folder}/)${
-          newCatAssignItemId ? ' and assigned it to the item' : ''
-        }.`,
-      );
       setNewCatOpen(false);
       setNewCatAssignItemId(null);
     } catch (err) {
@@ -791,6 +1079,10 @@ export function VaultImportTriageView({
     () => (activeJob ? findLandedRawPaths(activeJob.landedPaths, knowledge.categories) : []),
     [activeJob, knowledge.categories],
   );
+  const jobOutcome = useMemo(
+    () => (activeJob ? classifyMaterializeJobOutcome(activeJob) : null),
+    [activeJob],
+  );
 
   const jobPct =
     activeJob && activeJob.total > 0
@@ -798,6 +1090,16 @@ export function VaultImportTriageView({
       : activeJob?.status === 'completed'
         ? 100
         : 0;
+
+  const hasExtraFilter = Boolean(
+    sourceFilter || collectionFilter || itemTypeFilter || categoryFilter || appliedSearch,
+  );
+  const filteredActionCount =
+    statusFilter === 'imported'
+      ? 0
+      : statusFilter === 'all' && !hasExtraFilter
+        ? Math.max(0, (data?.total ?? items.length) - byStatus.imported)
+        : (data?.total ?? items.length);
 
   return (
     <div className="knowledge-hub-tab-panel import-triage-view" data-testid="knowledge-panel-imports">
@@ -904,6 +1206,37 @@ export function VaultImportTriageView({
             {notice}
           </div>
         )}
+        {batchRefusals && (
+          <div
+            className="import-refusal-banner"
+            role="alert"
+            data-testid="import-batch-refusals"
+            style={{ marginBottom: 10 }}
+          >
+            <div className="import-refusal-banner-head">
+              <strong>{batchRefusals.summary}</strong>
+              <button
+                type="button"
+                className="notes-link-btn"
+                onClick={() => setBatchRefusals(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+            <ul className="import-refusal-list">
+              {batchRefusals.items.slice(0, 8).map((refusal, idx) => (
+                <li key={`${refusal.id}:${refusal.reason}:${idx}`}>
+                  <code>{refusal.id}</code> —{' '}
+                  <span>{formatRefusalReasonLabel(refusal.reason)}</span>
+                  {refusal.message ? ` (${refusal.message})` : ''}
+                </li>
+              ))}
+              {batchRefusals.items.length > 8 && (
+                <li>+{batchRefusals.items.length - 8} more refused items</li>
+              )}
+            </ul>
+          </div>
+        )}
 
         {importSources.length === 0 ? (
           <div className="knowledge-empty-state" data-testid="import-no-sources">
@@ -947,6 +1280,9 @@ export function VaultImportTriageView({
                       {cursor?.authRequired && (
                         <span className="knowledge-pill tone-warn">Auth required</span>
                       )}
+                      {cursor?.incrementalPending && (
+                        <span className="knowledge-pill tone-info">Sync catching up</span>
+                      )}
                       {cursor?.backfillCompleted ? (
                         <span className="knowledge-pill tone-ok">Backfill complete</span>
                       ) : cursor?.backfillNextUrl ? (
@@ -955,7 +1291,11 @@ export function VaultImportTriageView({
                         <span className="knowledge-pill tone-muted">Backfill ready</span>
                       )}
                       {src.hasAuthToken && (
-                        <span className="knowledge-pill tone-ok">Token saved</span>
+                        <span
+                          className={`knowledge-pill ${src.tokenOriginMismatch ? 'tone-warn' : 'tone-ok'}`}
+                        >
+                          {src.tokenOriginMismatch ? 'Token origin mismatch' : 'Token saved'}
+                        </span>
                       )}
                     </div>
                     <div className="knowledge-list-meta">
@@ -1049,6 +1389,26 @@ export function VaultImportTriageView({
           </div>
         </div>
 
+        {/* 404 Job recovery notice */}
+        {jobGoneNotice && (
+          <div
+            className="import-refusal-banner"
+            role="status"
+            data-testid="import-job-gone-notice"
+          >
+            <div className="import-refusal-banner-head">
+              <span>{jobGoneNotice}</span>
+              <button
+                type="button"
+                className="notes-link-btn"
+                onClick={() => setJobGoneNotice(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Pre-classify summary */}
         {classifyResult && (
           <div
@@ -1089,9 +1449,13 @@ export function VaultImportTriageView({
         )}
 
         {/* Materialization Job Progress & Post-Import Links */}
-        {activeJob && (
+        {activeJob && jobOutcome && (
           <div
-            className={`import-job-panel status-${activeJob.status}`}
+            className={`import-job-panel status-${
+              activeJob.status === 'completed' && jobOutcome.hasWarnings
+                ? 'failed'
+                : activeJob.status
+            }`}
             role="status"
             data-testid="import-job-panel"
           >
@@ -1099,18 +1463,20 @@ export function VaultImportTriageView({
               <div className="import-job-title-row">
                 <span
                   className={`knowledge-pill ${
-                    activeJob.status === 'completed'
-                      ? 'tone-ok'
-                      : activeJob.status === 'failed'
+                    activeJob.status === 'running'
+                      ? 'tone-info'
+                      : activeJob.status === 'failed' || jobOutcome.hasWarnings
                         ? 'tone-warn'
-                        : 'tone-info'
+                        : 'tone-ok'
                   }`}
                 >
                   {activeJob.status === 'running'
                     ? 'Importing…'
-                    : activeJob.status === 'completed'
-                      ? 'Import complete'
-                      : 'Import finished with errors'}
+                    : activeJob.status === 'failed'
+                      ? 'Import finished with errors'
+                      : jobOutcome.hasWarnings
+                        ? 'Import completed with warnings'
+                        : 'Import complete'}
                 </span>
                 <strong>
                   {activeJob.processed} / {activeJob.total} processed
@@ -1140,6 +1506,11 @@ export function VaultImportTriageView({
 
             <div className="import-job-metrics">
               <span>{activeJob.succeeded} notes written</span>
+              {jobOutcome.skippedCount > 0 && (
+                <span className="import-metric-warn" data-testid="import-job-skipped-metric">
+                  {jobOutcome.skippedCount} skipped (changed during job)
+                </span>
+              )}
               {activeJob.failed > 0 && (
                 <span className="import-metric-warn">{activeJob.failed} failed</span>
               )}
@@ -1230,9 +1601,46 @@ export function VaultImportTriageView({
               </div>
             )}
 
-            {activeJob.errors.length > 0 && (
+            {/* PA-342 rework: Skipped mid-job items (`changed_during_job`) */}
+            {jobOutcome.skippedItems.length > 0 && (
+              <div className="import-job-skipped-box" data-testid="import-job-skipped-list">
+                <strong>
+                  Skipped during job ({jobOutcome.skippedItems.length}):
+                </strong>
+                <ul>
+                  {jobOutcome.skippedItems.map((skipped, idx) => (
+                    <li key={`${skipped.itemId}:${idx}`}>
+                      <code>{skipped.itemId}</code> — {formatMaterializeSkipReason(skipped.reason)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* PA-342 rework: Dedicated `content_unavailable` error guidance */}
+            {jobOutcome.contentUnavailableErrors.length > 0 && (
+              <div
+                className="import-job-skipped-box is-danger"
+                data-testid="import-job-content-unavailable"
+              >
+                <strong>
+                  Content unavailable ({jobOutcome.contentUnavailableErrors.length}) — restore to
+                  Pending and re-sync before re-approving:
+                </strong>
+                <ul>
+                  {jobOutcome.contentUnavailableErrors.map((errEntry, idx) => (
+                    <li key={`${errEntry.itemId}:${idx}`}>
+                      {errEntry.itemId ? <code>{errEntry.itemId}</code> : null}{' '}
+                      {errEntry.message}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {jobOutcome.otherErrors.length > 0 && (
               <ul className="import-inline-errors" data-testid="import-job-errors">
-                {activeJob.errors.map((errEntry, idx) => (
+                {jobOutcome.otherErrors.map((errEntry, idx) => (
                   <li key={`${errEntry.itemId}:${idx}`}>
                     {errEntry.itemId ? <code>{errEntry.itemId}</code> : null}{' '}
                     {errEntry.message}
@@ -1266,8 +1674,8 @@ export function VaultImportTriageView({
                 className={`knowledge-filter-pill import-touch-pill${active ? ' active' : ''}`}
                 onClick={() => {
                   setStatusFilter(tab.id);
-                  setLimit(PAGE_LIMIT);
                   setSelectedIds(new Set());
+                  setPendingBulkConfirm(null);
                 }}
               >
                 <span>{tab.label}</span>
@@ -1299,7 +1707,7 @@ export function VaultImportTriageView({
             value={collectionFilter}
             onChange={(e) => {
               setCollectionFilter(e.target.value);
-              setLimit(PAGE_LIMIT);
+              setPendingBulkConfirm(null);
             }}
           >
             <option value="">All collections</option>
@@ -1317,7 +1725,7 @@ export function VaultImportTriageView({
             value={categoryFilter}
             onChange={(e) => {
               setCategoryFilter(e.target.value);
-              setLimit(PAGE_LIMIT);
+              setPendingBulkConfirm(null);
             }}
           >
             <option value="">All categories</option>
@@ -1349,7 +1757,7 @@ export function VaultImportTriageView({
               value={sourceFilter}
               onChange={(e) => {
                 setSourceFilter(e.target.value);
-                setLimit(PAGE_LIMIT);
+                setPendingBulkConfirm(null);
               }}
             >
               <option value="">All sources</option>
@@ -1376,7 +1784,7 @@ export function VaultImportTriageView({
             className={`knowledge-filter-pill import-touch-pill${itemTypeFilter === '' ? ' active' : ''}`}
             onClick={() => {
               setItemTypeFilter('');
-              setLimit(PAGE_LIMIT);
+              setPendingBulkConfirm(null);
             }}
           >
             All types
@@ -1392,7 +1800,7 @@ export function VaultImportTriageView({
               }`}
               onClick={() => {
                 setItemTypeFilter(itemTypeFilter === typeName ? '' : typeName);
-                setLimit(PAGE_LIMIT);
+                setPendingBulkConfirm(null);
               }}
             >
               {typeName}
@@ -1422,7 +1830,7 @@ export function VaultImportTriageView({
               type="button"
               className="notes-btn small primary"
               data-testid="import-bulk-approve-btn"
-              disabled={busyAction !== null || selectedIds.size === 0}
+              disabled={busyAction !== null || selectedApprovableItems.length === 0}
               onClick={() => void handleBulkApproveSelected()}
             >
               Approve Selected
@@ -1438,13 +1846,28 @@ export function VaultImportTriageView({
               Approve High-Confidence ({highConfidenceCount})
             </button>
 
+            {selectedRestorableItems.length > 0 && (
+              <button
+                type="button"
+                className="notes-btn small"
+                data-testid="import-bulk-restore-btn"
+                disabled={busyAction !== null}
+                onClick={() => void handleBulkRestoreSelected()}
+              >
+                Restore Selected ({selectedRestorableItems.length})
+              </button>
+            )}
+
             <div className="import-bulk-cat-group">
               <select
                 className="settings-select import-bulk-cat-select"
                 aria-label="Bulk category"
                 data-testid="import-bulk-category-select"
                 value={bulkCategoryId}
-                onChange={(e) => setBulkCategoryId(e.target.value)}
+                onChange={(e) => {
+                  setBulkCategoryId(e.target.value);
+                  setPendingBulkConfirm(null);
+                }}
               >
                 {knowledge.categories.map((cat) => (
                   <option key={cat.id} value={cat.id}>
@@ -1457,12 +1880,18 @@ export function VaultImportTriageView({
                 type="button"
                 className="notes-btn small"
                 data-testid="import-bulk-set-category-btn"
-                disabled={busyAction !== null || items.length === 0}
-                onClick={() => void handleBulkSetCategory()}
+                disabled={
+                  busyAction !== null ||
+                  statusFilter === 'imported' ||
+                  (selectedIds.size === 0 && filteredActionCount === 0)
+                }
+                onClick={() => void handleRequestBulkSetCategory()}
               >
                 {selectedIds.size > 0
                   ? `Set Category (${selectedIds.size})`
-                  : 'Set Category…'}
+                  : filteredActionCount > 0
+                    ? `Set Category (${filteredActionCount} filtered)…`
+                    : 'Set Category…'}
               </button>
             </div>
 
@@ -1488,6 +1917,72 @@ export function VaultImportTriageView({
             </button>
           </div>
         </div>
+
+        {/* Explicit confirmation card for filter-wide bulk mutations (Finding 2) */}
+        {pendingBulkConfirm && (
+          <div
+            className={`import-bulk-confirm-dialog${
+              pendingBulkConfirm.isDestructiveSkip ? ' is-destructive' : ''
+            }`}
+            role="alertdialog"
+            aria-label={
+              pendingBulkConfirm.isDestructiveSkip
+                ? 'Confirm bulk skip across filtered items'
+                : 'Confirm bulk category update across filtered items'
+            }
+            data-testid="import-bulk-confirm-dialog"
+          >
+            <div className="import-bulk-confirm-head">
+              <Icon
+                name="alert-triangle"
+                size={16}
+                className={
+                  pendingBulkConfirm.isDestructiveSkip
+                    ? 'import-bulk-confirm-icon-danger'
+                    : 'import-bulk-confirm-icon-warn'
+                }
+              />
+              <strong>
+                {pendingBulkConfirm.isDestructiveSkip
+                  ? `Skip all ${pendingBulkConfirm.targetCount} filtered ${
+                      pendingBulkConfirm.targetCount === 1 ? 'item' : 'items'
+                    } and drop cached content?`
+                  : `Apply "${pendingBulkConfirm.targetLabel}" to all ${pendingBulkConfirm.targetCount} filtered ${
+                      pendingBulkConfirm.targetCount === 1 ? 'item' : 'items'
+                    }?`}
+              </strong>
+            </div>
+            <p className="import-bulk-confirm-filter">
+              Active filter: <code>{pendingBulkConfirm.filterSummary}</code>
+            </p>
+            {pendingBulkConfirm.warningMessage && (
+              <p className="import-bulk-confirm-warning">{pendingBulkConfirm.warningMessage}</p>
+            )}
+            <div className="import-bulk-confirm-actions">
+              <button
+                type="button"
+                className={`notes-btn small ${
+                  pendingBulkConfirm.isDestructiveSkip ? 'danger' : 'primary'
+                }`}
+                data-testid="import-bulk-confirm-btn"
+                disabled={busyAction !== null}
+                onClick={() => void executeBulkSetCategory(pendingBulkConfirm)}
+              >
+                {pendingBulkConfirm.isDestructiveSkip
+                  ? `Confirm Skip (${pendingBulkConfirm.targetCount})`
+                  : `Confirm Update (${pendingBulkConfirm.targetCount})`}
+              </button>
+              <button
+                type="button"
+                className="notes-btn small"
+                data-testid="import-bulk-cancel-btn"
+                onClick={() => setPendingBulkConfirm(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Inline + New Category Dialog */}
         {newCatOpen && (
@@ -1750,6 +2245,15 @@ export function VaultImportTriageView({
                 const confidenceText = formatConfidencePct(item.confidence);
                 const isSelected = selectedIds.has(item.id);
                 const isImported = item.status === 'imported';
+                const isDeletedUpstream = item.status === 'deleted_upstream';
+                const isSkipped = item.status === 'skipped';
+                const canApprove = canApproveImportItem(item);
+                const canRestore = canRestoreImportItem(item);
+                const needsRefetchBanner =
+                  !isImported &&
+                  !isDeletedUpstream &&
+                  !isSkipped &&
+                  (item.needsRefetch === true || !item.hasRawHtml);
                 const landedCat = effectiveCat ? categoryById.get(effectiveCat) : undefined;
                 const canIngestLandedRaw =
                   isImported && Boolean(item.landedPath) && landedCat?.noteType === 'raw';
@@ -1867,7 +2371,23 @@ export function VaultImportTriageView({
                               </span>
                             </span>
                           )}
-                          {statusFilter === 'all' && (
+                          {needsRefetchBanner && (
+                            <span
+                              className="knowledge-pill tone-warn"
+                              data-testid={`import-card-needs-refetch-${item.id}`}
+                            >
+                              Needs re-sync
+                            </span>
+                          )}
+                          {isDeletedUpstream && (
+                            <span
+                              className="knowledge-pill tone-warn"
+                              data-testid={`import-card-deleted-${item.id}`}
+                            >
+                              Deleted upstream
+                            </span>
+                          )}
+                          {statusFilter === 'all' && !isDeletedUpstream && (
                             <span className="knowledge-pill tone-muted">
                               {item.status.replace('_', ' ')}
                             </span>
@@ -1879,6 +2399,25 @@ export function VaultImportTriageView({
                     {item.excerpt && <p className="import-card-excerpt">{item.excerpt}</p>}
                     {item.reason && (
                       <p className="import-card-reason">Classifier note: {item.reason}</p>
+                    )}
+
+                    {needsRefetchBanner && (
+                      <p className="import-card-state-hint">
+                        Cached HTML content is missing or purged — run <strong>Sync New</strong> /{' '}
+                        <strong>Continue Backfill</strong> or <strong>Import JSON…</strong> to
+                        refill content before approving.
+                      </p>
+                    )}
+                    {isDeletedUpstream && (
+                      <p className="import-card-state-hint">
+                        Deleted upstream — cannot be approved or restored.
+                      </p>
+                    )}
+                    {isSkipped && !item.hasRawHtml && (
+                      <p className="import-card-state-hint">
+                        Cached content was purged on skip — click{' '}
+                        <strong>Restore to Pending</strong> and re-sync to re-import.
+                      </p>
                     )}
 
                     {item.landedPath && (
@@ -1909,53 +2448,51 @@ export function VaultImportTriageView({
                       </div>
                     )}
 
-                    {/* One-tap Category Selector Chips */}
+                    {/* One-tap Category Selector Chips & Restore Controls */}
                     {!isImported && (
                       <div
                         className="import-card-chips"
                         data-testid={`import-card-chips-${item.id}`}
                       >
-                        {knowledge.categories.map((cat) => {
-                          const isChosen =
-                            item.chosenCategory === cat.id && item.status === 'approved';
-                          const isSuggested =
-                            !item.chosenCategory && item.proposedCategory === cat.id;
-                          return (
-                            <button
-                              key={cat.id}
-                              type="button"
-                              data-testid={`import-chip-${item.id}-${cat.id}`}
-                              disabled={busyAction !== null}
-                              className={`import-cat-chip${isChosen ? ' is-chosen' : ''}${
-                                isSuggested ? ' is-suggested' : ''
-                              }`}
-                              title={`${cat.folder}/ (${NOTE_TYPE_LABELS[cat.noteType]})`}
-                              onClick={() => void handleCardChooseCategory(item, cat.id)}
-                            >
-                              {isChosen && <Icon name="check" size={12} />}
-                              <span>{cat.label}</span>
-                            </button>
-                          );
-                        })}
+                        {canApprove &&
+                          knowledge.categories.map((cat) => {
+                            const isChosen =
+                              item.chosenCategory === cat.id && item.status === 'approved';
+                            const isSuggested =
+                              !item.chosenCategory && item.proposedCategory === cat.id;
+                            return (
+                              <button
+                                key={cat.id}
+                                type="button"
+                                data-testid={`import-chip-${item.id}-${cat.id}`}
+                                disabled={busyAction !== null}
+                                className={`import-cat-chip${isChosen ? ' is-chosen' : ''}${
+                                  isSuggested ? ' is-suggested' : ''
+                                }`}
+                                title={`${cat.folder}/ (${NOTE_TYPE_LABELS[cat.noteType]})`}
+                                onClick={() => void handleCardChooseCategory(item, cat.id)}
+                              >
+                                {isChosen && <Icon name="check" size={12} />}
+                                <span>{cat.label}</span>
+                              </button>
+                            );
+                          })}
 
-                        <button
-                          type="button"
-                          data-testid={`import-chip-${item.id}-skip`}
-                          disabled={busyAction !== null}
-                          className={`import-cat-chip is-skip${
-                            item.status === 'skipped' ||
-                            item.chosenCategory === IMPORT_CATEGORY_SKIP
-                              ? ' is-chosen'
-                              : ''
-                          }`}
-                          onClick={() =>
-                            void handleCardChooseCategory(item, IMPORT_CATEGORY_SKIP)
-                          }
-                        >
-                          <span>Skip</span>
-                        </button>
+                        {!isSkipped && (
+                          <button
+                            type="button"
+                            data-testid={`import-chip-${item.id}-skip`}
+                            disabled={busyAction !== null}
+                            className="import-cat-chip is-skip"
+                            onClick={() =>
+                              void handleCardChooseCategory(item, IMPORT_CATEGORY_SKIP)
+                            }
+                          >
+                            <span>{isDeletedUpstream ? 'Dismiss to Skipped' : 'Skip'}</span>
+                          </button>
+                        )}
 
-                        {!knowledgeReadOnly && (
+                        {canApprove && !knowledgeReadOnly && (
                           <button
                             type="button"
                             data-testid={`import-chip-new-cat-${item.id}`}
@@ -1968,7 +2505,20 @@ export function VaultImportTriageView({
                           </button>
                         )}
 
-                        {(item.status === 'approved' || item.status === 'skipped') && (
+                        {canRestore && (
+                          <button
+                            type="button"
+                            data-testid={`import-restore-${item.id}`}
+                            disabled={busyAction !== null}
+                            className="notes-btn small"
+                            onClick={() => void handleCardRestoreToPending(item)}
+                          >
+                            <Icon name="rotate" size={12} />
+                            <span>Restore to Pending</span>
+                          </button>
+                        )}
+
+                        {item.status === 'approved' && (
                           <button
                             type="button"
                             data-testid={`import-reset-pending-${item.id}`}
@@ -1992,12 +2542,12 @@ export function VaultImportTriageView({
                   type="button"
                   className="notes-btn small"
                   data-testid="import-load-more-btn"
-                  disabled={loading}
-                  onClick={() => setLimit((prev) => prev + PAGE_LIMIT)}
+                  disabled={loading || loadingMore}
+                  onClick={() => void handleLoadMore()}
                 >
-                  {loading
+                  {loadingMore
                     ? 'Loading…'
-                    : `Load more (${data.total - items.length} remaining)`}
+                    : `Load more (${Math.max(0, data.total - items.length)} remaining)`}
                 </button>
               </div>
             )}

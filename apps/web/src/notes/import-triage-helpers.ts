@@ -1,6 +1,7 @@
 import {
   DEFAULT_VAULT_KNOWLEDGE_FOLDERS,
   IMPORT_CATEGORY_SKIP,
+  MAX_IMPORT_LIST_LIMIT,
   MAX_IMPORT_PUSH_ITEMS,
   MAX_VAULT_KNOWLEDGE_CATEGORY_DESCRIPTION_CHARS,
   MAX_VAULT_KNOWLEDGE_CATEGORY_LABEL_CHARS,
@@ -8,8 +9,17 @@ import {
   VAULT_KNOWLEDGE_CATEGORY_ID_RE,
   isUnsafeConfigKey,
   validateVaultKnowledgeFolderPath,
+  type BatchImportRefusalReason,
+  type BatchUpdateVaultImportRefusal,
+  type BatchUpdateVaultImportsResponse,
+  type ListVaultImportsResponse,
+  type ListVaultImportsStatusFilter,
   type PushVaultImportsRequest,
   type VaultImportItem,
+  type VaultImportJobError,
+  type VaultImportJobProgressResponse,
+  type VaultImportJobSkippedItem,
+  type VaultImportSelectionFilter,
   type VaultKnowledgeCategory,
   type VaultKnowledgeCategoryNoteType,
   type VaultKnowledgeFolders,
@@ -139,12 +149,36 @@ export function effectiveItemCategory(
   return item.chosenCategory ?? item.proposedCategory ?? null;
 }
 
-/** True when a pending item has a non-skip LLM proposal meeting the confidence threshold. */
+/**
+ * True when an item can be approved for materialization under PA-341 rework rules:
+ * - `imported` items are terminal
+ * - `deleted_upstream` items can never be approved or restored
+ * - items without `raw_html` (purged `skipped` rows or restored `pending` rows
+ *   awaiting `needsRefetch`) cannot be approved until a sync/push refills content
+ */
+export function canApproveImportItem(
+  item: Pick<VaultImportItem, 'status' | 'hasRawHtml' | 'needsRefetch'>,
+): boolean {
+  if (item.status === 'imported' || item.status === 'deleted_upstream') return false;
+  if (!item.hasRawHtml || item.needsRefetch === true) return false;
+  return true;
+}
+
+/** True when an item can be restored back to `pending` via `restore: true`. */
+export function canRestoreImportItem(item: Pick<VaultImportItem, 'status'>): boolean {
+  return item.status === 'skipped';
+}
+
+/** True when a pending item has a non-skip LLM proposal meeting the confidence threshold and is approvable. */
 export function isHighConfidenceProposal(
-  item: Pick<VaultImportItem, 'status' | 'proposedCategory' | 'chosenCategory' | 'confidence'>,
+  item: Pick<
+    VaultImportItem,
+    'status' | 'proposedCategory' | 'chosenCategory' | 'confidence' | 'hasRawHtml' | 'needsRefetch'
+  >,
   threshold = 0.8,
 ): boolean {
   if (item.status !== 'pending') return false;
+  if (!canApproveImportItem(item)) return false;
   const target = item.chosenCategory ?? item.proposedCategory;
   if (!target || target === IMPORT_CATEGORY_SKIP) return false;
   return typeof item.confidence === 'number' && item.confidence >= threshold;
@@ -457,3 +491,339 @@ export function formatSyncTimestamp(ms: number | null | undefined): string {
     return 'Synced';
   }
 }
+
+/* ============================================================================
+ * PA-345 Rework Round 1: Offset pagination, filter-wide bulk confirmation,
+ * PA-341 refusal reporting, and PA-342 materializer skipped/error classification
+ * ============================================================================ */
+
+export const IMPORT_TRIAGE_PAGE_SIZE = 50;
+const MAX_REFETCH_PAGES_GUARD = 50;
+
+export interface ImportPageWindow {
+  limit: number;
+  offset: number;
+}
+
+/** Clamps any requested page limit strictly inside `[1, MAX_IMPORT_LIST_LIMIT]` (200). */
+export function clampImportPageLimit(rawLimit: number): number {
+  if (!Number.isFinite(rawLimit)) return IMPORT_TRIAGE_PAGE_SIZE;
+  return Math.max(1, Math.min(MAX_IMPORT_LIST_LIMIT, Math.floor(rawLimit)));
+}
+
+/**
+ * Computes the next `{ limit, offset }` request for "Load more", guaranteeing
+ * `limit <= MAX_IMPORT_LIST_LIMIT` (200) regardless of how many items are loaded.
+ */
+export function computeNextPageRequest(
+  fetchedOffset: number,
+  total: number,
+  pageSize: number = IMPORT_TRIAGE_PAGE_SIZE,
+): ImportPageWindow | null {
+  const safeOffset = Math.max(0, Math.floor(fetchedOffset));
+  const safeTotal = Math.max(0, Math.floor(total));
+  if (safeOffset >= safeTotal) return null;
+  const safeLimit = clampImportPageLimit(pageSize);
+  return { limit: safeLimit, offset: safeOffset };
+}
+
+/**
+ * Plans the page-by-page `{ limit, offset }` requests needed to refresh a
+ * previously loaded window of `loadedCount` items after a mutation while never
+ * exceeding `MAX_IMPORT_LIST_LIMIT` (200) on any single HTTP request.
+ */
+export function planImportRefetchPages(
+  loadedCount: number,
+  pageSize: number = IMPORT_TRIAGE_PAGE_SIZE,
+): ImportPageWindow[] {
+  const safePageSize = clampImportPageLimit(pageSize);
+  const safeLoaded = Math.max(0, Math.floor(loadedCount));
+  const pageCount = Math.min(
+    MAX_REFETCH_PAGES_GUARD,
+    Math.max(1, Math.ceil(safeLoaded / safePageSize)),
+  );
+  const pages: ImportPageWindow[] = [];
+  for (let i = 0; i < pageCount; i++) {
+    pages.push({ limit: safePageSize, offset: i * safePageSize });
+  }
+  return pages;
+}
+
+/**
+ * Merges a newly fetched page into the currently loaded queue snapshot:
+ * - On replace (`replace: true` or empty `base`), keeps the new page's fresh facets
+ *   (`byStatus`, `byCollection`, `byCategory`, `cursors`) and deduplicates by `id`.
+ * - On append (`replace: false`), preserves `base`'s facets from the initial/refresh
+ *   call, appends new items deduplicated by `id` (updating any overlapping `id` in
+ *   place without shifting order), and propagates `total`, `offset`, `limit`, `hasMore`.
+ */
+export function mergeImportPages(
+  base: ListVaultImportsResponse | null,
+  nextPage: ListVaultImportsResponse,
+  opts?: { replace?: boolean },
+): ListVaultImportsResponse {
+  if (opts?.replace || !base) {
+    const seen = new Set<string>();
+    const deduped: VaultImportItem[] = [];
+    for (const item of nextPage.items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      deduped.push(item);
+    }
+    return {
+      ...nextPage,
+      items: deduped,
+    };
+  }
+
+  const indexById = new Map<string, number>();
+  const merged: VaultImportItem[] = [];
+  for (const item of base.items) {
+    indexById.set(item.id, merged.length);
+    merged.push(item);
+  }
+  for (const item of nextPage.items) {
+    const existingIdx = indexById.get(item.id);
+    if (existingIdx !== undefined) {
+      merged[existingIdx] = item;
+    } else {
+      indexById.set(item.id, merged.length);
+      merged.push(item);
+    }
+  }
+
+  return {
+    ...base,
+    total: nextPage.total,
+    limit: nextPage.limit,
+    offset: nextPage.offset,
+    hasMore: nextPage.hasMore && merged.length < nextPage.total,
+    items: merged,
+  };
+}
+
+const STATUS_DISPLAY_LABELS: Readonly<Record<ListVaultImportsStatusFilter, string>> = {
+  all: 'All (non-imported)',
+  pending: 'Pending',
+  approved: 'Approved',
+  imported: 'Imported',
+  skipped: 'Skipped',
+  deleted_upstream: 'Deleted upstream',
+};
+
+/** Builds a human-readable summary of an active triage filter for confirmation dialogs. */
+export function describeImportFilter(
+  filter: VaultImportSelectionFilter,
+  opts?: {
+    statusFilter?: ListVaultImportsStatusFilter;
+    categoryLabels?: ReadonlyMap<string, string>;
+    sourceNames?: ReadonlyMap<string, string>;
+  },
+): string {
+  const parts: string[] = [];
+  const effectiveStatus: ListVaultImportsStatusFilter =
+    filter.status ?? opts?.statusFilter ?? 'all';
+  parts.push(`Status: ${STATUS_DISPLAY_LABELS[effectiveStatus]}`);
+  if (filter.sourceId) {
+    const label = opts?.sourceNames?.get(filter.sourceId) ?? filter.sourceId;
+    parts.push(`Source: ${label}`);
+  }
+  if (filter.collection) {
+    parts.push(`Collection: ${filter.collection}`);
+  }
+  if (filter.itemType) {
+    parts.push(`Type: ${filter.itemType}`);
+  }
+  if (filter.category) {
+    const catLabel =
+      filter.category === IMPORT_CATEGORY_SKIP
+        ? 'Skip'
+        : filter.category === 'uncategorized'
+          ? 'Uncategorized'
+          : (opts?.categoryLabels?.get(filter.category) ?? filter.category);
+    parts.push(`Category: ${catLabel}`);
+  }
+  if (filter.q) {
+    parts.push(`Search: "${filter.q}"`);
+  }
+  return parts.join(' · ');
+}
+
+export interface BulkCategoryActionPlan {
+  scope: 'selection' | 'filter';
+  requiresConfirmation: boolean;
+  targetCount: number;
+  targetCategoryId: string;
+  targetLabel: string;
+  isDestructiveSkip: boolean;
+  filterSummary: string;
+  warningMessage: string | null;
+}
+
+/**
+ * Decides whether a "Set Category…" bulk action acts on an explicit ID selection
+ * or on the active filter. Any filter-wide mutation ALWAYS requires an explicit
+ * user confirmation showing the exact affected count and filter summary, with an
+ * elevated destructive warning when the target is `'skip'` (which purges `raw_html`).
+ */
+export function planBulkCategoryAction(params: {
+  selectedCount: number;
+  filteredTotal: number;
+  targetCategoryId: string;
+  targetLabel: string;
+  filter: VaultImportSelectionFilter;
+  statusFilter: ListVaultImportsStatusFilter;
+  categoryLabels?: ReadonlyMap<string, string>;
+  sourceNames?: ReadonlyMap<string, string>;
+}): BulkCategoryActionPlan | null {
+  const isDestructiveSkip = params.targetCategoryId === IMPORT_CATEGORY_SKIP;
+  const filterSummary = describeImportFilter(params.filter, {
+    statusFilter: params.statusFilter,
+    categoryLabels: params.categoryLabels,
+    sourceNames: params.sourceNames,
+  });
+
+  if (params.selectedCount > 0) {
+    return {
+      scope: 'selection',
+      requiresConfirmation: false,
+      targetCount: params.selectedCount,
+      targetCategoryId: params.targetCategoryId,
+      targetLabel: params.targetLabel,
+      isDestructiveSkip,
+      filterSummary,
+      warningMessage: null,
+    };
+  }
+
+  const safeTotal = Math.max(0, Math.floor(params.filteredTotal));
+  if (safeTotal === 0) return null;
+
+  const itemNoun = safeTotal === 1 ? 'item' : 'items';
+  const warningMessage = isDestructiveSkip
+    ? `Skipping all ${safeTotal} filtered ${itemNoun} (${filterSummary}) permanently drops their cached HTML content. Skipped items cannot be approved directly and can only be restored to Pending and refilled via a future sync or JSON push.`
+    : `Apply category "${params.targetLabel}" to all ${safeTotal} filtered ${itemNoun} (${filterSummary})?`;
+
+  return {
+    scope: 'filter',
+    requiresConfirmation: true,
+    targetCount: safeTotal,
+    targetCategoryId: params.targetCategoryId,
+    targetLabel: params.targetLabel,
+    isDestructiveSkip,
+    filterSummary,
+    warningMessage,
+  };
+}
+
+export function formatRefusalReasonLabel(reason: BatchImportRefusalReason): string {
+  switch (reason) {
+    case 'deleted_upstream':
+      return 'deleted upstream (cannot be approved or restored)';
+    case 'content_purged':
+      return 'content purged (restore to Pending and re-sync before approving)';
+    case 'already_imported':
+      return 'already imported';
+    case 'not_found':
+      return 'not found';
+  }
+}
+
+export interface BatchOutcomeSummary {
+  updatedCount: number;
+  refusedCount: number;
+  refused: BatchUpdateVaultImportRefusal[];
+  noticeMessage: string | null;
+  refusalSummary: string | null;
+}
+
+/**
+ * Aggregates one or more `PATCH /imports/batch` responses into user-facing
+ * notice + refusal banners so refused items (`deleted_upstream`, `content_purged`,
+ * `already_imported`, `not_found`) are never silently treated as success.
+ */
+export function summarizeBatchUpdateOutcome(
+  responses: readonly BatchUpdateVaultImportsResponse[],
+  actionPastTense: string,
+): BatchOutcomeSummary {
+  let updatedCount = 0;
+  const refused: BatchUpdateVaultImportRefusal[] = [];
+
+  for (const res of responses) {
+    updatedCount += res.updatedCount;
+    if (Array.isArray(res.refused) && res.refused.length > 0) {
+      refused.push(...res.refused);
+    }
+  }
+
+  const refusedCount = refused.length;
+  let refusalSummary: string | null = null;
+  if (refusedCount > 0) {
+    const countsByReason = new Map<BatchImportRefusalReason, number>();
+    for (const r of refused) {
+      countsByReason.set(r.reason, (countsByReason.get(r.reason) ?? 0) + 1);
+    }
+    const reasonParts = Array.from(countsByReason.entries()).map(
+      ([reason, count]) => `${count} ${formatRefusalReasonLabel(reason)}`,
+    );
+    refusalSummary = `${refusedCount} ${refusedCount === 1 ? 'item was' : 'items were'} refused: ${reasonParts.join('; ')}.`;
+  }
+
+  const noticeMessage =
+    updatedCount > 0
+      ? `${actionPastTense} ${updatedCount} ${updatedCount === 1 ? 'item' : 'items'}.`
+      : null;
+
+  return {
+    updatedCount,
+    refusedCount,
+    refused,
+    noticeMessage,
+    refusalSummary,
+  };
+}
+
+export interface MaterializeJobOutcomeSummary {
+  skippedCount: number;
+  skippedItems: VaultImportJobSkippedItem[];
+  contentUnavailableErrors: VaultImportJobError[];
+  otherErrors: VaultImportJobError[];
+  hasWarnings: boolean;
+}
+
+/**
+ * Extracts PA-342 rework `skipped` / `skippedItems` (`changed_during_job`) and
+ * separates `content_unavailable` errors from general errors for clear display.
+ */
+export function classifyMaterializeJobOutcome(
+  job: VaultImportJobProgressResponse,
+): MaterializeJobOutcomeSummary {
+  const skippedItems = Array.isArray(job.skippedItems) ? job.skippedItems : [];
+  const skippedCount = Math.max(job.skipped ?? 0, skippedItems.length);
+  const contentUnavailableErrors: VaultImportJobError[] = [];
+  const otherErrors: VaultImportJobError[] = [];
+
+  for (const err of job.errors) {
+    if (err.message.toLowerCase().includes('content_unavailable')) {
+      contentUnavailableErrors.push(err);
+    } else {
+      otherErrors.push(err);
+    }
+  }
+
+  return {
+    skippedCount,
+    skippedItems,
+    contentUnavailableErrors,
+    otherErrors,
+    hasWarnings: skippedCount > 0 || job.failed > 0 || job.errors.length > 0,
+  };
+}
+
+export function formatMaterializeSkipReason(reason: string): string {
+  if (reason === 'changed_during_job') {
+    return 'Status or category changed while job was running';
+  }
+  return reason;
+}
+

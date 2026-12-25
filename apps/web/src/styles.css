@@ -38432,6 +38432,119 @@ input.ink-nb-page-input {
   gap: 4px;
 }
 
+.import-refusal-banner {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  color: var(--text);
+  font-size: 0.82rem;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.import-refusal-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.import-refusal-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-dim);
+}
+
+.import-job-skipped-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+  font-size: 0.8rem;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.import-job-skipped-box.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+}
+
+.import-job-skipped-box ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-dim);
+}
+
+.import-bulk-confirm-dialog {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.84rem;
+}
+
+.import-bulk-confirm-dialog.is-destructive {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg));
+}
+
+.import-bulk-confirm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.35;
+}
+
+.import-bulk-confirm-icon-warn {
+  color: var(--warn);
+  flex-shrink: 0;
+}
+
+.import-bulk-confirm-icon-danger {
+  color: var(--danger);
+  flex-shrink: 0;
+}
+
+.import-bulk-confirm-filter,
+.import-bulk-confirm-warning {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+
+.import-bulk-confirm-dialog.is-destructive .import-bulk-confirm-warning {
+  color: var(--text);
+}
+
+.import-bulk-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.import-card-state-hint {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+}
+
 .import-filter-strip {
   display: flex;
   align-items: center;
@@ -38783,6 +38896,16 @@ input.ink-nb-page-input {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.knowledge-secret-mismatch-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  font-size: 0.8rem;
+  color: var(--text);
+  line-height: 1.4;
 }
 
 .knowledge-secret-actions,
