@@ -417,7 +417,11 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     );
 
     // Transition to auth_required and verify X-Bridge-Auth-Required: 1 + _bridge.authRequired.
-    db.setSyncState('auth_required', { mode: 'incremental', authReason: 'verification_challenge' });
+    db.setSyncState('auth_required', {
+      mode: 'incremental',
+      authReason: 'verification_challenge',
+      failedCollectionIds: ['202'],
+    });
     const authReqFeed = await fetch(`${baseUrl}/feeds/collection/101.json?limit=5`, {
       headers: authHeaders,
     });
@@ -433,6 +437,8 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     const statusRes = await fetch(`${baseUrl}/status`, { headers: authHeaders });
     expect(statusRes.status).toBe(200);
     expect(statusRes.headers.get('x-bridge-auth-required')).toBe('1');
+    const statusBody = (await statusRes.json()) as { failedCollectionIds: string[] };
+    expect(statusBody.failedCollectionIds).toEqual(['202']);
   });
 
   it('serves valid RSS 2.0 XML with <content:encoded>, <category>, and X-Bridge-Auth-Required', async () => {

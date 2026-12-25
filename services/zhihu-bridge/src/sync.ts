@@ -529,11 +529,15 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
           extracted.totalCount !== undefined &&
           offset >= extracted.totalCount;
 
-        if (extracted.rawIdCount > 0 || confirmedEmpty) {
+        // Require at least one resolved item (or an explicitly confirmed empty page).
+        // If `ids` is populated but zero entities resolved (e.g. unhydrated SSR
+        // payload or changed entity bucket names), fall through to fail retryably
+        // instead of advancing the cursor or marking the collection complete.
+        if (extracted.items.length > 0 || confirmedEmpty) {
           const sliced = inPageOffset > 0 ? extracted.items.slice(inPageOffset) : extracted.items;
           // Count the raw `ids` list (not filtered/dropped references) for page
-          // position and `isEnd` so one dropped entity reference does not end a
-          // collection prematurely when `totalCount` is absent.
+          // position and `isEnd` so partly dropped pages do not end a collection
+          // prematurely when `totalCount` is absent.
           const isEnd =
             confirmedEmpty ||
             (extracted.totalCount !== undefined
@@ -759,7 +763,11 @@ export class SyncEngine {
       };
     }
     this.running = true;
-    this.opts.db.setSyncState('syncing', { mode: 'backfill', authReason: null });
+    this.opts.db.setSyncState('syncing', {
+      mode: 'backfill',
+      authReason: null,
+      failedCollectionIds: [],
+    });
 
     let collectionsProcessed = 0;
     let pagesFetched = 0;
@@ -799,8 +807,8 @@ export class SyncEngine {
             pagesFetched += 1;
 
             // Never mark backfill complete on an unconfirmed empty stalled response.
-            // An empty slice with `page.nextOffset > offset` is a valid cursor heal
-            // (or page whose SSR refs were all dropped) advancing to the next page boundary.
+            // An empty slice with `page.nextOffset > offset` is only valid when healing
+            // a legacy stuck mid-page cursor to the next page boundary.
             if (page.items.length === 0 && !page.isEnd && page.nextOffset <= offset) {
               throw new SyncFetchError(
                 `Empty unconfirmed backfill page for collection ${collection.id} at offset ${offset}`,
@@ -873,11 +881,13 @@ export class SyncEngine {
       }
 
       const doneAt = this.now().toISOString();
-      const anySucceeded = collectionsProcessed > failedCollectionIds.length;
+      const shouldUpdateLastSyncAt =
+        failedCollectionIds.length === 0 || collectionsProcessed > failedCollectionIds.length;
       this.opts.db.setSyncState('idle', {
         mode: 'backfill',
         authReason: null,
-        ...(anySucceeded ? { lastSyncAt: doneAt } : {}),
+        failedCollectionIds,
+        ...(shouldUpdateLastSyncAt ? { lastSyncAt: doneAt } : {}),
       });
       return {
         mode: 'backfill',
@@ -898,6 +908,7 @@ export class SyncEngine {
         this.opts.db.setSyncState('auth_required', {
           mode: 'backfill',
           authReason: err.reason,
+          failedCollectionIds,
         });
         return {
           mode: 'backfill',
@@ -913,7 +924,7 @@ export class SyncEngine {
       this.opts.logger?.error('Zhihu backfill failed', {
         error: err instanceof Error ? err.name : 'unknown',
       });
-      this.opts.db.setSyncState('idle', { mode: 'backfill' });
+      this.opts.db.setSyncState('idle', { mode: 'backfill', failedCollectionIds });
       return {
         mode: 'backfill',
         status: 'error',
@@ -940,7 +951,11 @@ export class SyncEngine {
       };
     }
     this.running = true;
-    this.opts.db.setSyncState('syncing', { mode: 'incremental', authReason: null });
+    this.opts.db.setSyncState('syncing', {
+      mode: 'incremental',
+      authReason: null,
+      failedCollectionIds: [],
+    });
 
     let collectionsProcessed = 0;
     let pagesFetched = 0;
@@ -1058,11 +1073,13 @@ export class SyncEngine {
       }
 
       const doneAt = this.now().toISOString();
-      const anySucceeded = collectionsProcessed > failedCollectionIds.length;
+      const shouldUpdateLastSyncAt =
+        failedCollectionIds.length === 0 || collectionsProcessed > failedCollectionIds.length;
       this.opts.db.setSyncState('idle', {
         mode: 'incremental',
         authReason: null,
-        ...(anySucceeded ? { lastSyncAt: doneAt } : {}),
+        failedCollectionIds,
+        ...(shouldUpdateLastSyncAt ? { lastSyncAt: doneAt } : {}),
       });
       return {
         mode: 'incremental',
@@ -1083,6 +1100,7 @@ export class SyncEngine {
         this.opts.db.setSyncState('auth_required', {
           mode: 'incremental',
           authReason: err.reason,
+          failedCollectionIds,
         });
         return {
           mode: 'incremental',
@@ -1098,7 +1116,7 @@ export class SyncEngine {
       this.opts.logger?.error('Zhihu incremental sync failed', {
         error: err instanceof Error ? err.name : 'unknown',
       });
-      this.opts.db.setSyncState('idle', { mode: 'incremental' });
+      this.opts.db.setSyncState('idle', { mode: 'incremental', failedCollectionIds });
       return {
         mode: 'incremental',
         status: 'error',

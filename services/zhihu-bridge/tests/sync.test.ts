@@ -1169,6 +1169,152 @@ describe('SyncEngine SQLite checkpointing, incremental stop-at-seen, and auth ga
       expect(fetchedCollections).toEqual(['c1']);
       expect(db.getSyncState().state).toBe('auth_required');
     });
+
+    it('fails retryably without advancing cursor when SSR has 12 ids / total 12 but empty entities (and isolates other collections)', async () => {
+      const emptyEntityIds = Array.from({ length: 12 }, (_, i) => ({
+        contentId: String(12 - i),
+        contentType: 'answer',
+        includeEntity: false,
+      }));
+      const healthyIds = [{ contentId: '501', contentType: 'answer', includeEntity: true }];
+
+      const { manager, source } = buildBrowserAndSource((targetUrl) => {
+        if (targetUrl.includes('/collection/c_bad')) {
+          return {
+            status: 200,
+            apiResponses: [],
+            initialDataJson: makeSsrInitialData({
+              collectionId: 'c_bad',
+              ids: emptyEntityIds,
+              totalCount: 12,
+            }),
+          };
+        }
+        return {
+          status: 200,
+          apiResponses: [],
+          initialDataJson: makeSsrInitialData({
+            collectionId: 'c_ok',
+            ids: healthyIds,
+            totalCount: 1,
+          }),
+        };
+      });
+
+      try {
+        db.upsertCollections([
+          { id: 'c_bad', title: 'A Unhydrated SSR', isPublic: false, itemCount: 12 },
+          { id: 'c_ok', title: 'B Healthy SSR', isPublic: false, itemCount: 1 },
+        ]);
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+        });
+
+        const res = await engine.runBackfill();
+        expect(res.status).toBe('error');
+        expect(res.failedCollectionIds).toEqual(['c_bad']);
+        expect(res.itemsSaved).toBe(1);
+        expect(db.getCollection('c_bad')?.backfillCompleted).toBe(false);
+        expect(db.getCollection('c_bad')?.backfillNextOffset).toBe(0);
+        expect(db.getCollection('c_ok')?.backfillCompleted).toBe(true);
+        expect(db.getTotalItemCount()).toBe(1);
+        expect(db.getStatusSnapshot().failedCollectionIds).toEqual(['c_bad']);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+
+    it('fails retryably at offset 0 when 3 SSR pages of 20 ids / total 60 have empty entities', async () => {
+      const pageIds = (pageNum: number) =>
+        Array.from({ length: 20 }, (_, i) => ({
+          contentId: String(60 - (pageNum - 1) * 20 - i),
+          contentType: 'answer',
+          includeEntity: false,
+        }));
+
+      const { manager, source, visitedUrls } = buildBrowserAndSource((targetUrl) => {
+        const pageNum = Number(new URL(targetUrl).searchParams.get('page') ?? '1');
+        return {
+          status: 200,
+          apiResponses: [],
+          initialDataJson: makeSsrInitialData({
+            collectionId: 'c1',
+            ids: pageIds(pageNum),
+            totalCount: 60,
+          }),
+        };
+      });
+
+      try {
+        db.upsertCollections([{ id: 'c1', title: 'All Entities Missing', isPublic: false, itemCount: 60 }]);
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+        });
+
+        const res = await engine.runBackfill();
+        expect(res.status).toBe('error');
+        expect(res.failedCollectionIds).toEqual(['c1']);
+        expect(res.itemsSaved).toBe(0);
+        expect(visitedUrls).toEqual(['https://www.zhihu.com/collection/c1?page=1']);
+        expect(db.getCollection('c1')?.backfillCompleted).toBe(false);
+        expect(db.getCollection('c1')?.backfillNextOffset).toBe(0);
+        expect(db.getTotalItemCount()).toBe(0);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+
+    it('completes a genuinely empty collection (totalCount 0) and updates lastSyncAt when all collections are already complete', async () => {
+      const { manager, source } = buildBrowserAndSource(() => ({
+        status: 200,
+        apiResponses: [],
+        initialDataJson: makeSsrInitialData({
+          collectionId: 'c_empty',
+          ids: [],
+          totalCount: 0,
+        }),
+      }));
+
+      let clockMs = Date.parse('2026-12-24T20:00:00.000Z');
+      try {
+        db.upsertCollections([{ id: 'c_empty', title: 'Empty Collection', isPublic: false, itemCount: 0 }]);
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+          now: () => new Date(clockMs),
+        });
+
+        const first = await engine.runBackfill();
+        expect(first.status).toBe('completed');
+        expect(first.itemsSaved).toBe(0);
+        expect(db.getCollection('c_empty')?.backfillCompleted).toBe(true);
+        expect(db.getStatusSnapshot().lastSyncAt).toBe('2026-12-24T20:00:00.000Z');
+        expect(db.getStatusSnapshot().failedCollectionIds).toEqual([]);
+
+        // Running backfill again when every selected collection is already complete still updates lastSyncAt.
+        clockMs = Date.parse('2026-12-24T21:00:00.000Z');
+        const second = await engine.runBackfill();
+        expect(second.status).toBe('completed');
+        expect(second.collectionsProcessed).toBe(0);
+        expect(db.getStatusSnapshot().lastSyncAt).toBe('2026-12-24T21:00:00.000Z');
+      } finally {
+        await manager.shutdown();
+      }
+    });
   });
 
   it('launches Chromium on demand and shuts down via closeGracefully (Browser.close) after idle timeout', async () => {

@@ -72,6 +72,7 @@ export interface BridgeStatusSnapshot {
   authRequired: boolean;
   authReason: string | null;
   lastSyncAt: string | null;
+  failedCollectionIds: string[];
   totalItems: number;
   collections: Array<{
     id: string;
@@ -250,6 +251,7 @@ export class BridgeDatabase {
     this.initMetaDefault('sync_mode', '');
     this.initMetaDefault('auth_reason', '');
     this.initMetaDefault('last_sync_at', '');
+    this.initMetaDefault('last_failed_collections', '[]');
     this.initMetaDefault('sync_epoch', '1');
   }
 
@@ -295,7 +297,13 @@ export class BridgeDatabase {
       .run(key, value);
   }
 
-  getSyncState(): { state: SyncState; mode: SyncMode; authReason: string | null; lastSyncAt: string | null } {
+  getSyncState(): {
+    state: SyncState;
+    mode: SyncMode;
+    authReason: string | null;
+    lastSyncAt: string | null;
+    failedCollectionIds: string[];
+  } {
     const rawState = this.getMeta('sync_state');
     const state: SyncState =
       rawState === 'syncing' || rawState === 'auth_required' ? rawState : 'idle';
@@ -303,12 +311,29 @@ export class BridgeDatabase {
     const mode: SyncMode = rawMode === 'backfill' || rawMode === 'incremental' ? rawMode : null;
     const authReason = this.getMeta('auth_reason') || null;
     const lastSyncAt = this.getMeta('last_sync_at') || null;
-    return { state, mode, authReason, lastSyncAt };
+    let failedCollectionIds: string[] = [];
+    const rawFailed = this.getMeta('last_failed_collections');
+    if (rawFailed) {
+      try {
+        const parsed = JSON.parse(rawFailed) as unknown;
+        if (Array.isArray(parsed) && parsed.every((id) => typeof id === 'string')) {
+          failedCollectionIds = parsed;
+        }
+      } catch {
+        failedCollectionIds = [];
+      }
+    }
+    return { state, mode, authReason, lastSyncAt, failedCollectionIds };
   }
 
   setSyncState(
     state: SyncState,
-    opts?: { mode?: SyncMode; authReason?: string | null; lastSyncAt?: string | null },
+    opts?: {
+      mode?: SyncMode;
+      authReason?: string | null;
+      lastSyncAt?: string | null;
+      failedCollectionIds?: string[];
+    },
   ): void {
     const tx = this.db.transaction(() => {
       this.setMeta('sync_state', state);
@@ -320,6 +345,9 @@ export class BridgeDatabase {
       }
       if (opts?.lastSyncAt !== undefined) {
         this.setMeta('last_sync_at', opts.lastSyncAt ?? '');
+      }
+      if (opts?.failedCollectionIds !== undefined) {
+        this.setMeta('last_failed_collections', JSON.stringify(opts.failedCollectionIds));
       }
     });
     tx();
@@ -735,6 +763,7 @@ export class BridgeDatabase {
       authRequired: sync.state === 'auth_required',
       authReason: sync.authReason,
       lastSyncAt: sync.lastSyncAt,
+      failedCollectionIds: sync.failedCollectionIds,
       totalItems: this.getTotalItemCount(),
       collections: collections.map((c) => {
         const countRow = countStmt.get(c.id) as { cnt: number };
