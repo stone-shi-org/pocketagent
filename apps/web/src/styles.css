@@ -1370,6 +1370,13 @@ input[type='number']::-webkit-outer-spin-button {
   z-index: 50;
 }
 
+/* Blocking alertdialog confirmations portal to `document.body` and must sit
+   above floating windows, breakout sheets, and other non-confirm modals so
+   their Cancel/Confirm controls are never obscured. */
+.confirm-dialog-backdrop {
+  z-index: 1000;
+}
+
 @media (min-width: 600px) {
   .dialog-backdrop {
     align-items: center;
@@ -4903,11 +4910,13 @@ button.chat-rate-limit-badge {
 
 /* Project list ------------------------------------------------------------ */
 
+/* No `-webkit-overflow-scrolling: touch` here: iOS 13+ uses momentum scrolling
+   natively, while the legacy property creates a WebKit composited scroll layer
+   that clips `position: fixed` descendants behind `.usage-bars` and `.home-dock`. */
 .home-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 0 calc(20px + var(--safe-right)) 20px calc(20px + var(--safe-left));
 }
 
