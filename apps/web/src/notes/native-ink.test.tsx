@@ -39,6 +39,8 @@ function makeWindow(pencilKit: boolean | 'none') {
             audioSession: true,
             pencilKit,
             liveActivities: false,
+            documentScanner: false,
+            spotlight: false,
           },
           setAudioActive: vi.fn(),
           notify: vi.fn(),

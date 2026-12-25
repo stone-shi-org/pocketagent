@@ -17,6 +17,17 @@ public final class WebShellState: ObservableObject {
     public init() {}
 }
 
+/// Request delivered from SwiftUI menu bar / hold-Cmd HUD into `PocketWebViewController`.
+public struct WebHardwareKeyCommand: Equatable, Sendable {
+    public let id: UUID
+    public let action: HardwareKeyAction
+
+    public init(id: UUID = UUID(), action: HardwareKeyAction) {
+        self.id = id
+        self.action = action
+    }
+}
+
 /// Request delivered from SwiftUI into `PocketWebViewController` to navigate the SPA.
 public struct WebNavigationCommand: Equatable, Sendable {
     public let id: UUID
@@ -160,6 +171,8 @@ public final class PocketWebViewController: UIViewController {
     private var isTornDown = false
     private var activeInkRequestID: String?
     private weak var presentedInkController: UIViewController?
+    private var activeScanRequestID: String?
+    private weak var presentedScannerController: UIViewController?
 
     public var currentOriginGuard: OriginGuard? {
         originGuard
@@ -251,6 +264,7 @@ public final class PocketWebViewController: UIViewController {
 
     public func dismissPresentedModalsForLock() {
         dismissActiveInkSheet(notifyWeb: true)
+        dismissActiveDocumentScanner(notifyWeb: true)
         uiDelegateProxy?.cancelPendingJSDialog()
         if let presented = presentedViewController {
             if let modal = presented as? LockDismissibleModal {
@@ -315,6 +329,7 @@ public final class PocketWebViewController: UIViewController {
         guard !isTornDown else { return }
         isTornDown = true
         dismissActiveInkSheet(notifyWeb: false)
+        dismissActiveDocumentScanner(notifyWeb: false)
         uiDelegateProxy?.cancelPendingJSDialog()
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         webView.suppressInputAssistant = false
@@ -338,6 +353,7 @@ public final class PocketWebViewController: UIViewController {
 
     public func load(profile: ServerProfile, initialURL: URL? = nil) {
         dismissActiveInkSheet(notifyWeb: false)
+        dismissActiveDocumentScanner(notifyWeb: false)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         webView.suppressInputAssistant = false
 
@@ -479,16 +495,39 @@ public final class PocketWebViewController: UIViewController {
 
     @objc private func handleHardwareKeyCommand(_ command: UIKeyCommand) {
         guard let action = hardwareKeyRouter.resolve(command, isLocked: isCurrentlyLocked) else { return }
+        performHardwareKeyAction(action)
+    }
+
+    public func performHardwareKeyAction(_ action: HardwareKeyAction) {
+        guard AppLockPolicy.allows(.keyCommand, isLocked: isCurrentlyLocked) else { return }
         switch action {
         case .forwardToWeb(let payload):
             NativeBridgeHandler.dispatchNativeKey(payload, to: webView, originGuard: originGuard)
         case .reload:
             reload()
+        case .navigateBack:
+            navigateBackSafely()
         case .newWindow:
             onRequestNewWindow?()
         case .openServerSwitcher:
             onOpenServerSwitcher?()
+        case .lockApp:
+            break
         }
+    }
+
+    private func navigateBackSafely() {
+        if webView.canGoBack,
+           let backURL = webView.backForwardList.backItem?.url,
+           originGuard?.isSameOriginNavigation(url: backURL) == true {
+            webView.goBack()
+            return
+        }
+        NativeBridgeHandler.dispatchNativeKey(
+            NativeKeyEventPayload(key: "[", code: "BracketLeft", metaKey: true),
+            to: webView,
+            originGuard: originGuard
+        )
     }
 
     private func handleBridgeMessage(_ message: BridgeMessage) {
@@ -525,6 +564,13 @@ public final class PocketWebViewController: UIViewController {
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
             SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
             LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
+            if authenticated {
+                if let activeProfile {
+                    SpotlightIndexManager.shared.syncServerProfile(activeProfile)
+                }
+            } else {
+                SpotlightIndexManager.shared.handleLogout(for: activeProfile)
+            }
 
         case .openNativeInkSheet(let request):
             presentNativeInkSheet(request)
@@ -534,6 +580,76 @@ public final class PocketWebViewController: UIViewController {
 
         case .endLiveActivity(let request):
             LiveActivityManager.shared.end(request, profile: activeProfile)
+
+        case .openDocumentScanner(let request):
+            presentDocumentScanner(request)
+
+        case .syncSpotlightItems(let request):
+            SpotlightIndexManager.shared.syncWebItems(request, for: activeProfile)
+        }
+    }
+
+    private func presentDocumentScanner(_ request: DocumentScanRequest) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isCurrentlyLocked),
+              AppLockPolicy.allows(.mediaCapture, isLocked: isCurrentlyLocked) else {
+            NativeBridgeHandler.dispatchNativeScanResult(
+                .cancelled(requestId: request.requestId, reason: .locked),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard DocumentScannerPresenter.isSupportedOnCurrentDevice else {
+            NativeBridgeHandler.dispatchNativeScanResult(
+                .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard activeScanRequestID == nil,
+              activeInkRequestID == nil,
+              presentedViewController == nil,
+              !isTornDown else {
+            NativeBridgeHandler.dispatchNativeScanResult(
+                .cancelled(requestId: request.requestId, reason: .busy),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+
+        let requestID = request.requestId
+        activeScanRequestID = requestID
+        presentedScannerController = DocumentScannerPresenter.present(
+            request: request,
+            from: self
+        ) { [weak self] result in
+            guard let self else { return }
+            guard self.activeScanRequestID == requestID, !self.isTornDown else { return }
+            self.activeScanRequestID = nil
+            self.presentedScannerController = nil
+            NativeBridgeHandler.dispatchNativeScanResult(
+                result,
+                to: self.webView,
+                originGuard: self.originGuard
+            )
+        }
+    }
+
+    private func dismissActiveDocumentScanner(notifyWeb: Bool) {
+        let requestID = activeScanRequestID
+        activeScanRequestID = nil
+        if let controller = presentedScannerController {
+            presentedScannerController = nil
+            controller.dismiss(animated: false)
+        }
+        if notifyWeb, let requestID {
+            NativeBridgeHandler.dispatchNativeScanResult(
+                .cancelled(requestId: requestID, reason: .dismissed),
+                to: webView,
+                originGuard: originGuard
+            )
         }
     }
 
@@ -554,7 +670,10 @@ public final class PocketWebViewController: UIViewController {
             )
             return
         }
-        guard activeInkRequestID == nil, presentedViewController == nil, !isTornDown else {
+        guard activeInkRequestID == nil,
+              activeScanRequestID == nil,
+              presentedViewController == nil,
+              !isTornDown else {
             NativeBridgeHandler.dispatchNativeInkResult(
                 .cancelled(requestId: request.requestId, reason: .busy),
                 to: webView,
@@ -601,7 +720,10 @@ public final class PocketWebViewController: UIViewController {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
         guard let origin = originGuard?.allowedOrigin,
-              let script = NativeBridgeHandler.makeUserScript(allowedOrigin: origin) else {
+              let script = NativeBridgeHandler.makeUserScript(
+                  allowedOrigin: origin,
+                  serverId: activeProfileID?.uuidString.lowercased()
+              ) else {
             return
         }
         controller.addUserScript(script)

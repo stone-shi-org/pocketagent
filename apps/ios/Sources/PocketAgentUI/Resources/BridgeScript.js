@@ -27,8 +27,11 @@
   }
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+  const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
   const pendingInkRequests = new Map();
+  const pendingScanRequests = new Map();
   let inkRequestSeq = 0;
+  let scanRequestSeq = 0;
 
   function handleNativeInkResult(event) {
     const detail = event && event.detail;
@@ -42,10 +45,28 @@
     resolver(detail);
   }
 
+  function handleNativeScanResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingScanRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingScanRequests.delete(detail.requestId);
+    if (pendingScanRequests.size === 0) {
+      window.removeEventListener(NATIVE_SCAN_RESULT_EVENT, handleNativeScanResult);
+    }
+    resolver(detail);
+  }
+
   function nextInkRequestId() {
     inkRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
     return 'ink_' + Date.now().toString(36) + '_' + inkRequestSeq + '_' + rand;
+  }
+
+  function nextScanRequestId() {
+    scanRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'scan_' + Date.now().toString(36) + '_' + scanRequestSeq + '_' + rand;
   }
 
   const rawCaps = config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
@@ -56,11 +77,19 @@
     audioSession: Boolean(rawCaps.audioSession),
     pencilKit: Boolean(rawCaps.pencilKit),
     liveActivities: Boolean(rawCaps.liveActivities),
+    documentScanner: Boolean(rawCaps.documentScanner),
+    spotlight: Boolean(rawCaps.spotlight),
   });
+
+  const configuredServerId =
+    typeof config.serverId === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(config.serverId)
+      ? config.serverId
+      : null;
 
   const bridge = Object.freeze({
     platform: config.platform === 'ipados' ? 'ipados' : 'ios',
     appVersion: typeof config.appVersion === 'string' ? config.appVersion : '0.1.0',
+    serverId: configuredServerId,
     capabilities,
     setAudioActive: function setAudioActive(active) {
       post({ type: 'setAudioActive', active: Boolean(active) });
@@ -199,6 +228,85 @@
           }
           resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
         }
+      });
+    },
+    openDocumentScanner: function openDocumentScanner(options) {
+      if (!capabilities.documentScanner) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) {
+          return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+        }
+      } catch {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const requestId =
+        typeof opts.requestId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(opts.requestId)
+          ? opts.requestId
+          : nextScanRequestId();
+      const outputFormat = opts.outputFormat === 'jpeg' ? 'jpeg' : 'pdf';
+      const payload = {
+        type: 'openDocumentScanner',
+        requestId,
+        outputFormat,
+      };
+      if (
+        typeof opts.maxPages === 'number' &&
+        Number.isInteger(opts.maxPages) &&
+        opts.maxPages >= 1 &&
+        opts.maxPages <= 20
+      ) {
+        payload.maxPages = opts.maxPages;
+      }
+
+      return new Promise(function (resolve) {
+        if (pendingScanRequests.size === 0) {
+          window.addEventListener(NATIVE_SCAN_RESULT_EVENT, handleNativeScanResult);
+        }
+        pendingScanRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingScanRequests.delete(requestId);
+          if (pendingScanRequests.size === 0) {
+            window.removeEventListener(NATIVE_SCAN_RESULT_EVENT, handleNativeScanResult);
+          }
+          resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
+        }
+      });
+    },
+    syncSpotlightItems: function syncSpotlightItems(input) {
+      if (!capabilities.spotlight || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const rawServerId =
+        typeof input.serverId === 'string' && input.serverId.trim().length > 0
+          ? input.serverId.trim()
+          : configuredServerId;
+      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId)) return;
+      if (!Array.isArray(input.items)) return;
+
+      const safeItems = [];
+      for (let i = 0; i < input.items.length && safeItems.length < 100; i += 1) {
+        const entry = input.items[i];
+        if (!entry || typeof entry !== 'object') continue;
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const kind = entry.kind;
+        const rawTitle = typeof entry.title === 'string' ? entry.title : '';
+        const route = typeof entry.route === 'string' ? entry.route.trim() : '';
+        if (!id || !route) continue;
+        if (kind !== 'server' && kind !== 'note' && kind !== 'project' && kind !== 'workspace') continue;
+        const title = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120);
+        if (!title) continue;
+        safeItems.push({ id, kind, title, route });
+      }
+      post({
+        type: 'syncSpotlightItems',
+        serverId: rawServerId,
+        items: safeItems,
       });
     },
   });

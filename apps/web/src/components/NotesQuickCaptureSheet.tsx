@@ -58,6 +58,10 @@ import { MicButton, type MicButtonHandle } from './MicButton.js';
 import { MicPicker } from './MicPicker.js';
 import { formatElapsed } from './PromptBox.js';
 import { isVoiceInputAvailable } from '../agent/feature-availability.js';
+import {
+  describeDocumentScanError,
+  documentScanResultToFiles,
+} from '../agent/document-scanner.js';
 import { nativeBridge } from '../native-bridge.js';
 import { formatNativeInkFilename, nativeInkResultToPngFile } from '../notes/native-ink.js';
 
@@ -130,6 +134,7 @@ export function NotesQuickCaptureSheet({
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
   const [nativeInkOpen, setNativeInkOpen] = useState(false);
+  const [scanningDocument, setScanningDocument] = useState(false);
 
   // PA-330: Clip URL -> raw/ state
   const [clipUrl, setClipUrl] = useState('');
@@ -1389,8 +1394,40 @@ export function NotesQuickCaptureSheet({
                 <AttachButton
                   anyFile
                   onFiles={uploadFiles}
-                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen}
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
                 />
+              )}
+              {target !== 'clip' && nativeBridge.capabilities.documentScanner && (
+                <button
+                  type="button"
+                  className="attach-btn"
+                  data-testid="notes-capture-scan-document"
+                  aria-label="Scan Document"
+                  title="Scan Document"
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
+                  onClick={() => {
+                    if (scanningDocument) return;
+                    setScanningDocument(true);
+                    void nativeBridge
+                      .openDocumentScanner({ outputFormat: 'pdf' })
+                      .then((result) => {
+                        if (result.status !== 'done') {
+                          const msg = describeDocumentScanError(result);
+                          if (msg) setError(msg);
+                          return;
+                        }
+                        const files = documentScanResultToFiles(result);
+                        if (files.length === 0) {
+                          setError('Could not read scanned document.');
+                          return;
+                        }
+                        uploadFiles(files);
+                      })
+                      .finally(() => setScanningDocument(false));
+                  }}
+                >
+                  <Icon name="scan" size={16} />
+                </button>
               )}
               {target !== 'clip' && nativeBridge.capabilities.pencilKit && (
                 <button
@@ -1399,7 +1436,7 @@ export function NotesQuickCaptureSheet({
                   data-testid="notes-capture-native-ink"
                   aria-label="Sketch with native PencilKit"
                   title="Sketch with native PencilKit (experimental)"
-                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen}
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
                   onClick={() => {
                     if (nativeInkOpen) return;
                     setNativeInkOpen(true);

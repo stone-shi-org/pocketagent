@@ -14,6 +14,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let audioSession: Bool
     public let pencilKit: Bool
     public let liveActivities: Bool
+    public let documentScanner: Bool
+    public let spotlight: Bool
 
     public init(
         localNotify: Bool = true,
@@ -21,7 +23,9 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         multiWindow: Bool = false,
         audioSession: Bool = true,
         pencilKit: Bool = false,
-        liveActivities: Bool = false
+        liveActivities: Bool = false,
+        documentScanner: Bool = false,
+        spotlight: Bool = false
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -29,6 +33,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.audioSession = audioSession
         self.pencilKit = pencilKit
         self.liveActivities = liveActivities
+        self.documentScanner = documentScanner
+        self.spotlight = spotlight
     }
 }
 
@@ -37,17 +43,20 @@ public struct BridgeBootstrapConfig: Codable, Equatable, Sendable {
     public let platform: BridgePlatform
     public let appVersion: String
     public let allowedOrigin: String
+    public let serverId: String?
     public let capabilities: BridgeCapabilities
 
     public init(
         platform: BridgePlatform,
         appVersion: String,
         allowedOrigin: String,
+        serverId: String? = nil,
         capabilities: BridgeCapabilities
     ) {
         self.platform = platform
         self.appVersion = appVersion
         self.allowedOrigin = allowedOrigin
+        self.serverId = serverId
         self.capabilities = capabilities
     }
 }
@@ -106,6 +115,8 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case openNativeInkSheet
     case syncLiveActivity
     case endLiveActivity
+    case openDocumentScanner
+    case syncSpotlightItems
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -119,6 +130,8 @@ public enum BridgeMessage: Equatable, Sendable {
     case openNativeInkSheet(NativeInkRequest)
     case syncLiveActivity(LiveActivitySyncRequest)
     case endLiveActivity(LiveActivityEndRequest)
+    case openDocumentScanner(DocumentScanRequest)
+    case syncSpotlightItems(SpotlightSyncRequest)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -131,6 +144,8 @@ public enum BridgeMessage: Equatable, Sendable {
         case .openNativeInkSheet: return .openNativeInkSheet
         case .syncLiveActivity: return .syncLiveActivity
         case .endLiveActivity: return .endLiveActivity
+        case .openDocumentScanner: return .openDocumentScanner
+        case .syncSpotlightItems: return .syncSpotlightItems
         }
     }
 }
@@ -144,6 +159,7 @@ public enum BridgeMessageError: Error, Equatable, Sendable {
     case invalidJSON
     case unknownMessageType(String)
     case invalidField(String)
+    case disallowedField(String)
     case unsafeURL(String)
 }
 
@@ -171,7 +187,7 @@ public struct BridgeFrameContext: Equatable, Sendable {
 }
 
 /// Payload dispatched on `window` as `CustomEvent('pocketagent:native-key')`.
-public struct NativeKeyEventPayload: Codable, Equatable, Sendable {
+public struct NativeKeyEventPayload: Codable, Equatable, Hashable, Sendable {
     public let key: String
     public let code: String
     public let ctrlKey: Bool
@@ -491,6 +507,61 @@ public enum BridgeMessageDecoder {
                 drawingPolicy: drawingPolicy
             ))
 
+        case .openDocumentScanner:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            try DocumentScanRequestValidator.validateTopLevelKeys(rawDict)
+            let payload: OpenDocumentScannerEnvelope = try decodeTyped(
+                OpenDocumentScannerEnvelope.self,
+                from: data,
+                fallbackField: "requestId"
+            )
+            guard DocumentScanRequestValidator.isValidRequestID(payload.requestId) else {
+                throw BridgeMessageError.invalidField("requestId")
+            }
+            let outputFormat: DocumentScanOutputFormat
+            if let rawFormat = payload.outputFormat {
+                guard let parsed = DocumentScanOutputFormat(rawValue: rawFormat) else {
+                    throw BridgeMessageError.invalidField("outputFormat")
+                }
+                outputFormat = parsed
+            } else {
+                outputFormat = .pdf
+            }
+            let rawMaxPagesInt: Int?
+            if let rawMax = rawDict["maxPages"], !(rawMax is NSNull) {
+                guard let number = rawMax as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                    throw BridgeMessageError.invalidField("maxPages")
+                }
+                let doubleValue = number.doubleValue
+                guard doubleValue.isFinite,
+                      doubleValue.rounded(.towardZero) == doubleValue,
+                      doubleValue >= Double(Int.min),
+                      doubleValue <= Double(Int.max) else {
+                    throw BridgeMessageError.invalidField("maxPages")
+                }
+                rawMaxPagesInt = Int(doubleValue)
+            } else {
+                rawMaxPagesInt = nil
+            }
+            let maxPages = try DocumentScanRequestValidator.normalizeMaxPages(rawMaxPagesInt)
+            return .openDocumentScanner(DocumentScanRequest(
+                requestId: payload.requestId,
+                outputFormat: outputFormat,
+                maxPages: maxPages
+            ))
+
+        case .syncSpotlightItems:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            let request = try SpotlightRequestValidator.decodeRequest(from: rawDict)
+            return .syncSpotlightItems(request)
+
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -577,10 +648,12 @@ public enum BridgeMessageDecoder {
             switch error {
             case .keyNotFound(let key, _):
                 throw BridgeMessageError.invalidField(key.stringValue)
-            case .typeMismatch(_, let context), .valueNotFound(_, let context):
+            case .typeMismatch(_, let context),
+                 .valueNotFound(_, let context),
+                 .dataCorrupted(let context):
                 let field = context.codingPath.last?.stringValue ?? fallbackField
                 throw BridgeMessageError.invalidField(field)
-            default:
+            @unknown default:
                 throw BridgeMessageError.invalidField(fallbackField)
             }
         } catch {
@@ -646,4 +719,9 @@ private struct EndLiveActivityEnvelope: Decodable {
     let hostId: String?
     let phase: String?
     let immediate: Bool?
+}
+
+private struct OpenDocumentScannerEnvelope: Decodable {
+    let requestId: String
+    let outputFormat: String?
 }

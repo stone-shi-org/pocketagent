@@ -36,7 +36,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PocketAgentCoreTests",
-            dependencies: ["PocketAgentCore"]
+            dependencies: ["PocketAgentCore", "PocketAgentUI"]
         ),
     ]
 )

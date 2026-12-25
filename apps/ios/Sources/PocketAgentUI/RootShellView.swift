@@ -21,6 +21,7 @@ public struct RootShellView: View {
     @State private var pinnedProfileID: UUID?
     @State private var initialURL: URL?
     @State private var navigationCommand: WebNavigationCommand?
+    @State private var hardwareKeyCommand: WebHardwareKeyCommand?
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     @State private var showingSwitcher = false
@@ -81,6 +82,7 @@ public struct RootShellView: View {
                         reloadToken: reloadToken,
                         flushCookiesToken: flushCookiesToken,
                         navigationCommand: navigationCommand,
+                        hardwareKeyCommand: hardwareKeyCommand,
                         isLocked: appLock.isLocked,
                         isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
                         onDidFinishLoad: { profileID, date in
@@ -241,6 +243,20 @@ public struct RootShellView: View {
                 break
             }
         }
+        .onContinueUserActivity(SpotlightConstants.searchableItemActionType) { activity in
+            handleSpotlightActivity(activity)
+        }
+        .focusedSceneValue(
+            \.pocketAgentSceneActions,
+            appLock.isLocked || activeProfile == nil
+                ? nil
+                : PocketAgentSceneActions(
+                    canOpenNewWindow: isMultiWindowSupported,
+                    performAction: { action in
+                        handleMenuHardwareKeyAction(action)
+                    }
+                )
+        )
         .onChange(of: appLock.isLocked) { _, newLocked in
             if newLocked {
                 dismissPresentedSwiftUISheets()
@@ -281,6 +297,7 @@ public struct RootShellView: View {
                 profiles: newProfiles,
                 activeProfileID: store.activeProfileID
             )
+            SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -326,6 +343,7 @@ public struct RootShellView: View {
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
             )
+            SpotlightIndexManager.shared.syncServerProfiles(store.profiles)
             if appLock.isLocked && !didAttemptAutoUnlock {
                 didAttemptAutoUnlock = true
                 await appLock.unlock()
@@ -410,6 +428,59 @@ public struct RootShellView: View {
             handleParsedDeepLink(link, actionOverride: nil, notificationTag: nil)
         case .userActivity(let request):
             applyLaunchRequest(request)
+        case .spotlightActivity(let target):
+            applySpotlightActivity(target)
+        }
+    }
+
+    private func handleSpotlightActivity(_ activity: NSUserActivity) {
+        guard let target = DeepLinkRouter.parseSpotlightActivity(activity) else { return }
+        switch deferredUnlock.enqueue(.spotlightActivity(target), isLocked: appLock.isLocked) {
+        case .allow:
+            applySpotlightActivity(target)
+        case .deferUntilUnlocked, .deny:
+            break
+        }
+    }
+
+    private func applySpotlightActivity(_ target: SpotlightActivityTarget) {
+        guard let matching = store.profiles.first(where: {
+            $0.id.uuidString.lowercased() == target.serverID.lowercased()
+        }) else {
+            return
+        }
+        if matching.id != activeProfile?.id {
+            store.select(id: matching.id)
+            pinnedProfileID = nil
+            initialURL = nil
+        }
+        let context = deepLinkContext(for: matching)
+        guard let resolved = DeepLinkRouter.resolve(spotlightTarget: target, context: context) else {
+            return
+        }
+        dispatchResolvedRoute(
+            resolved.resolvedRoute,
+            profile: matching,
+            actionOverride: nil,
+            notificationTag: nil
+        )
+    }
+
+    private func handleMenuHardwareKeyAction(_ action: HardwareKeyAction) {
+        guard AppLockPolicy.allows(.keyCommand, isLocked: appLock.isLocked) else { return }
+        switch action {
+        case .reload:
+            reloadToken &+= 1
+        case .openServerSwitcher:
+            openServerSwitcherIfUnlocked()
+        case .newWindow:
+            guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
+                  let profile = activeProfile else { return }
+            openNewWindow(for: profile)
+        case .lockApp:
+            appLock.lockIfEnabled()
+        case .forwardToWeb, .navigateBack:
+            hardwareKeyCommand = WebHardwareKeyCommand(action: action)
         }
     }
 

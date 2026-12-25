@@ -16,6 +16,8 @@ export interface NativeCapabilities {
   readonly audioSession: boolean;
   readonly pencilKit: boolean;
   readonly liveActivities: boolean;
+  readonly documentScanner: boolean;
+  readonly spotlight: boolean;
 }
 
 export type NativeNotifyKind = 'approval' | 'turn-complete' | 'idle' | 'info';
@@ -168,9 +170,87 @@ export interface NativeLiveActivityEndPayload {
   immediate?: boolean;
 }
 
+export type NativeDocumentScanOutputFormat = 'pdf' | 'jpeg';
+export type NativeDocumentScanCancelReason =
+  | 'user'
+  | 'empty'
+  | 'unavailable'
+  | 'busy'
+  | 'dismissed'
+  | 'locked'
+  | 'too_large'
+  | 'failed';
+
+export interface NativeDocumentScannerOptions {
+  requestId?: string;
+  outputFormat?: NativeDocumentScanOutputFormat;
+  maxPages?: number;
+}
+
+export interface NativeDocumentScanJPEGPage {
+  readonly index: number;
+  readonly mimeType: 'image/jpeg';
+  readonly jpegBase64: string;
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly byteLength: number;
+}
+
+export interface NativeDocumentScanDonePDFResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly outputFormat: 'pdf';
+  readonly mimeType: 'application/pdf';
+  readonly pdfBase64: string;
+  readonly byteLength: number;
+  readonly pageCount: number;
+  readonly scannedPageCount?: number;
+  readonly truncated?: boolean;
+  readonly createdAt: string;
+}
+
+export interface NativeDocumentScanDoneJPEGResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly outputFormat: 'jpeg';
+  readonly mimeType: 'image/jpeg';
+  readonly pages: readonly NativeDocumentScanJPEGPage[];
+  readonly byteLength: number;
+  readonly pageCount: number;
+  readonly scannedPageCount?: number;
+  readonly truncated?: boolean;
+  readonly createdAt: string;
+}
+
+export interface NativeDocumentScanCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly reason: NativeDocumentScanCancelReason;
+}
+
+export type NativeDocumentScanResult =
+  | NativeDocumentScanDonePDFResult
+  | NativeDocumentScanDoneJPEGResult
+  | NativeDocumentScanCancelledResult;
+
+export type NativeSpotlightItemKind = 'server' | 'note' | 'project' | 'workspace';
+
+export interface NativeSpotlightItem {
+  readonly id: string;
+  readonly kind: NativeSpotlightItemKind;
+  readonly title: string;
+  readonly route: string;
+}
+
+export interface NativeSpotlightSyncPayload {
+  readonly serverId: string;
+  readonly items: readonly NativeSpotlightItem[];
+}
+
 export interface PocketAgentNativeBridge {
   readonly platform: NativePlatform;
   readonly appVersion: string;
+  readonly serverId?: string | null;
   readonly capabilities: NativeCapabilities;
   setAudioActive(active: boolean): void;
   notify(payload: NativeNotifyPayload): void;
@@ -185,6 +265,10 @@ export interface PocketAgentNativeBridge {
   syncLiveActivity?(payload: NativeLiveActivitySyncPayload): void;
   /** PA-338: End an active on-device Live Activity (PaidRelease only). */
   endLiveActivity?(payload: NativeLiveActivityEndPayload): void;
+  /** PA-349: VisionKit document & whiteboard scanner (in-memory PDF or JPEG pages). */
+  openDocumentScanner?(options?: NativeDocumentScannerOptions): Promise<NativeDocumentScanResult>;
+  /** PA-349: Opt-in on-device CoreSpotlight indexing (titles & opaque routes only). */
+  syncSpotlightItems?(payload: NativeSpotlightSyncPayload): void;
 }
 
 declare global {
@@ -196,6 +280,7 @@ declare global {
 export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
 export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
@@ -205,6 +290,8 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   audioSession: false,
   pencilKit: false,
   liveActivities: false,
+  documentScanner: false,
+  spotlight: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -236,6 +323,11 @@ export const nativeBridge = {
 
   get appVersion(): string | null {
     return getNativeBridge()?.appVersion ?? null;
+  },
+
+  get serverId(): string | null {
+    const id = getNativeBridge()?.serverId;
+    return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
   },
 
   get capabilities(): NativeCapabilities {
@@ -325,6 +417,64 @@ export const nativeBridge = {
       return;
     }
     safeCall(() => bridge.endLiveActivity?.(payload));
+  },
+
+  openDocumentScanner(options?: NativeDocumentScannerOptions): Promise<NativeDocumentScanResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.documentScanner ||
+      typeof bridge.openDocumentScanner !== 'function'
+    ) {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+    try {
+      return Promise.resolve(bridge.openDocumentScanner(options)).catch(() => ({
+        requestId: '',
+        status: 'cancelled' as const,
+        reason: 'failed' as const,
+      }));
+    } catch {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+  },
+
+  syncSpotlightItems(payload: NativeSpotlightSyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.spotlight ||
+      typeof bridge.syncSpotlightItems !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) return;
+    const serverId = payload.serverId?.trim() || bridge.serverId?.trim() || '';
+    if (!serverId) return;
+    // Defensively forward strictly `{ id, kind, title, route }` so no body or
+    // secret field can ever cross the native bridge.
+    const safeItems: NativeSpotlightItem[] = [];
+    for (const item of payload.items) {
+      if (safeItems.length >= 100) break;
+      if (!item || typeof item !== 'object') continue;
+      if (
+        item.kind !== 'server' &&
+        item.kind !== 'note' &&
+        item.kind !== 'project' &&
+        item.kind !== 'workspace'
+      ) {
+        continue;
+      }
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      const title =
+        typeof item.title === 'string'
+          ? item.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120)
+          : '';
+      const route = typeof item.route === 'string' ? item.route.trim() : '';
+      if (!id || !title || !route) continue;
+      safeItems.push({ id, kind: item.kind, title, route });
+    }
+    safeCall(() => bridge.syncSpotlightItems?.({ serverId, items: safeItems }));
   },
 
   onNativeKey(

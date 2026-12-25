@@ -14,6 +14,14 @@ interface Props {
   disabled?: boolean;
   /** Optional ref forwarded to the underlying file input. */
   inputRef?: React.RefObject<HTMLInputElement>;
+  /**
+   * PA-349: Opt-in native VisionKit document & whiteboard scanner action.
+   * Provided only when `nativeBridge.capabilities.documentScanner === true`;
+   * omitted in regular browsers so the menu stays identical there.
+   */
+  onScanDocument?: () => void;
+  /** Optional subtitle shown under "Scan Document" in the picker menu. */
+  scanDocumentDetail?: string;
 }
 
 /**
@@ -26,7 +34,14 @@ interface Props {
  * about the trigger has to change to add "Add from library" or anything else
  * later, only another row here.
  */
-export function AttachButton({ onFiles, anyFile = false, disabled = false, inputRef }: Props): JSX.Element {
+export function AttachButton({
+  onFiles,
+  anyFile = false,
+  disabled = false,
+  inputRef,
+  onScanDocument,
+  scanDocumentDetail,
+}: Props): JSX.Element {
   const [open, setOpen] = useState(false);
   const fallbackRef = useRef<HTMLInputElement>(null);
   const fileInputRef = inputRef ?? fallbackRef;
@@ -101,6 +116,26 @@ export function AttachButton({ onFiles, anyFile = false, disabled = false, input
               <span className="attach-menu-detail">Upload from this device</span>
             </span>
           </button>
+          {onScanDocument && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="attach-menu-scan-document"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setOpen(false);
+                onScanDocument();
+              }}
+            >
+              <Icon name="scan" size={17} />
+              <span className="attach-menu-text">
+                <span className="attach-menu-title">Scan Document</span>
+                <span className="attach-menu-detail">
+                  {scanDocumentDetail ?? 'Scan paper or whiteboard'}
+                </span>
+              </span>
+            </button>
+          )}
         </div>
       )}
     </>

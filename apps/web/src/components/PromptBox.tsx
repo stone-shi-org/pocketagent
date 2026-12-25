@@ -90,6 +90,11 @@ import {
 } from '../agent/autocomplete-metrics.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
+import {
+  describeDocumentScanError,
+  documentScanResultToFiles,
+} from '../agent/document-scanner.js';
+import { nativeBridge } from '../native-bridge.js';
 
 export {
   extractNextWord,
@@ -1206,8 +1211,10 @@ export function PromptBox({
   pendingFilesRef.current = pendingFiles;
   const uploadControllers = useRef(new Map<string, AbortController>());
   const [dragActive, setDragActive] = useState(false);
+  const [scanningDocument, setScanningDocument] = useState(false);
   const supportsFiles = onUploadFile !== undefined;
   const canAttach = supportsImageAttachment || supportsFiles;
+  const canScanDocument = canAttach && nativeBridge.capabilities.documentScanner === true;
   const fileBlock = filesBlockSend(pendingFiles);
   const hasAttachment = attachedImage !== null || pendingFiles.length > 0;
   // PA-191: hide pending note-context chips whenever the typed text invokes a
@@ -1877,6 +1884,32 @@ export function PromptBox({
 
   function attach(file: File): void {
     void attachAll([file]);
+  }
+
+  async function handleScanDocument(): Promise<void> {
+    if (!canScanDocument || scanningDocument || disabled || isVoiceRecording || isTranscribing) {
+      return;
+    }
+    setScanningDocument(true);
+    try {
+      const result = await nativeBridge.openDocumentScanner(
+        supportsFiles ? { outputFormat: 'pdf' } : { outputFormat: 'jpeg', maxPages: 1 },
+      );
+      if (!mountedRef.current) return;
+      if (result.status !== 'done') {
+        const msg = describeDocumentScanError(result);
+        if (msg) setAttachError(msg);
+        return;
+      }
+      const files = documentScanResultToFiles(result);
+      if (files.length === 0) {
+        setAttachError('Could not read scanned document.');
+        return;
+      }
+      await attachAll(files);
+    } finally {
+      if (mountedRef.current) setScanningDocument(false);
+    }
   }
 
   function onDragOver(event: DragEvent<HTMLDivElement>): void {
@@ -2787,7 +2820,15 @@ export function PromptBox({
               inputRef={fileInputRef}
               onFiles={(files) => void attachAll(files)}
               anyFile={supportsFiles}
-              disabled={disabled || isVoiceRecording || isTranscribing}
+              disabled={disabled || isVoiceRecording || isTranscribing || scanningDocument}
+              {...(canScanDocument
+                ? {
+                    onScanDocument: () => void handleScanDocument(),
+                    scanDocumentDetail: supportsFiles
+                      ? 'Scan paper or whiteboard as PDF'
+                      : 'Scan paper or whiteboard as photo',
+                  }
+                : {})}
             />
           )}
           {!isVoiceRecording && !isTranscribing && supportsLiveListen && onSetLiveListen && liveListenActive && (

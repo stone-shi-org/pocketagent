@@ -129,6 +129,25 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     normalized vector stroke JSON over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings stay
     strictly in memory and are never written to disk; **Cancel** leaves note state untouched. Real-iPad benchmark
     protocol and unfilled findings/go-no-go template live in `apps/ios/README.md`.
+- **VisionKit document scanner, on-device CoreSpotlight & iPad hold-`⌘` shortcut HUD (PA-349, `FreeDev` + `PaidRelease`):**
+  - `DocumentScanner.swift` (Core validation/sizing) + `DocumentScannerView.swift` (`#if canImport(VisionKit)`, zero
+    paid entitlements, reuses `NSCameraUsageDescription`) advertise `capabilities.documentScanner` and convert scanned
+    pages strictly in memory to bounded PDF or JPEG payloads (max 20 pages, 12 MiB raw bytes) returned over
+    `pocketagent:native-scan-result` after re-checking `OriginGuard`. Never writes raw scans to disk; Cancel leaves UI
+    untouched; denied (or dismissed cleanly) while App Lock is active. Wired into `NotesQuickCaptureSheet` and
+    `PromptBox`'s `AttachButton` picker (hidden / strict no-op in regular browsers).
+  - `SpotlightIndex.swift` (Core validation, domain codec, activity parser) + `SpotlightIndexManager.swift`
+    (`#if canImport(CoreSpotlight)`, strictly on-device, zero iCloud sync) are gated behind the opt-in **Index Titles
+    in Spotlight** toggle in `ServerSwitcherView` (off by default). `syncSpotlightItems({ serverId, items })` (max 100
+    items) accepts **only** `{ id, kind, title, route }` for saved servers, recent note titles, and project/workspace
+    names under `com.shifamily.pocketagent.server.<serverId>`, rejecting any body/secret/transcript/prompt/terminal
+    field or secret-like title. Wipes the server's domain immediately on logout, server deletion, or disabling the
+    toggle. `CSSearchableItemActionType` activities route via `DeepLinkRouter` and defer in `DeferredUnlockBuffer`
+    while locked.
+  - `HardwareKeyCatalog.swift` (Core) + `HardwareKeyRouter.swift` + `PocketAgentMenuCommands.swift` (wired in
+    `PocketAgentApp.swift`) annotate every shortcut with a non-empty `discoverabilityTitle` and group them into native
+    *PocketAgent*, *Navigation* (`⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), *Session* (`Esc`, `Ctrl+C/D/Z/L/R`), and *Window* (`⌘N`,
+    iPad) menus for iPadOS's hold-`⌘` shortcut HUD and menu bar, all blocked while App Lock is active.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -137,13 +156,15 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
 - **App Lock (`AppLockPolicy`, PA-334):** Optional Face ID / Touch ID / passcode lock renders in a dedicated per-scene
   `UIWindow` (`.alert + 1`) above all sheets/modals, dismisses open sheets/modals on lock, and requires fresh device-owner
   authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`, and
-  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window user activities are
-  held in a latest-wins `DeferredUnlockBuffer` until unlock (with `.prefillServer` still opening the confirmation sheet
-  for unsaved URLs, and the buffer cleared on background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized
-  JS↔Swift bridge messages are gated per type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`,
-  `setAudioActive(true)`, `setTerminalFocused(true)`) are denied, while non-UI lifecycle/"off" messages (`notify`,
-  `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`, `setAudioActive(false)`, `setTerminalFocused(false)`) pass
-  through (notification tap routing remains deferred until unlock via `PendingIntentRouter`).
+  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window and Spotlight
+  (`CSSearchableItemActionType`) user activities are held in a latest-wins `DeferredUnlockBuffer` until unlock (with
+  `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
+  background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
+  type: UI/capture/index messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
+  `syncSpotlightItems`, `setAudioActive(true)`, `setTerminalFocused(true)`) are denied, while non-UI lifecycle/"off"
+  messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`, `setAudioActive(false)`,
+  `setTerminalFocused(false)`) pass through (notification tap routing remains deferred until unlock via
+  `PendingIntentRouter`).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

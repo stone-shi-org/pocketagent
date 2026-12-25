@@ -25,6 +25,9 @@ struct PocketAgentApp: App {
             .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .handlesExternalEvents(matching: ["*"])
+        .commands {
+            PocketAgentMenuCommands(appLock: appLock)
+        }
     }
 }
 #endif

@@ -118,6 +118,11 @@ final class AppLockPolicyTests: XCTestCase {
             kind: .approval
         )
         let inkReq = NativeInkRequest(requestId: "req-1")
+        let scanReq = DocumentScanRequest(requestId: "scan-1", outputFormat: .pdf, maxPages: 6)
+        let spotlightReq = SpotlightSyncRequest(
+            serverId: "srv-1",
+            items: [SpotlightItem(id: "n1", kind: .note, title: "Daily", route: "#/notes/v1/Daily.md")]
+        )
 
         // Explicit locked-state expectations for every BridgeMessageKind (including
         // both boolean directions for state-toggle messages).
@@ -134,6 +139,8 @@ final class AppLockPolicyTests: XCTestCase {
             (.openWindow, .openWindow(hashOrUrl: "#/breakout/notes/n1"), .deny),
             (.openServerSwitcher, .openServerSwitcher, .deny),
             (.openNativeInkSheet, .openNativeInkSheet(inkReq), .deny),
+            (.openDocumentScanner, .openDocumentScanner(scanReq), .deny),
+            (.syncSpotlightItems, .syncSpotlightItems(spotlightReq), .deny),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -167,7 +174,7 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, focused ? .deny : .allow)
             case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .syncSpotlightItems:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -257,5 +264,33 @@ final class AppLockPolicyTests: XCTestCase {
         // Switcher and prefill links are never executed from the deferred intent queue.
         XCTAssertFalse(AppLockPolicy.shouldConsumePendingIntent(deepLink: .openSwitcher, isLocked: false))
         XCTAssertFalse(AppLockPolicy.shouldConsumePendingIntent(deepLink: .prefillServer(urlString: "https://hub.example.com", name: nil), isLocked: false))
+    }
+
+    func testDeferredUnlockBufferDefersSpotlightActivityUntilUnlock() {
+        var buffer = DeferredUnlockBuffer()
+        let spotlightTarget = SpotlightActivityTarget(
+            serverID: "srv-1",
+            route: "#/notes/v1/Architecture.md",
+            kind: .note,
+            itemID: "note-1"
+        )
+
+        // Unlocked: allowed immediately without buffering.
+        XCTAssertEqual(buffer.enqueue(.spotlightActivity(spotlightTarget), isLocked: false), .allow)
+        XCTAssertNil(buffer.pending)
+
+        // Locked: deferred until unlock, never returned while locked.
+        XCTAssertEqual(buffer.enqueue(.spotlightActivity(spotlightTarget), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(buffer.pending, .spotlightActivity(spotlightTarget))
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
+
+        // Denied switcher link does not overwrite the deferred Spotlight activity.
+        XCTAssertEqual(buffer.enqueue(.deepLink(.openSwitcher), isLocked: true), .deny)
+        XCTAssertEqual(buffer.pending, .spotlightActivity(spotlightTarget))
+
+        // Unlocking drains the Spotlight activity once.
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .spotlightActivity(spotlightTarget))
+        XCTAssertNil(buffer.pending)
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: false))
     }
 }

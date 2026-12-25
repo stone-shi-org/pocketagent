@@ -17,6 +17,7 @@ public struct WebShellView: View {
     public let reloadToken: Int
     public let flushCookiesToken: Int
     public let navigationCommand: WebNavigationCommand?
+    public let hardwareKeyCommand: WebHardwareKeyCommand?
     public let isLocked: Bool
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -31,6 +32,7 @@ public struct WebShellView: View {
         reloadToken: Int,
         flushCookiesToken: Int,
         navigationCommand: WebNavigationCommand? = nil,
+        hardwareKeyCommand: WebHardwareKeyCommand? = nil,
         isLocked: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
@@ -44,6 +46,7 @@ public struct WebShellView: View {
         self.reloadToken = reloadToken
         self.flushCookiesToken = flushCookiesToken
         self.navigationCommand = navigationCommand
+        self.hardwareKeyCommand = hardwareKeyCommand
         self.isLocked = isLocked
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
@@ -60,6 +63,7 @@ public struct WebShellView: View {
             reloadToken: reloadToken,
             flushCookiesToken: flushCookiesToken,
             navigationCommand: navigationCommand,
+            hardwareKeyCommand: hardwareKeyCommand,
             isLocked: isLocked,
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
@@ -78,6 +82,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let reloadToken: Int
     let flushCookiesToken: Int
     let navigationCommand: WebNavigationCommand?
+    let hardwareKeyCommand: WebHardwareKeyCommand?
     let isLocked: Bool
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -91,6 +96,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         var lastReloadToken: Int
         var lastFlushCookiesToken: Int
         var lastNavigationCommandID: UUID?
+        var lastHardwareKeyCommandID: UUID?
         var lastIsLocked: Bool
 
         init(reloadToken: Int, flushCookiesToken: Int, isLocked: Bool) {
@@ -180,6 +186,13 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
                     actionOverride: command.actionOverride,
                     notificationTag: command.notificationTag
                 )
+            }
+        }
+        if let keyCommand = hardwareKeyCommand,
+           context.coordinator.lastHardwareKeyCommandID != keyCommand.id {
+            context.coordinator.lastHardwareKeyCommandID = keyCommand.id
+            Task { @MainActor in
+                uiViewController.performHardwareKeyAction(keyCommand.action)
             }
         }
     }

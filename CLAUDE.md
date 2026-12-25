@@ -112,6 +112,16 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   `/api/push/events` (separate from `PushService.subscribeEvents` alerts). `PrivacyInfo.xcprivacy` manifests for the
   app and both extensions are wired only in `project.yml` (not `Package.swift`).
   Use `apps/ios/scripts/archive-testflight.sh` on macOS (`mbp`) only; never commit Team IDs or `.p8` keys.
+- VisionKit document scanner, on-device CoreSpotlight & iPad shortcut HUD (PA-349, `FreeDev` + `PaidRelease`):
+  `openDocumentScanner` (`#if canImport(VisionKit)`) converts scans strictly in memory to bounded PDF/JPEG payloads
+  returned over `pocketagent:native-scan-result` (re-checking `OriginGuard`, denied while App Lock active, never
+  written to disk). Opt-in on-device CoreSpotlight (`#if canImport(CoreSpotlight)`, off by default in
+  `ServerSwitcherView`) indexes **only** non-sensitive titles & opaque hash routes under
+  `com.shifamily.pocketagent.server.<serverId>` (rejecting body/secret/transcript/prompt/terminal fields, wiped
+  immediately on logout, server delete, or toggle off; `CSSearchableItemActionType` deferred while locked via
+  `AppLockPolicy`). `HardwareKeyCatalog` / `HardwareKeyRouter` + `PocketAgentMenuCommands` expose every shortcut
+  with a non-empty `discoverabilityTitle` across native *PocketAgent*, *Navigation*, *Session*, and *Window* menus
+  (all blocked while locked).
 
 ## Architecture
 

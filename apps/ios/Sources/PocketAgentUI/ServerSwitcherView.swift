@@ -9,6 +9,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject public var store: ServerStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
+    @ObservedObject private var spotlightManager = SpotlightIndexManager.shared
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
@@ -92,6 +93,7 @@ public struct ServerSwitcherView: View {
                             RemotePushManager.shared.unregister(from: removed)
                             LiveActivityManager.shared.handleServerDeleted(removed)
                             sharedCoordinator.handleServerDeleted(removed)
+                            spotlightManager.handleServerDeleted(removed)
                         }
                         store.delete(atOffsets: offsets)
                         if store.activeProfile == nil {
@@ -157,6 +159,25 @@ public struct ServerSwitcherView: View {
                             .accessibilityIdentifier("switcher.discardFailedCapturesButton")
                         }
                     }
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { spotlightManager.isEnabled },
+                        set: { newValue in
+                            spotlightManager.setEnabled(newValue, profiles: store.profiles)
+                        }
+                    )) {
+                        Label("Index Titles in Spotlight", systemImage: "magnifyingglass")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked || !SpotlightIndexManager.isSupportedOnCurrentDevice)
+                    .accessibilityIdentifier("switcher.spotlightToggle")
+                } header: {
+                    Text("Spotlight Search")
+                } footer: {
+                    Text("On-device only (never synced to iCloud). Indexes only saved server names, recent note titles, and project/workspace names — never note bodies, transcripts, prompts, or secrets. Turning this off wipes all indexed items immediately.")
                 }
 
                 Section {
@@ -283,6 +304,7 @@ public struct ServerSwitcherView: View {
                 RemotePushManager.shared.unregister(from: profile)
                 LiveActivityManager.shared.handleServerDeleted(profile)
                 sharedCoordinator.handleServerDeleted(profile)
+                spotlightManager.handleServerDeleted(profile)
                 store.delete(id: profile.id)
                 if store.activeProfile == nil {
                     onDismiss()

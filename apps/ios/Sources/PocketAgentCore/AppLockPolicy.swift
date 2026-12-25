@@ -42,6 +42,7 @@ public struct AppLockState: Equatable, Sendable {
 public enum DeferredUnlockEvent: Equatable, Sendable {
     case deepLink(PocketAgentDeepLink)
     case userActivity(WindowLaunchRequest)
+    case spotlightActivity(SpotlightActivityTarget)
 }
 
 /// Bounded (capacity 1, latest-wins) holder for `DeferredUnlockEvent`s.
@@ -65,7 +66,7 @@ public struct DeferredUnlockBuffer: Equatable, Sendable {
         switch event {
         case .deepLink(let link):
             action = AppLockPolicy.evaluate(deepLink: link, isLocked: isLocked)
-        case .userActivity:
+        case .userActivity, .spotlightActivity:
             action = AppLockPolicy.evaluate(.userActivity, isLocked: isLocked)
         }
         switch action {
@@ -171,7 +172,9 @@ public enum AppLockPolicy {
             return .allow
         case .openWindow,
              .openServerSwitcher,
-             .openNativeInkSheet:
+             .openNativeInkSheet,
+             .openDocumentScanner,
+             .syncSpotlightItems:
             return .deny
         }
     }

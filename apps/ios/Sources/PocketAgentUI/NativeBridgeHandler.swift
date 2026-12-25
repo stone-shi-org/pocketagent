@@ -15,6 +15,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeKeyEventName = "pocketagent:native-key"
     public static let navigateEventName = "pocketagent:navigate"
     public static let nativeInkResultEventName = "pocketagent:native-ink-result"
+    public static let nativeScanResultEventName = "pocketagent:native-scan-result"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
@@ -65,20 +66,23 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     }
 
     /// Loads `BridgeScript.js` and wraps it with a closure-scoped `BridgeBootstrapConfig`.
-    public static func makeUserScript(allowedOrigin: Origin) -> WKUserScript? {
+    public static func makeUserScript(allowedOrigin: Origin, serverId: String? = nil) -> WKUserScript? {
         guard let source = loadBridgeScriptSource() else { return nil }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         let config = BridgeBootstrapConfig(
             platform: isPad ? .ipados : .ios,
             appVersion: AppMetadata.shortVersion,
             allowedOrigin: allowedOrigin.serialized,
+            serverId: serverId,
             capabilities: BridgeCapabilities(
                 localNotify: true,
                 apns: NativePushConfig.isApnsBuildEnabled,
                 multiWindow: isPad,
                 audioSession: true,
                 pencilKit: NativeInkSheetPresenter.isSupportedOnCurrentDevice,
-                liveActivities: LiveActivityManager.isSupportedOnCurrentBuild
+                liveActivities: LiveActivityManager.isSupportedOnCurrentBuild,
+                documentScanner: DocumentScannerPresenter.isSupportedOnCurrentDevice,
+                spotlight: SpotlightIndexManager.isSupportedOnCurrentDevice
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -114,6 +118,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeInkResultEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNativeScanResult(
+        _ payload: DocumentScanResultPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeScanResultEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     private static func dispatchEvent<T: Encodable>(

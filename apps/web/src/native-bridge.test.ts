@@ -6,6 +6,7 @@ import {
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
+  NATIVE_SCAN_RESULT_EVENT,
   consumePendingNotesQuickCapture,
   getNativeBridge,
   installNativeBridgeHandlers,
@@ -15,6 +16,7 @@ import {
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
   type NativeCapabilities,
+  type NativeDocumentScanResult,
   type NativeInkSheetResult,
   type PocketAgentNativeBridge,
 } from './native-bridge.js';
@@ -61,6 +63,8 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       audioSession: true,
       pencilKit: false,
       liveActivities: false,
+      documentScanner: false,
+      spotlight: false,
       ...caps,
     },
     setAudioActive,
@@ -104,6 +108,8 @@ describe('native-bridge (PA-335)', () => {
       audioSession: false,
       pencilKit: false,
       liveActivities: false,
+      documentScanner: false,
+      spotlight: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -476,5 +482,224 @@ describe('native-bridge (PA-335)', () => {
     nativeBridge.endLiveActivity({ activityKind: 'ci', targetId: 'watch-1', phase: 'passed' });
     expect(syncSpy).toHaveBeenCalledTimes(1);
     expect(endSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps openDocumentScanner a strict no-op in regular browsers and forwards when supported (PA-349)', async () => {
+    delete (globalThis as unknown as { window?: unknown }).window;
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'pdf' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'jpeg', maxPages: 4 })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+
+    const scanSpy = vi.fn();
+    const withoutCap = makeMockBridge({ documentScanner: false });
+    withoutCap.bridge.openDocumentScanner = scanSpy;
+    win.__pocketAgentNative = withoutCap.bridge;
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'pdf' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    expect(scanSpy).not.toHaveBeenCalled();
+
+    const donePDF: NativeDocumentScanResult = {
+      requestId: 'scan_1',
+      status: 'done',
+      outputFormat: 'pdf',
+      mimeType: 'application/pdf',
+      pdfBase64: 'JVBERi0xLjQK',
+      byteLength: 9,
+      pageCount: 2,
+      scannedPageCount: 2,
+      truncated: false,
+      createdAt: '2026-12-25T00:00:00.000Z',
+    };
+    const withCap = makeMockBridge({ documentScanner: true });
+    withCap.bridge.openDocumentScanner = vi.fn().mockResolvedValue(donePDF);
+    win.__pocketAgentNative = withCap.bridge;
+    await expect(
+      nativeBridge.openDocumentScanner({ requestId: 'scan_1', outputFormat: 'pdf', maxPages: 8 }),
+    ).resolves.toEqual(donePDF);
+    expect(withCap.bridge.openDocumentScanner).toHaveBeenCalledWith({
+      requestId: 'scan_1',
+      outputFormat: 'pdf',
+      maxPages: 8,
+    });
+
+    withCap.bridge.openDocumentScanner = vi.fn().mockRejectedValue(new Error('camera error'));
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'pdf' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'failed',
+    });
+  });
+
+  it('keeps syncSpotlightItems a strict no-op in regular browsers and strips extra fields when enabled (PA-349)', () => {
+    delete (globalThis as unknown as { window?: unknown }).window;
+    expect(() =>
+      nativeBridge.syncSpotlightItems({
+        serverId: 'srv-1',
+        items: [{ id: 'n1', kind: 'note', title: 'Plan', route: '#/notes/v1/Plan.md' }],
+      }),
+    ).not.toThrow();
+
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-1',
+      items: [{ id: 'n1', kind: 'note', title: 'Plan', route: '#/notes/v1/Plan.md' }],
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+
+    const syncSpy = vi.fn();
+    const disabled = makeMockBridge({ spotlight: false });
+    disabled.bridge.syncSpotlightItems = syncSpy;
+    win.__pocketAgentNative = disabled.bridge;
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-1',
+      items: [{ id: 'n1', kind: 'note', title: 'Plan', route: '#/notes/v1/Plan.md' }],
+    });
+    expect(syncSpy).not.toHaveBeenCalled();
+
+    const enabled = makeMockBridge({ spotlight: true });
+    enabled.bridge.syncSpotlightItems = syncSpy;
+    win.__pocketAgentNative = enabled.bridge;
+    const itemWithForbiddenBody = {
+      id: 'n1',
+      kind: 'note' as const,
+      title: 'Architecture\nNotes',
+      route: '#/notes/v1/Architecture.md',
+      body: 'NEVER INDEX THIS',
+      secret: 'pah_secret',
+    };
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-1',
+      items: [itemWithForbiddenBody],
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(syncSpy).toHaveBeenCalledWith({
+      serverId: 'srv-1',
+      items: [
+        {
+          id: 'n1',
+          kind: 'note',
+          title: 'Architecture Notes',
+          route: '#/notes/v1/Architecture.md',
+        },
+      ],
+    });
+  });
+
+  it('installs BridgeScript.js openDocumentScanner and syncSpotlightItems with lazy cleanup and field stripping (PA-349)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ios',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-alpha',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: false,
+        audioSession: true,
+        pencilKit: false,
+        liveActivities: false,
+        documentScanner: true,
+        spotlight: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    expect(addSpy).not.toHaveBeenCalled();
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.documentScanner).toBe(true);
+    expect(installed.capabilities.spotlight).toBe(true);
+    expect(installed.serverId).toBe('srv-alpha');
+
+    const pendingScan = installed.openDocumentScanner!({
+      requestId: 'scan_req_1',
+      outputFormat: 'pdf',
+      maxPages: 6,
+    });
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    expect(posted[0]).toEqual({
+      type: 'openDocumentScanner',
+      requestId: 'scan_req_1',
+      outputFormat: 'pdf',
+      maxPages: 6,
+    });
+
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_SCAN_RESULT_EVENT, {
+        detail: {
+          requestId: 'scan_req_1',
+          status: 'done',
+          outputFormat: 'pdf',
+          mimeType: 'application/pdf',
+          pdfBase64: 'JVBERi0xLjQK',
+          byteLength: 9,
+          pageCount: 1,
+          createdAt: '2026-12-25T00:00:00.000Z',
+        },
+      }),
+    );
+    await expect(pendingScan).resolves.toMatchObject({
+      requestId: 'scan_req_1',
+      status: 'done',
+      outputFormat: 'pdf',
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+
+    installed.syncSpotlightItems!({
+      serverId: '',
+      items: [
+        {
+          id: 'note-1',
+          kind: 'note',
+          title: 'Daily\nLog',
+          route: '#/notes/v1/Daily.md',
+          body: 'should be stripped',
+        } as unknown as { id: string; kind: 'note'; title: string; route: string },
+      ],
+    });
+    expect(posted[1]).toEqual({
+      type: 'syncSpotlightItems',
+      serverId: 'srv-alpha',
+      items: [
+        {
+          id: 'note-1',
+          kind: 'note',
+          title: 'Daily Log',
+          route: '#/notes/v1/Daily.md',
+        },
+      ],
+    });
   });
 });

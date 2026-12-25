@@ -1,6 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useCiDockSummary } from './agent/ci-dock.js';
 import { resetLiveActivitySyncState, useCiBuildsLiveActivity } from './agent/live-activity.js';
+import { resetSpotlightSyncState } from './agent/spotlight.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import { installNativeBridgeHandlers, nativeBridge } from './native-bridge.js';
 import { ApiError } from './api/client.js';
@@ -110,6 +111,7 @@ export function App(): JSX.Element {
       nativeBridge.setAuthenticated(true);
     } else if (auth === 'anonymous') {
       resetLiveActivitySyncState();
+      resetSpotlightSyncState();
       nativeBridge.setAuthenticated(false);
     }
   }, [auth]);
@@ -151,6 +153,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
 
   const logout = useCallback(async () => {
     resetLiveActivitySyncState();
+    resetSpotlightSyncState();
     nativeBridge.setAuthenticated(false);
     try {
       await api.logout();

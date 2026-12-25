@@ -32,6 +32,22 @@ export function getLastOpenedNotePath(hostId: string, vaultId: string): string |
   return map[entryKey(hostId, vaultId)] ?? null;
 }
 
+/** Lists recently opened `(hostId, vaultId, notePath)` entries oldest-to-newest (non-sensitive paths only). */
+export function listLastOpenedNotes(): Array<{ hostId: string; vaultId: string; notePath: string }> {
+  const map = readMap();
+  const out: Array<{ hostId: string; vaultId: string; notePath: string }> = [];
+  for (const [k, notePath] of Object.entries(map)) {
+    const sep = k.indexOf('\0');
+    if (sep <= 0) continue;
+    const hostId = k.slice(0, sep);
+    const vaultId = k.slice(sep + 1);
+    if (hostId && vaultId && notePath) {
+      out.push({ hostId, vaultId, notePath });
+    }
+  }
+  return out;
+}
+
 export function setLastOpenedNotePath(hostId: string, vaultId: string, notePath: string): void {
   const trimmed = notePath.trim();
   if (!trimmed) return;

@@ -21,6 +21,8 @@ function makeNativeBridge(localNotify = true) {
       audioSession: true,
       pencilKit: false,
       liveActivities: false,
+      documentScanner: false,
+      spotlight: false,
     },
     setAudioActive: vi.fn(),
     notify,

@@ -110,6 +110,58 @@ final class BridgeMessageTests: XCTestCase {
                 drawingPolicy: .pencilOnly
             ))
         )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":8}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(
+                requestId: "scan_1",
+                outputFormat: .pdf,
+                maxPages: 8
+            ))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_2","outputFormat":"jpeg"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(
+                requestId: "scan_2",
+                outputFormat: .jpeg,
+                maxPages: DocumentScanLimits.defaultMaxPages
+            ))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_3"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(
+                requestId: "scan_3",
+                outputFormat: .pdf,
+                maxPages: DocumentScanLimits.defaultMaxPages
+            ))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"syncSpotlightItems","serverId":"srv-01","items":[{"id":"note-1","kind":"note","title":"  Architecture Plan ","route":"#/notes/v1/Architecture.md"},{"id":"proj-1","kind":"project","title":"PocketAgent","route":"#/new/%2Fsrc%2Fpa"},{"id":"ws-1","kind":"workspace","title":"Knowledge Studio","route":"#/notes/v1"},{"id":"srv-1","kind":"server","title":"Home Hub","route":"#/"}]}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncSpotlightItems(SpotlightSyncRequest(
+                serverId: "srv-01",
+                items: [
+                    SpotlightItem(id: "note-1", kind: .note, title: "Architecture Plan", route: "#/notes/v1/Architecture.md"),
+                    SpotlightItem(id: "proj-1", kind: .project, title: "PocketAgent", route: "#/new/%2Fsrc%2Fpa"),
+                    SpotlightItem(id: "ws-1", kind: .workspace, title: "Knowledge Studio", route: "#/notes/v1"),
+                    SpotlightItem(id: "srv-1", kind: .server, title: "Home Hub", route: "#/"),
+                ]
+            ))
+        )
     }
 
     func testRejectsUnauthorizedOriginAndSubframes() {
@@ -270,5 +322,167 @@ final class BridgeMessageTests: XCTestCase {
         ))
         XCTAssertTrue(keyScript.contains("172.20.0.34:18787"))
         XCTAssertTrue(keyScript.contains(#"new CustomEvent("pocketagent:native-key""#))
+    }
+
+    func testOpenDocumentScannerValidationAndPageCaps() throws {
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"openDocumentScanner"}"#, .invalidField("requestId")),
+            (#"{"type":"openDocumentScanner","requestId":""}"#, .invalidField("requestId")),
+            (#"{"type":"openDocumentScanner","requestId":"bad id"}"#, .invalidField("requestId")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"png"}"#, .invalidField("outputFormat")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":0}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":-3}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":21}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":2.5}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","secret":"nope"}"#, .disallowedField("secret")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","body":"nope"}"#, .disallowedField("body")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Exact boundary maxPages == 1 and maxPages == DocumentScanLimits.maxPages succeed.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_min","outputFormat":"jpeg","maxPages":1}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(requestId: "scan_min", outputFormat: .jpeg, maxPages: 1))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_max","outputFormat":"pdf","maxPages":20}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(requestId: "scan_max", outputFormat: .pdf, maxPages: 20))
+        )
+
+        // Subframe & off-origin calls are rejected.
+        let subframe = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_sub","outputFormat":"pdf"}"#,
+                frame: subframe,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
+        }
+
+        // Scan result event script checks origin guard and round-trips PDF/JPEG payloads.
+        let pdfPayload = DocumentScanResultPayload.donePDF(
+            requestId: "scan_1",
+            pdfBase64: "JVBERi0xLjQ=",
+            byteLength: 8,
+            pageCount: 2,
+            scannedPageCount: 2,
+            truncated: false,
+            createdAt: "2026-12-25T00:00:00.000Z"
+        )
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let script = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-scan-result",
+            payload: pdfPayload,
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(script.contains(#"new CustomEvent("pocketagent:native-scan-result""#))
+        XCTAssertTrue(script.contains("window.location.origin"))
+
+        let bounded = try XCTUnwrap(DocumentScanRequestValidator.boundedPixelSize(widthPx: 4096, heightPx: 2048))
+        XCTAssertEqual(bounded.widthPx, 2048)
+        XCTAssertEqual(bounded.heightPx, 1024)
+        XCTAssertNil(DocumentScanRequestValidator.boundedPixelSize(widthPx: 0, heightPx: 100))
+    }
+
+    func testSyncSpotlightItemsValidationCapsAndBodySecretRejection() throws {
+        // Rejects body / secret / transcript / prompt / terminalOutput fields at item and envelope levels.
+        let forbiddenFieldCases: [(String, String)] = [
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","body":"private note text"}]}"##, "body"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","content":"markdown body"}]}"##, "content"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","transcript":"chat log"}]}"##, "transcript"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","prompt":"user prompt"}]}"##, "prompt"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","secret":"top-secret"}]}"##, "secret"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","token":"pah_1234567890abcdef"}]}"##, "token"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","terminalOutput":"$ ls"}]}"##, "terminalOutput"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","secret":"leak","items":[]}"##, "secret"),
+        ]
+        for (raw, field) in forbiddenFieldCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected disallowedField(\(field)) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, .disallowedField(field))
+            }
+        }
+
+        // Rejects invalid serverId, kind, multi-line/secret titles, and unsafe routes.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"syncSpotlightItems","serverId":"","items":[]}"#, .invalidField("serverId")),
+            (#"{"type":"syncSpotlightItems","serverId":"../evil","items":[]}"#, .invalidField("serverId")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"transcript","title":"Chat","route":"#/c/1"}]}"##, .invalidField("kind")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Line 1\nLine 2","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"pah_0123456789abcdef","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Bearer my-secret-token","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"-----BEGIN PRIVATE KEY-----","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"https://evil.example.com/#/notes/v1"}]}"##, .unsafeURL("https://evil.example.com/#/notes/v1")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"javascript:alert(1)"}]}"##, .unsafeURL("javascript:alert(1)")),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1?token=abc"}]}"##, .unsafeURL("#/notes/v1?token=abc")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Enforces max item cap (100 allowed, 101 rejected).
+        func makeSyncJSON(count: Int) -> String {
+            let items = (0..<count).map { idx in
+                ##"{"id":"n\##(idx)","kind":"note","title":"Note \##(idx)","route":"#/notes/v1/n\##(idx).md"}"##
+            }.joined(separator: ",")
+            return #"{"type":"syncSpotlightItems","serverId":"srv-cap","items":["# + items + "]}"
+        }
+
+        let maxDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: makeSyncJSON(count: SpotlightLimits.maxItemsPerSync),
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        if case .syncSpotlightItems(let req) = maxDecoded {
+            XCTAssertEqual(req.items.count, SpotlightLimits.maxItemsPerSync)
+        } else {
+            XCTFail("Expected syncSpotlightItems")
+        }
+
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: makeSyncJSON(count: SpotlightLimits.maxItemsPerSync + 1),
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidField("items"))
+        }
+
+        // Verifies per-server domainIdentifier format.
+        XCTAssertEqual(
+            SpotlightDomain.identifier(forServerID: "srv-123"),
+            "com.shifamily.pocketagent.server.srv-123"
+        )
     }
 }

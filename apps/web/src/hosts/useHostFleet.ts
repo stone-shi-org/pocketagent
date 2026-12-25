@@ -19,6 +19,9 @@ import {
   type ProjectsState,
 } from '../components/ProjectList.js';
 import { fetchPlannerChats, type PlannerChatsState } from '../agent/planner-chats.js';
+import { buildSpotlightItems, syncNativeSpotlightItems } from '../agent/spotlight.js';
+import { nativeBridge } from '../native-bridge.js';
+import { listLastOpenedNotes } from '../notes/vault-last-note-pref.js';
 import { clientFor } from './HostContext.js';
 import type { HostRecord } from './host-status.js';
 import { backoffMs, isDue, pollIntervalFor, type PollInputs } from './poll-policy.js';
@@ -225,6 +228,30 @@ export function useHostFleet({
       for (const timer of timers) clearInterval(timer);
     };
   }, [scheduleKey, refreshHost]);
+
+  // PA-349: Feed non-sensitive titles & opaque routes into opt-in on-device
+  // CoreSpotlight when running inside the native iOS/iPadOS shell. Strict no-op
+  // in regular browsers.
+  useEffect(() => {
+    if (!nativeBridge.capabilities.spotlight || hosts.length === 0) return;
+    const hostEntries = hosts.map((record) => {
+      const hostId = record.endpoint.id;
+      const slice = slices[hostId];
+      return {
+        hostId,
+        projects: slice?.projects ?? null,
+        vaults: slice?.noteVaults ?? null,
+        workspaces: slice?.plannerWorkspaces ?? null,
+      };
+    });
+    const items = buildSpotlightItems({
+      hosts: hostEntries,
+      recentNotes: listLastOpenedNotes(),
+    });
+    if (items.length > 0) {
+      syncNativeSpotlightItems(items);
+    }
+  }, [hosts, slices]);
 
   // Forget slices for hosts that are no longer registered, so removing a host
   // does not leave its chats in memory to reappear if the id is reused.
