@@ -192,22 +192,41 @@ PocketAgent's pnpm workspace, `scripts/set-version.mjs` (`VERSIONED_PACKAGES`), 
   `services/zhihu-bridge/**` (excluding `node_modules/`, `dist/`, `data/`, and `.env*`), forming
   the immutable tag `src-<hash12>` on
   `${PA_REGISTRY:-registry.shifamily.com/homestack}/pocketagent-zhihu-bridge`.
-  - **Registry fast-path skip:** unless `--force` is passed, `build-zhihu-bridge.sh` runs
-    `docker manifest inspect <image>:src-<hash12>` before building. If the tag already exists in
-    the registry, it logs `zhihu-bridge unchanged (src-<hash12>); skipping build & push.` and
-    exits 0 immediately with **zero Docker builds and zero pushes**.
+  - **Registry fast-path skip & rollback-safe `:latest` retag:** unless `--force` is passed,
+    `build-zhihu-bridge.sh` runs `docker manifest inspect <image>:src-<hash12>` before building.
+    - On non-push runs, if `:src-<hash12>` exists in the registry, it logs
+      `zhihu-bridge unchanged (src-<hash12>); skipping build & push.` and exits 0 immediately
+      with **zero Docker builds and zero pushes**.
+    - On `--push` runs, when `:src-<hash12>` already exists, it compares the manifest digests of
+      `:src-<hash12>` and `:latest` via `docker buildx imagetools inspect` (with
+      `docker manifest inspect -v` fallback). If both digests match, it takes the same pure fast
+      skip (exit 0, zero build, zero retag, zero push). If `:latest` points to a different digest
+      (for example after publishing A, then B, then reverting to A) or is missing, it retags
+      `:latest` to the existing `:src-<hash12>` manifest via `docker buildx imagetools create`
+      **without rebuilding**, writes the digest to `zhihu-bridge-digest.txt`, and appends to
+      `release-digests.txt` when present. With `--dry-run`, it reports the planned retag and exits
+      without executing it.
   - **Local hash marker cache:** for local non-push runs with no registry configured (`-r ""` or
     `PA_REGISTRY=""`), it checks and writes `${HOME}/.cache/pocketagent-zhihu-bridge/.built` so
     repeated local builds skip unchanged sources too.
 - **Independent publish in Bamboo (`bamboo-specs.yaml`):** unlike `./build.sh -p` (which requires
   a PocketAgent semver git tag on `HEAD`), `./scripts/build-zhihu-bridge.sh --push` publishes
-  `:src-<hash12>` and `:latest` whenever `services/zhihu-bridge/**` changes on `master` (or a
-  tagged commit) without cutting a PocketAgent release. Non-default plan branches invoke
-  `./scripts/build-zhihu-bridge.sh` without `--push` so Dockerfile edits are verified locally
-  without publishing. Pushing uses the `pocketagent-builder` `docker-container` buildx builder
-  (matching `docker/build.sh`'s split-horizon DNS handling), writes the pushed digest from
-  `--metadata-file` to `zhihu-bridge-digest.txt` (declared as an optional Bamboo artifact with
-  `required: false`), and appends the digest lines to `release-digests.txt` when present.
+  `:src-<hash12>` and `:latest` (or retags `:latest` on rollback) whenever `services/zhihu-bridge/**`
+  changes on `master` (or a tagged commit) without cutting a PocketAgent release. Non-default plan
+  branches invoke `./scripts/build-zhihu-bridge.sh` without `--push` so Dockerfile edits are
+  verified locally without publishing. Pushing uses the `pocketagent-builder` `docker-container`
+  buildx builder (matching `docker/build.sh`'s split-horizon DNS handling), writes the pushed or
+  retagged digest from `--metadata-file` to `zhihu-bridge-digest.txt` (declared as an optional
+  job-level Bamboo artifact with `required: false`), and appends the digest lines to
+  `release-digests.txt` when present.
+  - **Note on untagged `master` builds (`build.sh -p` pre-existing limitation):** `./build.sh -p`
+    exits 1 when `HEAD` carries no release tag (PA-65). Because `./scripts/build-zhihu-bridge.sh --push`
+    runs *before* `./build.sh -p` in `bamboo-specs.yaml`, any sidecar publish or `:latest` rollback
+    retag and its `zhihu-bridge-digest.txt` file already complete before `./build.sh -p` runs, and
+    Bamboo collects job-level `artifacts:` even when a later step fails; however, the script task
+    itself still exits non-zero on untagged commits (and non-final tasks listed after it, such as
+    `test-parser`, do not execute on that exit) unless the Bamboo plan invokes `./build.sh` without
+    `-p` for untagged builds.
 
 ### Manual commands
 

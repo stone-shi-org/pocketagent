@@ -63,6 +63,10 @@ interface DockerStubOptions {
   builderInspectExit?: number;
   buildExit?: number;
   digest?: string;
+  srcDigest?: string | null;
+  latestDigest?: string | null;
+  retagDigest?: string;
+  preferIndexSupport?: boolean;
 }
 
 function createDockerStub(binDir: string, logFile: string, opts: DockerStubOptions = {}): void {
@@ -70,13 +74,71 @@ function createDockerStub(binDir: string, logFile: string, opts: DockerStubOptio
   const builderExit = opts.builderInspectExit ?? 0;
   const buildExit = opts.buildExit ?? 0;
   const digest = opts.digest ?? 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const srcDigest = opts.srcDigest === undefined ? digest : (opts.srcDigest ?? '');
+  const latestDigest = opts.latestDigest === undefined ? srcDigest : (opts.latestDigest ?? '');
+  const retagDigest = opts.retagDigest ?? (srcDigest || digest);
+  const preferIndexHelp = opts.preferIndexSupport
+    ? '      --prefer-index   Prefer outputting an image index'
+    : 'Usage: docker buildx imagetools create [OPTIONS] [SOURCE...]';
 
   const stub = `#!/usr/bin/env bash
 set -euo pipefail
 echo "docker $*" >> "${logFile}"
 
 if [[ "\${1:-}" == "manifest" && "\${2:-}" == "inspect" ]]; then
+  ref="\${*: -1}"
+  if [[ "$ref" == *":latest" ]]; then
+    if [[ -n "${latestDigest}" ]]; then
+      printf '{"Descriptor":{"digest":"%s"}}\\n' "${latestDigest}"
+      exit 0
+    fi
+    exit 1
+  fi
+  if [[ ${manifestExit} -eq 0 && -n "${srcDigest}" ]]; then
+    printf '{"Descriptor":{"digest":"%s"}}\\n' "${srcDigest}"
+  fi
   exit ${manifestExit}
+fi
+
+if [[ "\${1:-}" == "buildx" && "\${2:-}" == "imagetools" && "\${3:-}" == "inspect" ]]; then
+  ref="\${*: -1}"
+  if [[ "$ref" == *":latest" ]]; then
+    if [[ -n "${latestDigest}" ]]; then
+      printf '%s\\n' "${latestDigest}"
+      exit 0
+    fi
+    exit 1
+  fi
+  if [[ ${manifestExit} -eq 0 && -n "${srcDigest}" ]]; then
+    printf '%s\\n' "${srcDigest}"
+    exit 0
+  fi
+  exit 1
+fi
+
+if [[ "\${1:-}" == "buildx" && "\${2:-}" == "imagetools" && "\${3:-}" == "create" ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == "--help" ]]; then
+      printf '%s\\n' '${preferIndexHelp}'
+      exit 0
+    fi
+  done
+  meta=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--metadata-file" ]]; then
+      meta="$arg"
+      prev=""
+      continue
+    fi
+    if [[ "$arg" == "--metadata-file" ]]; then
+      prev="--metadata-file"
+    fi
+  done
+  if [[ -n "$meta" ]]; then
+    printf '{"containerimage.digest":"%s"}\\n' "${retagDigest}" > "$meta"
+  fi
+  exit 0
 fi
 
 if [[ "\${1:-}" == "buildx" && "\${2:-}" == "inspect" ]]; then
@@ -285,17 +347,37 @@ describe.skipIf(process.platform === 'win32')('scripts/build-zhihu-bridge.sh (st
     expect(fs.existsSync(path.join(tmp, 'zhihu-bridge-digest.txt'))).toBe(false);
   });
 
-  it('skips cleanly (exit 0, zero build invocation) when manifest inspect reports existing', () => {
+  it('skips cleanly (exit 0, zero build or retag) when manifest exists and :latest already matches', () => {
     const tmp = makeTempDir('pa-zhihu-skip-hit-');
     const bridgeDir = createBridgeFixture(tmp);
     const binDir = path.join(tmp, 'bin');
     const logFile = path.join(tmp, 'docker.log');
-    createDockerStub(binDir, logFile, { manifestInspectExit: 0 });
+    const sharedDigest = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+    createDockerStub(binDir, logFile, {
+      manifestInspectExit: 0,
+      srcDigest: sharedDigest,
+      latestDigest: sharedDigest,
+    });
 
     const expectedTag = zhihuBridgeSourceTag(computeZhihuBridgeHash(bridgeDir));
     const expectedImage = 'registry.shifamily.com/homestack/pocketagent-zhihu-bridge';
     const digestFile = path.join(tmp, 'zhihu-bridge-digest.txt');
 
+    // Non-push run skips immediately on manifest inspect with zero buildx calls.
+    const nonPush = runBash(BUILD_SH, ['--dry-run'], {
+      PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      PA_ZHIHU_BRIDGE_DIR: bridgeDir,
+      PA_ZHIHU_BRIDGE_CACHE_DIR: path.join(tmp, 'cache'),
+      PA_ZHIHU_BRIDGE_DIGEST_FILE: digestFile,
+      PA_RELEASE_DIGEST_FILE: path.join(tmp, 'release-digests.txt'),
+    });
+    expect(nonPush.status, nonPush.stderr).toBe(0);
+    expect(nonPush.stdout).toContain(`zhihu-bridge unchanged (${expectedTag}); skipping build & push.`);
+    expect(fs.readFileSync(logFile, 'utf8').trim()).toBe(
+      `docker manifest inspect ${expectedImage}:${expectedTag}`,
+    );
+
+    // Push runs (--dry-run --push and --push) verify digests match, then pure-skip with zero retag/build/push.
     for (const args of [['--dry-run', '--push'], ['--push']]) {
       fs.rmSync(logFile, { force: true });
       const res = runBash(BUILD_SH, args, {
@@ -310,10 +392,131 @@ describe.skipIf(process.platform === 'win32')('scripts/build-zhihu-bridge.sh (st
       expect(res.stdout).toContain(`zhihu-bridge unchanged (${expectedTag}); skipping build & push.`);
 
       const calls = fs.readFileSync(logFile, 'utf8');
-      expect(calls.trim()).toBe(`docker manifest inspect ${expectedImage}:${expectedTag}`);
-      expect(calls).not.toContain('buildx');
+      expect(calls).toContain(`docker manifest inspect ${expectedImage}:${expectedTag}`);
+      expect(calls).toContain(`docker buildx imagetools inspect --format {{.Manifest.Digest}} ${expectedImage}:${expectedTag}`);
+      expect(calls).toContain(`docker buildx imagetools inspect --format {{.Manifest.Digest}} ${expectedImage}:latest`);
+      expect(calls).not.toContain('imagetools create');
+      expect(calls).not.toContain('buildx build');
       expect(fs.existsSync(digestFile)).toBe(false);
     }
+  });
+
+  it('retags :latest without rebuilding on --push when :src-<hash12> exists but :latest differs (rollback) or is missing', () => {
+    const tmp = makeTempDir('pa-zhihu-rollback-retag-');
+    const bridgeDir = createBridgeFixture(tmp);
+    const binDir = path.join(tmp, 'bin');
+    const logFile = path.join(tmp, 'docker.log');
+    const digestFile = path.join(tmp, 'zhihu-bridge-digest.txt');
+    const releaseDigestFile = path.join(tmp, 'release-digests.txt');
+    const digestA = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const digestB = 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+    const expectedTag = zhihuBridgeSourceTag(computeZhihuBridgeHash(bridgeDir));
+    const expectedImage = 'registry.shifamily.com/homestack/pocketagent-zhihu-bridge';
+
+    // Case 1: rollback (A published, then B published as :latest, then reverted to A).
+    writeFile(releaseDigestFile, '# PocketAgent 1.2.3\nregistry.shifamily.com/homestack/pocketagent-server:1.2.3 sha256:9999\n');
+    createDockerStub(binDir, logFile, {
+      manifestInspectExit: 0,
+      srcDigest: digestA,
+      latestDigest: digestB,
+      preferIndexSupport: true,
+    });
+
+    const rollbackRes = runBash(BUILD_SH, ['--push'], {
+      PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      PA_ZHIHU_BRIDGE_DIR: bridgeDir,
+      PA_ZHIHU_BRIDGE_CACHE_DIR: path.join(tmp, 'cache'),
+      PA_ZHIHU_BRIDGE_DIGEST_FILE: digestFile,
+      PA_RELEASE_DIGEST_FILE: releaseDigestFile,
+    });
+
+    expect(rollbackRes.status, rollbackRes.stderr).toBe(0);
+    expect(rollbackRes.stdout).toContain('retagging :latest without rebuilding');
+    expect(rollbackRes.stdout).toContain(digestA);
+    expect(rollbackRes.stdout).toContain(digestB);
+
+    const calls = fs.readFileSync(logFile, 'utf8');
+    expect(calls).toContain(`docker manifest inspect ${expectedImage}:${expectedTag}`);
+    expect(calls).toContain('docker buildx imagetools create');
+    expect(calls).toContain(`--tag ${expectedImage}:latest`);
+    expect(calls).toContain('--prefer-index=false');
+    expect(calls).toContain(`${expectedImage}:${expectedTag}`);
+    expect(calls).not.toContain('buildx build');
+
+    const bridgeDigests = fs.readFileSync(digestFile, 'utf8');
+    expect(bridgeDigests).toContain(`${expectedImage}:${expectedTag} ${digestA}`);
+    expect(bridgeDigests).toContain(`${expectedImage}:latest ${digestA}`);
+
+    const releaseDigests = fs.readFileSync(releaseDigestFile, 'utf8');
+    expect(releaseDigests).toContain('registry.shifamily.com/homestack/pocketagent-server:1.2.3 sha256:9999');
+    expect(releaseDigests).toContain(`${expectedImage}:${expectedTag} ${digestA}`);
+    expect(releaseDigests).toContain(`${expectedImage}:latest ${digestA}`);
+
+    // Case 2: :src-<hash12> exists, :latest is missing altogether.
+    fs.rmSync(logFile, { force: true });
+    fs.rmSync(digestFile, { force: true });
+    createDockerStub(binDir, logFile, {
+      manifestInspectExit: 0,
+      srcDigest: digestA,
+      latestDigest: null,
+      preferIndexSupport: false,
+    });
+
+    const missingLatestRes = runBash(BUILD_SH, ['--push'], {
+      PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      PA_ZHIHU_BRIDGE_DIR: bridgeDir,
+      PA_ZHIHU_BRIDGE_CACHE_DIR: path.join(tmp, 'cache'),
+      PA_ZHIHU_BRIDGE_DIGEST_FILE: digestFile,
+      PA_RELEASE_DIGEST_FILE: path.join(tmp, 'no-release-digests.txt'),
+    });
+
+    expect(missingLatestRes.status, missingLatestRes.stderr).toBe(0);
+    expect(missingLatestRes.stdout).toContain(':latest is <missing>');
+    const missingCalls = fs.readFileSync(logFile, 'utf8');
+    expect(missingCalls).toContain('docker buildx imagetools create');
+    expect(missingCalls).not.toContain('--prefer-index=false');
+    expect(missingCalls).not.toContain('buildx build');
+    expect(fs.readFileSync(digestFile, 'utf8')).toContain(`${expectedImage}:latest ${digestA}`);
+  });
+
+  it('--dry-run --push plans retag only (zero imagetools create / build) when :src-<hash12> exists and :latest differs', () => {
+    const tmp = makeTempDir('pa-zhihu-dryrun-retag-');
+    const bridgeDir = createBridgeFixture(tmp);
+    const binDir = path.join(tmp, 'bin');
+    const logFile = path.join(tmp, 'docker.log');
+    const digestFile = path.join(tmp, 'zhihu-bridge-digest.txt');
+    const digestA = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const digestB = 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+    createDockerStub(binDir, logFile, {
+      manifestInspectExit: 0,
+      srcDigest: digestA,
+      latestDigest: digestB,
+    });
+
+    const expectedTag = zhihuBridgeSourceTag(computeZhihuBridgeHash(bridgeDir));
+    const expectedImage = 'registry.shifamily.com/homestack/pocketagent-zhihu-bridge';
+
+    const res = runBash(BUILD_SH, ['--dry-run', '--push'], {
+      PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      PA_ZHIHU_BRIDGE_DIR: bridgeDir,
+      PA_ZHIHU_BRIDGE_CACHE_DIR: path.join(tmp, 'cache'),
+      PA_ZHIHU_BRIDGE_DIGEST_FILE: digestFile,
+      PA_RELEASE_DIGEST_FILE: path.join(tmp, 'release-digests.txt'),
+    });
+
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toContain('retagging :latest without rebuilding');
+    expect(res.stdout).toContain(`retag :latest -> ${expectedTag} (no build)`);
+    expect(res.stdout).toContain('--dry-run: stopping before retagging :latest.');
+
+    const calls = fs.readFileSync(logFile, 'utf8');
+    expect(calls).toContain(`docker manifest inspect ${expectedImage}:${expectedTag}`);
+    expect(calls).toContain('imagetools inspect');
+    expect(calls).not.toContain('imagetools create');
+    expect(calls).not.toContain('buildx build');
+    expect(fs.existsSync(digestFile)).toBe(false);
   });
 
   it('--force overrides the registry skip check for both --dry-run and --push', () => {

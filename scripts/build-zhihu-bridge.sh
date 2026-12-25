@@ -3,24 +3,33 @@
 # sidecar (`services/zhihu-bridge`) (PA-344).
 #
 #   scripts/build-zhihu-bridge.sh                   # build locally only when changed
-#   scripts/build-zhihu-bridge.sh --push            # push :src-<hash12> + :latest when absent from registry
-#   scripts/build-zhihu-bridge.sh --dry-run         # check skip status and print build plan without building
+#   scripts/build-zhihu-bridge.sh --push            # push :src-<hash12> + :latest (or retag :latest on rollback)
+#   scripts/build-zhihu-bridge.sh --dry-run --push  # check skip/retag status and print plan without executing
 #   scripts/build-zhihu-bridge.sh --force --push    # rebuild and push even if :src-<hash12> exists
 #   scripts/build-zhihu-bridge.sh -r ""             # local non-registry build using local hash marker cache
 #
-# Change detection:
+# Change detection & rollback-safe :latest sync:
 #   Computes a deterministic SHA-256 content hash over `services/zhihu-bridge/**`
 #   (excluding `node_modules/`, `dist/`, `data/`, `.env*`) to form the immutable
 #   tag `src-<hash12>`. Unless `--force`:
 #   - When a registry is configured, checks `docker manifest inspect <image>:src-<hash12>`
-#     first and exits 0 immediately with zero Docker builds/pushes if present.
+#     first.
+#     - On non-push runs: if present, exits 0 immediately with zero Docker build.
+#     - On `--push` runs: if present, compares the manifest digests of `:src-<hash12>`
+#       and `:latest` via `docker buildx imagetools inspect` (with `docker manifest inspect -v`
+#       fallback). If digests already match, exits 0 immediately with zero build and
+#       zero push. If `:latest` differs (e.g. rollback A -> B -> revert to A) or is
+#       missing, retags `:latest` to the existing `:src-<hash12>` manifest via
+#       `docker buildx imagetools create` WITHOUT rebuilding and records the digest
+#       in `zhihu-bridge-digest.txt` (and `release-digests.txt` when present).
 #   - When no registry is configured (`-r ""` or `PA_REGISTRY=""`) on a local
 #     non-push run, checks `${HOME}/.cache/pocketagent-zhihu-bridge/.built`.
 #
 # Independent publish:
 #   With `--push`, publishes `:src-<hash12>` and `:latest` directly without
-#   requiring a PocketAgent semver git tag on HEAD, writes the pushed digest to
-#   `zhihu-bridge-digest.txt`, and appends to `release-digests.txt` when present.
+#   requiring a PocketAgent semver git tag on HEAD, writes the pushed/retagged
+#   digest to `zhihu-bridge-digest.txt`, and appends to `release-digests.txt`
+#   when present.
 #
 # Environment:
 #   PA_REGISTRY                  registry/namespace (default: registry.shifamily.com/homestack; "" = local only)
@@ -51,8 +60,10 @@ usage() {
     cat >&2 <<'EOF'
 Usage: scripts/build-zhihu-bridge.sh [--push] [--dry-run] [--force] [-r REGISTRY]
 
-  -p, --push           Push :src-<hash12> and :latest to the registry (independent of semver tags)
-      --dry-run        Check skip status and print the build plan without running docker buildx
+  -p, --push           Push :src-<hash12> and :latest to the registry (independent of semver tags).
+                       If :src-<hash12> already exists but :latest differs or is missing (e.g. rollback),
+                       retags :latest to :src-<hash12> without rebuilding.
+      --dry-run        Check skip/retag status and print the planned build or retag without executing
       --force          Bypass registry manifest inspect and local hash cache; always build
   -r, --registry REG   Registry/namespace (default: $PA_REGISTRY, else registry.shifamily.com/homestack;
                        pass "" for a local non-registry build using the local hash marker cache)
@@ -93,6 +104,85 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+extract_sha256_digest() {
+    node -e '
+      const raw = require("node:fs").readFileSync(0, "utf8").trim();
+      if (!raw) process.exit(1);
+      if (/^sha256:[0-9a-f]{64}$/i.test(raw)) {
+        process.stdout.write(raw.toLowerCase());
+        process.exit(0);
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        // Only read Descriptor.digest from a single-manifest object; arrays are
+        // multi-arch manifest lists whose entries hold per-platform child digests.
+        if (parsed && !Array.isArray(parsed)) {
+          const d = parsed?.Descriptor?.digest ?? parsed?.Manifest?.Digest ?? parsed?.digest ?? "";
+          if (/^sha256:[0-9a-f]{64}$/i.test(d)) {
+            process.stdout.write(d.toLowerCase());
+            process.exit(0);
+          }
+        }
+      } catch {
+        // Fall through to human-readable imagetools output parsing.
+      }
+      const match = raw.match(/^\s*Digest:\s*(sha256:[0-9a-f]{64})\s*$/im);
+      if (match) {
+        process.stdout.write(match[1].toLowerCase());
+        process.exit(0);
+      }
+      process.exit(1);
+    '
+}
+
+inspect_manifest_digest() {
+    local ref="$1"
+    local raw=""
+    local inspect_args=(--format '{{.Manifest.Digest}}')
+    if [[ -n "${PA_BUILDER:-}" ]]; then
+        inspect_args=(--builder "$PA_BUILDER" "${inspect_args[@]}")
+    fi
+    if raw="$(docker buildx imagetools inspect "${inspect_args[@]}" "$ref" 2>/dev/null)"; then
+        if printf '%s' "$raw" | extract_sha256_digest; then
+            return 0
+        fi
+    fi
+    if raw="$(docker manifest inspect -v "$ref" 2>/dev/null)"; then
+        if printf '%s' "$raw" | extract_sha256_digest; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+write_digest_files() {
+    local src_digest="$1"
+    local latest_digest="$2"
+    local note="${3:-}"
+    local heading="# PocketAgent zhihu-bridge ${src_tag}"
+    if [[ -n "$note" ]]; then
+        heading="${heading} (${note})"
+    fi
+
+    mkdir -p "$(dirname "$digest_file")"
+    {
+        echo "${heading} — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "# Pin a deployment by digest: :latest moves, :${src_tag} and the digest do not."
+        echo "${image}:${src_tag} ${src_digest}"
+        echo "${image}:latest ${latest_digest}"
+    } >"$digest_file"
+    echo "==> Digests written to ${digest_file}"
+    cat "$digest_file"
+
+    if [[ -f "$release_digest_file" ]]; then
+        {
+            echo "${image}:${src_tag} ${src_digest}"
+            echo "${image}:latest ${latest_digest}"
+        } >>"$release_digest_file"
+        echo "==> Appended zhihu-bridge digests to ${release_digest_file}"
+    fi
+}
+
 source_hash="$(node "${repo_root}/scripts/zhihu-bridge-hash.mjs" "$bridge_dir")"
 hash12="${source_hash:0:12}"
 src_tag="src-${hash12}"
@@ -131,7 +221,74 @@ expected_marker="${source_hash} ${src_tag} ${image} ${PA_PLATFORM:-host}"
 if [[ "$force" == '0' ]]; then
     if [[ "$has_registry" == '1' ]]; then
         if docker manifest inspect "${image}:${src_tag}" >/dev/null 2>&1; then
-            echo "==> zhihu-bridge unchanged (${src_tag}); skipping build & push."
+            if [[ "$push" == '0' ]]; then
+                echo "==> zhihu-bridge unchanged (${src_tag}); skipping build & push."
+                exit 0
+            fi
+
+            # On --push runs, also verify :latest points to the same manifest
+            # digest as :src-<hash12>. On a rollback (publish A -> B -> revert
+            # to A), :src-<hashA> already exists while :latest still points to
+            # B; retag :latest without rebuilding so deploys tracking :latest
+            # actually roll back.
+            src_digest="$(inspect_manifest_digest "${image}:${src_tag}" || true)"
+            if [[ -z "$src_digest" ]]; then
+                echo "Error: ${image}:${src_tag} exists in registry, but its manifest digest could not be resolved." >&2
+                exit 1
+            fi
+            latest_digest="$(inspect_manifest_digest "${image}:latest" || true)"
+
+            if [[ "$latest_digest" == "$src_digest" ]]; then
+                echo "==> zhihu-bridge unchanged (${src_tag}); skipping build & push."
+                exit 0
+            fi
+
+            echo "==> zhihu-bridge: ${image}:${src_tag} exists (${src_digest}), but :latest is ${latest_digest:-<missing>}; retagging :latest without rebuilding."
+            echo "    source:   ${image}:${src_tag}"
+            echo "    target:   ${image}:latest"
+            echo "    digest:   ${src_digest}"
+            echo "    action:   retag :latest -> ${src_tag} (no build)"
+
+            if [[ "$dry_run" == '1' ]]; then
+                echo "==> --dry-run: stopping before retagging :latest."
+                exit 0
+            fi
+
+            metadata_dir="$(mktemp -d)"
+            trap 'rm -rf "$metadata_dir"' EXIT
+            metadata_file="${metadata_dir}/zhihu-bridge-retag.json"
+
+            retag_args=(
+                --tag "${image}:latest"
+                --metadata-file "$metadata_file"
+            )
+            if [[ -n "${PA_BUILDER:-}" ]]; then
+                retag_args+=(--builder "$PA_BUILDER")
+            fi
+            # Buildx >= 0.27 wraps single-source single-arch manifests in a new
+            # index by default (--prefer-index=true), which changes the :latest
+            # digest relative to :src-<hash12>. Request a verbatim carbon copy
+            # when the installed buildx supports --prefer-index.
+            if docker buildx imagetools create --help 2>&1 | grep -q -- '--prefer-index'; then
+                retag_args+=(--prefer-index=false)
+            fi
+
+            docker buildx imagetools create "${retag_args[@]}" "${image}:${src_tag}"
+
+            retagged_digest="$src_digest"
+            if [[ -f "$metadata_file" ]]; then
+                parsed_digest="$(node -e '
+                  const fs = require("node:fs");
+                  const meta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                  process.stdout.write(meta["containerimage.digest"] ?? "");
+                ' "$metadata_file")"
+                if [[ -n "$parsed_digest" ]]; then
+                    retagged_digest="$parsed_digest"
+                fi
+            fi
+
+            write_digest_files "$src_digest" "$retagged_digest" "retagged :latest"
+            echo "==> Done."
             exit 0
         fi
     elif [[ "$push" == '0' ]]; then
@@ -208,23 +365,7 @@ if [[ "$push" == '1' ]]; then
         ' "$metadata_file")"
     fi
 
-    mkdir -p "$(dirname "$digest_file")"
-    {
-        echo "# PocketAgent zhihu-bridge ${src_tag} — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "# Pin a deployment by digest: :latest moves, :${src_tag} and the digest do not."
-        echo "${image}:${src_tag} ${digest}"
-        echo "${image}:latest ${digest}"
-    } >"$digest_file"
-    echo "==> Digests written to ${digest_file}"
-    cat "$digest_file"
-
-    if [[ -f "$release_digest_file" ]]; then
-        {
-            echo "${image}:${src_tag} ${digest}"
-            echo "${image}:latest ${digest}"
-        } >>"$release_digest_file"
-        echo "==> Appended zhihu-bridge digests to ${release_digest_file}"
-    fi
+    write_digest_files "$digest" "$digest"
 else
     mkdir -p "$cache_dir"
     printf '%s\n' "$expected_marker" >"$cache_marker"
