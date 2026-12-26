@@ -127,6 +127,7 @@ public enum MeetingRecordingState: String, Codable, Equatable, Hashable, Sendabl
 /// Typed errors thrown by `MeetingRecorderStore` and `MeetingRecorderUploader`.
 public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
     case appLocked
+    case protectedDataUnavailable
     case signedOut
     case notConfigured
     case serverProfileMismatch
@@ -141,7 +142,9 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
     case maxPendingRecordingsReached(maxCount: Int)
     case unsafePath
     case emptyAudio
+    case fileAccessUnavailable(String)
     case corruptAudioSegment(String)
+    case noDecodableAudio
     case noVaultAvailable
     case transcriptionFailed(String)
     case notesSaveFailed(String)
@@ -152,6 +155,8 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
         switch self {
         case .appLocked:
             return "Unlock PocketAgent to use the meeting recorder."
+        case .protectedDataUnavailable:
+            return "Unlock iPhone or iPad to read and upload protected meeting recordings."
         case .signedOut:
             return "Sign in to PocketAgent to upload meeting transcripts."
         case .notConfigured:
@@ -180,8 +185,12 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
             return "Refused access outside the meeting staging directory."
         case .emptyAudio:
             return "Recording contained no audio data."
+        case .fileAccessUnavailable(let msg):
+            return msg.isEmpty ? "Audio segment is temporarily inaccessible while the device is locked — will retry after unlock." : msg
         case .corruptAudioSegment(let msg):
             return msg.isEmpty ? "Audio segment was corrupted and could not be decoded." : msg
+        case .noDecodableAudio:
+            return "No audio segments could be decoded. Export the audio or delete this pending recording."
         case .noVaultAvailable:
             return "Select a Notes vault before uploading."
         case .transcriptionFailed(let msg):
@@ -194,6 +203,84 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
             return msg.isEmpty ? "Local staging storage error." : msg
         }
     }
+
+    /// Returns `true` when `error` (or an underlying error in its chain) represents a
+    /// retryable file-open / permission / iOS Data Protection failure rather than
+    /// malformed audio content.
+    public static func isRetryableFileAccessError(_ error: Error) -> Bool {
+        if let recorderError = error as? MeetingRecorderError {
+            switch recorderError {
+            case .protectedDataUnavailable, .fileAccessUnavailable:
+                return true
+            default:
+                return false
+            }
+        }
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 6 {
+            depth += 1
+            switch nsError.domain {
+            case NSCocoaErrorDomain:
+                if nsError.code == NSFileReadNoPermissionError
+                    || nsError.code == NSFileWriteNoPermissionError
+                    || nsError.code == NSFileLockingError
+                    || nsError.code == NSFileReadUnknownError {
+                    return true
+                }
+            case NSPOSIXErrorDomain:
+                // EPERM (1), EINTR (4), EACCES (13), EBUSY (16), EAGAIN (35)
+                if nsError.code == 1
+                    || nsError.code == 4
+                    || nsError.code == 13
+                    || nsError.code == 16
+                    || nsError.code == 35 {
+                    return true
+                }
+            case NSOSStatusErrorDomain:
+                // permErr (-54), afpAccessDenied (-5000), errSecInteractionNotAllowed (-25308),
+                // kAudioFilePermissionsError ('prm?' = 0x70726D3F = 1886547263),
+                // kAudioFileNotOpenError ('opn?' = 0x6F706E3F = 1869627199)
+                if nsError.code == -54
+                    || nsError.code == -5000
+                    || nsError.code == -25308
+                    || nsError.code == 1_886_547_263
+                    || nsError.code == 1_869_627_199 {
+                    return true
+                }
+            default:
+                break
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+}
+
+/// Foundation-only seam reporting whether OS Data Protection (`completeUnlessOpen`)
+/// files are currently readable (wired to `UIApplication.shared.isProtectedDataAvailable` on iOS).
+public protocol ProtectedDataAvailabilityChecker: Sendable {
+    func isProtectedDataAvailable() -> Bool
+}
+
+public struct StaticProtectedDataAvailabilityChecker: ProtectedDataAvailabilityChecker, Sendable {
+    public let available: Bool
+
+    public init(available: Bool) {
+        self.available = available
+    }
+
+    public func isProtectedDataAvailable() -> Bool { available }
+}
+
+public struct ClosureProtectedDataAvailabilityChecker: ProtectedDataAvailabilityChecker, Sendable {
+    private let evaluator: @Sendable () -> Bool
+
+    public init(_ evaluator: @escaping @Sendable () -> Bool) {
+        self.evaluator = evaluator
+    }
+
+    public func isProtectedDataAvailable() -> Bool { evaluator() }
 }
 
 /// One sequential bounded audio segment belonging to a `MeetingRecordingSession`.
@@ -925,7 +1012,7 @@ public enum MeetingTranscriptStitcher {
 ///   rollover, interruption pause/resume, upload progress step, and cleanup so an OS kill,
 ///   battery drop, or phone call never loses previously recorded segments.
 /// - Enforces bounded total duration (default 120 min) and disk budget (default 128 MiB).
-/// - Guarantees immediate deletion of all local `.m4a` chunk audio files on confirmed
+/// - Guarantees immediate deletion of all local audio chunk files on confirmed
 ///   server upload or explicit user discard.
 public final class MeetingRecorderStore: @unchecked Sendable {
     public let stagingDirectoryURL: URL
@@ -933,16 +1020,28 @@ public final class MeetingRecorderStore: @unchecked Sendable {
     public let maxTotalDurationSeconds: TimeInterval
     public let maxTotalDiskBytes: Int64
     public let maxPendingRecordings: Int
+    public let protectedDataChecker: ProtectedDataAvailabilityChecker
 
     private let lock = NSLock()
     private let fileManager: FileManager
+    private let manifestDataReader: @Sendable (URL) throws -> Data
     private var manifest: MeetingRecorderManifest
     private var quarantinedFileName: String?
+    private var manifestReadDeferred: Bool = false
 
     public var lastManifestQuarantineFileName: String? {
         lock.lock()
         defer { lock.unlock() }
         return quarantinedFileName
+    }
+
+    /// True when `manifest.json` existed on disk during launch/reload but could not be read
+    /// (for example because iOS protected data was unavailable while locked). The manifest is
+    /// preserved untouched and reloaded automatically once protected data becomes available.
+    public var isManifestReadDeferred: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return manifestReadDeferred
     }
 
     public func quarantinedManifestURLs() -> [URL] {
@@ -957,7 +1056,9 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         maxTotalDurationSeconds: TimeInterval = MeetingRecorderLimits.maxTotalDurationSeconds,
         maxTotalDiskBytes: Int64 = MeetingRecorderLimits.maxTotalDiskBytes,
         maxPendingRecordings: Int = MeetingRecorderLimits.maxPendingRecordings,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        protectedDataChecker: ProtectedDataAvailabilityChecker = StaticProtectedDataAvailabilityChecker(available: true),
+        manifestDataReader: (@Sendable (URL) throws -> Data)? = nil
     ) {
         self.stagingDirectoryURL = (stagingDirectoryURL ?? Self.defaultStagingDirectoryURL(fileManager: fileManager))
             .standardizedFileURL
@@ -966,6 +1067,8 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         self.maxTotalDiskBytes = max(1024, maxTotalDiskBytes)
         self.maxPendingRecordings = max(1, maxPendingRecordings)
         self.fileManager = fileManager
+        self.protectedDataChecker = protectedDataChecker
+        self.manifestDataReader = manifestDataReader ?? { try Data(contentsOf: $0) }
         self.manifest = MeetingRecorderManifest()
         _ = reloadAndRecoverFromCrash()
     }
@@ -1060,11 +1163,13 @@ public final class MeetingRecorderStore: @unchecked Sendable {
     /// Reloads `manifest.json` from disk and recovers any in-flight `.recording`,
     /// `.paused*`, or `.uploading` sessions left behind by an OS kill or battery drop.
     ///
-    /// - If `manifest.json` exists on disk but cannot be read or decoded, it is
-    ///   quarantined to `manifest.corrupt-<epochMs>-<shortUUID>.json` and the orphan
-    ///   directory sweep is skipped (both on this launch and on subsequent launches while
-    ///   any quarantined manifest file exists) so previously staged recordings are never
-    ///   silently deleted.
+    /// - If protected data is unavailable or `manifest.json` cannot be READ (e.g., background
+    ///   launch while device is passcode-locked), the manifest is NOT quarantined or modified,
+    ///   the orphan directory sweep is skipped, and `isManifestReadDeferred` is set to `true`
+    ///   so `reloadIfManifestDeferred()` reloads it cleanly once protected data becomes available.
+    /// - Only when readable `manifest.json` bytes fail JSON DECODING is the file quarantined to
+    ///   `manifest.corrupt-<epochMs>-<shortUUID>.json` (skipping the orphan directory sweep on
+    ///   that and subsequent launches while any quarantined manifest exists).
     /// - Previously completed segments are preserved intact; any non-empty active segment
     ///   on disk is promoted to `.staged` with `recoveredFromCrash = true` while empty
     ///   0-byte stubs are cleaned up.
@@ -1072,23 +1177,56 @@ public final class MeetingRecorderStore: @unchecked Sendable {
     public func reloadAndRecoverFromCrash(now: Date = Date()) -> [MeetingRecordingSession] {
         lock.lock()
         defer { lock.unlock() }
+        return reloadAndRecoverFromCrashLocked(now: now)
+    }
+
+    /// Retries loading a previously deferred manifest once protected data becomes available.
+    /// Returns `true` when a deferred manifest was successfully reloaded.
+    @discardableResult
+    public func reloadIfManifestDeferred(now: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard manifestReadDeferred else { return false }
+        _ = reloadAndRecoverFromCrashLocked(now: now)
+        return !manifestReadDeferred
+    }
+
+    private func reloadAndRecoverFromCrashLocked(now: Date) -> [MeetingRecordingSession] {
+        if !protectedDataChecker.isProtectedDataAvailable()
+            && (fileManager.fileExists(atPath: manifestFileURL.path)
+                || fileManager.fileExists(atPath: stagingDirectoryURL.path)) {
+            manifestReadDeferred = true
+            return manifest.sessions
+        }
 
         guard fileManager.fileExists(atPath: manifestFileURL.path) else {
+            manifestReadDeferred = false
             manifest = MeetingRecorderManifest(sessions: [], updatedAt: now)
             return []
+        }
+
+        let data: Data
+        do {
+            data = try manifestDataReader(manifestFileURL)
+        } catch {
+            // Read failure (protected data unavailable / permission denied / transient I/O):
+            // NEVER quarantine or overwrite manifest.json, and NEVER run the orphan sweep.
+            manifestReadDeferred = true
+            return manifest.sessions
         }
 
         let decoded: MeetingRecorderManifest
         do {
-            let data = try Data(contentsOf: manifestFileURL)
             decoded = try makeDecoder().decode(MeetingRecorderManifest.self, from: data)
         } catch {
-            // Quarantine the unreadable/corrupt manifest rather than treating it as empty
-            // and never sweep session subdirectories as orphans.
+            // Readable manifest bytes failed JSON decoding -> genuinely corrupt manifest.
+            // Quarantine it and skip orphan directory sweeps on this and subsequent launches.
             quarantinedFileName = quarantineCorruptManifestLocked(now: now)
+            manifestReadDeferred = false
             manifest = MeetingRecorderManifest(sessions: [], updatedAt: now)
             return []
         }
+        manifestReadDeferred = false
 
         var recoveredSessions: [MeetingRecordingSession] = []
         var mutated = false
@@ -1231,6 +1369,13 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         }
         lock.lock()
         defer { lock.unlock() }
+
+        if manifestReadDeferred {
+            _ = reloadAndRecoverFromCrashLocked(now: now)
+            if manifestReadDeferred {
+                throw MeetingRecorderError.protectedDataUnavailable
+            }
+        }
 
         if manifest.sessions.contains(where: { $0.state.isActiveSession }) {
             throw MeetingRecorderError.alreadyRecording
@@ -1667,9 +1812,13 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         return manifest.sessions[sIdx]
     }
 
-    /// Marks an undecodable/corrupt chunk `.unrecoverable`, inserts its placeholder into
-    /// the stitched transcript (`"[audio segment N unrecoverable]"`), and deletes the
-    /// corrupt local chunk file immediately so remaining good chunks can still be ingested.
+    /// Marks an undecodable crash-recovered chunk `.unrecoverable` and records its
+    /// placeholder (`"[audio segment N unrecoverable]"`).
+    ///
+    /// Does NOT delete the local chunk file prematurely: if the rest of the session has
+    /// decodable audio and saves cleanly to Notes, `recordNotesSavedAndDeleteLocalAudio`
+    /// deletes every chunk file (including `.unrecoverable` ones); if NO chunk in the
+    /// session decodes, all local audio stays intact so the user can export or discard it.
     public func recordChunkUnrecoverable(
         sessionID: UUID,
         chunkID: UUID,
@@ -1684,13 +1833,8 @@ public final class MeetingRecorderStore: @unchecked Sendable {
             throw MeetingRecorderError.chunkNotFound
         }
         let chunk = manifest.sessions[sIdx].chunks[cIdx]
-        if let url = try? chunkFileURLLocked(sessionID: sessionID, fileName: chunk.fileName),
-           fileManager.fileExists(atPath: url.path) {
-            try? fileManager.removeItem(at: url)
-        }
         manifest.sessions[sIdx].chunks[cIdx].status = .unrecoverable
         manifest.sessions[sIdx].chunks[cIdx].transcriptText = chunk.unrecoverablePlaceholder
-        manifest.sessions[sIdx].chunks[cIdx].byteCount = 0
         manifest.sessions[sIdx].chunks[cIdx].lastError = error
         manifest.sessions[sIdx].updatedAt = now
         try persistManifestLocked(now: now)
@@ -2007,6 +2151,9 @@ public final class MeetingRecorderStore: @unchecked Sendable {
     }
 
     private func persistManifestLocked(now: Date) throws {
+        if manifestReadDeferred {
+            throw MeetingRecorderError.protectedDataUnavailable
+        }
         try ensureStagingDirectoryLocked()
         manifest.updatedAt = now
         let data = try makeEncoder().encode(manifest)
@@ -2261,6 +2408,7 @@ public struct MeetingRecorderUploader: Sendable {
     public let transcoder: MeetingAudioTranscoder
     public let hintsStore: SharedCaptureHintsStore?
     public let maxCapturePartUTF16Length: Int
+    public let protectedDataChecker: ProtectedDataAvailabilityChecker
 
     public init(
         store: MeetingRecorderStore,
@@ -2269,7 +2417,8 @@ public struct MeetingRecorderUploader: Sendable {
         lockChecker: HeadlessAppLockChecker,
         transcoder: MeetingAudioTranscoder,
         hintsStore: SharedCaptureHintsStore? = nil,
-        maxCapturePartUTF16Length: Int = MeetingRecorderLimits.maxCapturePartUTF16Length
+        maxCapturePartUTF16Length: Int = MeetingRecorderLimits.maxCapturePartUTF16Length,
+        protectedDataChecker: ProtectedDataAvailabilityChecker? = nil
     ) {
         self.store = store
         self.transport = transport
@@ -2278,21 +2427,28 @@ public struct MeetingRecorderUploader: Sendable {
         self.transcoder = transcoder
         self.hintsStore = hintsStore
         self.maxCapturePartUTF16Length = max(256, maxCapturePartUTF16Length)
+        self.protectedDataChecker = protectedDataChecker ?? store.protectedDataChecker
     }
 
     /// Uploads and ingests one pending/failed meeting recording session sequentially.
     ///
+    /// - Strictly refuses uploading a session while App Lock is active (`appLocked`) or while
+    ///   OS protected data is unavailable (`protectedDataUnavailable`, e.g., passcode-locked
+    ///   device with `completeUnlessOpen` audio files).
     /// - Strictly refuses uploading a session to a mismatched server profile (`serverProfileMismatch`),
     ///   leaving the session untouched and pending for its original server.
-    /// - Re-evaluates `lockChecker` dynamically before every chunk, sub-slice, Notes ingest part,
-    ///   and optional follow-up prompt; locking mid-upload stops immediately and leaves the
-    ///   recording cleanly `.pendingUpload` with prior progress preserved.
-    /// - Gracefully skips undecodable crash-recovered/corrupt audio segments (inserting
-    ///   `"[audio segment N unrecoverable]"` and deleting the corrupt chunk file) so remaining
-    ///   good chunks still ingest.
+    /// - Re-evaluates both `lockChecker` and `protectedDataChecker` dynamically before every
+    ///   chunk, sub-slice, Notes ingest part, and optional follow-up prompt; locking mid-upload
+    ///   stops immediately and leaves the recording cleanly `.pendingUpload` with prior progress preserved.
+    /// - Treats file-open / permission / protected-data errors as retryable (keeping all audio and
+    ///   returning to `.pendingUpload`). Never auto-deletes audio for non-crash-recovered chunks
+    ///   (`recoveredFromCrash == false`). For crash-recovered chunks that fail decoding due to
+    ///   confirmed content corruption (`corruptAudioSegment`), inserts `"[audio segment N unrecoverable]"`
+    ///   and ingests remaining good chunks — refusing to save a placeholder-only note or delete audio
+    ///   when zero chunks decoded (`noDecodableAudio`).
     /// - Splits very long Daily Note / Inbox transcripts (> 128 Ki chars) into ordered parts
     ///   with deterministic `captureId`s and `"(part i/n)"` headings.
-    /// - Immediately deletes all local chunk audio files as soon as the Notes save is confirmed.
+    /// - Immediately deletes all local chunk audio files ONLY after the Notes save is confirmed.
     public func upload(
         sessionID: UUID,
         profile: ServerProfile?,
@@ -2303,6 +2459,9 @@ public struct MeetingRecorderUploader: Sendable {
             isLocked: lockChecker.isLockedForHeadlessExecution()
         ) else {
             throw MeetingRecorderError.appLocked
+        }
+        guard protectedDataChecker.isProtectedDataAvailable() else {
+            throw MeetingRecorderError.protectedDataUnavailable
         }
         guard let profile else {
             throw MeetingRecorderError.notConfigured
@@ -2323,11 +2482,14 @@ public struct MeetingRecorderUploader: Sendable {
             throw MeetingRecorderError.signedOut
         }
 
-        // Re-check App Lock right after async cookie lookup before claiming `.uploading`.
+        // Re-check App Lock & protected data right after async cookie lookup before claiming `.uploading`.
         guard AppLockPolicy.allowsMeetingRecordingUpload(
             isLocked: lockChecker.isLockedForHeadlessExecution()
         ) else {
             throw MeetingRecorderError.appLocked
+        }
+        guard protectedDataChecker.isProtectedDataAvailable() else {
+            throw MeetingRecorderError.protectedDataUnavailable
         }
 
         var session = try store.markUploading(
@@ -2378,12 +2540,16 @@ public struct MeetingRecorderUploader: Sendable {
                 continue
             }
 
-            // Re-check App Lock dynamically before every chunk transcode & upload.
+            // Re-check App Lock & protected data dynamically before every chunk transcode & upload.
             guard AppLockPolicy.allowsMeetingRecordingUpload(
                 isLocked: lockChecker.isLockedForHeadlessExecution()
             ) else {
                 store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.appLocked
+            }
+            guard protectedDataChecker.isProtectedDataAvailable() else {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.protectedDataUnavailable
             }
 
             let fileURL: URL
@@ -2395,35 +2561,50 @@ public struct MeetingRecorderUploader: Sendable {
             }
 
             let decoded: (pcmData: Data, durationMs: Int)
-            let chunkFileExisted = FileManager.default.fileExists(atPath: fileURL.path)
             do {
                 decoded = try await transcoder.decodeToPCM16Mono16kHz(fileURL: fileURL)
+            } catch MeetingRecorderError.protectedDataUnavailable {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.protectedDataUnavailable
+            } catch MeetingRecorderError.fileAccessUnavailable(let detail) {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.fileAccessUnavailable(detail)
+            } catch let error where MeetingRecorderError.isRetryableFileAccessError(error) {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.fileAccessUnavailable(error.localizedDescription)
             } catch MeetingRecorderError.corruptAudioSegment(let detail) {
-                session = try store.recordChunkUnrecoverable(
-                    sessionID: session.id,
-                    chunkID: chunk.id,
-                    error: detail,
-                    now: now
-                )
-                if chunkFileExisted {
-                    deletedAudioFilesCount += 1
+                guard protectedDataChecker.isProtectedDataAvailable() else {
+                    store.markPausedForLock(sessionID: session.id, now: now)
+                    throw MeetingRecorderError.protectedDataUnavailable
                 }
-                continue
-            } catch {
                 if chunk.recoveredFromCrash {
-                    // Crash-interrupted un-finalized segment could not be decoded: insert a clear
-                    // placeholder, delete the bad chunk file, and ingest all remaining good chunks.
+                    // Crash-interrupted segment failed decoding with confirmed content corruption:
+                    // mark `.unrecoverable` (deferring file cleanup until Notes save succeeds for
+                    // at least one good chunk) and continue with remaining segments.
                     session = try store.recordChunkUnrecoverable(
                         sessionID: session.id,
                         chunkID: chunk.id,
-                        error: error.localizedDescription,
+                        error: detail,
                         now: now
                     )
-                    if chunkFileExisted {
-                        deletedAudioFilesCount += 1
-                    }
                     continue
                 }
+                // Never auto-delete or skip audio for a cleanly closed (non-crash-recovered) chunk.
+                let err = MeetingRecorderError.corruptAudioSegment(detail)
+                store.recordChunkFailed(
+                    sessionID: session.id,
+                    chunkID: chunk.id,
+                    error: err.localizedDescription,
+                    now: now
+                )
+                throw err
+            } catch {
+                guard protectedDataChecker.isProtectedDataAvailable() else {
+                    store.markPausedForLock(sessionID: session.id, now: now)
+                    throw MeetingRecorderError.protectedDataUnavailable
+                }
+                // Non-corruption decode error (even on crash-recovered chunks): keep audio intact
+                // and fail cleanly rather than marking unrecoverable.
                 let wrapped = MeetingRecorderError.transcriptionFailed(error.localizedDescription)
                 store.recordChunkFailed(
                     sessionID: session.id,
@@ -2434,12 +2615,16 @@ public struct MeetingRecorderUploader: Sendable {
                 throw wrapped
             }
 
-            // Re-check App Lock after local transcoding before sending audio over the network.
+            // Re-check App Lock & protected data after local transcoding before sending audio over the network.
             guard AppLockPolicy.allowsMeetingRecordingUpload(
                 isLocked: lockChecker.isLockedForHeadlessExecution()
             ) else {
                 store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.appLocked
+            }
+            guard protectedDataChecker.isProtectedDataAvailable() else {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.protectedDataUnavailable
             }
 
             do {
@@ -2451,18 +2636,16 @@ public struct MeetingRecorderUploader: Sendable {
                             error: "Recovered audio segment contained no decodable audio frames.",
                             now: now
                         )
-                        if chunkFileExisted {
-                            deletedAudioFilesCount += 1
-                        }
-                    } else {
-                        session = try store.recordChunkTranscribed(
-                            sessionID: session.id,
-                            chunkID: chunk.id,
-                            transcriptText: "",
-                            now: now
-                        )
+                        continue
                     }
-                    continue
+                    let err = MeetingRecorderError.emptyAudio
+                    store.recordChunkFailed(
+                        sessionID: session.id,
+                        chunkID: chunk.id,
+                        error: err.localizedDescription,
+                        now: now
+                    )
+                    throw err
                 }
 
                 let continuityPrompt = MeetingTranscriptStitcher.buildContinuityPrompt(
@@ -2491,6 +2674,9 @@ public struct MeetingRecorderUploader: Sendable {
             } catch MeetingRecorderError.appLocked {
                 store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.appLocked
+            } catch MeetingRecorderError.protectedDataUnavailable {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.protectedDataUnavailable
             } catch let error as MeetingRecorderError {
                 store.recordChunkFailed(
                     sessionID: session.id,
@@ -2512,12 +2698,23 @@ public struct MeetingRecorderUploader: Sendable {
         }
         onProgress?(orderedChunks.count, orderedChunks.count)
 
-        // Re-check App Lock right before Notes ingest!
+        // Never save a placeholder-only note or delete audio when zero chunks actually decoded.
+        guard session.transcribedChunkCount > 0 else {
+            let err = MeetingRecorderError.noDecodableAudio
+            store.markUploadFailed(sessionID: session.id, error: err.localizedDescription, now: now)
+            throw err
+        }
+
+        // Re-check App Lock & protected data right before Notes ingest!
         guard AppLockPolicy.allowsMeetingRecordingUpload(
             isLocked: lockChecker.isLockedForHeadlessExecution()
         ) else {
             store.markPausedForLock(sessionID: session.id, now: now)
             throw MeetingRecorderError.appLocked
+        }
+        guard protectedDataChecker.isProtectedDataAvailable() else {
+            store.markPausedForLock(sessionID: session.id, now: now)
+            throw MeetingRecorderError.protectedDataUnavailable
         }
 
         // Step 2 & 3: Stitch timestamped transcript and save into chosen Notes vault.
@@ -2543,6 +2740,9 @@ public struct MeetingRecorderUploader: Sendable {
             } catch MeetingRecorderError.appLocked {
                 store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.appLocked
+            } catch MeetingRecorderError.protectedDataUnavailable {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.protectedDataUnavailable
             } catch let error as MeetingRecorderError {
                 store.markUploadFailed(sessionID: session.id, error: error.localizedDescription, now: now)
                 throw error
@@ -2556,7 +2756,8 @@ public struct MeetingRecorderUploader: Sendable {
             savedPartCount = saveOutcome.partCount
         }
 
-        // Step 4: Guaranteed immediate local audio chunk deletion upon confirmed server save.
+        // Step 4: Guaranteed immediate local audio chunk deletion upon confirmed server save
+        // (deletes every chunk file in the session, including any `.unrecoverable` crash-recovered chunks).
         deletedAudioFilesCount += store.recordNotesSavedAndDeleteLocalAudio(
             sessionID: session.id,
             savedNotePath: savedPath,
@@ -2575,6 +2776,10 @@ public struct MeetingRecorderUploader: Sendable {
                 store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.appLocked
             }
+            guard protectedDataChecker.isProtectedDataAvailable() else {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.protectedDataUnavailable
+            }
             do {
                 followUpChatID = try await sendFollowUpPrompt(
                     session: session,
@@ -2590,6 +2795,9 @@ public struct MeetingRecorderUploader: Sendable {
             } catch MeetingRecorderError.appLocked {
                 store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.appLocked
+            } catch MeetingRecorderError.protectedDataUnavailable {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.protectedDataUnavailable
             } catch let error as MeetingRecorderError {
                 // Local audio chunks are already deleted because Notes ingest succeeded.
                 store.markUploadFailed(sessionID: session.id, error: error.localizedDescription, now: now)
@@ -2621,7 +2829,7 @@ public struct MeetingRecorderUploader: Sendable {
     }
 
     /// Flushes all pending/failed recordings belonging to `profile` sequentially
-    /// (called automatically on reconnect when unlocked).
+    /// (called automatically on reconnect or protected-data availability when unlocked).
     @discardableResult
     public func uploadAllPending(
         for profile: ServerProfile?,
@@ -2630,7 +2838,8 @@ public struct MeetingRecorderUploader: Sendable {
         guard let profile,
               AppLockPolicy.allowsMeetingRecordingUpload(
                   isLocked: lockChecker.isLockedForHeadlessExecution()
-              ) else {
+              ),
+              protectedDataChecker.isProtectedDataAvailable() else {
             return []
         }
         let pending = store.pendingUploadSessions(forProfileID: profile.id)
@@ -2642,7 +2851,7 @@ public struct MeetingRecorderUploader: Sendable {
                 results.append(.success(outcome))
             } catch let error as MeetingRecorderError {
                 results.append(.failure(error))
-                if error == .appLocked || error == .signedOut {
+                if error == .appLocked || error == .protectedDataUnavailable || error == .signedOut {
                     break
                 }
             } catch {
@@ -2725,6 +2934,9 @@ public struct MeetingRecorderUploader: Sendable {
                 isLocked: lockChecker.isLockedForHeadlessExecution()
             ) else {
                 throw MeetingRecorderError.appLocked
+            }
+            guard protectedDataChecker.isProtectedDataAvailable() else {
+                throw MeetingRecorderError.protectedDataUnavailable
             }
             let end = min(pcmData.count, offset + alignedSlice)
             let slice = pcmData.subdata(in: offset..<end)
@@ -2840,6 +3052,9 @@ public struct MeetingRecorderUploader: Sendable {
                 ) else {
                     throw MeetingRecorderError.appLocked
                 }
+                guard protectedDataChecker.isProtectedDataAvailable() else {
+                    throw MeetingRecorderError.protectedDataUnavailable
+                }
 
                 guard let req = CaptureRequestBuilder.noteCaptureRequest(
                     baseURLString: profile.urlString,
@@ -2917,6 +3132,9 @@ public struct MeetingRecorderUploader: Sendable {
                 isLocked: lockChecker.isLockedForHeadlessExecution()
             ) else {
                 throw MeetingRecorderError.appLocked
+            }
+            guard protectedDataChecker.isProtectedDataAvailable() else {
+                throw MeetingRecorderError.protectedDataUnavailable
             }
 
             let markdown = MeetingTranscriptStitcher.stitchMarkdown(
@@ -3012,6 +3230,9 @@ public struct MeetingRecorderUploader: Sendable {
             isLocked: lockChecker.isLockedForHeadlessExecution()
         ) else {
             throw MeetingRecorderError.appLocked
+        }
+        guard protectedDataChecker.isProtectedDataAvailable() else {
+            throw MeetingRecorderError.protectedDataUnavailable
         }
 
         let prompt = MeetingTranscriptStitcher.buildFollowUpPrompt(

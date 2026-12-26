@@ -545,9 +545,12 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     atomic `manifest.json` — never in App Group, iCloud, Spotlight, or logs). Writes `manifest.json` atomically before
     opening each segment and on every rollover, interruption pause/resume, and upload checkpoint so an OS kill, battery
     drop, or phone call never loses completed segments (relaunch promotes non-empty in-flight segments to `.staged` with
-    `recoveredFromCrash = true` and sweeps 0-byte stubs; if `manifest.json` itself is unreadable or corrupt, it is
-    quarantined to `manifest.corrupt-<epochMs>-<id>.json` and the orphan directory sweep is skipped on that and
-    subsequent launches while any quarantined manifest exists so older recordings are never silently deleted).
+    `recoveredFromCrash = true` and sweeps 0-byte stubs). Manifest read failures (e.g., background launch while iOS
+    protected data is unavailable) are treated as retryable — keeping `manifest.json` untouched, skipping the orphan
+    sweep, refusing overwrites while deferred, and reloading via `reloadIfManifestDeferred()` when
+    `UIApplication.protectedDataDidBecomeAvailableNotification` fires. Only readable `manifest.json` bytes that fail
+    JSON decoding are quarantined to `manifest.corrupt-<epochMs>-<id>.json` (skipping the orphan directory sweep on
+    that and subsequent launches while any quarantined manifest exists).
   - **Background capture & interruption handling (`LongFormAudioRecorder.swift`, `MeetingRecorderView.swift`):**
     Reuses `UIBackgroundModes: audio` and coordinates exclusive single-mic ownership via
     `AudioSessionManager.acquireMicLease(..., owner: .meetingRecorder)`. Auto-pauses cleanly on
@@ -557,16 +560,21 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     with a pending-recordings list offering **Retry**, **Export Audio** (`UIActivityViewController`), and
     confirmation-gated **Delete**.
   - **Sequential transcription upload, Notes auto-ingest & guaranteed cleanup (`MeetingRecorderUploader`):**
-    On stop or automatic `NetworkPathObserver` reconnect (strictly when unlocked and matching the recording's originating
-    `ServerProfile.id` — cross-server uploads are refused with `serverProfileMismatch` and left pending),
-    `AVFoundationMeetingAudioTranscoder` decodes each `.caf` (or legacy `.m4a`) segment in memory to 16 kHz mono Int16
-    PCM and uploads sequentially in chronological order to `POST [/h/<hostId>]/api/voice/transcribe` (with per-chunk
+    On stop, `NetworkPathObserver` reconnect, or `UIApplication.protectedDataDidBecomeAvailableNotification` (strictly
+    when App Lock is unlocked, OS protected data is available via `ProtectedDataAvailabilityChecker` /
+    `ProtectedDataRuntimeTracker`, and the active server matches the recording's originating `ServerProfile.id` —
+    cross-server uploads are refused with `serverProfileMismatch` and left pending),
+    `AVFoundationMeetingAudioTranscoder` first probes file readability via `FileHandle` (throwing retryable
+    `fileAccessUnavailable` on any open/permission/Data Protection error so audio is never misclassified as corrupt or
+    deleted), then decodes each `.caf` (or legacy `.m4a`) segment in memory to 16 kHz mono Int16 PCM and uploads
+    sequentially in chronological order to `POST [/h/<hostId>]/api/voice/transcribe` (with per-chunk
     `Idempotency-Key` headers, `target: "note"`, continuity prompt tails `<= 240` chars, and
     `apps/server/src/routes/voice.ts` `bodyLimit` matching `VoiceAudioUpload`'s 10 MiB cap plus automatic HTTP 413
-    20-second sub-slicing fallback for older servers). If an undecodable/corrupt chunk fails decoding, it is marked
-    `.unrecoverable`, replaced in the stitched transcript with `"[audio segment N unrecoverable]"`, and deleted so all
-    remaining good segments still ingest cleanly. Live App Lock state (`ClosureHeadlessAppLockChecker` backed by
-    `AppLockRuntimeTracker.shared`) is re-checked dynamically before every chunk, sub-slice, Notes ingest part, and
+    20-second sub-slicing fallback for older servers). Cleanly closed chunks (`recoveredFromCrash == false`) are never
+    auto-deleted on decode errors; crash-recovered chunks that fail decoding due to confirmed content corruption
+    (`corruptAudioSegment`) are marked `.unrecoverable` (`"[audio segment N unrecoverable]"`) while keeping all audio
+    intact if zero chunks decode (`noDecodableAudio`, never saving a placeholder-only note). Live App Lock and
+    protected-data availability are re-checked dynamically before every chunk, sub-slice, Notes ingest part, and
     follow-up step so locking mid-upload pauses cleanly back to `.pendingUpload`. Retries after partial failure or lock
     pause skip already-transcribed chunks and already-saved capture parts idempotently. `MeetingTranscriptStitcher`
     builds timestamped Markdown (`### [MM:SS – MM:SS]`) and saves to the chosen Notes vault via

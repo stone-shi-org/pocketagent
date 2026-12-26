@@ -3,15 +3,52 @@ import AVFAudio
 import AVFoundation
 import Foundation
 import PocketAgentCore
+import UIKit
+
+// MARK: - Protected Data Runtime Tracker
+
+/// Thread-safe mirror of `UIApplication.shared.isProtectedDataAvailable` so background
+/// `MeetingRecorderStore` loads and `MeetingRecorderUploader` runs never attempt to open
+/// `FileProtectionType.completeUnlessOpen` files while iPhone/iPad is passcode-locked
+/// (even when optional in-app App Lock is disabled).
+public final class ProtectedDataRuntimeTracker: ProtectedDataAvailabilityChecker, @unchecked Sendable {
+    public static let shared = ProtectedDataRuntimeTracker()
+
+    private let lock = NSLock()
+    private var available: Bool = true
+
+    public init(initialAvailable: Bool = true) {
+        self.available = initialAvailable
+    }
+
+    public func setAvailable(_ isAvailable: Bool) {
+        lock.lock()
+        available = isAvailable
+        lock.unlock()
+    }
+
+    @MainActor
+    public func syncFromApplication() {
+        setAvailable(UIApplication.shared.isProtectedDataAvailable)
+    }
+
+    public func isProtectedDataAvailable() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return available
+    }
+}
 
 // MARK: - AVFoundation CAF/M4A -> 16 kHz Mono PCM16 Transcoder
 
 /// Decodes a staged audio chunk (`.caf` AAC or legacy `.m4a`) strictly in memory into raw
 /// 16 kHz mono signed 16-bit little-endian PCM bytes expected by `POST /api/voice/transcribe`.
 ///
-/// Unreadable, truncated, or corrupt audio files throw `MeetingRecorderError.corruptAudioSegment`
-/// so `MeetingRecorderUploader` can insert `"[audio segment N unrecoverable]"`, delete the bad
-/// chunk, and still ingest all remaining good segments.
+/// - File-open, permission, or iOS Data Protection (`completeUnlessOpen` while device locked)
+///   failures throw `MeetingRecorderError.fileAccessUnavailable` (retryable; audio is kept).
+/// - Confirmed container/stream corruption on a readable file throws
+///   `MeetingRecorderError.corruptAudioSegment` so crash-recovered segments can fall back to
+///   `"[audio segment N unrecoverable]"` when other segments decode cleanly.
 public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendable {
     public init() {}
 
@@ -22,12 +59,36 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
     }
 
     private static func decodeSynchronously(fileURL: URL) throws -> (pcmData: Data, durationMs: Int) {
+        // Step 1: Prove the file itself can be opened and read BEFORE asking AVFoundation to
+        // parse its container. Any open/permission/Data Protection error is strictly retryable
+        // and must never be misclassified as corrupt audio content.
+        let headerSample: Data
+        do {
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            headerSample = try handle.read(upToCount: 64) ?? Data()
+        } catch {
+            throw MeetingRecorderError.fileAccessUnavailable(
+                "Recorded audio segment is currently inaccessible: \(error.localizedDescription)"
+            )
+        }
+        guard !headerSample.isEmpty else {
+            throw MeetingRecorderError.corruptAudioSegment("Recorded audio segment is empty.")
+        }
+
+        // Step 2: Open readable audio container with AVAudioFile; still classify any
+        // late permission / Data Protection error as retryable `.fileAccessUnavailable`.
         let inputFile: AVAudioFile
         do {
             inputFile = try AVAudioFile(forReading: fileURL)
         } catch {
+            if MeetingRecorderError.isRetryableFileAccessError(error) {
+                throw MeetingRecorderError.fileAccessUnavailable(
+                    "Recorded audio segment could not be opened while protected data is unavailable: \(error.localizedDescription)"
+                )
+            }
             throw MeetingRecorderError.corruptAudioSegment(
-                "Could not open recorded audio segment: \(error.localizedDescription)"
+                "Could not decode recorded audio segment: \(error.localizedDescription)"
             )
         }
 
@@ -60,6 +121,7 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
 
         var pcmData = Data()
         var reachedEOF = false
+        var readAccessError: Error?
 
         while true {
             outputBuffer.frameLength = 0
@@ -81,17 +143,31 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
                     outStatus.pointee = .haveData
                     return inputBuffer
                 } catch {
+                    if MeetingRecorderError.isRetryableFileAccessError(error) {
+                        readAccessError = error
+                    }
                     reachedEOF = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }
             }
 
+            if let readAccessError, pcmData.isEmpty {
+                throw MeetingRecorderError.fileAccessUnavailable(
+                    "Audio segment became unreadable during decode: \(readAccessError.localizedDescription)"
+                )
+            }
+
             if let conversionError {
                 // If we already recovered usable PCM from a truncated CAF segment before trailing
-                // bytes failed, keep what decoded cleanly; otherwise mark the segment corrupt.
+                // bytes failed, keep what decoded cleanly; otherwise classify access vs corruption.
                 if !pcmData.isEmpty {
                     break
+                }
+                if MeetingRecorderError.isRetryableFileAccessError(conversionError) {
+                    throw MeetingRecorderError.fileAccessUnavailable(
+                        "Audio segment could not be read: \(conversionError.localizedDescription)"
+                    )
                 }
                 throw MeetingRecorderError.corruptAudioSegment(
                     "Audio conversion failed: \(conversionError.localizedDescription)"
@@ -109,6 +185,12 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
             if reachedEOF && frameCount == 0 {
                 break
             }
+        }
+
+        if let readAccessError, pcmData.isEmpty {
+            throw MeetingRecorderError.fileAccessUnavailable(
+                "Audio segment became unreadable during decode: \(readAccessError.localizedDescription)"
+            )
         }
 
         guard !pcmData.isEmpty else {
@@ -160,6 +242,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
     private let cookieProvider: SessionCookieProvider
     private let transcoder: MeetingAudioTranscoder
     private let lockChecker: HeadlessAppLockChecker
+    private let protectedDataChecker: ProtectedDataAvailabilityChecker
     private var recorder: AVAudioRecorder?
     private var activeChunkID: UUID?
     private var activeChunkStartedAt: Date?
@@ -170,17 +253,20 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
     private var isRollingOver = false
 
     public init(
-        store: MeetingRecorderStore = MeetingRecorderStore(),
+        store: MeetingRecorderStore? = nil,
         cookieProvider: SessionCookieProvider = ZeroLoadSessionCookieProvider(),
         transcoder: MeetingAudioTranscoder = AVFoundationMeetingAudioTranscoder(),
         lockChecker: HeadlessAppLockChecker = ClosureHeadlessAppLockChecker {
             AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
-        }
+        },
+        protectedDataChecker: ProtectedDataAvailabilityChecker = ProtectedDataRuntimeTracker.shared
     ) {
-        self.store = store
+        ProtectedDataRuntimeTracker.shared.syncFromApplication()
+        self.store = store ?? MeetingRecorderStore(protectedDataChecker: protectedDataChecker)
         self.cookieProvider = cookieProvider
         self.transcoder = transcoder
         self.lockChecker = lockChecker
+        self.protectedDataChecker = protectedDataChecker
         super.init()
         refreshSessionsFromStore()
         installObservers()
@@ -428,7 +514,11 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             return
         }
 
-        if autoUpload && !isLocked && !lockChecker.isLockedForHeadlessExecution() {
+        ProtectedDataRuntimeTracker.shared.syncFromApplication()
+        if autoUpload
+            && !isLocked
+            && !lockChecker.isLockedForHeadlessExecution()
+            && protectedDataChecker.isProtectedDataAvailable() {
             let targetProfile = profile ?? activeProfileProvider?()
             if let targetProfile, targetProfile.id == finalized.profileID {
                 await uploadSession(id: finalized.id, profile: targetProfile, isLocked: isLocked)
@@ -470,10 +560,16 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         profile: ServerProfile?,
         isLocked: Bool
     ) async {
+        ProtectedDataRuntimeTracker.shared.syncFromApplication()
         guard AppLockPolicy.allowsMeetingRecordingUpload(
             isLocked: isLocked || lockChecker.isLockedForHeadlessExecution()
         ) else {
             lastErrorMessage = MeetingRecorderError.appLocked.localizedDescription
+            return
+        }
+        guard protectedDataChecker.isProtectedDataAvailable() else {
+            lastStatusMessage = "Device is locked — pending recordings will upload automatically after unlock."
+            lastErrorMessage = nil
             return
         }
         guard !uploadingSessionIDs.contains(sessionID) else { return }
@@ -508,6 +604,9 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         } catch MeetingRecorderError.appLocked {
             lastStatusMessage = "Upload paused while PocketAgent is locked — segments remain pending."
             lastErrorMessage = nil
+        } catch MeetingRecorderError.protectedDataUnavailable, MeetingRecorderError.fileAccessUnavailable {
+            lastStatusMessage = "Device is locked — pending recordings will upload automatically after unlock."
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
             HapticsManager.shared.trigger(.warning, isLocked: isLocked || lockChecker.isLockedForHeadlessExecution())
@@ -518,16 +617,22 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         for profile: ServerProfile?,
         isLocked: Bool
     ) async {
+        ProtectedDataRuntimeTracker.shared.syncFromApplication()
+        if protectedDataChecker.isProtectedDataAvailable(), store.reloadIfManifestDeferred() {
+            refreshSessionsFromStore()
+        }
         guard let profile,
               AppLockPolicy.allowsMeetingRecordingUpload(
                   isLocked: isLocked || lockChecker.isLockedForHeadlessExecution()
-              ) else {
+              ),
+              protectedDataChecker.isProtectedDataAvailable() else {
             return
         }
         let pending = store.pendingUploadSessions(forProfileID: profile.id)
             .sorted { $0.createdAt < $1.createdAt }
         for session in pending {
-            guard !lockChecker.isLockedForHeadlessExecution() else { break }
+            guard !lockChecker.isLockedForHeadlessExecution(),
+                  protectedDataChecker.isProtectedDataAvailable() else { break }
             await uploadSession(id: session.id, profile: profile, isLocked: isLocked)
         }
     }
@@ -678,9 +783,14 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         lastStatusMessage = message
         refreshSessionsFromStore()
 
-        // Auto-upload only if currently unlocked and connected; otherwise keep pending until unlocked.
+        // Auto-upload only if App Lock is off, OS protected data is available (device unlocked),
+        // and the originating server is active; otherwise keep pending until unlock.
+        ProtectedDataRuntimeTracker.shared.syncFromApplication()
         let isLocked = lockChecker.isLockedForHeadlessExecution()
-        if !isLocked, let profile = activeProfileProvider?(), profile.id == session.profileID {
+        if !isLocked,
+           protectedDataChecker.isProtectedDataAvailable(),
+           let profile = activeProfileProvider?(),
+           profile.id == session.profileID {
             Task { @MainActor [weak self] in
                 await self?.uploadSession(id: session.id, profile: profile, isLocked: false)
             }
@@ -784,6 +894,36 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
             Task { @MainActor [weak self] in
                 guard let self, payload?.online == true else { return }
+                ProtectedDataRuntimeTracker.shared.syncFromApplication()
+                let isLocked = self.lockChecker.isLockedForHeadlessExecution()
+                guard AppLockPolicy.allowsMeetingRecordingUpload(isLocked: isLocked),
+                      self.protectedDataChecker.isProtectedDataAvailable(),
+                      let profile = self.activeProfileProvider?() else {
+                    return
+                }
+                await self.uploadAllPending(for: profile, isLocked: isLocked)
+            }
+        }
+
+        let protectedUnavailableObs = center.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            ProtectedDataRuntimeTracker.shared.setAvailable(false)
+        }
+
+        let protectedAvailableObs = center.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            ProtectedDataRuntimeTracker.shared.setAvailable(true)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.store.reloadIfManifestDeferred() {
+                    self.refreshSessionsFromStore()
+                }
                 let isLocked = self.lockChecker.isLockedForHeadlessExecution()
                 guard AppLockPolicy.allowsMeetingRecordingUpload(isLocked: isLocked),
                       let profile = self.activeProfileProvider?() else {
@@ -793,7 +933,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             }
         }
 
-        observers = [interruptionObs, resetObs, networkObs]
+        observers = [interruptionObs, resetObs, networkObs, protectedUnavailableObs, protectedAvailableObs]
     }
 
     private func handleAudioInterruption(typeRaw: UInt?, optionsRaw: UInt) {
@@ -884,6 +1024,10 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
     }
 
     private func refreshSessionsFromStore() {
+        ProtectedDataRuntimeTracker.shared.syncFromApplication()
+        if protectedDataChecker.isProtectedDataAvailable() {
+            _ = store.reloadIfManifestDeferred()
+        }
         sessions = store.allSessions()
         activeSession = store.activeSession()
     }
@@ -899,7 +1043,8 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             cookieProvider: cookieProvider,
             lockChecker: dynamicChecker,
             transcoder: transcoder,
-            hintsStore: SharedContainerCoordinator.shared.hintsStore
+            hintsStore: SharedContainerCoordinator.shared.hintsStore,
+            protectedDataChecker: protectedDataChecker
         )
     }
 

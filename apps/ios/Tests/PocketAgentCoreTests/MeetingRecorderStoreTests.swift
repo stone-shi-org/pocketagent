@@ -937,19 +937,19 @@ final class MeetingRecorderStoreTests: XCTestCase {
         XCTAssertEqual(recoveredStore.totalStagedDiskBytes(), 0)
     }
 
-    func testGenericTranscodeFailureOnRecoveredChunkSkipsBadChunkAndDoesNotLeakPlaceholderIntoPrompt() async throws {
+    func testNonCrashChunkCorruptErrorNeverAutoDeletesAudioOrMarksUnrecoverable() async throws {
         let store1 = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
         let t0 = Date(timeIntervalSince1970: 1_750_000_000)
 
         let begun = try store1.beginSession(
             profileID: standaloneProfile.id,
             vaultID: "v1",
-            title: "First Chunk Corrupt",
+            title: "Cleanly Closed Chunks Must Never Auto Delete",
             destination: .dailyNote,
             isLocked: false,
             now: t0
         )
-        try Data("bad-bytes".utf8).write(to: begun.fileURL)
+        try Data("clean-closed-chunk-0".utf8).write(to: begun.fileURL)
         let roll = try store1.rolloverActiveChunk(
             sessionID: begun.session.id,
             chunkID: begun.chunk.id,
@@ -970,6 +970,86 @@ final class MeetingRecorderStoreTests: XCTestCase {
         let recorder = RecordedMeetingRequests()
         let transport = FakeMeetingHTTPTransport { req, _ in
             recorder.append(req)
+            return (Data("{\"text\":\"Should not ingest\"}".utf8), Self.httpResponse(url: req.url!, status: 200))
+        }
+
+        let transcoder = FakeMeetingTranscoder { fileURL in
+            if fileURL.lastPathComponent == begun.chunk.fileName {
+                throw MeetingRecorderError.corruptAudioSegment("Unreadable audio frames")
+            }
+            return (Data(repeating: 0x05, count: 32_000), 1_000)
+        }
+
+        let uploader = MeetingRecorderUploader(
+            store: store1,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: transcoder
+        )
+
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected corruptAudioSegment error on non-crash-recovered chunk")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .corruptAudioSegment("Unreadable audio frames"))
+        }
+
+        // Neither chunk may be marked unrecoverable or deleted, and no note may be saved!
+        XCTAssertEqual(recorder.all.count, 0)
+        let failed = try XCTUnwrap(store1.session(id: begun.session.id))
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.unrecoverableChunkCount, 0)
+        XCTAssertEqual(failed.chunks[0].status, .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
+    }
+
+    func testCrashRecoveredFirstChunkCorruptSkipsItWithoutLeakingPlaceholderIntoNextChunkPrompt() async throws {
+        // Construct a manifest where chunk 0 was crash-recovered (recoveredFromCrash == true)
+        // and chunk 1 is a valid staged chunk, proving placeholder never leaks into chunk 1's prompt.
+        let store1 = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let begun = try store1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Crash Recovered First Segment",
+            destination: .dailyNote,
+            isLocked: false,
+            now: t0
+        )
+        try Data("corrupt-recovered-chunk-0".utf8).write(to: begun.fileURL)
+        let roll = try store1.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(300)
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data(repeating: 0x44, count: 2048).write(to: chunk1URL)
+        _ = try store1.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: chunk1.id,
+            elapsedChunkSeconds: 90,
+            now: t0.addingTimeInterval(390)
+        )
+
+        // Mark chunk 0 as recoveredFromCrash in manifest.json and reload.
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        var manifest = try decoder.decode(MeetingRecorderManifest.self, from: Data(contentsOf: store1.manifestFileURL))
+        manifest.sessions[0].chunks[0].recoveredFromCrash = true
+        try encoder.encode(manifest).write(to: store1.manifestFileURL)
+
+        let reloaded = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
             let url = req.url!
             if url.path == "/api/voice/transcribe" {
                 return (Data("{\"text\":\"Second segment decoded cleanly.\"}".utf8), Self.httpResponse(url: url, status: 200))
@@ -985,7 +1065,7 @@ final class MeetingRecorderStoreTests: XCTestCase {
         }
 
         let uploader = MeetingRecorderUploader(
-            store: store1,
+            store: reloaded,
             transport: transport,
             cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
             lockChecker: StaticHeadlessAppLockChecker(locked: false),
@@ -1568,6 +1648,17 @@ final class MeetingRecorderStoreTests: XCTestCase {
             }
         }
 
+        // 2b. Unopenable/missing file must throw retryable .fileAccessUnavailable (NOT .corruptAudioSegment).
+        let missingURL = tempRoot.appendingPathComponent("inaccessible-locked-chunk.caf")
+        do {
+            _ = try await transcoder.decodeToPCM16Mono16kHz(fileURL: missingURL)
+            XCTFail("Expected fileAccessUnavailable when file cannot be opened")
+        } catch let error as MeetingRecorderError {
+            guard case .fileAccessUnavailable = error else {
+                return XCTFail("Expected .fileAccessUnavailable, got \(error)")
+            }
+        }
+
         // 3. End-to-end uploader run with the real AVFoundation transcoder: good CAF + corrupt crash-recovered chunk!
         let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
         let begun = try store.beginSession(
@@ -1618,4 +1709,368 @@ final class MeetingRecorderStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
     }
     #endif
+
+    // MARK: - 14. Protected Data Availability, Retryable File Access & No-Decodable-Chunks Guard (Round 2 Finding 1)
+
+    func testProtectedDataUnavailableBlocksUploadEvenWhenAppLockIsOffAndSucceedsAfterUnlock() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Pocket Walk Locked Phone",
+            destination: .inboxNote,
+            isLocked: false,
+            now: t0
+        )
+        try Data(repeating: 0x31, count: 2048).write(to: begun.fileURL)
+        let roll = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(300)
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data(repeating: 0x32, count: 2048).write(to: chunk1URL)
+        _ = try store.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: chunk1.id,
+            elapsedChunkSeconds: 90,
+            now: t0.addingTimeInterval(390)
+        )
+
+        let protectedDataAvailable = LockedBoolBox(false)
+        let transcoderCalls = LockedCounter()
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                let key = req.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+                if key.hasSuffix("-chunk-0") {
+                    // Simulate device locking again mid-upload right before chunk 1 opens!
+                    protectedDataAvailable.current = false
+                    return (Data("{\"text\":\"Chunk zero while unlocked.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"text\":\"Chunk one after second unlock.\"}".utf8), Self.httpResponse(url: url, status: 200))
+            }
+            return (Data("{\"ok\":true,\"path\":\"Inbox/pocket-walk.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+        }
+
+        // App Lock is OFF (`locked: false`), simulating the default user config while the iPhone itself is locked!
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { _ in
+                _ = transcoderCalls.next()
+                return (Data(repeating: 0x05, count: 32_000), 1_000)
+            },
+            protectedDataChecker: ClosureProtectedDataAvailabilityChecker { protectedDataAvailable.current }
+        )
+
+        // While phone is locked: uploadAllPending does nothing, direct upload throws .protectedDataUnavailable,
+        // ZERO transcoder calls, ZERO network requests, audio intact, session remains .pendingUpload.
+        let batchWhileLocked = await uploader.uploadAllPending(for: standaloneProfile)
+        XCTAssertTrue(batchWhileLocked.isEmpty)
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected protectedDataUnavailable while device is locked")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .protectedDataUnavailable)
+        }
+        XCTAssertEqual(transcoderCalls.current, 0)
+        XCTAssertEqual(recorder.all.count, 0)
+        XCTAssertEqual(store.session(id: begun.session.id)?.state, .pendingUpload)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
+
+        // Unlock #1: chunk 0 uploads, then phone locks right before chunk 1 -> pauses cleanly!
+        protectedDataAvailable.current = true
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected protectedDataUnavailable before chunk 1")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .protectedDataUnavailable)
+        }
+        XCTAssertEqual(transcoderCalls.current, 1)
+        let pausedMid = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(pausedMid.state, .pendingUpload)
+        XCTAssertEqual(pausedMid.transcribedChunkCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
+
+        // Unlock #2: resumes from chunk 1, saves complete stitched note, deletes all audio!
+        protectedDataAvailable.current = true
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.transcribedChunkCount, 2)
+        XCTAssertEqual(result.unrecoverableChunkCount, 0)
+        XCTAssertEqual(result.localAudioFilesDeleted, 2)
+        XCTAssertEqual(result.savedNotePath, "Inbox/pocket-walk.md")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
+    }
+
+    func testFileOpenAndPermissionErrorsAreRetryableEvenOnCrashRecoveredChunkAndKeepAudioIntact() async throws {
+        // Simulate a crash-recovered chunk where opening the file fails with permission/Data Protection errors.
+        let store1 = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let begun = try store1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Crash Recovered Locked File",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x51, count: 4096).write(to: begun.fileURL)
+        // Relaunch without stopSession -> chunk 0 has recoveredFromCrash == true.
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        XCTAssertTrue(store.session(id: begun.session.id)?.chunks.first?.recoveredFromCrash == true)
+
+        let retryableErrors: [Error] = [
+            MeetingRecorderError.fileAccessUnavailable("completeUnlessOpen locked"),
+            NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError),
+            NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)),
+            NSError(domain: NSOSStatusErrorDomain, code: -25308), // errSecInteractionNotAllowed
+        ]
+
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                return (Data("{\"text\":\"Recovered after file became readable.\"}".utf8), Self.httpResponse(url: url, status: 200))
+            }
+            return (Data("{\"ok\":true,\"path\":\"Inbox/readable.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+        }
+
+        for simulatedError in retryableErrors {
+            let uploader = MeetingRecorderUploader(
+                store: store,
+                transport: transport,
+                cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+                lockChecker: StaticHeadlessAppLockChecker(locked: false),
+                transcoder: FakeMeetingTranscoder { _ in throw simulatedError }
+            )
+            do {
+                _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+                XCTFail("Expected retryable fileAccessUnavailable error for \(simulatedError)")
+            } catch let error as MeetingRecorderError {
+                guard case .fileAccessUnavailable = error else {
+                    return XCTFail("Expected .fileAccessUnavailable, got \(error)")
+                }
+            }
+            let pending = try XCTUnwrap(store.session(id: begun.session.id))
+            XCTAssertEqual(pending.state, .pendingUpload, "File access error must return session cleanly to .pendingUpload")
+            XCTAssertEqual(pending.chunks[0].status, .staged, "Chunk must NOT be marked .unrecoverable on open/permission error")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path), "Audio file must stay intact")
+        }
+        XCTAssertEqual(recorder.all.count, 0)
+
+        // Once the file becomes readable, the exact same crash-recovered chunk transcribes and ingests cleanly!
+        let workingUploader = MeetingRecorderUploader(
+            store: store,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { _ in (Data(repeating: 0x05, count: 32_000), 1_000) }
+        )
+        let result = try await workingUploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.transcribedChunkCount, 1)
+        XCTAssertEqual(result.unrecoverableChunkCount, 0)
+        XCTAssertEqual(result.localAudioFilesDeleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+    }
+
+    func testGenericNonCorruptionErrorOnCrashRecoveredChunkDoesNotMarkUnrecoverableOrDeleteAudio() async throws {
+        let store1 = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try store1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Generic Error On Crash Chunk",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x61, count: 2048).write(to: begun.fileURL)
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        XCTAssertTrue(store.session(id: begun.session.id)?.chunks.first?.recoveredFromCrash == true)
+
+        let recorder = RecordedMeetingRequests()
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorder.append(req)
+                return (Data(), Self.httpResponse(url: req.url!, status: 200))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { _ in
+                throw NSError(domain: "TransientAudioEngineError", code: 42, userInfo: [NSLocalizedDescriptionKey: "Audio engine busy"])
+            }
+        )
+
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected transcriptionFailed for non-corruption error")
+        } catch let error as MeetingRecorderError {
+            guard case .transcriptionFailed = error else {
+                return XCTFail("Expected .transcriptionFailed, got \(error)")
+            }
+        }
+
+        XCTAssertEqual(recorder.all.count, 0)
+        let session = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(session.state, .failed)
+        XCTAssertEqual(session.unrecoverableChunkCount, 0)
+        XCTAssertEqual(session.chunks[0].status, .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+    }
+
+    func testSessionWithNoDecodableChunksRefusesPlaceholderOnlyIngestAndPreservesAudio() async throws {
+        // Single crash-recovered chunk whose content is genuinely corrupt -> zero chunks decode!
+        // Must NEVER save a placeholder-only note and must NEVER delete the audio file.
+        let store1 = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try store1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "All Segments Corrupt",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data("unrecoverable-garbage".utf8).write(to: begun.fileURL)
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        XCTAssertTrue(store.session(id: begun.session.id)?.chunks.first?.recoveredFromCrash == true)
+
+        let recorder = RecordedMeetingRequests()
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorder.append(req)
+                return (Data("{\"ok\":true,\"path\":\"Inbox/bad.md\"}".utf8), Self.httpResponse(url: req.url!, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { _ in
+                throw MeetingRecorderError.corruptAudioSegment("Corrupt audio header")
+            }
+        )
+
+        // Attempt 1: refuses placeholder-only ingest, keeps audio on disk for export/discard.
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected noDecodableAudio error when zero chunks decoded")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .noDecodableAudio)
+        }
+
+        XCTAssertEqual(recorder.all.count, 0, "Placeholder-only note must never be saved")
+        let failed = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.lastError, MeetingRecorderError.noDecodableAudio.localizedDescription)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        let exportable = try store.exportableChunkURLs(forSessionID: begun.session.id, isLocked: false)
+        XCTAssertEqual(exportable.count, 1)
+
+        // Attempt 2 (retry): still refuses placeholder-only ingest and preserves audio on disk!
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected noDecodableAudio on retry too")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .noDecodableAudio)
+        }
+        XCTAssertEqual(recorder.all.count, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+    }
+
+    // MARK: - 15. Manifest Read Failure vs Decode Failure (Round 2 Finding 2)
+
+    func testManifestReadFailureWhileProtectedDataUnavailableDefersReloadWithoutQuarantineOrOrphanSweep() throws {
+        // Create a valid pending recording plus an extra directory to confirm orphan sweep is skipped.
+        let initialStore = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try initialStore.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Pending Recording Across Locked Launch",
+            isLocked: false
+        )
+        let audioBytes = Data(repeating: 0x77, count: 4096)
+        try audioBytes.write(to: begun.fileURL)
+        _ = try initialStore.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: begun.chunk.id,
+            elapsedChunkSeconds: 120
+        )
+        let originalManifestBytes = try Data(contentsOf: initialStore.manifestFileURL)
+        let extraDir = stagingDir.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
+
+        // Sub-case A: Background launch while device is locked (`isProtectedDataAvailable == false`).
+        let protectedAvailable = LockedBoolBox(false)
+        let lockedStore = MeetingRecorderStore(
+            stagingDirectoryURL: stagingDir,
+            protectedDataChecker: ClosureProtectedDataAvailabilityChecker { protectedAvailable.current }
+        )
+
+        XCTAssertTrue(lockedStore.isManifestReadDeferred)
+        XCTAssertNil(lockedStore.lastManifestQuarantineFileName, "Locked launch must NEVER quarantine manifest.json")
+        XCTAssertTrue(lockedStore.quarantinedManifestURLs().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lockedStore.manifestFileURL.path))
+        XCTAssertEqual(try Data(contentsOf: lockedStore.manifestFileURL), originalManifestBytes)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extraDir.path), "Orphan sweep must be skipped when read is deferred")
+
+        // Attempting to start a new session while manifest read is deferred must refuse rather than overwriting manifest.json.
+        XCTAssertThrowsError(
+            try lockedStore.beginSession(
+                profileID: standaloneProfile.id,
+                vaultID: "v1",
+                title: "Must Not Overwrite Deferred Manifest",
+                isLocked: false
+            )
+        ) { error in
+            XCTAssertEqual(error as? MeetingRecorderError, .protectedDataUnavailable)
+        }
+        XCTAssertEqual(try Data(contentsOf: lockedStore.manifestFileURL), originalManifestBytes)
+
+        // Device unlocks -> protectedDataDidBecomeAvailable triggers reloadIfManifestDeferred()!
+        protectedAvailable.current = true
+        XCTAssertTrue(lockedStore.reloadIfManifestDeferred())
+        XCTAssertFalse(lockedStore.isManifestReadDeferred)
+        XCTAssertNil(lockedStore.lastManifestQuarantineFileName)
+        let restored = try XCTUnwrap(lockedStore.session(id: begun.session.id))
+        XCTAssertEqual(restored.title, "Pending Recording Across Locked Launch")
+        XCTAssertEqual(restored.state, .pendingUpload)
+        XCTAssertEqual(try Data(contentsOf: begun.fileURL), audioBytes)
+
+        // Sub-case B: Manifest READ throws NSFileReadNoPermissionError even when protectedDataChecker is true.
+        let extraDir2 = stagingDir.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: extraDir2, withIntermediateDirectories: true)
+
+        let failManifestRead = LockedBoolBox(true)
+        let permissionFailStore = MeetingRecorderStore(
+            stagingDirectoryURL: stagingDir,
+            manifestDataReader: { url in
+                if failManifestRead.current {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+
+        XCTAssertTrue(permissionFailStore.isManifestReadDeferred)
+        XCTAssertNil(permissionFailStore.lastManifestQuarantineFileName, "Read permission error must NEVER quarantine manifest.json")
+        XCTAssertTrue(permissionFailStore.quarantinedManifestURLs().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: permissionFailStore.manifestFileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extraDir2.path), "Orphan sweep must be skipped on manifest read failure")
+
+        // Once readable, reloadIfManifestDeferred() restores the recording cleanly!
+        failManifestRead.current = false
+        XCTAssertTrue(permissionFailStore.reloadIfManifestDeferred())
+        XCTAssertFalse(permissionFailStore.isManifestReadDeferred)
+        XCTAssertEqual(permissionFailStore.session(id: begun.session.id)?.state, .pendingUpload)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+    }
 }
