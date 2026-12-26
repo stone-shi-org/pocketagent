@@ -64,6 +64,29 @@ public enum MeetingRecorderLimits {
         "Summarize this meeting transcript, list key decisions, and extract action items with owners and next steps."
 }
 
+/// Pure Foundation classifier distinguishing genuine header-only empty audio containers
+/// (e.g. a CAF/M4A file created by `prepareToRecord()` with zero audio frames) from
+/// larger files that hold real audio payload bytes and must be treated as corrupt if
+/// they report zero frames or fail to decode.
+public enum MeetingEmptySegmentClassifier {
+    /// Maximum on-disk byte size for a genuine header-only CAF/M4A segment (32 KiB).
+    ///
+    /// On iOS CoreAudio, an AAC-in-CAF file opened for writing with zero recorded audio frames
+    /// occupies 28,672 bytes (28 KiB: `caff` + `desc` + `kuki` + `pakt` + pre-allocated `free`
+    /// padding + empty `data` chunk). Setting the ceiling to 32,768 bytes (28 KiB + 4 KiB
+    /// margin) accommodates real header-only files while ensuring damaged/truncated segments
+    /// holding real audio payload (> 32 KiB) are never misclassified as empty and silently
+    /// omitted or deleted.
+    public static let maxHeaderOnlyFileBytes: Int64 = 32 * 1024
+
+    /// Returns `true` only when `fileSizeBytes` is non-negative and within the header-only
+    /// byte ceiling (`0 ... maxHeaderOnlyFileBytes`). Any larger file that reports zero
+    /// frames or decodes to zero PCM must be treated as `.corruptAudioSegment`.
+    public static func isHeaderOnly(fileSizeBytes: Int64) -> Bool {
+        fileSizeBytes >= 0 && fileSizeBytes <= maxHeaderOnlyFileBytes
+    }
+}
+
 // MARK: - Domain Types
 
 /// Target inside the chosen Notes vault where the stitched transcript lands.
@@ -2728,6 +2751,14 @@ public struct MeetingRecorderUploader: Sendable {
                 throw error
             }
 
+            let effectiveFileSizeBytes: Int64 = {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                   let size = attrs[.size] as? NSNumber {
+                    return max(0, size.int64Value)
+                }
+                return max(0, chunk.byteCount)
+            }()
+
             let decoded: (pcmData: Data, durationMs: Int)
             do {
                 decoded = try await transcoder.decodeToPCM16Mono16kHz(fileURL: fileURL)
@@ -2745,15 +2776,38 @@ public struct MeetingRecorderUploader: Sendable {
                     store.markPausedForLock(sessionID: session.id, now: now)
                     throw MeetingRecorderError.protectedDataUnavailable
                 }
-                // File opened cleanly with zero audio frames (header-only segment): omit neutrally
-                // without deleting the file early so it is cleaned up only with the rest of the
-                // session after a successful Notes ingest.
-                session = try store.recordChunkEmpty(
+                if MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: effectiveFileSizeBytes) {
+                    // Genuine header-only segment (<= 32 KiB, zero audio frames): omit neutrally
+                    // without deleting the file early so it is cleaned up only with the rest of
+                    // the session after a successful Notes ingest.
+                    session = try store.recordChunkEmpty(
+                        sessionID: session.id,
+                        chunkID: chunk.id,
+                        now: now
+                    )
+                    continue
+                }
+                // Larger file (> 32 KiB) reporting zero frames is NOT header-only — treat as
+                // corrupt so non-crash chunks fail and keep audio while crash-recovered chunks
+                // emit the visible unrecoverable placeholder.
+                let detail = "Audio segment reported zero decodable frames despite \(effectiveFileSizeBytes) bytes on disk."
+                if chunk.recoveredFromCrash {
+                    session = try store.recordChunkUnrecoverable(
+                        sessionID: session.id,
+                        chunkID: chunk.id,
+                        error: detail,
+                        now: now
+                    )
+                    continue
+                }
+                let err = MeetingRecorderError.corruptAudioSegment(detail)
+                store.recordChunkFailed(
                     sessionID: session.id,
                     chunkID: chunk.id,
+                    error: err.localizedDescription,
                     now: now
                 )
-                continue
+                throw err
             } catch MeetingRecorderError.corruptAudioSegment(let detail) {
                 guard protectedDataChecker.isProtectedDataAvailable() else {
                     store.markPausedForLock(sessionID: session.id, now: now)
@@ -2811,14 +2865,34 @@ public struct MeetingRecorderUploader: Sendable {
 
             do {
                 guard !decoded.pcmData.isEmpty else {
-                    // Transcoder opened cleanly and produced zero audio frames: treat as an empty
-                    // segment omitted neutrally (never deleting the file early).
-                    session = try store.recordChunkEmpty(
+                    if MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: effectiveFileSizeBytes) {
+                        // Small header-only file decoded to zero frames: omit neutrally
+                        // (never deleting the file early).
+                        session = try store.recordChunkEmpty(
+                            sessionID: session.id,
+                            chunkID: chunk.id,
+                            now: now
+                        )
+                        continue
+                    }
+                    let detail = "Audio segment produced zero PCM frames despite \(effectiveFileSizeBytes) bytes on disk."
+                    if chunk.recoveredFromCrash {
+                        session = try store.recordChunkUnrecoverable(
+                            sessionID: session.id,
+                            chunkID: chunk.id,
+                            error: detail,
+                            now: now
+                        )
+                        continue
+                    }
+                    let err = MeetingRecorderError.corruptAudioSegment(detail)
+                    store.recordChunkFailed(
                         sessionID: session.id,
                         chunkID: chunk.id,
+                        error: err.localizedDescription,
                         now: now
                     )
-                    continue
+                    throw err
                 }
 
                 let continuityPrompt = MeetingTranscriptStitcher.buildContinuityPrompt(

@@ -1676,11 +1676,32 @@ final class MeetingRecorderStoreTests: XCTestCase {
         }
         let headerOnlyBytes = try Data(contentsOf: headerOnlyCAFURL)
         XCTAssertGreaterThan(headerOnlyBytes.count, 0, "Header-only CAF must be non-empty on disk")
+        XCTAssertTrue(
+            MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: Int64(headerOnlyBytes.count)),
+            "Real header-only CAF (\(headerOnlyBytes.count) bytes) must fit strictly within maxHeaderOnlyFileBytes (\(MeetingEmptySegmentClassifier.maxHeaderOnlyFileBytes))"
+        )
         do {
             _ = try await transcoder.decodeToPCM16Mono16kHz(fileURL: headerOnlyCAFURL)
             XCTFail("Expected emptyAudioSegment for header-only CAF with zero audio frames")
         } catch let error as MeetingRecorderError {
             XCTAssertEqual(error, .emptyAudioSegment)
+        }
+
+        // 2d. Large (> maxHeaderOnlyFileBytes) CAF that still reports length == 0 MUST throw
+        // `.corruptAudioSegment` (NOT `.emptyAudioSegment`) so multi-second damaged audio is
+        // never silently dropped or auto-deleted!
+        let largeZeroLengthCAFURL = tempRoot.appendingPathComponent("large-zero-length-damaged.caf")
+        var paddedZeroLengthCAF = headerOnlyBytes
+        paddedZeroLengthCAF.append(Data(repeating: 0x5A, count: Int(MeetingEmptySegmentClassifier.maxHeaderOnlyFileBytes) + 4096))
+        try paddedZeroLengthCAF.write(to: largeZeroLengthCAFURL)
+        XCTAssertFalse(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: Int64(paddedZeroLengthCAF.count)))
+        do {
+            _ = try await transcoder.decodeToPCM16Mono16kHz(fileURL: largeZeroLengthCAFURL)
+            XCTFail("Expected corruptAudioSegment for oversized (> limit) zero-length CAF")
+        } catch let error as MeetingRecorderError {
+            guard case .corruptAudioSegment = error else {
+                return XCTFail("Expected .corruptAudioSegment for large zero-length CAF, got \(error)")
+            }
         }
 
         // End-to-end uploader with real AVFoundation transcoder: 1 good CAF + 1 cleanly-closed header-only CAF!
@@ -2438,5 +2459,245 @@ final class MeetingRecorderStoreTests: XCTestCase {
         XCTAssertEqual(recorder.all.count, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
+    }
+
+    // MARK: - 17. Header-Only Classifier Boundary & Oversized Zero-Frame Protection (Round 4 Finding 1)
+
+    func testEmptySegmentClassifierBoundary() {
+        let limit = MeetingEmptySegmentClassifier.maxHeaderOnlyFileBytes
+        XCTAssertEqual(limit, 32 * 1024)
+        XCTAssertFalse(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: -1))
+        XCTAssertTrue(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: 0))
+        XCTAssertTrue(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: 28_672))
+        XCTAssertTrue(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: limit))
+        XCTAssertFalse(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: limit + 1))
+        XCTAssertFalse(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: 2_400_000))
+    }
+
+    func testLargeZeroFrameSegmentTreatedAsCorruptKeepingNonCrashAudioAndAddingPlaceholderForCrashRecovered() async throws {
+        let oversizedBytes = Data(repeating: 0x4E, count: Int(MeetingEmptySegmentClassifier.maxHeaderOnlyFileBytes) + 8192)
+        XCTAssertFalse(MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: Int64(oversizedBytes.count)))
+
+        // Sub-case A: Cleanly closed (`recoveredFromCrash == false`) oversized chunk reporting zero frames
+        // MUST fail the session with `.corruptAudioSegment`, keep ALL audio intact, and NOT save a note.
+        let nonCrashDir = stagingDir.appendingPathComponent("oversized-non-crash", isDirectory: true)
+        let nonCrashStore = MeetingRecorderStore(stagingDirectoryURL: nonCrashDir, chunkDurationSeconds: 300)
+        let begunA = try nonCrashStore.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Oversized Non-Crash Damaged Chunk",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x11, count: 4096).write(to: begunA.fileURL)
+        let rollA = try nonCrashStore.rolloverActiveChunk(
+            sessionID: begunA.session.id,
+            chunkID: begunA.chunk.id,
+            durationSeconds: 300
+        )
+        guard case .continued(let chunkA1, let chunkA1URL) = rollA else {
+            return XCTFail("Expected chunk A1")
+        }
+        try oversizedBytes.write(to: chunkA1URL)
+        _ = try nonCrashStore.stopSession(
+            sessionID: begunA.session.id,
+            activeChunkID: chunkA1.id,
+            elapsedChunkSeconds: 240
+        )
+
+        let recorderA = RecordedMeetingRequests()
+        let uploaderA = MeetingRecorderUploader(
+            store: nonCrashStore,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorderA.append(req)
+                let url = req.url!
+                if url.path == "/api/voice/transcribe" {
+                    return (Data("{\"text\":\"Chunk zero good audio.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Inbox/should-not-save.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { fileURL in
+                if fileURL.lastPathComponent == chunkA1.fileName {
+                    throw MeetingRecorderError.emptyAudioSegment
+                }
+                return (Data(repeating: 0x05, count: 32_000), 1_000)
+            }
+        )
+
+        do {
+            _ = try await uploaderA.upload(sessionID: begunA.session.id, profile: standaloneProfile)
+            XCTFail("Expected corruptAudioSegment when oversized non-crash chunk reports zero frames")
+        } catch let error as MeetingRecorderError {
+            guard case .corruptAudioSegment = error else {
+                return XCTFail("Expected .corruptAudioSegment, got \(error)")
+            }
+        }
+        XCTAssertFalse(recorderA.all.contains { ($0.url?.path ?? "").contains("/capture") })
+        let failedA = try XCTUnwrap(nonCrashStore.session(id: begunA.session.id))
+        XCTAssertEqual(failedA.state, .failed)
+        XCTAssertEqual(failedA.emptyChunkCount, 0)
+        XCTAssertEqual(failedA.unrecoverableChunkCount, 0)
+        XCTAssertEqual(failedA.chunks[1].status, .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begunA.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunkA1URL.path))
+
+        // Also test clean `(Data(), 0)` return on an oversized non-crash chunk -> must ALSO fail as `.corruptAudioSegment`!
+        let uploaderAZeroPCM = MeetingRecorderUploader(
+            store: nonCrashStore,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorderA.append(req)
+                return (Data("{\"ok\":true,\"path\":\"Inbox/never.md\"}".utf8), Self.httpResponse(url: req.url!, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { fileURL in
+                if fileURL.lastPathComponent == chunkA1.fileName {
+                    return (Data(), 0)
+                }
+                return (Data(repeating: 0x05, count: 32_000), 1_000)
+            }
+        )
+        do {
+            _ = try await uploaderAZeroPCM.upload(sessionID: begunA.session.id, profile: standaloneProfile)
+            XCTFail("Expected corruptAudioSegment when oversized non-crash chunk returns empty PCM")
+        } catch let error as MeetingRecorderError {
+            guard case .corruptAudioSegment = error else {
+                return XCTFail("Expected .corruptAudioSegment, got \(error)")
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunkA1URL.path))
+
+        // Sub-case B: Crash-recovered (`recoveredFromCrash == true`) oversized chunk reporting zero frames
+        // MUST be marked `.unrecoverable` (emitting visible "[audio segment 2 unrecoverable]" marker, NOT `.empty`).
+        let crashDir = stagingDir.appendingPathComponent("oversized-crash", isDirectory: true)
+        let crashStore1 = MeetingRecorderStore(stagingDirectoryURL: crashDir, chunkDurationSeconds: 300)
+        let begunB = try crashStore1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Oversized Crash-Recovered Chunk",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x22, count: 4096).write(to: begunB.fileURL)
+        let rollB = try crashStore1.rolloverActiveChunk(
+            sessionID: begunB.session.id,
+            chunkID: begunB.chunk.id,
+            durationSeconds: 300
+        )
+        guard case .continued(let chunkB1, let chunkB1URL) = rollB else {
+            return XCTFail("Expected chunk B1")
+        }
+        // Leave chunk B1 `.recording` (crash!) with > 8 KiB on disk.
+        try oversizedBytes.write(to: chunkB1URL)
+
+        let crashStore = MeetingRecorderStore(stagingDirectoryURL: crashDir, chunkDurationSeconds: 300)
+        XCTAssertTrue(crashStore.session(id: begunB.session.id)?.chunks[1].recoveredFromCrash == true)
+
+        let recorderB = RecordedMeetingRequests()
+        let uploaderB = MeetingRecorderUploader(
+            store: crashStore,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorderB.append(req)
+                let url = req.url!
+                if url.path == "/api/voice/transcribe" {
+                    return (Data("{\"text\":\"First five minutes intact.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Inbox/crash-oversized.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { fileURL in
+                if fileURL.lastPathComponent == chunkB1.fileName {
+                    throw MeetingRecorderError.emptyAudioSegment
+                }
+                return (Data(repeating: 0x05, count: 32_000), 1_000)
+            }
+        )
+
+        let resultB = try await uploaderB.upload(sessionID: begunB.session.id, profile: standaloneProfile)
+        XCTAssertEqual(resultB.transcribedChunkCount, 1)
+        XCTAssertEqual(resultB.unrecoverableChunkCount, 1)
+        XCTAssertEqual(resultB.emptyChunkCount, 0)
+        XCTAssertEqual(resultB.localAudioFilesDeleted, 2)
+
+        let captureReqB = try XCTUnwrap(recorderB.all.first { $0.url?.path == "/api/notes/vaults/v1/capture" })
+        let bodyB = try JSONSerialization.jsonObject(with: captureReqB.httpBody ?? Data()) as? [String: Any]
+        let stitchedB = bodyB?["text"] as? String ?? ""
+        XCTAssertTrue(stitchedB.contains("First five minutes intact."))
+        XCTAssertTrue(stitchedB.contains("[audio segment 2 unrecoverable]"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begunB.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunkB1URL.path))
+    }
+
+    func testPreExistingFailedSessionWithGenuineHeaderOnlyChunkResolvesAsEmptyAndIngestsOnRetry() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Previously Failed With Header-Only Chunk",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x33, count: 4096).write(to: begun.fileURL)
+        let roll = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 180
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll else {
+            return XCTFail("Expected chunk 1")
+        }
+        // Genuine header-only file (4 KiB <= 8 KiB ceiling).
+        try Data(repeating: 0x00, count: 4096).write(to: chunk1URL)
+        _ = try store.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: chunk1.id,
+            elapsedChunkSeconds: 0.1
+        )
+        // Simulate session left in `.failed` state by an older build on chunk 1.
+        store.recordChunkFailed(
+            sessionID: begun.session.id,
+            chunkID: chunk1.id,
+            error: "Recorded audio segment contains no audio frames."
+        )
+        XCTAssertEqual(store.session(id: begun.session.id)?.state, .failed)
+        XCTAssertEqual(store.session(id: begun.session.id)?.chunks[1].status, .failed)
+
+        let recorder = RecordedMeetingRequests()
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorder.append(req)
+                let url = req.url!
+                if url.path == "/api/voice/transcribe" {
+                    return (Data("{\"text\":\"Good segment recovered on retry.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Inbox/recovered-failed.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { fileURL in
+                if fileURL.lastPathComponent == chunk1.fileName {
+                    throw MeetingRecorderError.emptyAudioSegment
+                }
+                return (Data(repeating: 0x05, count: 32_000), 1_000)
+            }
+        )
+
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.transcribedChunkCount, 1)
+        XCTAssertEqual(result.emptyChunkCount, 1)
+        XCTAssertEqual(result.unrecoverableChunkCount, 0)
+        XCTAssertEqual(result.localAudioFilesDeleted, 2)
+
+        let captureReq = try XCTUnwrap(recorder.all.first { $0.url?.path == "/api/notes/vaults/v1/capture" })
+        let body = try JSONSerialization.jsonObject(with: captureReq.httpBody ?? Data()) as? [String: Any]
+        let stitched = body?["text"] as? String ?? ""
+        XCTAssertTrue(stitched.contains("Good segment recovered on retry."))
+        XCTAssertFalse(stitched.contains("unrecoverable"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
     }
 }

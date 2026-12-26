@@ -60,19 +60,21 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
 
     private static func decodeSynchronously(fileURL: URL) throws -> (pcmData: Data, durationMs: Int) {
         // Step 1: Prove the file itself can be opened and read BEFORE asking AVFoundation to
-        // parse its container. Any open/permission/Data Protection error is strictly retryable
-        // and must never be misclassified as corrupt audio content.
+        // parse its container, and measure its exact on-disk size while open. Any open/permission/
+        // Data Protection error is strictly retryable and must never be misclassified as corrupt.
         let headerSample: Data
+        let fileSizeBytes: Int64
         do {
             let handle = try FileHandle(forReadingFrom: fileURL)
             defer { try? handle.close() }
             headerSample = try handle.read(upToCount: 64) ?? Data()
+            fileSizeBytes = Int64(try handle.seekToEnd())
         } catch {
             throw MeetingRecorderError.fileAccessUnavailable(
                 "Recorded audio segment is currently inaccessible: \(error.localizedDescription)"
             )
         }
-        guard !headerSample.isEmpty else {
+        guard !headerSample.isEmpty, fileSizeBytes > 0 else {
             throw MeetingRecorderError.emptyAudioSegment
         }
 
@@ -92,10 +94,16 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
             )
         }
 
-        // Cleanly opened container with zero audio frames (e.g. header-only file from a
-        // near-instant pause/stop or legacy failed start): classify distinctly as empty.
+        // Only classify a zero-frame container as `.emptyAudioSegment` when its on-disk size is
+        // small enough to be a genuine header-only container; larger files that report zero length
+        // (e.g. crash-truncated or damaged CAF holding minutes of audio) must be treated as corrupt.
         guard inputFile.length > 0 else {
-            throw MeetingRecorderError.emptyAudioSegment
+            if MeetingEmptySegmentClassifier.isHeaderOnly(fileSizeBytes: fileSizeBytes) {
+                throw MeetingRecorderError.emptyAudioSegment
+            }
+            throw MeetingRecorderError.corruptAudioSegment(
+                "Recorded audio segment reported zero frames despite \(fileSizeBytes) bytes on disk."
+            )
         }
 
         let inputFormat = inputFile.processingFormat
@@ -124,6 +132,7 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
         var pcmData = Data()
         var reachedEOF = false
         var readAccessError: Error?
+        var readDecodeError: Error?
 
         while true {
             outputBuffer.frameLength = 0
@@ -147,6 +156,8 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
                 } catch {
                     if MeetingRecorderError.isRetryableFileAccessError(error) {
                         readAccessError = error
+                    } else {
+                        readDecodeError = error
                     }
                     reachedEOF = true
                     outStatus.pointee = .endOfStream
@@ -195,8 +206,18 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
             )
         }
 
+        // We only reach here after `inputFile.length > 0` passed (the container claimed to hold
+        // audio). Producing zero PCM bytes — whether via `inputFile.read` decode failure or an
+        // unreadable stream — is content corruption, never an empty header-only segment.
         guard !pcmData.isEmpty else {
-            throw MeetingRecorderError.emptyAudioSegment
+            if let readDecodeError {
+                throw MeetingRecorderError.corruptAudioSegment(
+                    "Recorded audio segment failed to decode: \(readDecodeError.localizedDescription)"
+                )
+            }
+            throw MeetingRecorderError.corruptAudioSegment(
+                "Recorded audio segment claimed \(inputFile.length) frames but produced no decodable PCM audio."
+            )
         }
 
         let durationMs = max(1, (pcmData.count * 1000) / MeetingRecorderLimits.transcribeBytesPerSecond)
