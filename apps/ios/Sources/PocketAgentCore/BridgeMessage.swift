@@ -4,6 +4,7 @@ import Foundation
 public enum BridgePlatform: String, Codable, Equatable, Hashable, Sendable {
     case ios
     case ipados
+    case macos
 }
 
 /// Feature flags advertised on `window.__pocketAgentNative.capabilities`.

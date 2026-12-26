@@ -14,7 +14,17 @@ apps/ios/
 ├── scripts/
 │   ├── generate.sh               # Generates PocketAgent.xcodeproj via XcodeGen
 │   ├── install-device.sh         # macOS-only (mbp) CLI build + Wi-Fi/USB install via xcodebuild & devicectl
+│   ├── build-macos.sh            # macOS-only (mbp) PocketAgentMac build (ad-hoc or free Personal Team, zero paid entitlements)
 │   └── archive-testflight.sh     # macOS-only (mbp) PaidRelease archive & TestFlight export/upload
+├── MacApp/                       # PA-364 (macOS 14+ companion app; excluded from Package.swift & iOS targets)
+│   ├── PocketAgentMacApp.swift   # @main WindowGroup + MenuBarExtra + Settings + macOS menu commands (⌘N/⌘K/⌘R/⌘⇧S)
+│   ├── MacAppState.swift         # Shared store, live WidgetSummary/AttentionInbox polling, SMAppService Launch at Login
+│   ├── MacMenuBarView.swift      # MenuBarExtra popover: live counts, explicit Allow/Deny, CI failures, Hub hosts, quick links
+│   ├── MacGlobalHotkey.swift     # Opt-in Carbon RegisterEventHotKey manager (⌥Space / ⌥⌘K, zero Accessibility permission)
+│   ├── MacQuickCapturePanel.swift # Floating translucent NSPanel above full-screen apps (Quick Capture + Command Palette)
+│   ├── MacShellWindowView.swift  # Multi-window chromeless WKWebView shell (platform:'macos', NSSavePanel downloads)
+│   ├── MacPreferencesView.swift  # Settings window (Launch at Login, Global Shortcuts, Servers, Web Cache)
+│   └── Info.plist / Assets.xcassets/
 ├── Resources/
 │   ├── Info.plist                # Multiple scenes, ATS local networking, Live Activities, pocketagent://
 │   ├── Info-PaidRelease.plist    # PaidRelease Info.plist (adds $(AppIdentifierPrefix) & version vars)
@@ -48,7 +58,7 @@ apps/ios/
 │   │                             #   WatchCompanion, WatchPhoneCoordinator, VoiceMode, SpokenCuePolicy,
 │   │                             #   OnDeviceSpeechPolicy, AttentionInbox, QRPairing, HomeQuickActions,
 │   │                             #   HandoffManager, PiPStatusPolicy, ExternalDisplayLayout,
-│   │                             #   DiagnosticsSnapshot, StandByWidgetModel
+│   │                             #   DiagnosticsSnapshot, StandByWidgetModel, MacCompanion
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -78,7 +88,8 @@ apps/ios/
                                   #   WatchCompanionTests, VoiceModeTests, SpokenCuePolicyTests,
                                   #   OnDeviceSpeechPolicyTests, AttentionInboxTests, QRPairingTests,
                                   #   HomeQuickActionsTests, HandoffManagerTests,
-                                  #   DiagnosticsSnapshotTests, StandByWidgetModelTests, ...)
+                                  #   DiagnosticsSnapshotTests, StandByWidgetModelTests,
+                                  #   MacCompanionTests, ...)
 ```
 
 ### Key shell behaviors
@@ -319,6 +330,31 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
      in `Info.plist`) for builds targeting a stateless APNs relay, or configure direct `.p8` signing on your
      server/Hub via `POCKETAGENT_APNS_*` / `POCKETAGENT_HUB_APNS_*` (see `.env.example`).
 
+- **Native macOS 14+ menu-bar & multi-window companion app (`apps/ios/MacApp/`, PA-364, zero paid entitlements):**
+  - Reuses the Foundation-only `PocketAgentCore` library (`MacCompanion.swift`, compiled for macOS via `PocketAgentCoreMac` in `project.yml`) to deliver a standalone native macOS 14+ companion app (`com.shifamily.pocketagent.macos`) on `mbp` with zero paid Apple Developer entitlements.
+  - **Menu-Bar Status Extra (`MacMenuBarView.swift`):** Displays live counts from `WidgetSummary` / `AttentionInboxStore` (pending approvals badge prioritized over failing CI builds and running agents; unknown CI never fabricated as `"CI OK"`). Clicking opens a native popover listing pending approvals with explicit **Allow** / **Deny** buttons (human click required, never auto-approving), failing CI builds (**Send** / **Open**), active agents across Hub hosts, offline capture sync, and quick links (**Open Main Window**, **Quick Capture**, **Command Palette**, **Switch Server**, **Preferences**, **Quit**). Includes optional **Launch at Login** (`SMAppService.mainApp`) in Preferences.
+  - **Global Hotkey Quick Capture & Command Palette (`MacGlobalHotkey.swift`, `MacQuickCapturePanel.swift`):** Opt-in configurable global shortcuts (default **`⌥Space`** Quick Capture, **`⌥⌘K`** Command Palette; OFF by default in **Preferences → Shortcuts**) registered via Carbon `RegisterEventHotKey` (**zero Accessibility permission required**) and validated by `MacHotkeyValidator` against bare keys, Shift-only bindings, reserved macOS system shortcuts (`⌘Space`, `⌘Tab`, `⌘Q`, etc.), and duplicate assignments. Opens floating translucent `NSPanel`s (`.hudWindow`, `[.canJoinAllSpaces, .fullScreenAuxiliary]`) above full-screen apps/IDEs: type a note, paste a URL or screenshot from `NSPasteboard`, record a transient `.m4a` voice memo (`VoiceMemoStagingStore`), or dictate with on-device `SFSpeechRecognizer`, delivering to **Notes Clip**, **Daily Note**, **Inbox**, or **Pocket Agent** (reusing `OfflineCaptureQueueStore`).
+  - **Multi-Window Chromeless `WKWebView` Shell (`MacShellWindowView.swift`):** Dedicated macOS windows sharing persistent `WKWebsiteDataStore.default()` cookies (`⌘N`, breakouts `#/breakout/notes`, `#/breakout/ink`, `/code/`), origin-scoped `BridgeScript.js` (`platform: 'macos'`, tagging `html.macos-native` instead of `html.ios-native`), native macOS menu bar commands (`⌘N`, `⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), `NSSavePanel` download handling, and `NSOpenPanel` uploads. Never persists terminal output or raw chat transcripts to disk, iCloud, Spotlight, or logs.
+  - **Strict separation from `helpers/macos-desktop/`:** `PocketAgentMac` (`apps/ios/MacApp/`, bundle ID `com.shifamily.pocketagent.macos`) is solely the user-facing macOS menu-bar and window companion client. `helpers/macos-desktop/` (`com.pocketagent.desktophelper`) remains the separate headless MCP stdio desktop-control helper spawned by `apps/server` — they do not share binaries, build scripts, or TCC permissions.
+
+### Building & running on macOS (`mbp`, PA-364)
+
+```bash
+cd apps/ios
+
+# Run Foundation-only unit tests directly on macOS:
+swift test --filter PocketAgentCoreTests
+
+# Build a runnable PocketAgent.app (FreeRelease -O, auto-detects Personal Team or falls back to ad-hoc signing):
+./scripts/build-macos.sh
+
+# Force ad-hoc signing (zero Apple ID required), run tests first, and launch:
+./scripts/build-macos.sh --ad-hoc --test --open
+
+# Optional: copy built app to ~/Applications/PocketAgent.app:
+./scripts/build-macos.sh --install
+```
+
 ---
 
 ## Workflow 3: TestFlight & App Store Distribution (macOS `mbp` ONLY)
@@ -453,6 +489,17 @@ If distributing publicly on the App Store as a bring-your-own-server client:
               approval alert (color + icon), CI pass/fail badge, relative timestamp, `RefreshPocketAgentSummaryIntent`
               tap, `pocketagent://inbox` / `pocketagent://agents` deep-linking, App Lock redaction (`.locked` hides all
               counts), and legibility in StandBy **Night Mode** (red ambient tint with transparent card backgrounds).
+      - [ ] Native macOS 14+ menu-bar companion app (`PocketAgentMac`, PA-364 on `mbp`, zero paid entitlements):
+            run `swift test --filter PocketAgentCoreTests` and `./scripts/build-macos.sh --ad-hoc --open` (or Personal
+            Team signing) to confirm a runnable `PocketAgent.app` without any paid developer account; verify the
+            `MenuBarExtra` badge updates live for running agents / pending approvals / failing CI builds, clicking
+            **Allow** / **Deny** resolves a pending approval (explicit click only), enabling **Global Shortcuts** in
+            Preferences registers `⌥Space` (Quick Capture) and `⌥⌘K` (Command Palette) via Carbon without prompting for
+            Accessibility permission and floats the translucent `NSPanel` above full-screen Xcode/Terminal (pasting a
+            URL/screenshot or recording a voice memo into Notes / Pocket Agent / offline queue), `⌘N` and breakout links
+            (`#/breakout/notes`, `#/breakout/ink`, `/code/`) open independent macOS windows sharing
+            `WKWebsiteDataStore.default()` cookies with `platform === 'macos'`, `NSSavePanel` handles downloads cleanly,
+            and **Launch at Login** (`SMAppService.mainApp`) toggles cleanly in Preferences.
 
 ---
 

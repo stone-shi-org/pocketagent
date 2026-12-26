@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>PocketAgent</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_pocketagent._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>PocketAgent searches your local network to discover nearby PocketAgent servers and Hubs during setup.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PocketAgent uses the microphone for Quick Capture voice memos, dictation, and voice sessions on your configured server.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>PocketAgent uses on-device speech recognition for Quick Capture dictation.</string>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.shifamily.pocketagent.view-route</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.shifamily.pocketagent.macos</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>pocketagent</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

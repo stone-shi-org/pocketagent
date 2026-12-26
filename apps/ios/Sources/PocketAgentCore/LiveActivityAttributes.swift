@@ -1,4 +1,4 @@
-#if canImport(ActivityKit) && PAID_RELEASE
+#if os(iOS) && canImport(ActivityKit) && PAID_RELEASE
 import ActivityKit
 import Foundation
 

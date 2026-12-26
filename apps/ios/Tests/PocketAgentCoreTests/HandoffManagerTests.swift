@@ -50,7 +50,9 @@ final class HandoffManagerTests: XCTestCase {
         XCTAssertTrue(activity.isEligibleForHandoff)
         XCTAssertFalse(activity.isEligibleForSearch)
         XCTAssertFalse(activity.isEligibleForPublicIndexing)
+        #if os(iOS) || os(watchOS)
         XCTAssertFalse(activity.isEligibleForPrediction)
+        #endif
         XCTAssertEqual(activity.webpageURL, payload.webpageURL)
         XCTAssertEqual(activity.title, "PocketAgent · Session")
 

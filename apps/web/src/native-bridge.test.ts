@@ -2904,4 +2904,124 @@ describe('native-bridge (PA-335)', () => {
       },
     ]);
   });
+
+  it('installs BridgeScript.js with platform macos, tags macos-native (not ios-native), and enforces OriginGuard (PA-364)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+
+    function runMacBridgeScript(opts: {
+      origin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+    }) {
+      const posted: Array<Record<string, unknown>> = [];
+      const classes = new Set<string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...names: string[]) => {
+              for (const n of names) classes.add(n);
+            },
+            contains: (n: string) => classes.has(n),
+          },
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      win.location.origin = opts.origin;
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        webkit: {
+          messageHandlers: {
+            pocketAgentNative: {
+              postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+            },
+          },
+        },
+      });
+      const config = {
+        platform: 'macos',
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        serverId: 'srv-mac-1',
+        capabilities: {
+          localNotify: true,
+          apns: false,
+          multiWindow: true,
+          audioSession: false,
+          pencilKit: false,
+          liveActivities: false,
+          documentScanner: false,
+          spotlight: false,
+          haptics: false,
+          nativeChrome: false,
+          quickLook: false,
+          commandPalette: true,
+          nativeDrop: false,
+          offlineNotes: false,
+          voiceMode: false,
+          spokenCues: false,
+          attentionInbox: false,
+          liveTextScanner: false,
+          pipStatusMonitor: false,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, posted };
+    }
+
+    // Allowed main frame -> platform === 'macos', tags 'macos-native' only (never 'ios-native').
+    const mac = runMacBridgeScript({
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(mac.sandboxWin.__pocketAgentNative?.platform).toBe('macos');
+    expect(mac.sandboxWin.__pocketAgentNative?.capabilities.multiWindow).toBe(true);
+    expect(mac.sandboxWin.__pocketAgentNative?.capabilities.commandPalette).toBe(true);
+    expect(mac.sandboxWin.__pocketAgentNative?.capabilities.nativeChrome).toBe(false);
+    expect(mac.classes.has('macos-native')).toBe(true);
+    expect(mac.classes.has('ios-native')).toBe(false);
+    expect(mac.classes.has('ios-native-ipad')).toBe(false);
+
+    mac.sandboxWin.__pocketAgentNative?.openWindow('#/breakout/notes/vault-1');
+    mac.sandboxWin.__pocketAgentNative?.setWindowTitle?.({
+      title: 'mbp · Claude',
+      subtitle: 'PocketAgent',
+    });
+    mac.sandboxWin.__pocketAgentNative?.syncCommandPaletteIndex?.({
+      serverId: 'srv-mac-1',
+      items: [{ id: 'note:1', kind: 'note', title: 'Daily', route: '#/notes/v1/Daily.md' }],
+    });
+    expect(mac.posted).toEqual([
+      { type: 'openWindow', hashOrUrl: '#/breakout/notes/vault-1' },
+      { type: 'setWindowTitle', title: 'mbp · Claude', subtitle: 'PocketAgent' },
+      {
+        type: 'syncCommandPaletteIndex',
+        serverId: 'srv-mac-1',
+        items: [{ id: 'note:1', kind: 'note', title: 'Daily', route: '#/notes/v1/Daily.md' }],
+      },
+    ]);
+
+    // Off-origin document -> never installs bridge or tags macos-native.
+    const offOrigin = runMacBridgeScript({
+      origin: 'https://sso.other.example',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(offOrigin.sandboxWin.__pocketAgentNative).toBeUndefined();
+    expect(offOrigin.classes.size).toBe(0);
+
+    // Subframe on same origin -> never installs bridge or tags macos-native.
+    const subframe = runMacBridgeScript({
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      isSubframe: true,
+    });
+    expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
+    expect(subframe.classes.size).toBe(0);
+  });
 });

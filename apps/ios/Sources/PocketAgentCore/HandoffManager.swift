@@ -190,7 +190,9 @@ public enum HandoffCodec {
         activity.isEligibleForHandoff = true
         activity.isEligibleForSearch = false
         activity.isEligibleForPublicIndexing = false
+        #if os(iOS) || os(watchOS)
         activity.isEligibleForPrediction = false
+        #endif
         activity.userInfo = [
             HandoffConstants.originUserInfoKey: payload.origin,
             HandoffConstants.routeUserInfoKey: payload.hashRoute,

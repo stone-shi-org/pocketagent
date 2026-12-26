@@ -13,18 +13,28 @@
     return;
   }
 
-  const resolvedPlatform = config.platform === 'ipados' ? 'ipados' : 'ios';
+  const resolvedPlatform =
+    config.platform === 'macos'
+      ? 'macos'
+      : config.platform === 'ipados'
+        ? 'ipados'
+        : 'ios';
 
-  // PA-347: Tag the root element on the allowed main-frame origin at document start
-  // so `html.ios-native` frosted-glass and View Transition styles never touch regular browsers.
+  // PA-347 / PA-364: Tag the root element on the allowed main-frame origin at document start
+  // so `html.ios-native` frosted-glass and View Transition styles never touch regular browsers
+  // or distort the macOS desktop shell (which uses `macos-native` instead).
   function applyNativeRootClasses() {
     try {
       if (typeof document === 'undefined' || !document) return false;
       const root = document.documentElement;
       if (!root || !root.classList || typeof root.classList.add !== 'function') return false;
-      root.classList.add('ios-native');
-      if (resolvedPlatform === 'ipados') {
-        root.classList.add('ios-native-ipad');
+      if (resolvedPlatform === 'macos') {
+        root.classList.add('macos-native');
+      } else {
+        root.classList.add('ios-native');
+        if (resolvedPlatform === 'ipados') {
+          root.classList.add('ios-native-ipad');
+        }
       }
       return true;
     } catch {

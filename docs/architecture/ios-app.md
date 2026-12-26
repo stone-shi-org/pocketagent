@@ -504,6 +504,38 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     red tint (transparent card fills, emphasized strokes, `.widgetAccentable` hero cues, zero private strings). Reuses
     PA-353's `RefreshPocketAgentSummaryIntent` (reloading both status and StandBy timelines) and deep-links to
     `pocketagent://inbox` and `pocketagent://agents`.
+- **Native macOS 14+ menu-bar companion app (`PocketAgentMac`, PA-364, zero paid entitlements):**
+  - Reuses Foundation-only `PocketAgentCore` (`HandoffManager.swift` guards iOS/watchOS-only `isEligibleForPrediction`
+    with `#if os(iOS) || os(watchOS)`; `LiveActivityAttributes.swift` guards with `#if os(iOS) && canImport(ActivityKit) && PAID_RELEASE`;
+    new `MacCompanion.swift` holds pure Foundation menu-bar status formatting, Carbon hotkey parsing/conflict validation,
+    and macOS window/bridge routing). `Package.swift` and `x86sim` iOS builds stay completely untouched and `apps/ios/`
+    still has **no `package.json`**.
+  - `apps/ios/project.yml` defines `PocketAgentCoreMac` (`PRODUCT_MODULE_NAME: PocketAgentCore`), `PocketAgentMac`
+    (`com.shifamily.pocketagent.macos`, macOS 14+, zero paid entitlements, zero App Sandbox/Hardened Runtime signing
+    blockers for local ad-hoc or Personal Team builds), and `PocketAgentCoreMacTests`. Built locally on `mbp` via
+    `apps/ios/scripts/build-macos.sh` (macOS-only guard; supports Personal Team or `--ad-hoc` signing).
+  - **Menu-Bar Status Extra (`MacMenuBarView.swift`, `MacAppState.swift`):** `MenuBarExtra` (`.window`) renders live
+    counts from `WidgetSummaryClient` + `AttentionInboxStore` (pending approvals badge prioritized over CI failures and
+    running agents, unknown CI never fabricated as `"CI OK"`), explicit-click **Allow** / **Deny** on pending approvals
+    (strictly requiring `explicitUserAction == true` — never auto-approving), failing CI builds with **Send** / **Open**,
+    active agents across Hub hosts (`MacHubHostSummaryDecoder` reading `/api/hub/agents/summary`), offline capture sync,
+    quick links, and optional **Launch at Login** (`SMAppService.mainApp`) in `MacPreferencesView.swift`.
+  - **Opt-in Global Shortcuts & Floating `NSPanel`s (`MacGlobalHotkey.swift`, `MacQuickCapturePanel.swift`):** Opt-in
+    (`isEnabled == false` by default) configurable shortcuts (default `⌥Space` Quick Capture, `⌥⌘K` Command Palette)
+    registered via Carbon `RegisterEventHotKey` (requiring **zero Accessibility permission**) and validated by
+    `MacHotkeyValidator` (rejecting bare keys, Shift-only shortcuts, reserved macOS system shortcuts, and duplicate
+    bindings). Opens translucent `.hudWindow` floating `NSPanel`s (`[.canJoinAllSpaces, .fullScreenAuxiliary]`) above
+    full-screen apps/IDEs: Quick Capture accepts typed notes, clipboard URLs/screenshots (`NSPasteboard`), AAC `.m4a`
+    voice memos (`VoiceMemoStagingStore`, cleaned immediately on upload/queue/cancel), and on-device `SFSpeechRecognizer`
+    dictation (explicit cloud disclosure if unavailable), sending via `URLSessionCaptureTransport` / `OfflineCaptureQueueStore`.
+  - **Multi-Window macOS `WKWebView` Shell (`MacShellWindowView.swift`):** Chromeless `WindowGroup(for: WindowLaunchRequest.self)`
+    windows sharing `WKWebsiteDataStore.default()` cookies (`⌘N`, breakouts `#/breakout/notes`, `#/breakout/ink`, `/code/`),
+    origin-scoped `BridgeScript.js` (`platform: 'macos'`, tagging `html.macos-native` instead of `html.ios-native`),
+    native macOS menu commands (`⌘N`, `⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), `NSSavePanel` download handling (`MacDownloadHandler`),
+    and `NSOpenPanel` uploads. Never persists terminal output or raw chat transcripts to disk, iCloud, Spotlight, or logs.
+  - **Separation from `helpers/macos-desktop/`:** `PocketAgentMac` (`apps/ios/MacApp/`) is strictly the end-user macOS
+    GUI companion client; `helpers/macos-desktop/` remains the standalone headless MCP stdio desktop-control helper
+    spawned by `apps/server`. They share no bundle ID, executable, or TCC grants.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
