@@ -1453,6 +1453,258 @@ final class NativeFastPathTests: XCTestCase {
         )
         XCTAssertEqual(denyTruncOutcome, .resolved(approvalID: "ap-huge", decision: .deny))
     }
+
+    // MARK: 7. Rework Round 2 — Network Change While Locked & Fail-Closed Home Approval Enrichment
+
+    @MainActor
+    func testNetworkNotificationWhileLockedDoesNotBlockStreamAfterUnlockAndReopen() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let service = ReconnectableMockChatService()
+        let store = NativeChatStore(
+            service: service,
+            reconnectBackoff: NativeChatReconnectBackoffPolicy(baseDelayNs: 10_000_000, maxDelayNs: 40_000_000)
+        )
+
+        // 1. Structured coding session: open -> lock -> network notification while locked -> unlock -> reopen.
+        let codingTarget = FastPathTargetSelection.codingSession(
+            sessionID: "sess-net-lock",
+            hostID: nil,
+            title: "Coding",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            isLive: true
+        )
+        service.enqueueConnectScript { _, _ in
+            (.attached(status: "running", busy: false, epoch: "ep-1", replayEvents: [], pendingPermissions: [], replayTruncated: false), nil)
+        }
+        service.enqueueConnectScript { _, _ in
+            (.attached(status: "running", busy: false, epoch: "ep-1", replayEvents: [], pendingPermissions: [], replayTruncated: false), nil)
+        }
+
+        await store.open(target: codingTarget, profile: profile)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(service.connectCalls.count, 1)
+        XCTAssertTrue(store.isConnectedStream)
+
+        // Engage App Lock, then simulate Wi-Fi/cellular/VPN notification arriving while locked.
+        store.setLocked(true)
+        store.recordNetworkReachability(isOnline: true)
+        store.handleNetworkPathChanged(isOnline: true, profile: nil)
+        try await Task.sleep(nanoseconds: 35_000_000)
+        // Must NEVER connect while locked.
+        XCTAssertEqual(service.connectCalls.count, 1)
+
+        // Unlock and reopen the coding session -> live WS stream MUST start immediately!
+        store.setLocked(false)
+        await store.open(target: codingTarget, profile: profile)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(service.connectCalls.count, 2)
+        XCTAssertTrue(store.isConnectedStream)
+
+        // 2. Pocket Agent SSE chat: offline -> lock (clearAll resets reachability) -> network event while locked -> unlock -> reopen.
+        let plannerTarget = FastPathTargetSelection.plannerChat(
+            chatID: "chat-net-lock",
+            hostID: nil,
+            title: "Ops",
+            workspaceName: "Default"
+        )
+        service.setSSEScript([.hold, .hold])
+        await store.open(target: plannerTarget, profile: profile)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(service.sseSubscribeCount, 1)
+        XCTAssertTrue(store.isConnectedStream)
+
+        // Go briefly offline, then lock, then receive online notification while locked, then unlock & reopen.
+        store.handleNetworkPathChanged(isOnline: false, profile: profile)
+        store.setLocked(true)
+        store.recordNetworkReachability(isOnline: true)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(service.sseSubscribeCount, 1)
+
+        store.setLocked(false)
+        await store.open(target: plannerTarget, profile: profile)
+        try await Task.sleep(nanoseconds: 35_000_000)
+        XCTAssertEqual(service.sseSubscribeCount, 2)
+        XCTAssertTrue(store.isConnectedStream)
+    }
+
+    @MainActor
+    func testNativeHomeApprovalsUseRealServerShapesEnrichCodingSessionsAndFailClosedOnFailureOrOverBudget() async throws {
+        let profile = try Self.makeProfile(url: "https://hub.example.com", kind: .hub)
+        let hugeCmd = String(repeating: "z", count: NativeChatProtocolConstants.maxApprovalInputChars + 200)
+        let transport = MockFastPathHTTPTransport()
+        transport.dataHandler = { request, _ in
+            let url = request.url!
+            let method = request.httpMethod ?? "GET"
+            switch (method, url.path) {
+            case ("GET", "/api/hub/hosts"):
+                return (Data(#"{"hosts":[{"id":"dev01","label":"Dev 01","enabled":true,"isDefault":true,"status":{"online":true,"version":"1.9.0"}}]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case ("GET", "/api/hub/agents/summary"):
+                return (Data(#"{"hosts":[{"hostId":"dev01","label":"Dev 01","online":true,"status":"ok","summary":{"running":4,"needYou":7,"unread":0,"queued":0}}]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case ("GET", "/h/dev01/api/sessions"):
+                // Real SessionInfo shape: ONLY pendingApprovalsCount & pendingApprovalId (no invented preview fields).
+                return (Data(#"""
+                {
+                  "sessions": [
+                    {"id":"s-ok","title":"Safe Coding","agent":"claude","agentDisplayName":"Claude Code","cwd":"/repo","workspaceLabel":"repo","status":"running","transport":"structured","busy":true,"pendingApprovalsCount":1,"pendingApprovalId":"perm-ok"},
+                    {"id":"s-trunc","title":"Trunc Coding","agent":"claude","agentDisplayName":"Claude Code","cwd":"/repo","workspaceLabel":"repo","status":"running","transport":"structured","busy":true,"pendingApprovalsCount":1,"pendingApprovalId":"perm-trunc"},
+                    {"id":"s-fail","title":"Old Server Coding","agent":"claude","agentDisplayName":"Claude Code","cwd":"/repo","workspaceLabel":"repo","status":"running","transport":"structured","busy":true,"pendingApprovalsCount":1,"pendingApprovalId":"perm-fail"}
+                  ]
+                }
+                """#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case ("GET", "/h/dev01/api/planner/chats"):
+                // Real PlannerChat shape: ONLY awaitingApproval & pendingApprovalId (4 chats -> total 7 pending approvals, exceeding budget of 5).
+                return (Data(#"""
+                {
+                  "chats": [
+                    {"id":"p-ok","workspaceName":"Ops","title":"Pocket OK","awaitingApproval":true,"pendingApprovalId":"ap-ok"},
+                    {"id":"p-fail","workspaceName":"Ops","title":"Pocket History Fail","awaitingApproval":true,"pendingApprovalId":"ap-fail"},
+                    {"id":"p-over1","workspaceName":"Ops","title":"Over Budget 1","awaitingApproval":true,"pendingApprovalId":"ap-over1"},
+                    {"id":"p-over2","workspaceName":"Ops","title":"Over Budget 2","awaitingApproval":true,"pendingApprovalId":"ap-over2"}
+                  ]
+                }
+                """#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case ("GET", "/h/dev01/api/sessions/s-ok/permissions"):
+                return (Data(#"""
+                {
+                  "permissions": [{
+                    "kind": "permission_request",
+                    "id": "perm-ok",
+                    "toolName": "Bash",
+                    "input": {"command": "git status && pnpm test"},
+                    "title": "Run shell command",
+                    "displayName": "Bash",
+                    "filePath": null,
+                    "reason": null,
+                    "canAllowForSession": true,
+                    "questions": null
+                  }]
+                }
+                """#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case ("GET", "/h/dev01/api/sessions/s-trunc/permissions"):
+                let payload = try JSONSerialization.data(withJSONObject: [
+                    "permissions": [[
+                        "kind": "permission_request",
+                        "id": "perm-trunc",
+                        "toolName": "Bash",
+                        "input": ["command": hugeCmd],
+                        "title": "Run huge command",
+                        "displayName": "Bash",
+                        "filePath": NSNull(),
+                        "reason": NSNull(),
+                        "canAllowForSession": false,
+                        "questions": NSNull(),
+                    ]],
+                ])
+                return (payload, Self.makeHTTPResponse(url: url, status: 200))
+            case ("GET", "/h/dev01/api/sessions/s-fail/permissions"):
+                // Older server or transient failure -> must fail closed (Allow disabled!).
+                return (Data(#"{"error":{"code":"not_found"}}"#.utf8), Self.makeHTTPResponse(url: url, status: 404))
+            case ("GET", "/h/dev01/api/planner/chats/p-ok/history"):
+                return (Data(#"{"events":[{"kind":"permission_request","id":"ap-ok","toolName":"exec_command","displayName":"Exec","title":"Run check","input":{"command":"ls -la"}}]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case ("GET", "/h/dev01/api/planner/chats/p-fail/history"):
+                return (Data(#"{"error":{"code":"internal"}}"#.utf8), Self.makeHTTPResponse(url: url, status: 500))
+            case ("POST", "/h/dev01/api/sessions/s-ok/permissions/perm-ok"):
+                return (Data(#"{"ok":true}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case ("POST", "/h/dev01/api/sessions/s-fail/permissions/perm-fail"):
+                return (Data(#"{"ok":true}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            default:
+                return (Data(#"{"projects":[],"shells":[],"vaults":[]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            }
+        }
+        transport.sseHandler = { request, _, _ in
+            Self.makeHTTPResponse(url: request.url!, status: 200)
+        }
+
+        let client = NativeFleetClient(
+            transport: transport,
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_hub_sid=ok")
+        )
+        let store = NativeHomeStore(service: client)
+        await store.refresh(for: profile)
+
+        XCTAssertEqual(store.pendingApprovals.count, 7)
+
+        // 1. Coding session enriched via real GET /h/dev01/api/sessions/s-ok/permissions -> Allow enabled!
+        let codingOk = try XCTUnwrap(store.pendingApprovals.first(where: { $0.sessionID == "s-ok" }))
+        XCTAssertTrue(codingOk.isPreviewLoaded)
+        XCTAssertEqual(codingOk.toolName, "Bash")
+        XCTAssertEqual(codingOk.inputPreview, "git status && pnpm test")
+        XCTAssertFalse(codingOk.isInputTruncated)
+        XCTAssertTrue(codingOk.allowsInlineApproval)
+
+        // 2. Coding session with >16 KB command -> loaded, truncated, Allow disabled!
+        let codingTrunc = try XCTUnwrap(store.pendingApprovals.first(where: { $0.sessionID == "s-trunc" }))
+        XCTAssertTrue(codingTrunc.isPreviewLoaded)
+        XCTAssertTrue(codingTrunc.isInputTruncated)
+        XCTAssertFalse(codingTrunc.allowsInlineApproval)
+
+        // 3. Coding session whose /permissions fetch returned 404 -> FAIL CLOSED (Allow disabled)!
+        let codingFail = try XCTUnwrap(store.pendingApprovals.first(where: { $0.sessionID == "s-fail" }))
+        XCTAssertFalse(codingFail.isPreviewLoaded)
+        XCTAssertNil(codingFail.toolName)
+        XCTAssertNil(codingFail.inputPreview)
+        XCTAssertFalse(codingFail.allowsInlineApproval)
+
+        // 4. Pocket Agent #4 enriched within budget of 5 -> Allow enabled!
+        let pocketOk = try XCTUnwrap(store.pendingApprovals.first(where: { $0.sessionID == "p-ok" }))
+        XCTAssertTrue(pocketOk.isPreviewLoaded)
+        XCTAssertEqual(pocketOk.toolName, "Exec")
+        XCTAssertEqual(pocketOk.inputPreview, "ls -la")
+        XCTAssertTrue(pocketOk.allowsInlineApproval)
+
+        // 5. Pocket Agent #5 whose history fetch failed -> FAIL CLOSED (Allow disabled)!
+        let pocketFail = try XCTUnwrap(store.pendingApprovals.first(where: { $0.sessionID == "p-fail" }))
+        XCTAssertFalse(pocketFail.isPreviewLoaded)
+        XCTAssertFalse(pocketFail.allowsInlineApproval)
+
+        // 6 & 7. Over-budget approvals (> maxInlineApprovalEnrichments == 5) -> FAIL CLOSED (Allow disabled, never fetched)!
+        let over1 = try XCTUnwrap(store.pendingApprovals.first(where: { $0.sessionID == "p-over1" }))
+        let over2 = try XCTUnwrap(store.pendingApprovals.first(where: { $0.sessionID == "p-over2" }))
+        XCTAssertFalse(over1.isPreviewLoaded)
+        XCTAssertFalse(over1.allowsInlineApproval)
+        XCTAssertFalse(over2.isPreviewLoaded)
+        XCTAssertFalse(over2.allowsInlineApproval)
+        XCTAssertFalse(transport.paths().contains("/h/dev01/api/planner/chats/p-over1/history"))
+        XCTAssertFalse(transport.paths().contains("/h/dev01/api/planner/chats/p-over2/history"))
+
+        // Verify store refuses Allow on failed-enrichment & over-budget rows (zero POST), while Deny succeeds!
+        let allowFailOutcome = await store.resolveApproval(
+            itemID: codingFail.id,
+            allow: true,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(allowFailOutcome, .requiresInApp(route: "#/h/dev01/s/s-fail"))
+        XCTAssertFalse(transport.paths().contains("/h/dev01/api/sessions/s-fail/permissions/perm-fail"))
+
+        let allowOverOutcome = await store.resolveApproval(
+            itemID: over1.id,
+            allow: true,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(allowOverOutcome, .requiresInApp(route: "#/h/dev01/planner/p-over1"))
+        XCTAssertFalse(transport.paths().contains("/h/dev01/api/planner/chats/p-over1/approvals/ap-over1"))
+
+        // Deny on un-enriched coding approval still works immediately.
+        let denyFailOutcome = await store.resolveApproval(
+            itemID: codingFail.id,
+            allow: false,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(denyFailOutcome, .resolved(approvalID: "perm-fail", decision: .deny))
+
+        // Explicit Allow on enriched, bounded coding approval succeeds.
+        let allowOkOutcome = await store.resolveApproval(
+            itemID: codingOk.id,
+            allow: true,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(allowOkOutcome, .resolved(approvalID: "perm-ok", decision: .allow))
+    }
 }
 
 // MARK: - Reconnect Test Doubles

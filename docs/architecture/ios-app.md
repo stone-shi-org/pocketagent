@@ -642,9 +642,12 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `GET /api/hub/agents/summary`, `GET [/h/<hostId>]/api/projects`, `GET [/h/<hostId>]/api/sessions`,
     `GET [/h/<hostId>]/api/planner/chats`, `GET [/h/<hostId>]/api/notes/vaults`). Any HTTP `401` clears in-memory state
     and transitions cleanly into `WKWebView` login, returning to Native Home once `setAuthenticated(true)` fires. Renders
-    Pending Approvals (showing tool name, expandable bounded command/input preview up to 16 KiB enriched best-effort
-    from Pocket Agent `/history`, and explicit Allow/Deny buttons — strictly disabling Allow and offering Deny + Full
-    View whenever input is truncated), Hosts (Hub online/offline & running counts), Coding Agents &
+    Pending Approvals (enriched up to 5 per refresh from `GET [/h/<hostId>]/api/sessions/:id/permissions` for coding
+    sessions — cookie/bound Hub `pah_` auth only, `Cache-Control: no-store`, `SessionPendingPermissionsResponse` — and
+    `GET [/h/<hostId>]/api/planner/chats/:id/history` for Pocket Agents; shows tool name + expandable bounded
+    command/input preview up to 16 KiB and strictly fail-closed disables inline Allow — offering only Deny + Full View —
+    whenever the preview is not loaded, fails to load, exceeds the enrichment budget, has questions, or is truncated),
+    Hosts (Hub online/offline & running counts), Coding Agents &
     Sessions (plus live Shells), Pocket Agents, Notes Vaults, and Projects, with pull-to-refresh, instant local
     `.searchable`, swipe actions (Pin via `POST /api/chats/pin`, Stop with `.confirmationDialog` via
     `DELETE /api/sessions/:id`, Open in Terminal), and context menus (Open Native Chat, Open Full Web View, Open in New

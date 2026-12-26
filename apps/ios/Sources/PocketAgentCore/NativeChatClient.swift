@@ -227,6 +227,20 @@ public enum NativeChatEventParser {
         return eventsArray.compactMap { parse(dictionary: $0) }
     }
 
+    /// Parses `GET [/h/<hostId>]/api/sessions/:id/permissions` (`SessionPendingPermissionsResponse`).
+    public static func parsePendingPermissionsResponse(data: Data) throws -> [NativeChatApprovalRequest] {
+        guard let raw = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let permsArray = raw["permissions"] as? [[String: Any]] else {
+            throw NativeChatError.serverError(statusCode: 200, message: "Invalid pending permissions JSON payload.")
+        }
+        return permsArray.compactMap { entry in
+            if case .permissionRequest(let req) = parse(dictionary: entry) {
+                return req
+            }
+            return nil
+        }
+    }
+
     public static func parse(dictionary raw: [String: Any]) -> NativeChatEvent? {
         guard let kind = raw["kind"] as? String else { return nil }
         switch kind {
@@ -753,6 +767,24 @@ public enum NativeChatRequestBuilder {
         return makeGet(
             baseURLString: baseURLString,
             path: "\(prefix)/api/sessions/\(enc)/history",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 20
+        )
+    }
+
+    public static func sessionPermissionsRequest(
+        baseURLString: String,
+        hostID: String?,
+        sessionID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(sessionID) else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let enc = AttentionInboxRequestBuilder.encodeSegment(sessionID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/sessions/\(enc)/permissions",
             accept: "application/json",
             cookieHeader: cookieHeader,
             timeout: 20

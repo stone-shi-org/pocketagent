@@ -367,6 +367,13 @@ public struct NativeHomeView: View {
                         .accessibilityIdentifier("nativeHome.approval.toggleFull.\(item.sessionID)")
                     }
                 }
+            } else if item.isPreviewLoaded {
+                Text("No tool arguments")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(PocketTheme.textDim)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
 
             if item.isInputTruncated {
@@ -374,6 +381,11 @@ public struct NativeHomeView: View {
                     .font(.caption2)
                     .foregroundStyle(PocketTheme.warn)
                     .accessibilityIdentifier("nativeHome.approval.truncatedNotice.\(item.sessionID)")
+            } else if !item.isPreviewLoaded && item.canDecideDirectly && !item.hasQuestions {
+                Text("Open chat or Full View to inspect command before allowing.")
+                    .font(.caption2)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .accessibilityIdentifier("nativeHome.approval.unloadedNotice.\(item.sessionID)")
             }
 
             HStack(spacing: 8) {
@@ -388,7 +400,8 @@ public struct NativeHomeView: View {
                     .controlSize(.small)
                     .accessibilityIdentifier("nativeHome.approval.openFullView.\(item.sessionID)")
                 } else if !item.allowsInlineApproval {
-                    // Truncated input: strictly disable Allow and offer only Deny + Full View.
+                    // Input not loaded or truncated beyond 16 KB: strictly disable Allow
+                    // and offer only Deny + Full View so no command is approved unseen.
                     Button(role: .destructive) {
                         HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                         Task {

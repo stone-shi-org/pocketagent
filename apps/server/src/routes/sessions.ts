@@ -15,6 +15,7 @@ import {
   type AgentCommandsResponse,
   type ContinueQueuedPromptResponse,
   type ModelInfo,
+  type SessionPendingPermissionsResponse,
 } from '@pocketagent/protocol';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1325,6 +1326,35 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         alreadyAttached,
         currentDirs,
       });
+    },
+  );
+
+  /**
+   * PA-361: Read-only snapshot of pending tool permission requests on a live
+   * structured coding session so native Home approval cards can display the
+   * tool name and bounded command/input preview before enabling inline Allow.
+   *
+   * Restricted to cookie sessions and bound Hub credentials (proxying a Hub
+   * browser cookie session). Refuses MCP principals, Page Watch tokens, and
+   * unauthenticated callers.
+   */
+  app.get<{ Params: { id: string } }>(
+    '/api/sessions/:id/permissions',
+    {
+      config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply, 'Session pending permissions')) return;
+      const session = sessions.get(request.params.id);
+      if (!session || session.transport !== 'structured') {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'No such live structured session.' },
+        });
+      }
+      const response: SessionPendingPermissionsResponse = {
+        permissions: session.pendingPermissions(),
+      };
+      return reply.header('cache-control', 'no-store').send(response);
     },
   );
 

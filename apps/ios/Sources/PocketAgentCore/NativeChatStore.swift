@@ -454,14 +454,32 @@ public final class NativeChatStore: ObservableObject {
     private var hasAttachedStructuredOnce: Bool = false
     private var didEnterBackground: Bool = false
     private var isNetworkOnline: Bool = true
+    private var networkOnlineProvider: (@MainActor () -> Bool)?
     private var isStreamClosedForSessionEnd: Bool = false
+
+    private var effectiveNetworkOnline: Bool {
+        networkOnlineProvider?() ?? isNetworkOnline
+    }
 
     public init(
         service: NativeChatService,
-        reconnectBackoff: NativeChatReconnectBackoffPolicy = .default
+        reconnectBackoff: NativeChatReconnectBackoffPolicy = .default,
+        networkOnlineProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.service = service
         self.reconnectBackoff = reconnectBackoff
+        self.networkOnlineProvider = networkOnlineProvider
+        if let networkOnlineProvider {
+            self.isNetworkOnline = networkOnlineProvider()
+        }
+    }
+
+    /// Injects a live OS reachability closure (e.g., `{ NetworkPathObserver.shared.isOnline }`)
+    /// so stream decisions always reflect real network reachability even after lock/unlock
+    /// or surface switches.
+    public func configureNetworkOnlineProvider(_ provider: @escaping @MainActor () -> Bool) {
+        self.networkOnlineProvider = provider
+        self.isNetworkOnline = provider()
     }
 
     deinit {
@@ -519,6 +537,7 @@ public final class NativeChatStore: ObservableObject {
         lastStructuredEpoch = nil
         hasAttachedStructuredOnce = false
         didEnterBackground = false
+        isNetworkOnline = networkOnlineProvider?() ?? true
         isStreamClosedForSessionEnd = false
     }
 
@@ -584,7 +603,7 @@ public final class NativeChatStore: ObservableObject {
             cancelPendingReconnect()
             return
         }
-        guard isNetworkOnline else { return }
+        guard effectiveNetworkOnline else { return }
 
         let needsReconnect: Bool
         switch currentTarget {
@@ -597,6 +616,19 @@ public final class NativeChatStore: ObservableObject {
         }
         if needsReconnect {
             triggerImmediateReconnect(profile: effectiveProfile)
+        }
+    }
+
+    /// Records real OS network reachability without initiating any network call
+    /// (used when App Lock is active or while the WebView surface is showing so
+    /// lock transitions never poison reachability as offline).
+    public func recordNetworkReachability(isOnline: Bool) {
+        isNetworkOnline = isOnline
+        if isLocked || !isOnline {
+            cancelPendingReconnect()
+            if !isOnline {
+                isConnectedStream = false
+            }
         }
     }
 
@@ -1411,7 +1443,7 @@ public final class NativeChatStore: ObservableObject {
               !isStreamClosedForSessionEnd else {
             return
         }
-        guard isNetworkOnline else {
+        guard effectiveNetworkOnline else {
             isConnectedStream = false
             isReconnecting = false
             return
@@ -1574,7 +1606,7 @@ public final class NativeChatStore: ObservableObject {
               !isStreamClosedForSessionEnd else {
             return
         }
-        guard isNetworkOnline else {
+        guard effectiveNetworkOnline else {
             isConnectedStream = false
             isReconnecting = false
             return
@@ -1669,7 +1701,7 @@ public final class NativeChatStore: ObservableObject {
               stateGeneration == generation,
               !requiresWebLogin,
               !isStreamClosedForSessionEnd,
-              isNetworkOnline,
+              effectiveNetworkOnline,
               let currentTarget = target,
               let profile = activeProfile else {
             cancelPendingReconnect()
@@ -1701,7 +1733,7 @@ public final class NativeChatStore: ObservableObject {
                   self.stateGeneration == generation,
                   !self.requiresWebLogin,
                   !self.isStreamClosedForSessionEnd,
-                  self.isNetworkOnline,
+                  self.effectiveNetworkOnline,
                   let latestTarget = self.target,
                   let latestProfile = self.activeProfile else {
                 return
@@ -1720,8 +1752,8 @@ public final class NativeChatStore: ObservableObject {
               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
               !requiresWebLogin,
               !isStreamClosedForSessionEnd,
-              isNetworkOnline,
-              let currentTarget = target else {
+              effectiveNetworkOnline,
+              target != nil else {
             return
         }
         activeProfile = profile

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   EffortLevel,
   ModelInfo,
+  PermissionRequestEvent,
   RateLimitEvent,
   SessionTransport,
   SlashCommandInfo,
@@ -1303,3 +1304,14 @@ export const SessionDiffResponse = z.object({
   truncated: z.boolean(),
 });
 export type SessionDiffResponse = z.infer<typeof SessionDiffResponse>;
+
+/**
+ * PA-361: Read-only snapshot of pending tool permission requests on a live
+ * structured coding session (`GET /api/sessions/:id/permissions`).
+ * Allows native clients to inspect the full tool name and command/input
+ * preview before enabling an inline Allow action.
+ */
+export const SessionPendingPermissionsResponse = z.object({
+  permissions: z.array(PermissionRequestEvent),
+});
+export type SessionPendingPermissionsResponse = z.infer<typeof SessionPendingPermissionsResponse>;

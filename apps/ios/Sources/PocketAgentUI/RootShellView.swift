@@ -1039,9 +1039,9 @@ public struct RootShellView: View {
             let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
             let isOnline = payload?.online ?? NetworkPathObserver.shared.isOnline
             guard !appLock.isLocked, fastPathRouter.shouldShowNativeSurface else {
-                if appLock.isLocked {
-                    nativeChatStore.handleNetworkPathChanged(isOnline: false, profile: nil)
-                }
+                // Record true OS reachability without treating App Lock or WebView
+                // handoff as offline, and strictly perform zero network activity.
+                nativeChatStore.recordNetworkReachability(isOnline: isOnline)
                 return
             }
             nativeChatStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
@@ -1055,6 +1055,9 @@ public struct RootShellView: View {
             let storeRef = store
             meetingRecorder.configureActiveProfileProvider { [weak storeRef] in
                 storeRef?.activeProfile
+            }
+            nativeChatStore.configureNetworkOnlineProvider {
+                NetworkPathObserver.shared.isOnline
             }
             chromeStore.setLocked(appLock.isLocked)
             attentionInboxStore.setLocked(appLock.isLocked)
