@@ -862,6 +862,11 @@ export class BridgeServer {
         ) {
           await browser.tap(msg.x, msg.y);
           send({ type: 'url', url: browser.getCurrentUrl() });
+          if (typeof browser.isFocusedEditable === 'function') {
+            const editable = await browser.isFocusedEditable().catch(() => false);
+            send({ type: 'editable', editable });
+          }
+          await sendFreshFrame(browser);
         } else if (
           type === 'scroll' &&
           typeof msg.x === 'number' &&
@@ -870,11 +875,14 @@ export class BridgeServer {
           typeof msg.deltaY === 'number'
         ) {
           await browser.scroll(msg.x, msg.y, msg.deltaX, msg.deltaY);
+          await sendFreshFrame(browser);
         } else if (type === 'type' && typeof msg.text === 'string') {
           // Never log typed text (may contain credentials/SMS OTPs).
           await browser.typeText(msg.text);
+          await sendFreshFrame(browser);
         } else if (type === 'key' && typeof msg.key === 'string') {
           await browser.pressKey(msg.key);
+          await sendFreshFrame(browser);
         }
       } catch {
         send({ type: 'error', message: 'Action failed.' });

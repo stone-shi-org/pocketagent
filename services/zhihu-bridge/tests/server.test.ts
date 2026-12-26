@@ -404,6 +404,7 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
             height: 820,
             timestamp: Date.now(),
           }),
+          isFocusedEditable: async () => true,
           closeGracefully: async () => undefined,
           isClosed: () => false,
         };
@@ -453,19 +454,35 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
         const ws = new WebSocket(`${slowWsBase}/auth/ws`, {
           headers: { Cookie: cookiePair, Origin: slowBase },
         });
+        let sawNavigated = false;
+        let sawEditable = false;
+        let framesAfterNav = 0;
         ws.on('open', () => {
           // Exact pattern used by auth-ui.ts: send navigate immediately on open.
           ws.send(JSON.stringify({ type: 'navigate', url: 'https://www.zhihu.com/signin' }));
+          ws.send(JSON.stringify({ type: 'tap', x: 200, y: 152 }));
+          ws.send(JSON.stringify({ type: 'type', text: '13800000000' }));
         });
         ws.on('message', (raw) => {
           const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
           if (msg.type === 'url' && msg.url === 'https://www.zhihu.com/signin') {
-            ws.close();
+            sawNavigated = true;
+          }
+          if (msg.type === 'editable' && msg.editable === true) {
+            sawEditable = true;
+          }
+          if (sawNavigated && msg.type === 'frame') {
+            framesAfterNav += 1;
+            if (sawEditable && framesAfterNav >= 3) {
+              ws.close();
+            }
           }
         });
         ws.once('close', () => {
           try {
             expect(slowNavigated).toEqual(['https://www.zhihu.com/signin']);
+            expect(sawEditable).toBe(true);
+            expect(framesAfterNav).toBeGreaterThanOrEqual(3);
             resolve();
           } catch (err) {
             reject(err);

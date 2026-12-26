@@ -24,6 +24,7 @@ export interface InteractiveBrowserSession {
   pressKey(key: string): Promise<void>;
   startScreencast(onFrame: (frame: ScreencastFrame) => void): Promise<() => Promise<void>>;
   captureScreenshot(): Promise<ScreencastFrame>;
+  isFocusedEditable?(): Promise<boolean>;
 }
 
 export interface ManagedBrowserInstance extends InteractiveBrowserSession {
@@ -93,6 +94,9 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
   private screencastListeners = new Set<(frame: ScreencastFrame) => void>();
   private screencastActive = false;
   private lastFrameAt = 0;
+  private lastPageScaleFactor = 1;
+  private pendingFrame: ScreencastFrame | null = null;
+  private flushTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly context: BrowserContext,
@@ -101,8 +105,28 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
     context.once('close', () => {
       this.closed = true;
       this.screencastActive = false;
+      this.clearPendingFrame();
       this.screencastListeners.clear();
     });
+  }
+
+  private clearPendingFrame(): void {
+    this.pendingFrame = null;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private emitScreencastFrame(frame: ScreencastFrame): void {
+    this.lastFrameAt = Date.now();
+    for (const listener of this.screencastListeners) {
+      try {
+        listener(frame);
+      } catch {
+        // listener failure must not break screencast loop
+      }
+    }
   }
 
   getPage(): Page {
@@ -131,22 +155,35 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
         // Ack immediately so Chromium keeps emitting fresh frames on interaction.
         void this.cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined);
         const now = Date.now();
-        if (now - this.lastFrameAt < FRAME_MIN_INTERVAL_MS) {
-          return;
+        const scale = evt.metadata?.pageScaleFactor;
+        if (typeof scale === 'number' && Number.isFinite(scale) && scale > 0) {
+          this.lastPageScaleFactor = scale;
         }
-        this.lastFrameAt = now;
         const frame: ScreencastFrame = {
           data: evt.data,
           width: evt.metadata?.deviceWidth ?? this.viewportWidth,
           height: evt.metadata?.deviceHeight ?? this.viewportHeight,
           timestamp: now,
         };
-        for (const listener of this.screencastListeners) {
-          try {
-            listener(frame);
-          } catch {
-            // listener failure must not break screencast loop
-          }
+        // Latest-wins trailing-edge throttle: never drop the final post-edit frame.
+        const elapsed = now - this.lastFrameAt;
+        if (elapsed >= FRAME_MIN_INTERVAL_MS && !this.flushTimer) {
+          this.pendingFrame = null;
+          this.emitScreencastFrame(frame);
+          return;
+        }
+        this.pendingFrame = frame;
+        if (!this.flushTimer) {
+          const delay = Math.max(10, FRAME_MIN_INTERVAL_MS - elapsed);
+          this.flushTimer = setTimeout(() => {
+            this.flushTimer = null;
+            const latest = this.pendingFrame;
+            this.pendingFrame = null;
+            if (latest && !this.closed && this.screencastActive) {
+              this.emitScreencastFrame(latest);
+            }
+          }, delay);
+          this.flushTimer.unref();
         }
       });
     }
@@ -175,8 +212,9 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
 
   async tap(x: number, y: number): Promise<void> {
     const cdp = await this.ensureCdp();
-    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x)));
-    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y)));
+    const scale = this.lastPageScaleFactor > 0 ? this.lastPageScaleFactor : 1;
+    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x / scale)));
+    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y / scale)));
     await cdp.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: clampedX,
@@ -200,10 +238,36 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
     });
   }
 
+  async isFocusedEditable(): Promise<boolean> {
+    const cdp = await this.ensureCdp();
+    try {
+      const res = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          let a = document.activeElement;
+          while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+          if (!a || a === document.body || a === document.documentElement) return false;
+          if (a.tagName === 'IFRAME' || a.isContentEditable) return true;
+          if (a.tagName === 'TEXTAREA') return !a.readOnly && !a.disabled;
+          if (a.tagName === 'INPUT') {
+            const t = String(a.type || 'text').toLowerCase();
+            return !['button','submit','reset','checkbox','radio','file','image','range','color','hidden'].includes(t) && !a.readOnly && !a.disabled;
+          }
+          return false;
+        })()`,
+        returnByValue: true,
+        silent: true,
+      });
+      return res.result?.value === true;
+    } catch {
+      return false;
+    }
+  }
+
   async scroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
     const cdp = await this.ensureCdp();
-    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x)));
-    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y)));
+    const scale = this.lastPageScaleFactor > 0 ? this.lastPageScaleFactor : 1;
+    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x / scale)));
+    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y / scale)));
     await cdp.send('Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x: clampedX,
@@ -257,6 +321,7 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
       this.screencastListeners.delete(onFrame);
       if (this.screencastListeners.size === 0 && this.screencastActive && !this.closed) {
         this.screencastActive = false;
+        this.clearPendingFrame();
         await this.cdp?.send('Page.stopScreencast').catch(() => undefined);
       }
     };

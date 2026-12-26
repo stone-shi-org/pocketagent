@@ -94,11 +94,15 @@ export function renderAdminAppHtml(): string {
   button.danger { background: #fff; color: #b42318; border-color: #fecdca; }
   button:disabled { opacity: .55; }
   .meta { font-size: .85rem; color: #526075; margin-top: 6px; }
-  .stage { position: relative; width: 100%; max-width: 412px; margin: 10px auto 0; background: #101828; border-radius: 12px; overflow: hidden; border: 1px solid #cfd7e3; touch-action: none; min-height: 220px; display: flex; align-items: center; justify-content: center; }
-  .stage img { width: 100%; height: auto; display: block; user-select: none; -webkit-user-drag: none; }
+  .stage { position: relative; width: 100%; max-width: 412px; margin: 10px auto 0; background: #101828; border-radius: 12px; overflow: hidden; border: 1px solid #cfd7e3; touch-action: none; min-height: 220px; display: flex; align-items: center; justify-content: center; outline: none; }
+  .stage:focus { border-color: #0f62fe; box-shadow: 0 0 0 3px rgba(15, 98, 254, 0.22); }
+  .stage img { width: 100%; height: auto; display: block; user-select: none; -webkit-user-drag: none; cursor: pointer; }
+  .stage .tap-dot { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; border: 2px solid #0f62fe; background: rgba(15, 98, 254, 0.25); pointer-events: none; opacity: 0; transition: opacity .25s ease-out; }
+  .stage .tap-dot.show { opacity: 1; }
   .stage .placeholder { color: #98a2b3; font-size: .9rem; padding: 24px; text-align: center; }
   .input-bar { display: flex; gap: 6px; margin-top: 10px; }
   .input-bar input { flex: 1; padding: 10px; border: 1px solid #c5cedb; border-radius: 9px; font-size: 16px; }
+  .input-bar input.editable-hint { border-color: #0f62fe; box-shadow: 0 0 0 2px rgba(15, 98, 254, 0.18); }
   .coll-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
   .coll-item { display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px; border: 1px solid #e4e9f1; border-radius: 10px; }
   .coll-item input { width: 18px; height: 18px; margin-top: 2px; }
@@ -140,9 +144,10 @@ export function renderAdminAppHtml(): string {
         <button class="danger" id="closeBrowserBtn" type="button">Close Browser</button>
       </div>
       <div class="url-readout" id="browserUrl">Browser idle (starts on demand)</div>
-      <div class="stage" id="stage">
+      <div class="stage" id="stage" tabindex="0" aria-label="Live Zhihu browser viewport">
         <div class="placeholder" id="stagePlaceholder">Tap "Open Zhihu Sign-In" to start Chromium on demand.</div>
         <img id="screenImg" alt="Live Zhihu browser" style="display:none;">
+        <div class="tap-dot" id="tapDot"></div>
       </div>
       <div class="input-bar">
         <input id="typeInput" type="text" placeholder="Type phone, SMS code, or text…" autocomplete="off">
@@ -176,12 +181,16 @@ export function renderAdminAppHtml(): string {
     const toast = document.getElementById('toast');
     const collList = document.getElementById('collList');
     const screenImg = document.getElementById('screenImg');
+    const stage = document.getElementById('stage');
+    const tapDot = document.getElementById('tapDot');
     const stagePlaceholder = document.getElementById('stagePlaceholder');
     const browserUrl = document.getElementById('browserUrl');
     const typeInput = document.getElementById('typeInput');
 
     let ws = null;
     let pendingNavUrl = null;
+    let lastTapWasTouch = false;
+    let tapDotTimer = null;
     let viewportW = 412;
     let viewportH = 820;
 
@@ -281,6 +290,18 @@ export function renderAdminAppHtml(): string {
             stagePlaceholder.style.display = 'none';
           } else if (msg.type === 'url') {
             browserUrl.textContent = msg.url || '';
+          } else if (msg.type === 'editable') {
+            typeInput.classList.toggle('editable-hint', Boolean(msg.editable));
+            if (msg.editable) {
+              setToast(
+                lastTapWasTouch
+                  ? 'Text field focused — type below and press Send.'
+                  : 'Text field focused — type directly on your keyboard or use the box below.',
+              );
+              if (lastTapWasTouch) {
+                typeInput.focus();
+              }
+            }
           } else if (msg.type === 'error') {
             setToast(msg.message || 'Browser error');
           }
@@ -300,12 +321,69 @@ export function renderAdminAppHtml(): string {
       ws.send(JSON.stringify(payload));
     }
 
-    screenImg.addEventListener('click', (ev) => {
+    function showTapDot(clientX, clientY) {
+      const stageRect = stage.getBoundingClientRect();
+      tapDot.style.left = (clientX - stageRect.left) + 'px';
+      tapDot.style.top = (clientY - stageRect.top) + 'px';
+      tapDot.classList.add('show');
+      if (tapDotTimer) clearTimeout(tapDotTimer);
+      tapDotTimer = setTimeout(() => tapDot.classList.remove('show'), 350);
+    }
+
+    let pointerStart = null;
+    screenImg.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+      pointerStart = { x: ev.clientX, y: ev.clientY, type: ev.pointerType };
+      if (ev.pointerType !== 'touch') {
+        stage.focus({ preventScroll: true });
+      }
+    });
+    screenImg.addEventListener('pointerup', (ev) => {
+      if (!pointerStart) return;
+      const start = pointerStart;
+      pointerStart = null;
       const rect = screenImg.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
+      const dx = ev.clientX - start.x;
+      const dy = ev.clientY - start.y;
       const x = ((ev.clientX - rect.left) / rect.width) * viewportW;
       const y = ((ev.clientY - rect.top) / rect.height) * viewportH;
+      if (Math.hypot(dx, dy) > 12) {
+        sendWs({ type: 'scroll', x, y, deltaX: -dx * 2, deltaY: -dy * 2 });
+        return;
+      }
+      lastTapWasTouch = start.type === 'touch';
+      showTapDot(ev.clientX, ev.clientY);
       sendWs({ type: 'tap', x, y });
+    });
+    screenImg.addEventListener('pointercancel', () => {
+      pointerStart = null;
+    });
+
+    const SPECIAL_KEYS = new Set([
+      'Enter', 'Backspace', 'Tab', 'Escape',
+      'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    ]);
+    stage.addEventListener('keydown', (ev) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (ev.isComposing) return;
+      if (SPECIAL_KEYS.has(ev.key)) {
+        ev.preventDefault();
+        sendWs({ type: 'key', key: ev.key });
+        return;
+      }
+      if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        sendWs({ type: 'type', text: ev.key });
+      }
+    });
+    stage.addEventListener('paste', (ev) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const text = ev.clipboardData && ev.clipboardData.getData('text');
+      if (text) {
+        ev.preventDefault();
+        sendWs({ type: 'type', text });
+      }
     });
 
     document.getElementById('openSigninBtn').addEventListener('click', () => {
@@ -325,11 +403,18 @@ export function renderAdminAppHtml(): string {
       setToast('Chromium shut down via Browser.close.');
     });
 
-    document.getElementById('sendTextBtn').addEventListener('click', () => {
+    function sendTypedInput() {
       const text = typeInput.value;
       if (!text) return;
       sendWs({ type: 'type', text });
       typeInput.value = '';
+    }
+    document.getElementById('sendTextBtn').addEventListener('click', sendTypedInput);
+    typeInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) {
+        ev.preventDefault();
+        sendTypedInput();
+      }
     });
     document.getElementById('keyEnterBtn').addEventListener('click', () => sendWs({ type: 'key', key: 'Enter' }));
     document.getElementById('keyBackspaceBtn').addEventListener('click', () => sendWs({ type: 'key', key: 'Backspace' }));
