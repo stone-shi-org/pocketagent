@@ -3,6 +3,80 @@ import Combine
 import Foundation
 import PocketAgentCore
 
+/// Single source of truth for per-server local state cleanup when a profile is
+/// deleted (locally or via iCloud sync), replaced by a new ID during iCloud
+/// deduplication, or edited to a different origin.
+@MainActor
+public final class ServerProfileLifecycleCleanup: ServerProfileCleanupHandling {
+    public static let shared = ServerProfileLifecycleCleanup()
+
+    public init() {}
+
+    public func handleServerDeleted(
+        _ profile: ServerProfile,
+        remainingProfiles: [ServerProfile],
+        wasActive: Bool
+    ) {
+        RemotePushManager.shared.unregister(from: profile)
+        LiveActivityManager.shared.handleServerDeleted(profile)
+        SharedContainerCoordinator.shared.handleServerDeleted(profile)
+        SpotlightIndexManager.shared.handleServerDeleted(profile)
+        CommandPaletteStore.shared.handleServerDeleted(profile)
+        OfflineNotesStore.shared.handleServerDeleted(profile)
+        HandoffManager.shared.handleServerDeleted(profile)
+        DiagnosticsHealthTracker.shared.remove(for: profile.id)
+        if wasActive {
+            PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+        }
+        KeepAwakeManager.shared.handleServerDeleted(
+            profileID: profile.id,
+            wasActiveProfile: wasActive,
+            remainingProfilesEmpty: remainingProfiles.isEmpty
+        )
+        Task {
+            await WebCacheManager.shared.evictCache(
+                for: profile,
+                remainingProfiles: remainingProfiles
+            )
+        }
+    }
+
+    public func handleServerOriginChanged(
+        previous: ServerProfile,
+        updated: ServerProfile,
+        remainingProfiles: [ServerProfile],
+        wasActive: Bool
+    ) {
+        // Origin-aware mTLS revocation: revokes any identity bound to the old origin
+        // while preserving a replacement identity already imported for `updated.origin`.
+        ClientIdentityStore.shared.handleServerOriginChanged(
+            profileID: previous.id,
+            oldOrigin: previous.origin,
+            newOrigin: updated.origin
+        )
+        RemotePushManager.shared.unregister(from: previous)
+        LiveActivityManager.shared.handleServerDeleted(previous)
+        SharedContainerCoordinator.shared.handleServerOriginChanged(
+            previous: previous,
+            updated: updated
+        )
+        SpotlightIndexManager.shared.handleServerDeleted(previous)
+        CommandPaletteStore.shared.handleServerDeleted(previous)
+        OfflineNotesStore.shared.handleServerDeleted(previous)
+        HandoffManager.shared.handleServerDeleted(previous)
+        DiagnosticsHealthTracker.shared.remove(for: previous.id)
+        if wasActive {
+            PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+        }
+        Task {
+            await WebCacheManager.shared.evictCache(
+                for: previous,
+                remainingProfiles: remainingProfiles
+            )
+        }
+    }
+}
+
 /// Coordinates opt-in `PaidRelease` iCloud KVS sync between `ServerStore`,
 /// `TerminalMacroStore`, and `NSUbiquitousKeyValueStore` (PA-365).
 ///
@@ -21,10 +95,12 @@ public final class ICloudProfileSyncManager: ObservableObject {
     @Published public private(set) var isSyncing = false
     @Published public private(set) var lastSyncedAt: Date?
     @Published public private(set) var lastErrorMessage: String?
+    @Published public private(set) var lastWarningMessage: String?
 
     private let engine: ICloudProfileSyncEngine
     private weak var serverStore: ServerStore?
     private weak var macroStore: TerminalMacroStore?
+    private weak var cleanupHandler: (any ServerProfileCleanupHandling)?
     private var isLockedProvider: () -> Bool = { false }
     private var isApplyingRemoteMerge = false
     private var externalChangeCancellable: AnyCancellable?
@@ -38,14 +114,17 @@ public final class ICloudProfileSyncManager: ObservableObject {
     public func bind(
         serverStore: ServerStore,
         macroStore: TerminalMacroStore,
+        cleanupHandler: any ServerProfileCleanupHandling = ServerProfileLifecycleCleanup.shared,
         isLockedProvider: @escaping () -> Bool
     ) {
         self.serverStore = serverStore
         self.macroStore = macroStore
+        self.cleanupHandler = cleanupHandler
         self.isLockedProvider = isLockedProvider
+        serverStore.cleanupHandler = cleanupHandler
 
-        macroStore.onMacroDeleted = { [weak self] macroID, deletedAtMs in
-            self?.recordMacroDeleted(id: macroID, atEpochMs: deletedAtMs)
+        macroStore.onMacrosDeleted = { [weak self] macroIDs, deletedAtMs in
+            self?.recordMacrosDeleted(ids: macroIDs, atEpochMs: deletedAtMs)
         }
 
         if isEnabled && !isLockedProvider() {
@@ -62,6 +141,7 @@ public final class ICloudProfileSyncManager: ObservableObject {
         if engine.setEnabled(enabled, isLocked: isLocked) {
             isEnabled = engine.isEnabled
             lastErrorMessage = nil
+            lastWarningMessage = nil
             if isEnabled {
                 syncNow(isLocked: isLocked)
             }
@@ -80,7 +160,14 @@ public final class ICloudProfileSyncManager: ObservableObject {
         id: String,
         atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
-        engine.recordMacroDeleted(id: id, atEpochMs: atEpochMs)
+        recordMacrosDeleted(ids: [id], atEpochMs: atEpochMs)
+    }
+
+    public func recordMacrosDeleted(
+        ids: [String],
+        atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        engine.recordMacrosDeleted(ids: ids, atEpochMs: atEpochMs)
         pushLocalChangesIfEligible()
     }
 
@@ -114,8 +201,12 @@ public final class ICloudProfileSyncManager: ObservableObject {
 
             if serverStore.profiles.map(\.id) != result.mergedProfiles.map(\.id)
                 || serverStore.profiles.map(\.urlString) != result.mergedProfiles.map(\.urlString)
-                || serverStore.profiles.map(\.name) != result.mergedProfiles.map(\.name) {
-                serverStore.applyMergedProfiles(result.mergedProfiles)
+                || serverStore.profiles.map(\.name) != result.mergedProfiles.map(\.name)
+                || serverStore.profiles.map(\.kind) != result.mergedProfiles.map(\.kind) {
+                serverStore.applyMergedProfiles(
+                    result.mergedProfiles,
+                    cleanupHandler: cleanupHandler ?? ServerProfileLifecycleCleanup.shared
+                )
             }
             if macroStore.macros != result.mergedMacros {
                 try? macroStore.importSnapshot(
@@ -126,6 +217,7 @@ public final class ICloudProfileSyncManager: ObservableObject {
                     )
                 )
             }
+            lastWarningMessage = result.warnings.isEmpty ? nil : result.warnings.joined(separator: " ")
             lastSyncedAt = Date(timeIntervalSince1970: TimeInterval(result.syncedAtEpochMs) / 1000.0)
         } catch {
             lastErrorMessage = error.localizedDescription

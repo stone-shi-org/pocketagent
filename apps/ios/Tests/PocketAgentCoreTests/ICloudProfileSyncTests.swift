@@ -452,4 +452,405 @@ final class ICloudProfileSyncTests: XCTestCase {
             )
         }
     }
+
+    // MARK: - Synced Profile Cleanup Diff (Deletions, Origin Changes, ID Changes)
+
+    @MainActor
+    func testApplyMergedProfilesRunsCleanupForDeletionsOriginChangesAndChangedProfileIDs() throws {
+        @MainActor
+        final class RecordingCleanupHandler: ServerProfileCleanupHandling {
+            struct DeletedEvent: Equatable {
+                let profileID: UUID
+                let urlString: String
+                let wasActive: Bool
+                let remainingIDs: [UUID]
+            }
+            struct OriginChangedEvent: Equatable {
+                let profileID: UUID
+                let oldURL: String
+                let newURL: String
+                let wasActive: Bool
+            }
+
+            var deletedEvents: [DeletedEvent] = []
+            var originChangedEvents: [OriginChangedEvent] = []
+            let mtlsStore: InMemoryMTLSIdentityStore
+
+            init(mtlsStore: InMemoryMTLSIdentityStore) {
+                self.mtlsStore = mtlsStore
+            }
+
+            func handleServerDeleted(
+                _ profile: ServerProfile,
+                remainingProfiles: [ServerProfile],
+                wasActive: Bool
+            ) {
+                deletedEvents.append(
+                    DeletedEvent(
+                        profileID: profile.id,
+                        urlString: profile.urlString,
+                        wasActive: wasActive,
+                        remainingIDs: remainingProfiles.map(\.id)
+                    )
+                )
+                mtlsStore.handleServerDeleted(profile)
+            }
+
+            func handleServerOriginChanged(
+                previous: ServerProfile,
+                updated: ServerProfile,
+                remainingProfiles: [ServerProfile],
+                wasActive: Bool
+            ) {
+                originChangedEvents.append(
+                    OriginChangedEvent(
+                        profileID: updated.id,
+                        oldURL: previous.urlString,
+                        newURL: updated.urlString,
+                        wasActive: wasActive
+                    )
+                )
+                mtlsStore.handleServerOriginChanged(
+                    profileID: previous.id,
+                    oldOrigin: previous.origin,
+                    newOrigin: updated.origin
+                )
+            }
+        }
+
+        let mtlsStore = InMemoryMTLSIdentityStore()
+        let recorder = RecordingCleanupHandler(mtlsStore: mtlsStore)
+        let store = ServerStore(persistence: InMemoryServerStorePersistence())
+        store.cleanupHandler = recorder
+
+        // Seed 4 local profiles covering all 4 merge cases:
+        // 1. pDeleted: remotely deleted (active)
+        // 2. pOriginChanged: same ID, URL changed remotely
+        // 3. pIDReplaced: same URL, superseded by another device's profile ID
+        // 4. pRenamedOnly: same ID, same URL, display name changed only
+        let pDeleted = try store.add(
+            name: "Deleted Hub",
+            urlString: "https://deleted.example.com",
+            kind: .hub,
+            lastVersion: "1.0.0",
+            select: true
+        )
+        let pOriginChanged = try store.add(
+            name: "Migrated Server",
+            urlString: "https://old-host.example.com",
+            kind: .standalone,
+            lastVersion: "2.0.0",
+            select: false
+        )
+        let pIDReplaced = try store.add(
+            name: "Deduped Hub",
+            urlString: "https://shared.example.com",
+            kind: .hub,
+            lastVersion: "3.0.0",
+            select: false
+        )
+        let pRenamedOnly = try store.add(
+            name: "Renamed Server",
+            urlString: "https://keep.example.com",
+            kind: .standalone,
+            lastVersion: "4.0.0",
+            select: false
+        )
+        XCTAssertTrue(store.select(id: pDeleted.id))
+
+        for profile in store.profiles {
+            if let origin = profile.origin {
+                mtlsStore.register(profileID: profile.id, origin: origin)
+            }
+        }
+
+        let replacementID = UUID()
+        let mergedIncoming: [ServerProfile] = [
+            try ServerProfile(
+                id: pOriginChanged.id,
+                name: "Migrated Server",
+                urlString: "https://new-host.example.com",
+                kind: .standalone,
+                updatedAtEpochMs: 20_000
+            ),
+            try ServerProfile(
+                id: replacementID,
+                name: "Deduped Hub (iPad)",
+                urlString: "https://shared.example.com",
+                kind: .hub,
+                updatedAtEpochMs: 20_000
+            ),
+            try ServerProfile(
+                id: pRenamedOnly.id,
+                name: "Renamed Server v2",
+                urlString: "https://keep.example.com",
+                kind: .standalone,
+                updatedAtEpochMs: 20_000
+            ),
+        ]
+
+        let diff = store.applyMergedProfiles(mergedIncoming)
+        XCTAssertTrue(diff.hasLifecycleChanges)
+
+        // Both the deleted profile AND the ID-replaced profile must invoke delete cleanup.
+        XCTAssertEqual(Set(recorder.deletedEvents.map(\.profileID)), Set([pDeleted.id, pIDReplaced.id]))
+        let deletedActiveEvent = try XCTUnwrap(recorder.deletedEvents.first { $0.profileID == pDeleted.id })
+        XCTAssertTrue(deletedActiveEvent.wasActive)
+        let idReplacedEvent = try XCTUnwrap(recorder.deletedEvents.first { $0.profileID == pIDReplaced.id })
+        XCTAssertFalse(idReplacedEvent.wasActive)
+
+        // The origin-changed profile must invoke origin-change cleanup and NOT keep old lastVersion.
+        XCTAssertEqual(recorder.originChangedEvents.count, 1)
+        XCTAssertEqual(recorder.originChangedEvents[0].profileID, pOriginChanged.id)
+        XCTAssertEqual(recorder.originChangedEvents[0].oldURL, "https://old-host.example.com")
+        XCTAssertEqual(recorder.originChangedEvents[0].newURL, "https://new-host.example.com")
+        XCTAssertNil(
+            store.profile(id: pOriginChanged.id)?.lastVersion,
+            "Device-local lastVersion from old origin must not carry over to a different origin"
+        )
+
+        // Rename-only profile must NOT trigger cleanup and keeps both its mTLS identity and local metadata.
+        XCTAssertTrue(mtlsStore.hasIdentity(forProfileID: pRenamedOnly.id))
+        XCTAssertEqual(store.profile(id: pRenamedOnly.id)?.lastVersion, "4.0.0")
+        XCTAssertEqual(store.profile(id: pRenamedOnly.id)?.name, "Renamed Server v2")
+
+        // Deleted, origin-changed, and ID-replaced profiles all had their mTLS identities revoked.
+        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pDeleted.id))
+        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pOriginChanged.id))
+        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pIDReplaced.id))
+    }
+
+    // MARK: - Macro Ordering, Reset Tombstones & Unified Secret Filter (PA-365 Round 1)
+
+    @MainActor
+    func testMacroSyncPreservesDragReorderAndMergesContentIndependently() throws {
+        let (defaultsA, suiteA) = makeIsolatedDefaults()
+        let (defaultsB, suiteB) = makeIsolatedDefaults()
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+
+        let sharedKVS = InMemoryICloudKeyValueStore()
+        let engineA = ICloudProfileSyncEngine(defaults: defaultsA, kvs: sharedKVS, allowCloudBinding: true)
+        let engineB = ICloudProfileSyncEngine(defaults: defaultsB, kvs: sharedKVS, allowCloudBinding: true)
+        XCTAssertTrue(engineA.setEnabled(true, isLocked: false))
+        XCTAssertTrue(engineB.setEnabled(true, isLocked: false))
+
+        var clockA: Int64 = 1_000
+        let macrosA = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence(), nowProvider: {
+            clockA += 100
+            return clockA
+        })
+        var clockB: Int64 = 1_000
+        let macrosB = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence(), nowProvider: {
+            clockB += 100
+            return clockB
+        })
+
+        // Device A adds `custom.zzz` and drags it to index 0 (ahead of `default.git-status`).
+        let added = try macrosA.add(label: "ZZZ First", sequence: "echo zzz", sendEnter: true, id: "custom.zzz")
+        macrosA.move(fromOffsets: IndexSet(integer: macrosA.macros.count - 1), toOffset: 0)
+        // Also move `default.ctrl-c` to index 1.
+        if let ctrlCIdx = macrosA.macros.firstIndex(where: { $0.id == "default.ctrl-c" }) {
+            macrosA.move(fromOffsets: IndexSet(integer: ctrlCIdx), toOffset: 1)
+        }
+        let expectedOrder = macrosA.macros.map(\.id)
+        XCTAssertEqual(expectedOrder.first, added.id)
+        XCTAssertEqual(expectedOrder[1], "default.ctrl-c")
+
+        // Meanwhile Device B edits `default.git-status` label at t=1100 (without reordering).
+        _ = try macrosB.update(
+            id: "default.git-status",
+            label: "git st",
+            sequence: "git status -sb",
+            sendEnter: true
+        )
+
+        // Device A pushes its drag order; Device B syncs.
+        _ = try engineA.sync(localProfiles: [], localMacros: macrosA.macros, isLocked: false, nowEpochMs: 2_000)
+        let resB = try engineB.sync(localProfiles: [], localMacros: macrosB.macros, isLocked: false, nowEpochMs: 2_100)
+        let resA = try engineA.sync(localProfiles: [], localMacros: macrosA.macros, isLocked: false, nowEpochMs: 2_200)
+
+        // Both devices converge to the exact same drag order AND keep Device B's content edit!
+        XCTAssertEqual(resB.mergedMacros.map(\.id), expectedOrder)
+        XCTAssertEqual(resA.mergedMacros.map(\.id), expectedOrder)
+        let mergedGitStatus = try XCTUnwrap(resA.mergedMacros.first { $0.id == "default.git-status" })
+        XCTAssertEqual(mergedGitStatus.label, "git st")
+        XCTAssertEqual(mergedGitStatus.sequence, "git status -sb")
+
+        // Commutativity check at the merger level.
+        let localPayload = ICloudSyncPayload(
+            updatedAtEpochMs: 2_000,
+            macros: try macrosA.macros.map { try SyncedTerminalMacroRecord(macro: $0) }
+        )
+        let remotePayload = ICloudSyncPayload(
+            updatedAtEpochMs: 2_000,
+            macros: try macrosB.macros.map { try SyncedTerminalMacroRecord(macro: $0) }
+        )
+        let ab = ICloudSyncMerger.merge(local: localPayload, remote: remotePayload, nowEpochMs: 3_000)
+        let ba = ICloudSyncMerger.merge(local: remotePayload, remote: localPayload, nowEpochMs: 3_000)
+        XCTAssertEqual(ab, ba)
+    }
+
+    @MainActor
+    func testResetToDefaultsRecordsTombstonesSoCustomMacrosDoNotResurrectFromICloud() throws {
+        let (defaultsA, suiteA) = makeIsolatedDefaults()
+        let (defaultsB, suiteB) = makeIsolatedDefaults()
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+
+        let sharedKVS = InMemoryICloudKeyValueStore()
+        let engineA = ICloudProfileSyncEngine(defaults: defaultsA, kvs: sharedKVS, allowCloudBinding: true)
+        let engineB = ICloudProfileSyncEngine(defaults: defaultsB, kvs: sharedKVS, allowCloudBinding: true)
+        XCTAssertTrue(engineA.setEnabled(true, isLocked: false))
+        XCTAssertTrue(engineB.setEnabled(true, isLocked: false))
+
+        var clockA: Int64 = 5_000
+        let macrosA = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence(), nowProvider: {
+            clockA += 100
+            return clockA
+        })
+        var clockB: Int64 = 10_000
+        let macrosB = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence(), nowProvider: {
+            clockB += 100
+            return clockB
+        })
+        macrosB.onMacrosDeleted = { ids, deletedAt in
+            engineB.recordMacrosDeleted(ids: ids, atEpochMs: deletedAt)
+        }
+
+        // Device A adds two custom macros and deletes one default macro (`default.tmux-ls`).
+        _ = try macrosA.add(label: "Deploy", sequence: "pnpm build", sendEnter: true, id: "custom.deploy")
+        _ = try macrosA.add(label: "Logs", sequence: "tail -f app.log", sendEnter: true, id: "custom.logs")
+        macrosA.delete(id: "default.tmux-ls")
+        engineA.recordMacroDeleted(id: "default.tmux-ls", atEpochMs: 5_500)
+
+        // Device A pushes; Device B pulls.
+        _ = try engineA.sync(localProfiles: [], localMacros: macrosA.macros, isLocked: false, nowEpochMs: 6_000)
+        let pullB = try engineB.sync(localProfiles: [], localMacros: macrosB.macros, isLocked: false, nowEpochMs: 6_100)
+        try macrosB.importSnapshot(
+            TerminalMacroCatalogSnapshot(updatedAtEpochMs: 6_100, macros: pullB.mergedMacros)
+        )
+        XCTAssertTrue(macrosB.macros.contains(where: { $0.id == "custom.deploy" }))
+        XCTAssertTrue(macrosB.macros.contains(where: { $0.id == "custom.logs" }))
+        XCTAssertFalse(macrosB.macros.contains(where: { $0.id == "default.tmux-ls" }))
+
+        // Device B taps "Reset to Default Macros" at t=10_100 -> must record tombstones for custom macros
+        // AND stamp the restored defaults with t=10_100 so `default.tmux-ls` is restored!
+        macrosB.resetToDefaults()
+        let recordedTombstones = Set(engineB.loadTombstones().macroTombstones.map(\.id))
+        XCTAssertTrue(recordedTombstones.contains("custom.deploy"))
+        XCTAssertTrue(recordedTombstones.contains("custom.logs"))
+
+        // Device B pushes, then Device A syncs -> custom macros MUST NOT resurrect; all 5 defaults present in default order.
+        let syncB = try engineB.sync(localProfiles: [], localMacros: macrosB.macros, isLocked: false, nowEpochMs: 11_000)
+        let syncA = try engineA.sync(localProfiles: [], localMacros: macrosA.macros, isLocked: false, nowEpochMs: 11_100)
+
+        let expectedDefaultIDs = TerminalMacroStore.defaultMacros.map(\.id)
+        XCTAssertEqual(syncB.mergedMacros.map(\.id), expectedDefaultIDs)
+        XCTAssertEqual(syncA.mergedMacros.map(\.id), expectedDefaultIDs)
+    }
+
+    @MainActor
+    func testLocalValidationAndSyncSecretFilterAreConsistentAndNeverSilentlyDropLocalMacros() throws {
+        // 1. Parity matrix: local `TerminalMacroStore.add` and `SyncedTerminalMacroRecord`
+        //    must make the exact same accept/reject decision for every input.
+        let cases: [(sequence: String, shouldReject: Bool)] = [
+            ("curl -H 'Cookie: session=abc' https://example.com", true),
+            ("curl -H 'Set-Cookie: sid=123' https://example.com", true),
+            ("echo pocketagent_sid=deadbeef", true),
+            ("echo pocketagent_hub_sid=deadbeef", true),
+            ("curl -H 'Authorization: Basic dXNlcjpwYXNz' https://example.com", true),
+            ("curl -H 'Authorization: Bearer tok123' https://example.com", true),
+            ("echo pah_1234567890abcdef", true),
+            ("git status -sb", false),
+            ("curl -I https://example.com/health", false),
+            ("tmux list-sessions", false),
+        ]
+
+        let store = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence())
+        for (idx, item) in cases.enumerated() {
+            let localAccepted: Bool
+            do {
+                _ = try store.add(label: "Case \(idx)", sequence: item.sequence, sendEnter: true, id: "custom.case-\(idx)")
+                localAccepted = true
+            } catch TerminalMacroValidationError.secretLikeContent {
+                localAccepted = false
+            }
+
+            let syncAccepted: Bool
+            do {
+                _ = try SyncedTerminalMacroRecord(
+                    id: "custom.case-\(idx)",
+                    label: "Case \(idx)",
+                    sequence: item.sequence,
+                    sendEnter: true,
+                    updatedAtEpochMs: 1_000
+                )
+                syncAccepted = true
+            } catch ICloudSyncError.forbiddenSecretDetected {
+                syncAccepted = false
+            }
+
+            XCTAssertEqual(
+                localAccepted,
+                !item.shouldReject,
+                "Unexpected local validation result for: \(item.sequence)"
+            )
+            XCTAssertEqual(
+                localAccepted,
+                syncAccepted,
+                "Local validation and iCloud sync filter must never disagree for: \(item.sequence)"
+            )
+        }
+
+        // 2. Even if an unvalidated secret-like macro is passed directly to `engine.sync`,
+        //    it must NEVER be written to KVS AND must produce an explicit visible warning
+        //    rather than being silently dropped.
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let kvs = InMemoryICloudKeyValueStore()
+        let engine = ICloudProfileSyncEngine(defaults: defaults, kvs: kvs, allowCloudBinding: true)
+        XCTAssertTrue(engine.setEnabled(true, isLocked: false))
+
+        let taintedMacro = TerminalMacro(
+            id: "custom.legacy-cookie",
+            label: "Debug Curl",
+            sequence: "curl -H 'Cookie: pocketagent_sid=supersecretvalue' https://hub.example.com",
+            sendEnter: true,
+            updatedAtEpochMs: 2_000
+        )
+        let validMacro = TerminalMacro(
+            id: "custom.safe",
+            label: "Git Log",
+            sequence: "git log -n 5 --oneline",
+            sendEnter: true,
+            updatedAtEpochMs: 2_000
+        )
+
+        let result = try engine.sync(
+            localProfiles: [],
+            localMacros: [taintedMacro, validMacro],
+            isLocked: false,
+            nowEpochMs: 3_000
+        )
+
+        XCTAssertEqual(result.excludedLocalMacroIDs, ["custom.legacy-cookie"])
+        XCTAssertEqual(result.warnings.count, 1)
+        XCTAssertTrue(result.warnings[0].contains("Debug Curl"))
+        XCTAssertFalse(
+            result.warnings[0].contains("supersecretvalue"),
+            "Warning text must never leak secret command content"
+        )
+        XCTAssertEqual(result.mergedMacros.map(\.id), ["custom.safe"])
+
+        let rawKVS = try XCTUnwrap(kvs.data(forKey: ICloudSyncConfig.kvsPayloadKey))
+        let kvsString = try XCTUnwrap(String(data: rawKVS, encoding: .utf8))
+        XCTAssertFalse(kvsString.contains("supersecretvalue"))
+        XCTAssertFalse(kvsString.contains("pocketagent_sid"))
+    }
 }

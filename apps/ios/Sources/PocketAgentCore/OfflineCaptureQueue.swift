@@ -1643,6 +1643,9 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
     }
 
     private func classifyTransportError(_ error: Error, progress: CaptureDeliveryProgress) -> CaptureDeliveryResult {
+        if MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(error) {
+            return .permanentFailure("Client certificate required — open PocketAgent to send.")
+        }
         if Self.isConnectivityError(error) {
             return .connectivityFailure(error.localizedDescription, progress: progress)
         }

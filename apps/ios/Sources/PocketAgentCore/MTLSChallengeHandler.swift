@@ -85,6 +85,109 @@ public struct MTLSClientIdentityMetadata: Codable, Equatable, Hashable, Sendable
     }
 }
 
+/// Pure Foundation descriptor of one stored per-profile mTLS record, used to make
+/// Keychain lifecycle decisions (origin-edit revocation and shared-certificate
+/// reference counting) cleanly testable without calling `Security.framework`.
+public struct MTLSStoredIdentityReference: Equatable, Hashable, Sendable {
+    public let profileID: UUID
+    public let persistentRef: Data?
+    public let identityLabel: String
+    public let certificateFingerprint: String
+
+    public init(
+        profileID: UUID,
+        persistentRef: Data?,
+        identityLabel: String,
+        certificateFingerprint: String
+    ) {
+        self.profileID = profileID
+        self.persistentRef = persistentRef
+        self.identityLabel = identityLabel
+        self.certificateFingerprint = certificateFingerprint.lowercased()
+    }
+}
+
+/// Pure Foundation lifecycle policy for mTLS client identities stored per server profile.
+public enum MTLSIdentityLifecyclePolicy {
+    /// Returns `true` when an existing stored identity for a profile must be revoked
+    /// upon saving a profile update (`newOrigin`).
+    ///
+    /// Preserves an identity that is already bound to `newOrigin` (for example, when
+    /// the user edited the server URL and re-imported a replacement `.p12` for the new
+    /// HTTPS origin before tapping Save). Revokes when `storedOrigin` is missing,
+    /// `newOrigin` is missing or non-HTTPS (e.g. downgraded to HTTP), or the origins differ.
+    public static func shouldRevokeStoredIdentity(
+        storedOrigin: Origin?,
+        newOrigin: Origin?
+    ) -> Bool {
+        guard let storedOrigin,
+              let newOrigin,
+              newOrigin.scheme == "https" else {
+            return true
+        }
+        return storedOrigin != newOrigin
+    }
+
+    /// Returns `true` only when no OTHER stored profile record still references the
+    /// same underlying Keychain `SecIdentity` item (matching `persistentRef`,
+    /// `certificateFingerprint`, or `identityLabel`).
+    ///
+    /// Prevents removing one profile from deleting a Keychain identity shared with
+    /// another saved server profile that imported the same `.p12` certificate.
+    public static func shouldDeleteKeychainIdentity(
+        removing target: MTLSStoredIdentityReference,
+        allRecords: [MTLSStoredIdentityReference]
+    ) -> Bool {
+        for other in allRecords where other.profileID != target.profileID {
+            if let targetRef = target.persistentRef,
+               let otherRef = other.persistentRef,
+               !targetRef.isEmpty,
+               targetRef == otherRef {
+                return false
+            }
+            if !target.certificateFingerprint.isEmpty,
+               !other.certificateFingerprint.isEmpty,
+               target.certificateFingerprint == other.certificateFingerprint {
+                return false
+            }
+            if !target.identityLabel.isEmpty,
+               target.identityLabel == other.identityLabel {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Returns `true` when `error` is a URLSession TLS client-certificate failure
+    /// (`NSURLErrorClientCertificateRequired` / `NSURLErrorClientCertificateRejected`).
+    public static func isClientCertificateTransportError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        return nsError.code == NSURLErrorClientCertificateRequired
+            || nsError.code == NSURLErrorClientCertificateRejected
+    }
+
+    /// Evaluates whether an app extension (such as Share Extension) can send directly
+    /// to a profile that may require mTLS.
+    ///
+    /// On `PaidRelease`, the main app and Share Extension share the
+    /// `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared` Keychain access group,
+    /// so `hasLocalIdentity == true` allows direct mTLS presentation. If the profile is
+    /// known to use mTLS in the main app (`profileUsesMTLS == true`) but the extension
+    /// cannot read the identity (`hasLocalIdentity == false`, e.g. missing shared Keychain
+    /// access group or unmigrated Keychain item), returns a clear user-facing error
+    /// instructing the user to open PocketAgent rather than failing silently.
+    public static func extensionAccessError(
+        profileUsesMTLS: Bool,
+        hasLocalIdentity: Bool
+    ) -> String? {
+        guard profileUsesMTLS, !hasLocalIdentity else {
+            return nil
+        }
+        return "This server requires a client certificate that is not accessible from the Share Sheet — open PocketAgent to send."
+    }
+}
+
 /// Pure Foundation Keychain query attributes for a server profile's mTLS client
 /// identity, testable without accessing the OS Keychain.
 ///

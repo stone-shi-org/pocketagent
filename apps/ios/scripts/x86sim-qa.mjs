@@ -353,8 +353,8 @@ async function runStartServer(flags) {
     cwd: REPO_ROOT,
     env: {
       ...process.env,
+      HOST: '0.0.0.0',
       PORT: String(requestedPort),
-      POCKETAGENT_HOST: '0.0.0.0',
       POCKETAGENT_AUTH_TOKEN: token,
       POCKETAGENT_DATA_DIR: dataDir,
       POCKETAGENT_WORKSPACE_ROOTS: path.join(tmpRoot, 'workspace'),
@@ -394,6 +394,11 @@ async function runStartServer(flags) {
 
   try {
     const health = await waitForHealth(localUrl);
+    if (baseUrl !== localUrl) {
+      // Confirm the server is actually listening on the non-loopback interface
+      // reachable from x86sim simulators (not bound only to 127.0.0.1).
+      await waitForHealth(baseUrl, 5000);
+    }
     const fixtures = await seedScratchFixtures(localUrl, token, workspaceDir);
     const info = {
       pid: process.pid,

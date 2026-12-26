@@ -67,11 +67,73 @@ private struct PersistedServerState: Codable {
     var activeProfileID: UUID?
 }
 
+/// Describes a saved server profile whose normalized URL/origin changed during an
+/// iCloud merge or remote sync update.
+public struct ServerProfileOriginChange: Equatable, Sendable {
+    public let previous: ServerProfile
+    public let updated: ServerProfile
+
+    public init(previous: ServerProfile, updated: ServerProfile) {
+        self.previous = previous
+        self.updated = updated
+    }
+
+    public var profileID: UUID { updated.id }
+    public var oldOrigin: Origin? { previous.origin }
+    public var newOrigin: Origin? { updated.origin }
+}
+
+/// Deterministic diff computed when `ServerStore.applyMergedProfiles(_:)` replaces
+/// the local profile list so lifecycle cleanup runs for every removed profile
+/// (including same-URL ID replacements) and every origin-changed profile.
+public struct ServerProfileMergeDiff: Equatable, Sendable {
+    public let removedProfiles: [ServerProfile]
+    public let originChangedProfiles: [ServerProfileOriginChange]
+    public let previousActiveProfileID: UUID?
+    public let remainingProfiles: [ServerProfile]
+
+    public init(
+        removedProfiles: [ServerProfile] = [],
+        originChangedProfiles: [ServerProfileOriginChange] = [],
+        previousActiveProfileID: UUID? = nil,
+        remainingProfiles: [ServerProfile] = []
+    ) {
+        self.removedProfiles = removedProfiles
+        self.originChangedProfiles = originChangedProfiles
+        self.previousActiveProfileID = previousActiveProfileID
+        self.remainingProfiles = remainingProfiles
+    }
+
+    public var hasLifecycleChanges: Bool {
+        !removedProfiles.isEmpty || !originChangedProfiles.isEmpty
+    }
+}
+
+/// Lifecycle cleanup seam invoked when saved server profiles are removed (including
+/// ID replacement during merge deduplication) or changed to a different origin.
+@MainActor
+public protocol ServerProfileCleanupHandling: AnyObject {
+    func handleServerDeleted(
+        _ profile: ServerProfile,
+        remainingProfiles: [ServerProfile],
+        wasActive: Bool
+    )
+    func handleServerOriginChanged(
+        previous: ServerProfile,
+        updated: ServerProfile,
+        remainingProfiles: [ServerProfile],
+        wasActive: Bool
+    )
+}
+
 /// Manages the ordered list of saved PocketAgent servers and the active selection.
 @MainActor
 public final class ServerStore: ObservableObject {
     @Published public private(set) var profiles: [ServerProfile]
     @Published public private(set) var activeProfileID: UUID?
+    /// Optional cleanup handler invoked automatically by `applyMergedProfiles(_:)`
+    /// whenever synced merges delete profiles, replace profile IDs, or change URLs.
+    public weak var cleanupHandler: (any ServerProfileCleanupHandling)?
 
     private let persistence: ServerStorePersistence
 
@@ -266,10 +328,18 @@ public final class ServerStore: ObservableObject {
 
     /// Replaces the saved list with a deterministically merged profile array (e.g. from
     /// opt-in `PaidRelease` iCloud KVS sync) while preserving device-local metadata
-    /// (`lastVersion`, `lastConnectedAt`, and `activeProfileID` when still present).
-    public func applyMergedProfiles(_ merged: [ServerProfile]) {
-        let existingByID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
-        let existingByURL = Dictionary(uniqueKeysWithValues: profiles.map { ($0.urlString, $0) })
+    /// (`lastVersion`, `lastConnectedAt`, and `activeProfileID` when still present and
+    /// same-origin) and running lifecycle cleanup for every removed profile (including
+    /// changed profile IDs) and every origin-changed profile.
+    @discardableResult
+    public func applyMergedProfiles(
+        _ merged: [ServerProfile],
+        cleanupHandler overrideHandler: (any ServerProfileCleanupHandling)? = nil
+    ) -> ServerProfileMergeDiff {
+        let oldProfiles = profiles
+        let oldActiveID = activeProfileID
+        let existingByID = Dictionary(uniqueKeysWithValues: oldProfiles.map { ($0.id, $0) })
+        let existingByURL = Dictionary(uniqueKeysWithValues: oldProfiles.map { ($0.urlString, $0) })
 
         var next: [ServerProfile] = []
         var seenURLs: Set<String> = []
@@ -280,7 +350,8 @@ public final class ServerStore: ObservableObject {
                 continue
             }
             var resolved = incoming
-            if let local = existingByID[incoming.id] ?? existingByURL[incoming.urlString] {
+            if let local = existingByID[incoming.id] ?? existingByURL[incoming.urlString],
+               local.origin == incoming.origin && local.urlString == incoming.urlString {
                 if resolved.lastVersion == nil {
                     resolved.lastVersion = local.lastVersion
                 }
@@ -296,6 +367,24 @@ public final class ServerStore: ObservableObject {
             next.append(resolved)
         }
 
+        let nextByID = Dictionary(uniqueKeysWithValues: next.map { ($0.id, $0) })
+        var removedProfiles: [ServerProfile] = []
+        var originChangedProfiles: [ServerProfileOriginChange] = []
+        for old in oldProfiles {
+            if let updated = nextByID[old.id] {
+                if old.origin != updated.origin || old.urlString != updated.urlString {
+                    originChangedProfiles.append(
+                        ServerProfileOriginChange(previous: old, updated: updated)
+                    )
+                }
+            } else {
+                // Covers both remote deletions and same-URL ID replacements so orphaned
+                // ID-keyed local state (mTLS metadata, capture queue, offline notes,
+                // hints, Spotlight, push, cookies) is always cleaned up.
+                removedProfiles.append(old)
+            }
+        }
+
         profiles = next
         if let activeID = activeProfileID,
            next.contains(where: { $0.id == activeID }) {
@@ -307,6 +396,33 @@ public final class ServerStore: ObservableObject {
             activeProfileID = next.first?.id
         }
         persist()
+
+        let diff = ServerProfileMergeDiff(
+            removedProfiles: removedProfiles,
+            originChangedProfiles: originChangedProfiles,
+            previousActiveProfileID: oldActiveID,
+            remainingProfiles: next
+        )
+
+        if let handler = overrideHandler ?? self.cleanupHandler {
+            for removed in diff.removedProfiles {
+                handler.handleServerDeleted(
+                    removed,
+                    remainingProfiles: next,
+                    wasActive: removed.id == oldActiveID
+                )
+            }
+            for change in diff.originChangedProfiles {
+                handler.handleServerOriginChanged(
+                    previous: change.previous,
+                    updated: change.updated,
+                    remainingProfiles: next,
+                    wasActive: change.profileID == oldActiveID
+                )
+            }
+        }
+
+        return diff
     }
 
     private func persist() {

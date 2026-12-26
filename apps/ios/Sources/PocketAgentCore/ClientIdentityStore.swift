@@ -74,6 +74,25 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         let identityLabel: String
         let persistentRef: Data?
         let intermediateCertDERs: [Data]
+        /// Full 64-character lowercase SHA-256 hex digest of the leaf certificate DER
+        /// (optional for backward compatibility with records stored before rework).
+        let leafCertSHA256Hex: String?
+
+        var effectiveFingerprint: String {
+            if let hex = leafCertSHA256Hex, !hex.isEmpty {
+                return hex.lowercased()
+            }
+            return metadata.sha256FingerprintPrefix.lowercased()
+        }
+
+        var lifecycleReference: MTLSStoredIdentityReference {
+            MTLSStoredIdentityReference(
+                profileID: metadata.profileID,
+                persistentRef: persistentRef,
+                identityLabel: identityLabel,
+                certificateFingerprint: effectiveFingerprint
+            )
+        }
     }
 
     // MARK: - Import
@@ -148,6 +167,7 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         let leafDER = SecCertificateCopyData(leafCert) as Data
         let commonName = Self.sanitizedSubjectSummary(for: leafCert)
         let fingerprintPrefix = Self.sha256FingerprintPrefix(of: leafDER)
+        let fullFingerprintHex = Self.sha256FullHex(of: leafDER)
 
         // Retain intermediate CA certificates (excluding the leaf cert itself) as DER
         // so `URLCredential(identity:certificates:persistence:)` sends the full chain.
@@ -165,10 +185,18 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         lock.lock()
         defer { lock.unlock() }
 
-        // Remove any prior identity bound to this profile before writing the replacement.
+        // Remove any prior identity record bound to this profile before writing the
+        // replacement. Reference counting ensures any other profile sharing the old
+        // certificate keeps its Keychain SecIdentity intact.
         removeIdentityLocked(forProfileID: profileID)
 
-        let persistentRef = try storeSecIdentityLocked(identity, spec: spec)
+        let remainingRecords = loadAllRecordsLocked()
+        let storedItem = try storeSecIdentityLocked(
+            identity,
+            leafFingerprint: fullFingerprintHex,
+            spec: spec,
+            otherRecords: remainingRecords
+        )
 
         let metadata = MTLSClientIdentityMetadata(
             profileID: profileID,
@@ -179,9 +207,10 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         )
         let record = StoredIdentityRecord(
             metadata: metadata,
-            identityLabel: spec.identityLabel,
-            persistentRef: persistentRef,
-            intermediateCertDERs: intermediateDERs
+            identityLabel: storedItem.identityLabel,
+            persistentRef: storedItem.persistentRef,
+            intermediateCertDERs: intermediateDERs,
+            leafCertSHA256Hex: fullFingerprintHex
         )
         try saveRecordLocked(record, spec: spec)
         return metadata
@@ -317,16 +346,29 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         removeIdentity(forProfileID: profile.id)
     }
 
-    /// If a server profile's URL changes to a different origin, immediately revoke any
-    /// mTLS identity previously bound to the old origin so it can never be presented to
-    /// the new origin without explicit re-import.
+    /// If a server profile's URL changes to a different origin, revoke any stored mTLS
+    /// identity whose bound origin does not match `newOrigin` (or if `newOrigin` is not
+    /// HTTPS). Preserves a replacement identity that was already imported for `newOrigin`
+    /// during the edit flow before tapping Save.
     public func handleServerOriginChanged(
         profileID: UUID,
         oldOrigin: Origin?,
         newOrigin: Origin?
     ) {
-        guard oldOrigin != newOrigin else { return }
-        removeIdentity(forProfileID: profileID)
+        #if canImport(Security)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let existing = loadRecordLocked(forProfileID: profileID) else {
+            return
+        }
+        guard MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity(
+            storedOrigin: existing.metadata.origin,
+            newOrigin: newOrigin
+        ) else {
+            return
+        }
+        removeIdentityLocked(forProfileID: profileID)
+        #endif
     }
 
     // MARK: - Helpers
@@ -349,6 +391,16 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         #endif
     }
 
+    /// Full lowercase SHA-256 hex digest of a DER certificate for exact shared-identity
+    /// reference counting across server profiles.
+    public static func sha256FullHex(of data: Data) -> String {
+        #if canImport(CryptoKit)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        #else
+        return sha256FingerprintPrefix(of: data)
+        #endif
+    }
+
     #if canImport(Security)
     private static func sanitizedSubjectSummary(for cert: SecCertificate) -> String {
         let raw = (SecCertificateCopySubjectSummary(cert) as String?) ?? ""
@@ -366,18 +418,25 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
 
     private func storeSecIdentityLocked(
         _ identity: SecIdentity,
-        spec: MTLSKeychainQuerySpec
-    ) throws -> Data? {
-        // Delete any stale identity carrying the same label before inserting.
-        var deleteByLabel: [String: Any] = [
-            kSecClass as String: kSecClassIdentity,
-            kSecAttrLabel as String: spec.identityLabel,
-            kSecAttrSynchronizable as String: false,
-        ]
-        if let accessGroup = spec.accessGroup {
-            deleteByLabel[kSecAttrAccessGroup as String] = accessGroup
+        leafFingerprint: String,
+        spec: MTLSKeychainQuerySpec,
+        otherRecords: [StoredIdentityRecord]
+    ) throws -> (persistentRef: Data?, identityLabel: String) {
+        let labelInUseByOtherProfile = otherRecords.contains {
+            $0.metadata.profileID != spec.profileID && $0.identityLabel == spec.identityLabel
         }
-        SecItemDelete(deleteByLabel as CFDictionary)
+        if !labelInUseByOtherProfile {
+            // Delete any orphaned identity carrying only this profile's label before inserting.
+            var deleteByLabel: [String: Any] = [
+                kSecClass as String: kSecClassIdentity,
+                kSecAttrLabel as String: spec.identityLabel,
+                kSecAttrSynchronizable as String: false,
+            ]
+            if let accessGroup = spec.accessGroup {
+                deleteByLabel[kSecAttrAccessGroup as String] = accessGroup
+            }
+            SecItemDelete(deleteByLabel as CFDictionary)
+        }
 
         var addQuery: [String: Any] = [
             kSecValueRef as String: identity,
@@ -393,8 +452,9 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         var resultRef: CFTypeRef?
         var status = SecItemAdd(addQuery as CFDictionary, &resultRef)
         if status == errSecDuplicateItem {
-            // If the exact same key+cert already exists in Keychain (e.g. re-importing
-            // the same .p12), update its label/accessibility or fetch its persistent ref.
+            // The exact same key+cert already exists in Keychain (either re-importing for
+            // the same profile or sharing a corporate client cert across two server profiles).
+            // Never delete or clobber the Keychain label if another profile references it.
             var matchQuery: [String: Any] = [
                 kSecValueRef as String: identity,
                 kSecAttrSynchronizable as String: false,
@@ -407,6 +467,15 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
             var existingRef: CFTypeRef?
             let matchStatus = SecItemCopyMatching(matchQuery as CFDictionary, &existingRef)
             if matchStatus == errSecSuccess {
+                let refData = existingRef as? Data
+                let sharedOwner = otherRecords.first { other in
+                    guard other.metadata.profileID != spec.profileID else { return false }
+                    if let refData, let otherRef = other.persistentRef, refData == otherRef {
+                        return true
+                    }
+                    return other.effectiveFingerprint == leafFingerprint.lowercased()
+                }
+                let resolvedLabel = sharedOwner?.identityLabel ?? spec.identityLabel
                 var updateSearch: [String: Any] = [
                     kSecValueRef as String: identity,
                     kSecAttrSynchronizable as String: false,
@@ -414,14 +483,23 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
                 if let accessGroup = spec.accessGroup {
                     updateSearch[kSecAttrAccessGroup as String] = accessGroup
                 }
-                let updateAttrs: [String: Any] = [
-                    kSecAttrLabel as String: spec.identityLabel,
+                var updateAttrs: [String: Any] = [
                     kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
                 ]
+                if sharedOwner == nil {
+                    updateAttrs[kSecAttrLabel as String] = resolvedLabel
+                }
                 _ = SecItemUpdate(updateSearch as CFDictionary, updateAttrs as CFDictionary)
-                return existingRef as? Data
+                return (refData, resolvedLabel)
             }
-            // Fallback: delete matching identity ref and retry add once.
+            // Fallback only if no other profile references this certificate.
+            let referencedByOther = otherRecords.contains {
+                $0.metadata.profileID != spec.profileID
+                    && $0.effectiveFingerprint == leafFingerprint.lowercased()
+            }
+            guard !referencedByOther else {
+                throw MTLSImportError.keychainFailure(status: matchStatus)
+            }
             var deleteRefQuery: [String: Any] = [
                 kSecValueRef as String: identity,
                 kSecAttrSynchronizable as String: false,
@@ -436,7 +514,7 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
         guard status == errSecSuccess else {
             throw MTLSImportError.keychainFailure(status: status)
         }
-        return resultRef as? Data
+        return (resultRef as? Data, spec.identityLabel)
     }
 
     private func resolveSecIdentityLocked(for record: StoredIdentityRecord) -> SecIdentity? {
@@ -498,12 +576,22 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
     }
 
     private func removeIdentityLocked(forProfileID profileID: UUID) {
-        if let existing = loadRecordLocked(forProfileID: profileID) {
-            deleteSecIdentityLocked(record: existing)
-        }
+        let allRecords = loadAllRecordsLocked()
+        let existing = allRecords.first { $0.metadata.profileID == profileID }
+
         var metaQuery = metadataBaseQuery(account: profileID.uuidString.lowercased())
         metaQuery[kSecAttrSynchronizable as String] = false
         SecItemDelete(metaQuery as CFDictionary)
+
+        if let existing {
+            let shouldDeleteKeychainItem = MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity(
+                removing: existing.lifecycleReference,
+                allRecords: allRecords.map(\.lifecycleReference)
+            )
+            if shouldDeleteKeychainItem {
+                deleteSecIdentityLocked(record: existing)
+            }
+        }
     }
 
     private func saveRecordLocked(
@@ -588,26 +676,55 @@ public final class ClientIdentityStore: MTLSClientCredentialProvider, @unchecked
 }
 
 /// Pure in-memory `MTLSClientCredentialProvider` & lifecycle store for unit testing
-/// origin-bound mTLS challenge handling and server-removal cleanup without Keychain.
+/// origin-bound mTLS challenge handling, origin-edit re-import preservation,
+/// shared-certificate reference counting, and server-removal cleanup without Keychain.
 public final class InMemoryMTLSIdentityStore: MTLSClientCredentialProvider, @unchecked Sendable {
+    private struct Entry {
+        let origin: Origin
+        let certificateFingerprint: String
+        let persistentRef: Data
+        let identityLabel: String
+    }
+
     private let lock = NSLock()
-    private var entriesByProfileID: [UUID: (origin: Origin, credentialBox: MTLSURLCredentialBox?)] = [:]
+    private var entriesByProfileID: [UUID: Entry] = [:]
+    /// Simulated underlying Keychain items keyed by certificate fingerprint so tests
+    /// verify reference-counted deletion when two profiles share one certificate.
+    private var storedKeychainItems: [String: MTLSURLCredentialBox?] = [:]
 
     public init() {}
 
     public func register(
         profileID: UUID,
         origin: Origin,
+        certificateFingerprint: String? = nil,
         credentialBox: MTLSURLCredentialBox? = nil
     ) {
+        let fingerprint = (certificateFingerprint ?? "cert-\(profileID.uuidString.lowercased())").lowercased()
+        let persistentRef = Data("ref:\(fingerprint)".utf8)
+        let label = "label:\(fingerprint)"
         lock.lock()
-        entriesByProfileID[profileID] = (origin, credentialBox)
+        // If replacing an existing identity on this profile, apply reference-counted removal first.
+        removeIdentityLocked(forProfileID: profileID)
+        storedKeychainItems[fingerprint] = credentialBox
+        entriesByProfileID[profileID] = Entry(
+            origin: origin,
+            certificateFingerprint: fingerprint,
+            persistentRef: persistentRef,
+            identityLabel: label
+        )
         lock.unlock()
+    }
+
+    public func hasUnderlyingKeychainItem(forFingerprint fingerprint: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedKeychainItems.keys.contains(fingerprint.lowercased())
     }
 
     public func removeIdentity(forProfileID profileID: UUID) {
         lock.lock()
-        entriesByProfileID.removeValue(forKey: profileID)
+        removeIdentityLocked(forProfileID: profileID)
         lock.unlock()
     }
 
@@ -620,21 +737,66 @@ public final class InMemoryMTLSIdentityStore: MTLSClientCredentialProvider, @unc
         oldOrigin: Origin?,
         newOrigin: Origin?
     ) {
-        guard oldOrigin != newOrigin else { return }
-        removeIdentity(forProfileID: profileID)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let existing = entriesByProfileID[profileID] else { return }
+        guard MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity(
+            storedOrigin: existing.origin,
+            newOrigin: newOrigin
+        ) else {
+            return
+        }
+        removeIdentityLocked(forProfileID: profileID)
     }
 
     public func hasIdentity(forOrigin origin: Origin) -> Bool {
         guard origin.scheme == "https" else { return false }
         lock.lock()
         defer { lock.unlock() }
-        return entriesByProfileID.values.contains { $0.origin == origin }
+        return entriesByProfileID.values.contains { entry in
+            entry.origin == origin && storedKeychainItems.keys.contains(entry.certificateFingerprint)
+        }
+    }
+
+    public func hasIdentity(forProfileID profileID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entriesByProfileID[profileID] else { return false }
+        return storedKeychainItems.keys.contains(entry.certificateFingerprint)
     }
 
     public func credentialBox(forOrigin origin: Origin) -> MTLSURLCredentialBox? {
         guard origin.scheme == "https" else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        return entriesByProfileID.values.first { $0.origin == origin }?.credentialBox
+        guard let entry = entriesByProfileID.values.first(where: { $0.origin == origin }) else {
+            return nil
+        }
+        return storedKeychainItems[entry.certificateFingerprint] ?? nil
+    }
+
+    private func removeIdentityLocked(forProfileID profileID: UUID) {
+        guard let existing = entriesByProfileID[profileID] else { return }
+        let allRefs = entriesByProfileID.map { id, entry in
+            MTLSStoredIdentityReference(
+                profileID: id,
+                persistentRef: entry.persistentRef,
+                identityLabel: entry.identityLabel,
+                certificateFingerprint: entry.certificateFingerprint
+            )
+        }
+        let targetRef = MTLSStoredIdentityReference(
+            profileID: profileID,
+            persistentRef: existing.persistentRef,
+            identityLabel: existing.identityLabel,
+            certificateFingerprint: existing.certificateFingerprint
+        )
+        entriesByProfileID.removeValue(forKey: profileID)
+        if MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity(
+            removing: targetRef,
+            allRecords: allRefs
+        ) {
+            storedKeychainItems.removeValue(forKey: existing.certificateFingerprint)
+        }
     }
 }

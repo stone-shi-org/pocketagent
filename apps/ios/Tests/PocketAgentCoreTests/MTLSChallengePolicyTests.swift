@@ -437,4 +437,246 @@ final class MTLSChallengePolicyTests: XCTestCase {
         }
         XCTAssertTrue(oversizedPass.isEmpty)
     }
+
+    // MARK: - Origin-Edit Re-Import Preservation (PA-365 Round 1)
+
+    func testOriginChangePolicyPreservesReimportedIdentityAndRevokesStaleOrigin() throws {
+        let oldOrigin = try XCTUnwrap(Origin(urlString: "https://old.example.com:8443"))
+        let newOrigin = try XCTUnwrap(Origin(urlString: "https://new.example.com:8443"))
+        let httpOrigin = try XCTUnwrap(Origin(urlString: "http://new.example.com:8787"))
+
+        // Pure Foundation policy checks.
+        XCTAssertFalse(
+            MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity(
+                storedOrigin: newOrigin,
+                newOrigin: newOrigin
+            ),
+            "Identity already re-imported for the new HTTPS origin must be preserved on Save"
+        )
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity(
+                storedOrigin: oldOrigin,
+                newOrigin: newOrigin
+            ),
+            "Identity still bound to the old origin must be revoked when origin changes"
+        )
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity(
+                storedOrigin: oldOrigin,
+                newOrigin: httpOrigin
+            ),
+            "Downgrading a profile to plain HTTP must revoke any stored mTLS identity"
+        )
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity(
+                storedOrigin: oldOrigin,
+                newOrigin: nil
+            )
+        )
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity(
+                storedOrigin: nil,
+                newOrigin: newOrigin
+            )
+        )
+
+        // End-to-end edit flow simulation: edit URL old -> new, re-import cert for new
+        // BEFORE tapping Save, then invoke `handleServerOriginChanged` on Save.
+        let profile = try ServerProfile(name: "Zero Trust", urlString: "https://old.example.com:8443")
+        let store = InMemoryMTLSIdentityStore()
+        store.register(profileID: profile.id, origin: oldOrigin, certificateFingerprint: "fp-old")
+
+        // User edits URL to `newOrigin` and re-imports replacement cert before tapping Save.
+        store.register(profileID: profile.id, origin: newOrigin, certificateFingerprint: "fp-new")
+
+        // Save calls `handleServerOriginChanged(profileID:, oldOrigin:, newOrigin:)`.
+        store.handleServerOriginChanged(
+            profileID: profile.id,
+            oldOrigin: oldOrigin,
+            newOrigin: newOrigin
+        )
+        XCTAssertTrue(
+            store.hasIdentity(forOrigin: newOrigin),
+            "Re-imported identity for newOrigin must survive Save"
+        )
+        XCTAssertFalse(store.hasUnderlyingKeychainItem(forFingerprint: "fp-old"))
+        XCTAssertTrue(store.hasUnderlyingKeychainItem(forFingerprint: "fp-new"))
+
+        let newGuard = OriginGuard(allowedOrigin: newOrigin)
+        let newChallenge = MTLSChallengeMetadata(
+            authenticationMethod: NSURLAuthenticationMethodClientCertificate,
+            host: "new.example.com",
+            port: 8443,
+            protocolName: "https"
+        )
+        XCTAssertEqual(
+            MTLSChallengePolicy.evaluate(
+                challenge: newChallenge,
+                originGuard: newGuard,
+                hasRegisteredIdentity: { store.hasIdentity(forOrigin: $0) }
+            ),
+            .useClientIdentity(origin: newOrigin)
+        )
+
+        // Contrast: editing URL to a third origin WITHOUT re-importing MUST revoke `fp-new`.
+        let thirdOrigin = try XCTUnwrap(Origin(urlString: "https://third.example.com:8443"))
+        store.handleServerOriginChanged(
+            profileID: profile.id,
+            oldOrigin: newOrigin,
+            newOrigin: thirdOrigin
+        )
+        XCTAssertFalse(store.hasIdentity(forOrigin: newOrigin))
+        XCTAssertFalse(store.hasIdentity(forOrigin: thirdOrigin))
+        XCTAssertFalse(store.hasUnderlyingKeychainItem(forFingerprint: "fp-new"))
+    }
+
+    // MARK: - Shared Certificate Reference Counting (PA-365 Round 1)
+
+    func testSharedCertificateReferenceCountingPreservesKeychainItemUntilLastProfileRemoved() throws {
+        let profileA = try ServerProfile(name: "Hub A", urlString: "https://a.example.com")
+        let profileB = try ServerProfile(name: "Hub B", urlString: "https://b.example.com")
+        let profileC = try ServerProfile(name: "Hub C", urlString: "https://c.example.com")
+        let sharedRef = Data("shared-keychain-persistent-ref".utf8)
+        let distinctRef = Data("distinct-keychain-persistent-ref".utf8)
+
+        let refA = MTLSStoredIdentityReference(
+            profileID: profileA.id,
+            persistentRef: sharedRef,
+            identityLabel: "label-shared",
+            certificateFingerprint: "aaaa1111"
+        )
+        let refB = MTLSStoredIdentityReference(
+            profileID: profileB.id,
+            persistentRef: sharedRef,
+            identityLabel: "label-shared",
+            certificateFingerprint: "aaaa1111"
+        )
+        let refC = MTLSStoredIdentityReference(
+            profileID: profileC.id,
+            persistentRef: distinctRef,
+            identityLabel: "label-distinct",
+            certificateFingerprint: "bbbb2222"
+        )
+
+        // Removing Profile A while Profile B still references the same cert MUST NOT delete Keychain item.
+        XCTAssertFalse(
+            MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity(
+                removing: refA,
+                allRecords: [refA, refB, refC]
+            )
+        )
+        // Even if persistentRef is nil, matching certificateFingerprint still protects the shared item.
+        let refANoPers = MTLSStoredIdentityReference(
+            profileID: profileA.id,
+            persistentRef: nil,
+            identityLabel: "label-a",
+            certificateFingerprint: "aaaa1111"
+        )
+        let refBNoPers = MTLSStoredIdentityReference(
+            profileID: profileB.id,
+            persistentRef: nil,
+            identityLabel: "label-b",
+            certificateFingerprint: "aaaa1111"
+        )
+        XCTAssertFalse(
+            MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity(
+                removing: refANoPers,
+                allRecords: [refANoPers, refBNoPers]
+            )
+        )
+
+        // Removing Profile C (distinct cert) MAY delete its own Keychain item immediately.
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity(
+                removing: refC,
+                allRecords: [refA, refB, refC]
+            )
+        )
+        // Removing Profile B once Profile A is already gone deletes the shared item cleanly.
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity(
+                removing: refB,
+                allRecords: [refB]
+            )
+        )
+
+        // End-to-end InMemoryMTLSIdentityStore verification with shared certificate.
+        let originA = try XCTUnwrap(profileA.origin)
+        let originB = try XCTUnwrap(profileB.origin)
+        let store = InMemoryMTLSIdentityStore()
+        store.register(profileID: profileA.id, origin: originA, certificateFingerprint: "shared-corp-fp")
+        store.register(profileID: profileB.id, origin: originB, certificateFingerprint: "shared-corp-fp")
+
+        XCTAssertTrue(store.hasIdentity(forOrigin: originA))
+        XCTAssertTrue(store.hasIdentity(forOrigin: originB))
+        XCTAssertTrue(store.hasUnderlyingKeychainItem(forFingerprint: "shared-corp-fp"))
+
+        // Delete Profile A -> Profile B stays working and Keychain item stays intact.
+        store.handleServerDeleted(profileA)
+        XCTAssertFalse(store.hasIdentity(forOrigin: originA))
+        XCTAssertTrue(store.hasIdentity(forOrigin: originB))
+        XCTAssertTrue(store.hasUnderlyingKeychainItem(forFingerprint: "shared-corp-fp"))
+
+        // Delete Profile B -> last reference gone, underlying Keychain item is deleted.
+        store.handleServerDeleted(profileB)
+        XCTAssertFalse(store.hasIdentity(forOrigin: originB))
+        XCTAssertFalse(store.hasUnderlyingKeychainItem(forFingerprint: "shared-corp-fp"))
+    }
+
+    // MARK: - Share Extension mTLS Access Policy & Error Classification (PA-365 Round 1)
+
+    func testExtensionAccessPolicyAndClientCertificateErrorClassification() throws {
+        XCTAssertNil(
+            MTLSIdentityLifecyclePolicy.extensionAccessError(
+                profileUsesMTLS: true,
+                hasLocalIdentity: true
+            ),
+            "PaidRelease Share Extension with shared Keychain access group proceeds directly"
+        )
+        let missingMsg = try XCTUnwrap(
+            MTLSIdentityLifecyclePolicy.extensionAccessError(
+                profileUsesMTLS: true,
+                hasLocalIdentity: false
+            )
+        )
+        XCTAssertTrue(missingMsg.lowercased().contains("open pocketagent to send"))
+        XCTAssertNil(
+            MTLSIdentityLifecyclePolicy.extensionAccessError(
+                profileUsesMTLS: false,
+                hasLocalIdentity: false
+            )
+        )
+
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(
+                URLError(.clientCertificateRequired)
+            )
+        )
+        XCTAssertTrue(
+            MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(
+                URLError(.clientCertificateRejected)
+            )
+        )
+        XCTAssertFalse(
+            MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(
+                URLError(.timedOut)
+            )
+        )
+
+        // Verify SharedServerSnapshot round-trips `mtlsProfileIDs` and decodes legacy JSON.
+        let p1 = try ServerProfile(name: "mTLS Hub", urlString: "https://mtls.example.com")
+        let p2 = try ServerProfile(name: "Plain", urlString: "https://plain.example.com")
+        let snap = SharedServerSnapshot(
+            profiles: [p1, p2],
+            activeProfileID: p1.id,
+            mtlsProfileIDs: [p1.id, UUID()] // unknown UUID must be filtered out
+        )
+        XCTAssertEqual(snap.mtlsProfileIDs, [p1.id])
+        XCTAssertTrue(snap.hasMTLSIdentity(forProfileID: p1.id))
+        XCTAssertFalse(snap.hasMTLSIdentity(forProfileID: p2.id))
+
+        let encoded = try JSONEncoder().encode(snap)
+        let decoded = try JSONDecoder().decode(SharedServerSnapshot.self, from: encoded)
+        XCTAssertEqual(decoded.mtlsProfileIDs, [p1.id])
+    }
 }

@@ -216,35 +216,17 @@ public struct ServerSwitcherView: View {
                         let previousActiveID = store.activeProfileID
                         var removedProfiles: [ServerProfile] = []
                         for index in offsets where store.profiles.indices.contains(index) {
-                            let removed = store.profiles[index]
-                            removedProfiles.append(removed)
-                            RemotePushManager.shared.unregister(from: removed)
-                            LiveActivityManager.shared.handleServerDeleted(removed)
-                            sharedCoordinator.handleServerDeleted(removed)
-                            spotlightManager.handleServerDeleted(removed)
-                            CommandPaletteStore.shared.handleServerDeleted(removed)
-                            offlineNotesStore.handleServerDeleted(removed)
-                            handoffManager.handleServerDeleted(removed)
-                            DiagnosticsHealthTracker.shared.remove(for: removed.id)
-                            ICloudProfileSyncManager.shared.recordProfileDeleted(id: removed.id)
-                            if removed.id == previousActiveID {
-                                PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
-                            }
+                            removedProfiles.append(store.profiles[index])
                         }
                         store.delete(atOffsets: offsets)
                         let remaining = store.profiles
                         for removed in removedProfiles {
-                            keepAwake.handleServerDeleted(
-                                profileID: removed.id,
-                                wasActiveProfile: removed.id == previousActiveID,
-                                remainingProfilesEmpty: remaining.isEmpty
+                            ServerProfileLifecycleCleanup.shared.handleServerDeleted(
+                                removed,
+                                remainingProfiles: remaining,
+                                wasActive: removed.id == previousActiveID
                             )
-                            Task {
-                                await WebCacheManager.shared.evictCache(
-                                    for: removed,
-                                    remainingProfiles: remaining
-                                )
-                            }
+                            ICloudProfileSyncManager.shared.recordProfileDeleted(id: removed.id)
                         }
                         if store.activeProfile == nil {
                             onDismiss()
@@ -563,6 +545,11 @@ public struct ServerSwitcherView: View {
                                 .font(.caption)
                                 .foregroundStyle(PocketTheme.danger)
                         }
+                        if let warning = iCloudSync.lastWarningMessage {
+                            Text(warning)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.warn)
+                        }
                     }
                 } header: {
                     Text("iCloud Sync")
@@ -700,31 +687,14 @@ public struct ServerSwitcherView: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 let wasActive = profile.id == store.activeProfileID
-                RemotePushManager.shared.unregister(from: profile)
-                LiveActivityManager.shared.handleServerDeleted(profile)
-                sharedCoordinator.handleServerDeleted(profile)
-                spotlightManager.handleServerDeleted(profile)
-                CommandPaletteStore.shared.handleServerDeleted(profile)
-                offlineNotesStore.handleServerDeleted(profile)
-                handoffManager.handleServerDeleted(profile)
-                DiagnosticsHealthTracker.shared.remove(for: profile.id)
-                ICloudProfileSyncManager.shared.recordProfileDeleted(id: profile.id)
-                if wasActive {
-                    PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
-                }
                 store.delete(id: profile.id)
                 let remaining = store.profiles
-                keepAwake.handleServerDeleted(
-                    profileID: profile.id,
-                    wasActiveProfile: wasActive,
-                    remainingProfilesEmpty: remaining.isEmpty
+                ServerProfileLifecycleCleanup.shared.handleServerDeleted(
+                    profile,
+                    remainingProfiles: remaining,
+                    wasActive: wasActive
                 )
-                Task {
-                    await WebCacheManager.shared.evictCache(
-                        for: profile,
-                        remainingProfiles: remaining
-                    )
-                }
+                ICloudProfileSyncManager.shared.recordProfileDeleted(id: profile.id)
                 if store.activeProfile == nil {
                     onDismiss()
                 }

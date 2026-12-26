@@ -86,7 +86,16 @@ public final class SharedContainerCoordinator: ObservableObject {
 
     public func syncServers(profiles: [ServerProfile], activeProfileID: UUID?) {
         let previousActive = serverSnapshotStore.load()?.activeProfileID
-        let snapshot = SharedServerSnapshot(profiles: profiles, activeProfileID: activeProfileID)
+        let mtlsProfileIDs = Set(
+            profiles
+                .filter { ClientIdentityStore.shared.metadata(forProfileID: $0.id) != nil }
+                .map(\.id)
+        )
+        let snapshot = SharedServerSnapshot(
+            profiles: profiles,
+            activeProfileID: activeProfileID,
+            mtlsProfileIDs: mtlsProfileIDs
+        )
         self.activeProfileID = snapshot.activeProfileID
         if previousActive != snapshot.activeProfileID || profiles.isEmpty {
             widgetSummaryGeneration &+= 1
@@ -169,6 +178,32 @@ public final class SharedContainerCoordinator: ObservableObject {
         WatchConnectivityBridge.shared.handleServerDeleted(
             profile,
             remainingActiveProfile: remaining
+        )
+    }
+
+    /// Cleans up origin-scoped local state (mirrored cookies, queued captures,
+    /// cached hints/entities, pending meetings, widget snapshot) when a profile's
+    /// URL changes to a different origin. Caller handles origin-aware mTLS
+    /// revocation via `ClientIdentityStore.handleServerOriginChanged`.
+    public func handleServerOriginChanged(previous: ServerProfile, updated: ServerProfile) {
+        widgetSummaryGeneration &+= 1
+        entityRefreshGeneration &+= 1
+        clearSessionCookie(for: previous)
+        queueStore.removeAll(forProfileID: previous.id)
+        hintsStore.remove(forProfileID: previous.id)
+        entityCacheStore.clear(forProfileID: previous.id)
+        lastHintsRefresh.removeValue(forKey: previous.id)
+        lastEntityRefresh.removeValue(forKey: previous.id)
+        LongFormAudioRecorder.shared.handleServerDeleted(previous)
+        if widgetSnapshotStore.load()?.profileID == previous.id {
+            widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
+        }
+        refreshPendingCounts()
+        reloadWidgets()
+        WatchConnectivityBridge.shared.handleServerDeleted(
+            previous,
+            remainingActiveProfile: updated
         )
     }
 
@@ -307,17 +342,20 @@ public final class SharedContainerCoordinator: ObservableObject {
             return
         }
         guard let baseURL = profile.url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString),
               let cookieHeader = await webKitCookies.cookieHeader(for: baseURL),
               !cookieHeader.isEmpty else {
             return
         }
 
+        let delegate = SameOriginRedirectDelegate(originGuard: originGuard)
         var hints = hintsStore.load(forProfileID: profile.id) ?? SharedCaptureHints(profileID: profile.id)
         var didUpdate = false
 
         if profile.kind == .hub,
            let hostsReq = CaptureRequestBuilder.listHubHostsRequest(baseURLString: profile.urlString, cookieHeader: cookieHeader),
-           let (data, resp) = try? await session.data(for: hostsReq),
+           let (data, resp) = try? await session.data(for: hostsReq, delegate: delegate),
+           !delegate.didBlockCrossOriginRedirect,
            let http = resp as? HTTPURLResponse,
            (200...299).contains(http.statusCode) {
             struct HostsEnvelope: Decodable {
@@ -338,7 +376,8 @@ public final class SharedContainerCoordinator: ObservableObject {
             hostID: hostForVaults,
             cookieHeader: cookieHeader
         ),
-           let (data, resp) = try? await session.data(for: vaultsReq),
+           let (data, resp) = try? await session.data(for: vaultsReq, delegate: delegate),
+           !delegate.didBlockCrossOriginRedirect,
            let http = resp as? HTTPURLResponse,
            (200...299).contains(http.statusCode) {
             struct VaultsEnvelope: Decodable {

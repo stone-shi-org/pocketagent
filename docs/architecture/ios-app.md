@@ -687,21 +687,34 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     returns `.performDefaultHandling` for `NSURLAuthenticationMethodServerTrust` (never weakening OS TLS verification).
     `ClientIdentityStore` (`#if canImport(Security)`) imports `.p12`/`.pfx` bundles picked via `UIDocumentPickerViewController`
     into device-only Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false` —
-    never synced to iCloud, never exported/logged), zeroes passphrase UTF-8 buffers immediately via `memset_s`, and
-    revokes identities immediately on server profile deletion or origin edit. Wired into both `WKNavigationDelegate`
-    (`PocketWebViewController` + macOS `MacShellWindowView`) and all native `URLSession` transports via
-    `SameOriginRedirectDelegate` (`URLSessionHeadlessTransport`, `URLSessionCaptureTransport`,
-    `URLSessionStudyMasteryTransport`, `URLSessionStructuredSocket`, `URLSessionHTTPTransport` / `HealthProbe`,
-    `RemotePushManager`, `LiveActivityManager`), `QuickLookPresenter`, and `AssetPrefetchRunner`.
+    never synced to iCloud, never exported/logged), zeroes passphrase UTF-8 buffers immediately via `memset_s`, reference-counts
+    shared Keychain `SecIdentity` items across server profiles (`MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity`)
+    so removing one profile never breaks another profile using the same `.p12`, and revokes only identities bound to a
+    stale origin on URL edit (`MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity`, preserving a replacement `.p12`
+    already imported for the new origin before Save). Wired into `WKNavigationDelegate` (`PocketWebViewController` +
+    macOS `MacShellWindowView`) and all native `URLSession` transports via `SameOriginRedirectDelegate` (including
+    `SharedContainerCoordinator.refreshCaptureHints` and `ShareComposeView`). **Share Extension Keychain decision:**
+    `FreeDev`/`FreeRelease` targets remain 100% free of `keychain-access-groups` and embed no Share Extension;
+    `PaidRelease` (`PocketAgentPaid` + `PocketAgentShareExtension` + `PocketAgentWidgetsExtension`) shares
+    `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`, which `ClientIdentityStore` passes as `kSecAttrAccessGroup`
+    so the Share Extension can present the client identity directly on signed `PaidRelease` installs. Whenever an mTLS
+    profile's identity is inaccessible from the Share Extension process (tracked via non-secret `SharedServerSnapshot.mtlsProfileIDs`
+    or TLS `-1205`/`-1206` errors), `ShareComposeView` fails fast with an explicit *"open PocketAgent to send"* message
+    instead of failing silently.
   - **Multi-device non-secret profile & macro sync via iCloud KVS (`ICloudProfileSync.swift`, `ICloudProfileSyncManager.swift`, `PocketAgent-PaidRelease.entitlements`; `PaidRelease` only):**
     `com.apple.developer.ubiquity-kvstore-identifier` lives strictly in `Resources/PocketAgent-PaidRelease.entitlements`
     (`FreeDev` / `FreeRelease` remain 100% free of iCloud entitlements and never reference `NSUbiquitousKeyValueStore`).
-    Pure Foundation models, strict zero-secret schema validator (`ICloudSyncSchemaGuard`), and commutative/idempotent
-    last-write-wins + 30-day tombstone pruning merger (`ICloudSyncMerger`) live unguarded in `PocketAgentCore`
-    (macOS 14+ & `x86sim` unit-testable), while `UbiquitousICloudKeyValueStore`, external-change observation, and the
-    opt-in **Sync Server List & Macros via iCloud** toggle in `ServerSwitcherView` (strictly OFF by default, disabled
-    while App Lock is active) are compiled strictly under `#if PAID_RELEASE`. Syncs ONLY normalized `ServerProfile`
-    URLs + display labels/kinds and validated `TerminalMacroStore` snippets — cookies, session IDs, tokens, APNs tokens,
+    Pure Foundation models, strict zero-secret schema validator (`ICloudSyncSchemaGuard`, sharing the exact same
+    `TerminalMacroValidator.looksLikeSecret` rules as local macro validation so locally accepted macros are never silently
+    dropped on sync), and commutative/idempotent last-write-wins + 30-day tombstone pruning merger (`ICloudSyncMerger`,
+    preserving explicit macro drag order via independent `sortOrder`/`orderUpdatedAtEpochMs` LWW and recording tombstones
+    for removed custom macros on `resetToDefaults()`) live unguarded in `PocketAgentCore` (macOS 14+ & `x86sim`
+    unit-testable), while `UbiquitousICloudKeyValueStore`, external-change observation, `ServerProfileLifecycleCleanup`
+    (cleaning up mTLS identities, mirrored cookies, offline notes, capture queue, hints, Spotlight, push, and WebKit
+    cache for every synced deletion, URL/origin change, and deduplicated profile-ID replacement), and the opt-in
+    **Sync Server List & Macros via iCloud** toggle in `ServerSwitcherView` (strictly OFF by default, disabled while
+    App Lock is active) are compiled strictly under `#if PAID_RELEASE`. Syncs ONLY normalized `ServerProfile` URLs +
+    display labels/kinds and validated `TerminalMacroStore` snippets — cookies, session IDs, tokens, APNs tokens,
     mTLS identities, Spotlight indexes, notes, transcripts, and offline captures can never be serialized into KVS.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in

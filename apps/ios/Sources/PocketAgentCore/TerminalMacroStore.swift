@@ -39,7 +39,7 @@ public enum TerminalMacroValidationError: Error, Equatable, LocalizedError, Send
         case .maxMacrosReached:
             return "Maximum of \(TerminalMacroLimits.maxMacros) macros reached."
         case .secretLikeContent:
-            return "Macros must contain non-secret commands only (no tokens, keys, or passwords)."
+            return "Macros must contain non-secret commands only (no tokens, cookies, authorization headers, keys, or passwords)."
         case .invalidID:
             return "Macro identifier is invalid."
         case .notFound:
@@ -58,21 +58,51 @@ public struct TerminalMacro: Identifiable, Codable, Equatable, Hashable, Sendabl
     public var sequence: String
     /// When true, appends `\r` on dispatch unless `sequence` already ends with `\r` or `\n`.
     public var sendEnter: Bool
-    /// Epoch milliseconds for deterministic merge/sync readiness (PA-365).
+    /// Epoch milliseconds for content LWW merge/sync readiness (PA-365).
     public var updatedAtEpochMs: Int64
+    /// Explicit zero-based display order preserved across drag reorder and iCloud sync.
+    public var sortOrder: Int
+    /// Independent LWW timestamp for `sortOrder` so reordering never clobbers content
+    /// edits or resurrects deleted macros during iCloud merge.
+    public var orderUpdatedAtEpochMs: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case sequence
+        case sendEnter
+        case updatedAtEpochMs
+        case sortOrder
+        case orderUpdatedAtEpochMs
+    }
 
     public init(
         id: String,
         label: String,
         sequence: String,
         sendEnter: Bool = false,
-        updatedAtEpochMs: Int64 = 0
+        updatedAtEpochMs: Int64 = 0,
+        sortOrder: Int = 0,
+        orderUpdatedAtEpochMs: Int64 = 0
     ) {
         self.id = id
         self.label = label
         self.sequence = sequence
         self.sendEnter = sendEnter
         self.updatedAtEpochMs = updatedAtEpochMs
+        self.sortOrder = max(0, sortOrder)
+        self.orderUpdatedAtEpochMs = max(0, orderUpdatedAtEpochMs)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.label = try container.decode(String.self, forKey: .label)
+        self.sequence = try container.decode(String.self, forKey: .sequence)
+        self.sendEnter = try container.decodeIfPresent(Bool.self, forKey: .sendEnter) ?? false
+        self.updatedAtEpochMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtEpochMs) ?? 0
+        self.sortOrder = max(0, try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0)
+        self.orderUpdatedAtEpochMs = max(0, try container.decodeIfPresent(Int64.self, forKey: .orderUpdatedAtEpochMs) ?? 0)
     }
 
     /// Raw byte sequence sent to xterm.js via `pocketagent:native-key`.
@@ -133,6 +163,16 @@ public enum TerminalMacroValidator {
         "access_token=",
     ]
 
+    private static let secretSubstrings = [
+        "-----begin ",
+        "bearer ",
+        "pocketagent_sid=",
+        "pocketagent_hub_sid=",
+        "set-cookie:",
+        "cookie:",
+        "authorization:",
+    ]
+
     public static func isValidID(_ id: String) -> Bool {
         guard !id.isEmpty,
               id.count <= TerminalMacroLimits.maxIDLength,
@@ -142,11 +182,14 @@ public enum TerminalMacroValidator {
         return id.range(of: idPattern, options: .regularExpression) != nil
     }
 
-    /// Rejects obvious credential literals so non-secret macro storage never holds secrets.
+    /// Rejects obvious credential literals, cookies, and authorization headers so
+    /// local macro validation and iCloud KVS sync share the exact same secret rules.
     public static func looksLikeSecret(_ text: String) -> Bool {
         let lower = text.lowercased()
-        if lower.contains("-----begin ") || lower.contains("bearer ") {
-            return true
+        for needle in secretSubstrings {
+            if lower.contains(needle) {
+                return true
+            }
         }
         for key in secretAssignments {
             if lower.contains(key) {
@@ -348,35 +391,45 @@ public final class TerminalMacroStore: ObservableObject {
             label: "git status",
             sequence: "git status",
             sendEnter: true,
-            updatedAtEpochMs: 1
+            updatedAtEpochMs: 1,
+            sortOrder: 0,
+            orderUpdatedAtEpochMs: 1
         ),
         TerminalMacro(
             id: "default.git-diff",
             label: "git diff",
             sequence: "git diff",
             sendEnter: true,
-            updatedAtEpochMs: 1
+            updatedAtEpochMs: 1,
+            sortOrder: 1,
+            orderUpdatedAtEpochMs: 1
         ),
         TerminalMacro(
             id: "default.tmux-ls",
             label: "tmux ls",
             sequence: "tmux ls",
             sendEnter: true,
-            updatedAtEpochMs: 1
+            updatedAtEpochMs: 1,
+            sortOrder: 2,
+            orderUpdatedAtEpochMs: 1
         ),
         TerminalMacro(
             id: "default.tmux-copy-mode",
             label: "Ctrl+B [",
             sequence: "\u{02}[",
             sendEnter: false,
-            updatedAtEpochMs: 1
+            updatedAtEpochMs: 1,
+            sortOrder: 3,
+            orderUpdatedAtEpochMs: 1
         ),
         TerminalMacro(
             id: "default.ctrl-c",
             label: "Ctrl+C",
             sequence: "\u{03}",
             sendEnter: false,
-            updatedAtEpochMs: 1
+            updatedAtEpochMs: 1,
+            sortOrder: 4,
+            orderUpdatedAtEpochMs: 1
         ),
     ]
 
@@ -384,9 +437,12 @@ public final class TerminalMacroStore: ObservableObject {
 
     @Published public private(set) var macros: [TerminalMacro]
     @Published public private(set) var lastUpdatedAtEpochMs: Int64
-    /// Optional hook invoked when a user deletes one or more macros (used by
-    /// `PaidRelease` iCloud KVS sync to record deterministic deletion tombstones).
+    /// Optional hook invoked per deleted macro ID (used by tests or single-item observers).
     public var onMacroDeleted: ((String, Int64) -> Void)?
+    /// Optional batched hook invoked when one or more macros are deleted (including
+    /// custom macros cleared by `resetToDefaults()`) so `PaidRelease` iCloud KVS sync
+    /// records all deletion tombstones before pushing once.
+    public var onMacrosDeleted: (([String], Int64) -> Void)?
 
     private let persistence: TerminalMacroPersistence
     private let nowProvider: () -> Int64
@@ -426,12 +482,15 @@ public final class TerminalMacroStore: ObservableObject {
             throw TerminalMacroValidationError.invalidID
         }
         let now = nowProvider()
+        let nextOrder = (macros.map(\.sortOrder).max() ?? -1) + 1
         let macro = TerminalMacro(
             id: resolvedID,
             label: cleanLabel,
             sequence: cleanSequence,
             sendEnter: sendEnter,
-            updatedAtEpochMs: now
+            updatedAtEpochMs: now,
+            sortOrder: nextOrder,
+            orderUpdatedAtEpochMs: now
         )
         macros.append(macro)
         lastUpdatedAtEpochMs = now
@@ -451,13 +510,16 @@ public final class TerminalMacroStore: ObservableObject {
         }
         let cleanLabel = try TerminalMacroValidator.validateLabel(label)
         let cleanSequence = try TerminalMacroValidator.validateSequence(sequence)
+        let existing = macros[index]
         let now = nowProvider()
         let updated = TerminalMacro(
             id: id,
             label: cleanLabel,
             sequence: cleanSequence,
             sendEnter: sendEnter,
-            updatedAtEpochMs: now
+            updatedAtEpochMs: now,
+            sortOrder: existing.sortOrder,
+            orderUpdatedAtEpochMs: existing.orderUpdatedAtEpochMs
         )
         macros[index] = updated
         lastUpdatedAtEpochMs = now
@@ -480,12 +542,11 @@ public final class TerminalMacroStore: ObservableObject {
         let deletedAt = nowProvider()
         lastUpdatedAtEpochMs = deletedAt
         persist()
-        for removedID in removedIDs {
-            onMacroDeleted?(removedID, deletedAt)
-        }
+        notifyMacrosDeleted(removedIDs, atEpochMs: deletedAt)
     }
 
-    /// Reorders macros using SwiftUI `List.onMove` semantics.
+    /// Reorders macros using SwiftUI `List.onMove` semantics and stamps explicit
+    /// `sortOrder` + `orderUpdatedAtEpochMs` so drag reorder survives iCloud merge.
     public func move(fromOffsets source: IndexSet, toOffset destination: Int) {
         let validSource = source.filter { macros.indices.contains($0) }.sorted()
         guard !validSource.isEmpty else { return }
@@ -499,14 +560,48 @@ public final class TerminalMacroStore: ObservableObject {
             macros.remove(at: index)
         }
         macros.insert(contentsOf: moving, at: max(0, min(insertIndex, macros.count)))
-        lastUpdatedAtEpochMs = nowProvider()
+        let now = nowProvider()
+        for idx in macros.indices {
+            macros[idx].sortOrder = idx
+            macros[idx].orderUpdatedAtEpochMs = now
+        }
+        lastUpdatedAtEpochMs = now
         persist()
     }
 
+    /// Resets the catalog to the 5 built-in default macros, stamps their timestamps
+    /// to `now` (so restored defaults win over older remote tombstones/edits/orders),
+    /// and records deletion tombstones for every removed non-default macro so custom
+    /// macros do not resurrect from iCloud.
     public func resetToDefaults() {
-        macros = Self.defaultMacros
-        lastUpdatedAtEpochMs = nowProvider()
+        let now = nowProvider()
+        let defaultIDs = Set(Self.defaultMacros.map(\.id))
+        let removedIDs = macros.map(\.id).filter { !defaultIDs.contains($0) }
+
+        macros = Self.defaultMacros.enumerated().map { idx, item in
+            TerminalMacro(
+                id: item.id,
+                label: item.label,
+                sequence: item.sequence,
+                sendEnter: item.sendEnter,
+                updatedAtEpochMs: now,
+                sortOrder: idx,
+                orderUpdatedAtEpochMs: now
+            )
+        }
+        lastUpdatedAtEpochMs = now
         persist()
+        if !removedIDs.isEmpty {
+            notifyMacrosDeleted(removedIDs, atEpochMs: now)
+        }
+    }
+
+    private func notifyMacrosDeleted(_ removedIDs: [String], atEpochMs deletedAt: Int64) {
+        guard !removedIDs.isEmpty else { return }
+        onMacrosDeleted?(removedIDs, deletedAt)
+        for removedID in removedIDs {
+            onMacroDeleted?(removedID, deletedAt)
+        }
     }
 
     public func exportSnapshot() -> TerminalMacroCatalogSnapshot {
@@ -540,9 +635,18 @@ public final class TerminalMacroStore: ObservableObject {
                     label: cleanLabel,
                     sequence: cleanSequence,
                     sendEnter: entry.sendEnter,
-                    updatedAtEpochMs: entry.updatedAtEpochMs
+                    updatedAtEpochMs: entry.updatedAtEpochMs,
+                    sortOrder: entry.sortOrder,
+                    orderUpdatedAtEpochMs: entry.orderUpdatedAtEpochMs
                 )
             )
+        }
+        let needsLegacyOrder = validated.count > 1
+            && validated.allSatisfy { $0.sortOrder == 0 && $0.orderUpdatedAtEpochMs == 0 }
+        if needsLegacyOrder {
+            for idx in validated.indices {
+                validated[idx].sortOrder = idx
+            }
         }
         macros = validated
         lastUpdatedAtEpochMs = max(snapshot.updatedAtEpochMs, nowProvider())
@@ -574,9 +678,18 @@ public final class TerminalMacroStore: ObservableObject {
                     label: cleanLabel,
                     sequence: cleanSequence,
                     sendEnter: item.sendEnter,
-                    updatedAtEpochMs: item.updatedAtEpochMs
+                    updatedAtEpochMs: item.updatedAtEpochMs,
+                    sortOrder: item.sortOrder,
+                    orderUpdatedAtEpochMs: item.orderUpdatedAtEpochMs
                 )
             )
+        }
+        let needsLegacyOrder = valid.count > 1
+            && valid.allSatisfy { $0.sortOrder == 0 && $0.orderUpdatedAtEpochMs == 0 }
+        if needsLegacyOrder {
+            for idx in valid.indices {
+                valid[idx].sortOrder = idx
+            }
         }
         return valid
     }

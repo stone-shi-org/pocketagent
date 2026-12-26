@@ -1273,6 +1273,7 @@ public struct ServerOnboardingView: View {
                     select: true
                 )
             case .edit(let existing):
+                let wasActive = existing.id == store.activeProfileID
                 saved = try store.update(
                     id: existing.id,
                     name: nameInput,
@@ -1280,12 +1281,29 @@ public struct ServerOnboardingView: View {
                     kind: probedKind == .unknown ? existing.kind : probedKind,
                     lastVersion: probedVersion ?? existing.lastVersion
                 )
-                ClientIdentityStore.shared.handleServerOriginChanged(
-                    profileID: existing.id,
-                    oldOrigin: existing.origin,
-                    newOrigin: saved.origin
-                )
+                if existing.origin != saved.origin || existing.urlString != saved.urlString {
+                    // Origin-aware cleanup: preserves a replacement `.p12` already
+                    // imported for `saved.origin` before tapping Save, while revoking
+                    // any stale cert bound to `existing.origin` and clearing old cookies,
+                    // push registration, capture queue, offline notes, and web cache.
+                    ServerProfileLifecycleCleanup.shared.handleServerOriginChanged(
+                        previous: existing,
+                        updated: saved,
+                        remainingProfiles: store.profiles,
+                        wasActive: wasActive
+                    )
+                } else {
+                    ClientIdentityStore.shared.handleServerOriginChanged(
+                        profileID: existing.id,
+                        oldOrigin: existing.origin,
+                        newOrigin: saved.origin
+                    )
+                }
             }
+            SharedContainerCoordinator.shared.syncServers(
+                profiles: store.profiles,
+                activeProfileID: store.activeProfileID
+            )
             didCommitServer = true
             onComplete?(saved)
         } catch {

@@ -145,13 +145,27 @@ public struct SyncedTerminalMacroRecord: Codable, Equatable, Hashable, Sendable 
     public let sequence: String
     public let sendEnter: Bool
     public let updatedAtEpochMs: Int64
+    public let sortOrder: Int
+    public let orderUpdatedAtEpochMs: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case sequence
+        case sendEnter
+        case updatedAtEpochMs
+        case sortOrder
+        case orderUpdatedAtEpochMs
+    }
 
     public init(
         id: String,
         label: String,
         sequence: String,
         sendEnter: Bool,
-        updatedAtEpochMs: Int64
+        updatedAtEpochMs: Int64,
+        sortOrder: Int = 0,
+        orderUpdatedAtEpochMs: Int64 = 0
     ) throws {
         guard TerminalMacroValidator.isValidID(id) else {
             throw ICloudSyncError.malformedPayload
@@ -166,15 +180,33 @@ public struct SyncedTerminalMacroRecord: Codable, Equatable, Hashable, Sendable 
         } catch {
             throw ICloudSyncError.malformedPayload
         }
-        if ICloudSyncSchemaGuard.containsSecretPattern(cleanLabel)
-            || ICloudSyncSchemaGuard.containsSecretPattern(cleanSequence) {
-            throw ICloudSyncError.forbiddenSecretDetected("macro")
-        }
         self.id = id
         self.label = cleanLabel
         self.sequence = cleanSequence
         self.sendEnter = sendEnter
         self.updatedAtEpochMs = max(0, updatedAtEpochMs)
+        self.sortOrder = max(0, sortOrder)
+        self.orderUpdatedAtEpochMs = max(0, orderUpdatedAtEpochMs)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        let label = try container.decode(String.self, forKey: .label)
+        let sequence = try container.decode(String.self, forKey: .sequence)
+        let sendEnter = try container.decodeIfPresent(Bool.self, forKey: .sendEnter) ?? false
+        let updatedAtEpochMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtEpochMs) ?? 0
+        let sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        let orderUpdatedAtEpochMs = try container.decodeIfPresent(Int64.self, forKey: .orderUpdatedAtEpochMs) ?? 0
+        try self.init(
+            id: id,
+            label: label,
+            sequence: sequence,
+            sendEnter: sendEnter,
+            updatedAtEpochMs: updatedAtEpochMs,
+            sortOrder: sortOrder,
+            orderUpdatedAtEpochMs: orderUpdatedAtEpochMs
+        )
     }
 
     public init(macro: TerminalMacro) throws {
@@ -183,7 +215,9 @@ public struct SyncedTerminalMacroRecord: Codable, Equatable, Hashable, Sendable 
             label: macro.label,
             sequence: macro.sequence,
             sendEnter: macro.sendEnter,
-            updatedAtEpochMs: macro.updatedAtEpochMs
+            updatedAtEpochMs: macro.updatedAtEpochMs,
+            sortOrder: macro.sortOrder,
+            orderUpdatedAtEpochMs: macro.orderUpdatedAtEpochMs
         )
     }
 
@@ -193,7 +227,9 @@ public struct SyncedTerminalMacroRecord: Codable, Equatable, Hashable, Sendable 
             label: label,
             sequence: sequence,
             sendEnter: sendEnter,
-            updatedAtEpochMs: updatedAtEpochMs
+            updatedAtEpochMs: updatedAtEpochMs,
+            sortOrder: sortOrder,
+            orderUpdatedAtEpochMs: orderUpdatedAtEpochMs
         )
     }
 }
@@ -269,6 +305,8 @@ public enum ICloudSyncSchemaGuard {
         "sequence",
         "sendEnter",
         "updatedAtEpochMs",
+        "sortOrder",
+        "orderUpdatedAtEpochMs",
     ]
 
     public static let allowedTombstoneKeys: Set<String> = [
@@ -322,27 +360,12 @@ public enum ICloudSyncSchemaGuard {
         "prompts",
     ]
 
-    private static let forbiddenSubstrings: [String] = [
-        "pocketagent_sid=",
-        "pocketagent_hub_sid=",
-        "set-cookie:",
-        "cookie:",
-        "authorization:",
-        "-----begin ",
-        "bearer ",
-    ]
-
+    /// Delegates strictly to `TerminalMacroValidator.looksLikeSecret` so local
+    /// macro validation and iCloud KVS sync enforce the exact same secret rules
+    /// (preventing any locally accepted macro from ever being rejected or dropped
+    /// during iCloud sync).
     public static func containsSecretPattern(_ text: String) -> Bool {
-        if TerminalMacroValidator.looksLikeSecret(text) {
-            return true
-        }
-        let lower = text.lowercased()
-        for needle in forbiddenSubstrings {
-            if lower.contains(needle) {
-                return true
-            }
-        }
-        return false
+        TerminalMacroValidator.looksLikeSecret(text)
     }
 
     /// Validates `payload` against the strict non-secret schema and serializes it
@@ -375,7 +398,9 @@ public enum ICloudSyncSchemaGuard {
                 label: macro.label,
                 sequence: macro.sequence,
                 sendEnter: macro.sendEnter,
-                updatedAtEpochMs: macro.updatedAtEpochMs
+                updatedAtEpochMs: macro.updatedAtEpochMs,
+                sortOrder: macro.sortOrder,
+                orderUpdatedAtEpochMs: macro.orderUpdatedAtEpochMs
             )
         }
 
@@ -430,7 +455,9 @@ public enum ICloudSyncSchemaGuard {
                 label: macro.label,
                 sequence: macro.sequence,
                 sendEnter: macro.sendEnter,
-                updatedAtEpochMs: macro.updatedAtEpochMs
+                updatedAtEpochMs: macro.updatedAtEpochMs,
+                sortOrder: macro.sortOrder,
+                orderUpdatedAtEpochMs: macro.orderUpdatedAtEpochMs
             )
             cleanMacros.append(validated)
         }
@@ -565,6 +592,7 @@ public enum ICloudSyncMerger {
             remote.updatedAtEpochMs,
             mergedProfiles.map(\.updatedAtEpochMs).max() ?? 0,
             mergedMacros.map(\.updatedAtEpochMs).max() ?? 0,
+            mergedMacros.map(\.orderUpdatedAtEpochMs).max() ?? 0,
             mergedProfileTombstones.map(\.deletedAtEpochMs).max() ?? 0,
             mergedMacroTombstones.map(\.deletedAtEpochMs).max() ?? 0
         )
@@ -710,17 +738,21 @@ public enum ICloudSyncMerger {
                 label: candidate.label,
                 sequence: candidate.sequence,
                 sendEnter: candidate.sendEnter,
-                updatedAtEpochMs: candidate.updatedAtEpochMs
+                updatedAtEpochMs: candidate.updatedAtEpochMs,
+                sortOrder: candidate.sortOrder,
+                orderUpdatedAtEpochMs: candidate.orderUpdatedAtEpochMs
             ) else {
                 continue
             }
             if let existing = byID[sanitized.id] {
-                byID[sanitized.id] = pickWinningMacro(existing, sanitized)
+                byID[sanitized.id] = mergeSingleMacro(existing, sanitized)
             } else {
                 byID[sanitized.id] = sanitized
             }
         }
 
+        // Tombstones compare strictly against content `updatedAtEpochMs` so dragging
+        // another macro (which bumps `orderUpdatedAtEpochMs`) never resurrects a deleted macro.
         let surviving = byID.values.filter { record in
             if let deletedAt = tombstones[record.id],
                deletedAt >= record.updatedAtEpochMs {
@@ -729,18 +761,46 @@ public enum ICloudSyncMerger {
             return true
         }
 
+        // Deterministic explicit order preservation: `sortOrder` ascending, then
+        // `orderUpdatedAtEpochMs` ascending, then `id` ascending.
         return surviving
             .sorted { lhs, rhs in
-                if lhs.id != rhs.id {
-                    return lhs.id < rhs.id
+                if lhs.sortOrder != rhs.sortOrder {
+                    return lhs.sortOrder < rhs.sortOrder
                 }
-                return lhs.updatedAtEpochMs > rhs.updatedAtEpochMs
+                if lhs.orderUpdatedAtEpochMs != rhs.orderUpdatedAtEpochMs {
+                    return lhs.orderUpdatedAtEpochMs < rhs.orderUpdatedAtEpochMs
+                }
+                return lhs.id < rhs.id
             }
             .prefix(ICloudSyncConfig.maxMacros)
             .map { $0 }
     }
 
-    private static func pickWinningMacro(
+    /// Commutatively and associatively merges two versions of the same macro ID,
+    /// resolving content fields by `updatedAtEpochMs` (LWW) and explicit display
+    /// `sortOrder` independently by `orderUpdatedAtEpochMs` (LWW).
+    private static func mergeSingleMacro(
+        _ a: SyncedTerminalMacroRecord,
+        _ b: SyncedTerminalMacroRecord
+    ) -> SyncedTerminalMacroRecord {
+        let contentWinner = pickWinningMacroContent(a, b)
+        let orderWinner = pickWinningMacroOrder(a, b)
+        if let combined = try? SyncedTerminalMacroRecord(
+            id: contentWinner.id,
+            label: contentWinner.label,
+            sequence: contentWinner.sequence,
+            sendEnter: contentWinner.sendEnter,
+            updatedAtEpochMs: contentWinner.updatedAtEpochMs,
+            sortOrder: orderWinner.sortOrder,
+            orderUpdatedAtEpochMs: orderWinner.orderUpdatedAtEpochMs
+        ) {
+            return combined
+        }
+        return contentWinner
+    }
+
+    private static func pickWinningMacroContent(
         _ a: SyncedTerminalMacroRecord,
         _ b: SyncedTerminalMacroRecord
     ) -> SyncedTerminalMacroRecord {
@@ -755,6 +815,24 @@ public enum ICloudSyncMerger {
         }
         if a.sendEnter != b.sendEnter {
             return a.sendEnter ? a : b
+        }
+        return a
+    }
+
+    private static func pickWinningMacroOrder(
+        _ a: SyncedTerminalMacroRecord,
+        _ b: SyncedTerminalMacroRecord
+    ) -> SyncedTerminalMacroRecord {
+        let aOrderTS = a.orderUpdatedAtEpochMs > 0 ? a.orderUpdatedAtEpochMs : a.updatedAtEpochMs
+        let bOrderTS = b.orderUpdatedAtEpochMs > 0 ? b.orderUpdatedAtEpochMs : b.updatedAtEpochMs
+        if aOrderTS != bOrderTS {
+            return aOrderTS > bOrderTS ? a : b
+        }
+        if a.sortOrder != b.sortOrder {
+            return a.sortOrder < b.sortOrder ? a : b
+        }
+        if a.orderUpdatedAtEpochMs != b.orderUpdatedAtEpochMs {
+            return a.orderUpdatedAtEpochMs > b.orderUpdatedAtEpochMs ? a : b
         }
         return a
     }
@@ -856,19 +934,28 @@ public struct ICloudSyncResult: Equatable, Sendable {
     public let payload: ICloudSyncPayload
     public let serializedByteCount: Int
     public let syncedAtEpochMs: Int64
+    /// IDs of any local macros that failed schema/secret validation and were withheld
+    /// from iCloud KVS with a visible warning rather than silently dropped.
+    public let excludedLocalMacroIDs: [String]
+    /// Non-secret user-visible warnings produced during sync (never contains secrets).
+    public let warnings: [String]
 
     public init(
         mergedProfiles: [ServerProfile],
         mergedMacros: [TerminalMacro],
         payload: ICloudSyncPayload,
         serializedByteCount: Int,
-        syncedAtEpochMs: Int64
+        syncedAtEpochMs: Int64,
+        excludedLocalMacroIDs: [String] = [],
+        warnings: [String] = []
     ) {
         self.mergedProfiles = mergedProfiles
         self.mergedMacros = mergedMacros
         self.payload = payload
         self.serializedByteCount = serializedByteCount
         self.syncedAtEpochMs = syncedAtEpochMs
+        self.excludedLocalMacroIDs = excludedLocalMacroIDs
+        self.warnings = warnings
     }
 }
 
@@ -958,13 +1045,22 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
         id: String,
         atEpochMs nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
-        guard TerminalMacroValidator.isValidID(id) else { return }
+        recordMacrosDeleted(ids: [id], atEpochMs: nowEpochMs)
+    }
+
+    public func recordMacrosDeleted(
+        ids: [String],
+        atEpochMs nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        let validIDs = ids.filter { TerminalMacroValidator.isValidID($0) }
+        guard !validIDs.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
         var ledger = loadTombstonesLocked()
+        let newTombstones = validIDs.map { SyncTombstone(id: $0, deletedAtEpochMs: nowEpochMs) }
         ledger.macroTombstones = ICloudSyncMerger.mergeAndPruneTombstones(
             local: ledger.macroTombstones,
-            remote: [SyncTombstone(id: id, deletedAtEpochMs: nowEpochMs)],
+            remote: newTombstones,
             nowEpochMs: nowEpochMs,
             caseInsensitiveID: false
         )
@@ -990,8 +1086,30 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
 
         let ledger = loadTombstones()
 
-        let syncedLocalProfiles = localProfiles.compactMap { try? SyncedServerProfileRecord(profile: $0) }
-        let syncedLocalMacros = localMacros.compactMap { try? SyncedTerminalMacroRecord(macro: $0) }
+        var syncedLocalProfiles: [SyncedServerProfileRecord] = []
+        var warnings: [String] = []
+        for profile in localProfiles {
+            do {
+                syncedLocalProfiles.append(try SyncedServerProfileRecord(profile: profile))
+            } catch {
+                warnings.append("Skipped syncing server \"\(profile.urlString)\": \(error.localizedDescription)")
+            }
+        }
+
+        var syncedLocalMacros: [SyncedTerminalMacroRecord] = []
+        var excludedLocalMacroIDs: [String] = []
+        for macro in localMacros {
+            do {
+                syncedLocalMacros.append(try SyncedTerminalMacroRecord(macro: macro))
+            } catch {
+                excludedLocalMacroIDs.append(macro.id)
+                let safeName = ICloudSyncSchemaGuard.containsSecretPattern(macro.label)
+                    ? macro.id
+                    : macro.label
+                warnings.append("Skipped syncing macro \"\(safeName)\": \(error.localizedDescription)")
+            }
+        }
+
         let localPayload = ICloudSyncPayload(
             schemaVersion: ICloudSyncConfig.schemaVersion,
             updatedAtEpochMs: nowEpochMs,
@@ -1040,7 +1158,9 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
             mergedMacros: macrosOut,
             payload: merged,
             serializedByteCount: serialized.count,
-            syncedAtEpochMs: nowEpochMs
+            syncedAtEpochMs: nowEpochMs,
+            excludedLocalMacroIDs: excludedLocalMacroIDs,
+            warnings: warnings
         )
     }
 
