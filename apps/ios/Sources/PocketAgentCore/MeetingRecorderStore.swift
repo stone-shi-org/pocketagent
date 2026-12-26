@@ -100,6 +100,10 @@ public enum MeetingChunkStatus: String, Codable, Equatable, Hashable, Sendable {
     /// Audio file was truncated or corrupt after a crash and could not be decoded;
     /// replaced with a clear placeholder in the stitched transcript so good chunks still ingest.
     case unrecoverable
+    /// File opened cleanly as a valid audio container but contained zero decodable audio frames
+    /// (e.g. a header-only segment). Omitted neutrally from the stitched transcript and deleted
+    /// only together with the rest of the session after a confirmed Notes ingest.
+    case empty
     /// Last transcription attempt failed (retried idempotently on next upload).
     case failed
 }
@@ -142,6 +146,7 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
     case maxPendingRecordingsReached(maxCount: Int)
     case unsafePath
     case emptyAudio
+    case emptyAudioSegment
     case fileAccessUnavailable(String)
     case corruptAudioSegment(String)
     case noDecodableAudio
@@ -185,6 +190,8 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
             return "Refused access outside the meeting staging directory."
         case .emptyAudio:
             return "Recording contained no audio data."
+        case .emptyAudioSegment:
+            return "Audio segment contained no recorded audio frames."
         case .fileAccessUnavailable(let msg):
             return msg.isEmpty ? "Audio segment is temporarily inaccessible while the device is locked — will retry after unlock." : msg
         case .corruptAudioSegment(let msg):
@@ -535,6 +542,10 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         chunks.filter { $0.status == .unrecoverable }.count
     }
 
+    public var emptyChunkCount: Int {
+        chunks.filter { $0.status == .empty }.count
+    }
+
     public var activeRecordingChunk: MeetingAudioChunk? {
         chunks.last(where: { $0.status == .recording })
     }
@@ -676,6 +687,8 @@ public enum MeetingTranscriptStitcher {
         includeFrontmatter: Bool = false
     ) -> String {
         let ordered = session.chunks.sorted { $0.index < $1.index }
+        let nonEmptyChunks = ordered.filter { $0.status != .empty }
+        let displayChunkCount = nonEmptyChunks.isEmpty ? ordered.count : nonEmptyChunks.count
         let totalDuration = session.totalDurationSeconds
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime]
@@ -692,7 +705,7 @@ public enum MeetingTranscriptStitcher {
             lines.append("source: meeting-recorder")
             lines.append("recorded_at: \(recordedISO)")
             lines.append("duration_seconds: \(Int(totalDuration.rounded()))")
-            lines.append("chunks: \(ordered.count)")
+            lines.append("chunks: \(displayChunkCount)")
             lines.append("status: raw")
             lines.append("---")
             lines.append("")
@@ -701,12 +714,15 @@ public enum MeetingTranscriptStitcher {
         lines.append("# \(session.title)")
         lines.append("")
         lines.append(
-            "_Recorded \(recordedISO) · Duration \(formatHumanDuration(totalDuration)) · \(ordered.count) \(ordered.count == 1 ? "segment" : "segments")_"
+            "_Recorded \(recordedISO) · Duration \(formatHumanDuration(totalDuration)) · \(displayChunkCount) \(displayChunkCount == 1 ? "segment" : "segments")_"
         )
         lines.append("")
 
         var nonEmptySegmentCount = 0
         for chunk in ordered {
+            if chunk.status == .empty {
+                continue
+            }
             let rawText: String
             if chunk.status == .unrecoverable {
                 rawText = chunk.unrecoverablePlaceholder
@@ -1303,8 +1319,8 @@ public final class MeetingRecorderStore: @unchecked Sendable {
                             try? fileManager.removeItem(at: url)
                         }
                     }
-                } else if chunk.status == .transcribed || chunk.status == .unrecoverable {
-                    // Already transcribed (or marked unrecoverable) in an earlier attempt; retain
+                } else if chunk.status == .transcribed || chunk.status == .unrecoverable || chunk.status == .empty {
+                    // Already transcribed, empty, or marked unrecoverable in an earlier attempt; retain
                     // metadata even if audio file was cleaned up or still present on disk.
                     if fileExists {
                         chunk.byteCount = diskBytes
@@ -1709,6 +1725,39 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         return session
     }
 
+    /// Drops an unstarted chunk whose audio recorder failed to start (e.g. `prepareToRecord()`
+    /// wrote a header-only file before `record()` returned `false`), unconditionally deleting
+    /// the unstarted file and removing the chunk entry from the manifest before returning the
+    /// session cleanly to `fallbackState` (`.pausedByUser` or `.pausedByInterruption`).
+    @discardableResult
+    public func discardFailedStartChunk(
+        sessionID: UUID,
+        chunkID: UUID,
+        fallbackState: MeetingRecordingState = .pausedByUser,
+        now: Date = Date()
+    ) throws -> MeetingRecordingSession {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let sIdx = manifest.sessions.firstIndex(where: { $0.id == sessionID }) else {
+            throw MeetingRecorderError.sessionNotFound
+        }
+        var session = manifest.sessions[sIdx]
+        if let cIdx = session.chunks.firstIndex(where: { $0.id == chunkID }) {
+            let chunk = session.chunks[cIdx]
+            if let fileURL = try? chunkFileURLLocked(sessionID: session.id, fileName: chunk.fileName),
+               fileManager.fileExists(atPath: fileURL.path) {
+                try? fileManager.removeItem(at: fileURL)
+            }
+            session.chunks.remove(at: cIdx)
+        }
+        session.state = fallbackState
+        session.updatedAt = now
+        manifest.sessions[sIdx] = session
+        try persistManifestLocked(now: now)
+        return session
+    }
+
     /// Explicit user resume from `.pausedByUser` or `.pausedByInterruption`.
     public func resumeByUser(
         sessionID: UUID,
@@ -1883,6 +1932,31 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         manifest.sessions[sIdx].chunks[cIdx].status = .unrecoverable
         manifest.sessions[sIdx].chunks[cIdx].transcriptText = chunk.unrecoverablePlaceholder
         manifest.sessions[sIdx].chunks[cIdx].lastError = error
+        manifest.sessions[sIdx].updatedAt = now
+        try persistManifestLocked(now: now)
+        return manifest.sessions[sIdx]
+    }
+
+    /// Marks a chunk whose container opened cleanly with zero decodable audio frames as `.empty`.
+    ///
+    /// Does NOT delete the local file early: if at least one other chunk decodes and saves to
+    /// Notes, `recordNotesSavedAndDeleteLocalAudio` deletes all chunk files together (including
+    /// `.empty` ones); if NO chunk in the session decodes, all files remain intact on disk.
+    public func recordChunkEmpty(
+        sessionID: UUID,
+        chunkID: UUID,
+        now: Date = Date()
+    ) throws -> MeetingRecordingSession {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let sIdx = manifest.sessions.firstIndex(where: { $0.id == sessionID }),
+              let cIdx = manifest.sessions[sIdx].chunks.firstIndex(where: { $0.id == chunkID }) else {
+            throw MeetingRecorderError.chunkNotFound
+        }
+        manifest.sessions[sIdx].chunks[cIdx].status = .empty
+        manifest.sessions[sIdx].chunks[cIdx].transcriptText = nil
+        manifest.sessions[sIdx].chunks[cIdx].lastError = nil
         manifest.sessions[sIdx].updatedAt = now
         try persistManifestLocked(now: now)
         return manifest.sessions[sIdx]
@@ -2448,6 +2522,7 @@ public struct MeetingUploadResult: Equatable, Sendable {
     public let savedNotePath: String
     public let transcribedChunkCount: Int
     public let unrecoverableChunkCount: Int
+    public let emptyChunkCount: Int
     public let totalChunkCount: Int
     public let savedPartCount: Int
     public let localAudioFilesDeleted: Int
@@ -2460,6 +2535,7 @@ public struct MeetingUploadResult: Equatable, Sendable {
         savedNotePath: String,
         transcribedChunkCount: Int,
         unrecoverableChunkCount: Int = 0,
+        emptyChunkCount: Int = 0,
         totalChunkCount: Int,
         savedPartCount: Int = 1,
         localAudioFilesDeleted: Int,
@@ -2471,6 +2547,7 @@ public struct MeetingUploadResult: Equatable, Sendable {
         self.savedNotePath = savedNotePath
         self.transcribedChunkCount = transcribedChunkCount
         self.unrecoverableChunkCount = unrecoverableChunkCount
+        self.emptyChunkCount = emptyChunkCount
         self.totalChunkCount = totalChunkCount
         self.savedPartCount = max(1, savedPartCount)
         self.localAudioFilesDeleted = localAudioFilesDeleted
@@ -2626,8 +2703,8 @@ public struct MeetingRecorderUploader: Sendable {
                 }
                 continue
             }
-            if chunk.status == .unrecoverable {
-                // Already marked unrecoverable and cleaned up on a prior attempt.
+            if chunk.status == .unrecoverable || chunk.status == .empty {
+                // Already marked unrecoverable or empty on a prior attempt.
                 continue
             }
 
@@ -2663,6 +2740,20 @@ public struct MeetingRecorderUploader: Sendable {
             } catch let error where MeetingRecorderError.isRetryableFileAccessError(error) {
                 store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.fileAccessUnavailable(error.localizedDescription)
+            } catch MeetingRecorderError.emptyAudioSegment {
+                guard protectedDataChecker.isProtectedDataAvailable() else {
+                    store.markPausedForLock(sessionID: session.id, now: now)
+                    throw MeetingRecorderError.protectedDataUnavailable
+                }
+                // File opened cleanly with zero audio frames (header-only segment): omit neutrally
+                // without deleting the file early so it is cleaned up only with the rest of the
+                // session after a successful Notes ingest.
+                session = try store.recordChunkEmpty(
+                    sessionID: session.id,
+                    chunkID: chunk.id,
+                    now: now
+                )
+                continue
             } catch MeetingRecorderError.corruptAudioSegment(let detail) {
                 guard protectedDataChecker.isProtectedDataAvailable() else {
                     store.markPausedForLock(sessionID: session.id, now: now)
@@ -2720,23 +2811,14 @@ public struct MeetingRecorderUploader: Sendable {
 
             do {
                 guard !decoded.pcmData.isEmpty else {
-                    if chunk.recoveredFromCrash {
-                        session = try store.recordChunkUnrecoverable(
-                            sessionID: session.id,
-                            chunkID: chunk.id,
-                            error: "Recovered audio segment contained no decodable audio frames.",
-                            now: now
-                        )
-                        continue
-                    }
-                    let err = MeetingRecorderError.emptyAudio
-                    store.recordChunkFailed(
+                    // Transcoder opened cleanly and produced zero audio frames: treat as an empty
+                    // segment omitted neutrally (never deleting the file early).
+                    session = try store.recordChunkEmpty(
                         sessionID: session.id,
                         chunkID: chunk.id,
-                        error: err.localizedDescription,
                         now: now
                     )
-                    throw err
+                    continue
                 }
 
                 let continuityPrompt = MeetingTranscriptStitcher.buildContinuityPrompt(
@@ -2903,6 +2985,7 @@ public struct MeetingRecorderUploader: Sendable {
         // Step 6: Remove completed session folder & manifest entry completely.
         let finalTranscribed = session.transcribedChunkCount
         let finalUnrecoverable = session.unrecoverableChunkCount
+        let finalEmpty = session.emptyChunkCount
         store.completeAndCleanupSession(sessionID: session.id, now: now)
 
         return MeetingUploadResult(
@@ -2910,6 +2993,7 @@ public struct MeetingRecorderUploader: Sendable {
             savedNotePath: savedPath,
             transcribedChunkCount: finalTranscribed,
             unrecoverableChunkCount: finalUnrecoverable,
+            emptyChunkCount: finalEmpty,
             totalChunkCount: orderedChunks.count,
             savedPartCount: savedPartCount,
             localAudioFilesDeleted: deletedAudioFilesCount,

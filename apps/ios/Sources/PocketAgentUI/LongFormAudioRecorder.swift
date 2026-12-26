@@ -73,7 +73,7 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
             )
         }
         guard !headerSample.isEmpty else {
-            throw MeetingRecorderError.corruptAudioSegment("Recorded audio segment is empty.")
+            throw MeetingRecorderError.emptyAudioSegment
         }
 
         // Step 2: Open readable audio container with AVAudioFile; still classify any
@@ -92,8 +92,10 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
             )
         }
 
+        // Cleanly opened container with zero audio frames (e.g. header-only file from a
+        // near-instant pause/stop or legacy failed start): classify distinctly as empty.
         guard inputFile.length > 0 else {
-            throw MeetingRecorderError.corruptAudioSegment("Recorded audio segment contains no audio frames.")
+            throw MeetingRecorderError.emptyAudioSegment
         }
 
         let inputFormat = inputFile.processingFormat
@@ -194,7 +196,7 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
         }
 
         guard !pcmData.isEmpty else {
-            throw MeetingRecorderError.corruptAudioSegment("Recorded audio segment produced no decodable PCM audio.")
+            throw MeetingRecorderError.emptyAudioSegment
         }
 
         let durationMs = max(1, (pcmData.count * 1000) / MeetingRecorderLimits.transcribeBytesPerSecond)
@@ -464,7 +466,11 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             chunk: resumed.chunk,
             fileURL: resumed.fileURL
         ) else {
-            _ = try? store.pauseByUser(sessionID: resumed.session.id, activeChunkID: resumed.chunk.id, elapsedChunkSeconds: 0)
+            _ = try? store.discardFailedStartChunk(
+                sessionID: resumed.session.id,
+                chunkID: resumed.chunk.id,
+                fallbackState: isPausedByInterruption ? .pausedByInterruption : .pausedByUser
+            )
             AudioSessionManager.shared.releaseMicLease(for: audioLeaseID)
             refreshSessionsFromStore()
             return
@@ -780,12 +786,14 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
                    ) {
                     refreshSessionsFromStore()
                 } else {
-                    // Preserve all already-completed segments safely if audio hardware fails.
-                    _ = try? store.pauseByUser(
+                    // Drop the unstarted chunk completely (including any header-only stub created
+                    // by prepareToRecord) while keeping all already-completed segments intact.
+                    _ = try? store.discardFailedStartChunk(
                         sessionID: session.id,
-                        activeChunkID: nextChunk.id,
-                        elapsedChunkSeconds: 0
+                        chunkID: nextChunk.id,
+                        fallbackState: .pausedByUser
                     )
+                    AudioSessionManager.shared.releaseMicLease(for: audioLeaseID)
                     isRecording = false
                     isPaused = true
                     meteringTask?.cancel()
@@ -876,6 +884,9 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             avRecorder.delegate = self
             avRecorder.isMeteringEnabled = true
             guard avRecorder.prepareToRecord(), avRecorder.record() else {
+                avRecorder.delegate = nil
+                avRecorder.stop()
+                try? FileManager.default.removeItem(at: fileURL)
                 lastErrorMessage = "Could not start meeting audio recording."
                 return false
             }
@@ -888,6 +899,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             self.activeChunkStartedAt = Date()
             return true
         } catch {
+            try? FileManager.default.removeItem(at: fileURL)
             lastErrorMessage = "Could not start meeting recording: \(error.localizedDescription)"
             return false
         }
@@ -1040,10 +1052,10 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
                     lastStatusMessage = "Resumed recording after interruption."
                     startMeteringLoop()
                 } else {
-                    _ = try? store.handleInterruptionBegan(
+                    _ = try? store.discardFailedStartChunk(
                         sessionID: session.id,
-                        activeChunkID: nextChunk.id,
-                        elapsedChunkSeconds: 0
+                        chunkID: nextChunk.id,
+                        fallbackState: .pausedByInterruption
                     )
                     isRecording = false
                     isPaused = true

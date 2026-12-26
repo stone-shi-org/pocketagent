@@ -1659,6 +1659,85 @@ final class MeetingRecorderStoreTests: XCTestCase {
             }
         }
 
+        // 2c. Real header-only CAF file (opened for writing, zero audio frames written) must throw
+        // `.emptyAudioSegment` (NOT `.corruptAudioSegment`), and uploading 1 good CAF + 1 header-only CAF
+        // ingests the good chunk neutrally without placeholder noise and deletes both files after save!
+        let headerOnlyCAFURL = tempRoot.appendingPathComponent("header-only.caf")
+        do {
+            _ = try AVAudioFile(
+                forWriting: headerOnlyCAFURL,
+                settings: [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 44_100,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderBitRateKey: 64_000,
+                ]
+            )
+        }
+        let headerOnlyBytes = try Data(contentsOf: headerOnlyCAFURL)
+        XCTAssertGreaterThan(headerOnlyBytes.count, 0, "Header-only CAF must be non-empty on disk")
+        do {
+            _ = try await transcoder.decodeToPCM16Mono16kHz(fileURL: headerOnlyCAFURL)
+            XCTFail("Expected emptyAudioSegment for header-only CAF with zero audio frames")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .emptyAudioSegment)
+        }
+
+        // End-to-end uploader with real AVFoundation transcoder: 1 good CAF + 1 cleanly-closed header-only CAF!
+        let emptyTestStore = MeetingRecorderStore(
+            stagingDirectoryURL: stagingDir.appendingPathComponent("av-header-only", isDirectory: true)
+        )
+        let emptyBegun = try emptyTestStore.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Good Plus Header Only CAF",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(contentsOf: goodCAFURL).write(to: emptyBegun.fileURL)
+        let emptyRoll = try emptyTestStore.rolloverActiveChunk(
+            sessionID: emptyBegun.session.id,
+            chunkID: emptyBegun.chunk.id,
+            durationSeconds: 120
+        )
+        guard case .continued(let emptyChunk1, let emptyChunk1URL) = emptyRoll else {
+            return XCTFail("Expected chunk 1")
+        }
+        try headerOnlyBytes.write(to: emptyChunk1URL)
+        _ = try emptyTestStore.stopSession(
+            sessionID: emptyBegun.session.id,
+            activeChunkID: emptyChunk1.id,
+            elapsedChunkSeconds: 0.1
+        )
+
+        let emptyRecorder = RecordedMeetingRequests()
+        let emptyUploader = MeetingRecorderUploader(
+            store: emptyTestStore,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                emptyRecorder.append(req)
+                let url = req.url!
+                if url.path == "/api/voice/transcribe" {
+                    return (Data("{\"text\":\"Clean audio before empty tail.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Inbox/good-plus-empty.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: transcoder
+        )
+        let emptyResult = try await emptyUploader.upload(sessionID: emptyBegun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(emptyResult.transcribedChunkCount, 1)
+        XCTAssertEqual(emptyResult.emptyChunkCount, 1)
+        XCTAssertEqual(emptyResult.unrecoverableChunkCount, 0)
+        XCTAssertEqual(emptyResult.localAudioFilesDeleted, 2)
+        let emptyCaptureReq = try XCTUnwrap(emptyRecorder.all.first { $0.url?.path == "/api/notes/vaults/v1/capture" })
+        let emptyCaptureBody = try JSONSerialization.jsonObject(with: emptyCaptureReq.httpBody ?? Data()) as? [String: Any]
+        let emptyStitched = emptyCaptureBody?["text"] as? String ?? ""
+        XCTAssertTrue(emptyStitched.contains("Clean audio before empty tail."))
+        XCTAssertFalse(emptyStitched.contains("unrecoverable"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: emptyBegun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: emptyChunk1URL.path))
+
         // 3. End-to-end uploader run with the real AVFoundation transcoder: good CAF + corrupt crash-recovered chunk!
         let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
         let begun = try store.beginSession(
@@ -2072,5 +2151,292 @@ final class MeetingRecorderStoreTests: XCTestCase {
         XCTAssertFalse(permissionFailStore.isManifestReadDeferred)
         XCTAssertEqual(permissionFailStore.session(id: begun.session.id)?.state, .pendingUpload)
         XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+    }
+
+    // MARK: - 16. Failed-Start Chunk Drop & Header-Only Empty Segment Handling (Round 3 Finding 1)
+
+    func testFailedStartPathDropsHeaderOnlyChunkFileAndManifestEntryPreservingPriorSegments() throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // Record chunk 0 cleanly and pause.
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Resume During Phone Call",
+            isLocked: false,
+            now: t0
+        )
+        try Data(repeating: 0x11, count: 4096).write(to: begun.fileURL)
+        _ = try store.pauseByUser(
+            sessionID: begun.session.id,
+            activeChunkID: begun.chunk.id,
+            elapsedChunkSeconds: 95,
+            now: t0.addingTimeInterval(95)
+        )
+
+        // 1. User taps Resume while phone call holds the audio session: prepareToRecord() writes
+        // a non-empty header-only file, then record() fails -> discardFailedStartChunk drops it completely!
+        let resumed = try store.resumeByUser(sessionID: begun.session.id, isLocked: false, now: t0.addingTimeInterval(120))
+        try Data("CAF-header-only-stub".utf8).write(to: resumed.fileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: resumed.fileURL.path))
+
+        let afterResumeFail = try store.discardFailedStartChunk(
+            sessionID: begun.session.id,
+            chunkID: resumed.chunk.id,
+            fallbackState: .pausedByUser,
+            now: t0.addingTimeInterval(121)
+        )
+        XCTAssertEqual(afterResumeFail.state, .pausedByUser)
+        XCTAssertEqual(afterResumeFail.chunks.count, 1)
+        XCTAssertEqual(afterResumeFail.chunks[0].id, begun.chunk.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: resumed.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+
+        // 2. Resume succeeds, rolls over to chunk 2, and chunk 2 fails to start -> drop chunk 2!
+        let resumed2 = try store.resumeByUser(sessionID: begun.session.id, isLocked: false, now: t0.addingTimeInterval(140))
+        try Data(repeating: 0x22, count: 4096).write(to: resumed2.fileURL)
+        let roll = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: resumed2.chunk.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(440)
+        )
+        guard case .continued(let chunk2, let chunk2URL) = roll else {
+            return XCTFail("Expected rollover chunk 2")
+        }
+        try Data("CAF-header-only-rollover".utf8).write(to: chunk2URL)
+        let afterRolloverFail = try store.discardFailedStartChunk(
+            sessionID: begun.session.id,
+            chunkID: chunk2.id,
+            fallbackState: .pausedByUser,
+            now: t0.addingTimeInterval(441)
+        )
+        XCTAssertEqual(afterRolloverFail.state, .pausedByUser)
+        XCTAssertEqual(afterRolloverFail.chunks.count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk2URL.path))
+
+        // 3. Interruption restart fails -> drop unstarted chunk 3 and remain `.pausedByInterruption`.
+        let resumed3 = try store.resumeByUser(sessionID: begun.session.id, isLocked: false, now: t0.addingTimeInterval(460))
+        try Data(repeating: 0x33, count: 4096).write(to: resumed3.fileURL)
+        _ = try store.handleInterruptionBegan(
+            sessionID: begun.session.id,
+            activeChunkID: resumed3.chunk.id,
+            elapsedChunkSeconds: 45,
+            now: t0.addingTimeInterval(505)
+        )
+        let intEnd = try store.handleInterruptionEnded(
+            sessionID: begun.session.id,
+            shouldResume: true,
+            now: t0.addingTimeInterval(530)
+        )
+        guard case .resumed(let chunk4, let chunk4URL) = intEnd else {
+            return XCTFail("Expected interruption resume chunk")
+        }
+        try Data("CAF-header-only-interruption".utf8).write(to: chunk4URL)
+        let afterIntFail = try store.discardFailedStartChunk(
+            sessionID: begun.session.id,
+            chunkID: chunk4.id,
+            fallbackState: .pausedByInterruption,
+            now: t0.addingTimeInterval(531)
+        )
+        XCTAssertEqual(afterIntFail.state, .pausedByInterruption)
+        XCTAssertEqual(afterIntFail.chunks.count, 3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk4URL.path))
+
+        // Stopping preserves all 3 good chunks with zero header-only leftovers in the persisted manifest.
+        let stopped = try XCTUnwrap(
+            try store.stopSession(
+                sessionID: begun.session.id,
+                activeChunkID: nil,
+                elapsedChunkSeconds: 0,
+                now: t0.addingTimeInterval(540)
+            )
+        )
+        XCTAssertEqual(stopped.chunks.count, 3)
+        let reloaded = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        XCTAssertEqual(reloaded.session(id: begun.session.id)?.chunks.count, 3)
+    }
+
+    func testGoodChunkPlusHeaderOnlyEmptyChunkUploadsGoodChunkOmitsEmptyNeutrallyAndDeletesBothOnlyAfterIngest() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Good Segment Plus Header Only",
+            destination: .inboxNote,
+            isLocked: false,
+            now: t0
+        )
+        try Data(repeating: 0xAA, count: 4096).write(to: begun.fileURL)
+        let roll1 = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(300)
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll1 else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data("header-only-caf".utf8).write(to: chunk1URL)
+        let roll2 = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: chunk1.id,
+            durationSeconds: 0.1,
+            now: t0.addingTimeInterval(300.1)
+        )
+        guard case .continued(let chunk2, let chunk2URL) = roll2 else {
+            return XCTFail("Expected chunk 2")
+        }
+        try Data("zero-pcm-header".utf8).write(to: chunk2URL)
+        _ = try store.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: chunk2.id,
+            elapsedChunkSeconds: 0.1,
+            now: t0.addingTimeInterval(300.2)
+        )
+
+        // All 3 chunks are cleanly closed (`recoveredFromCrash == false`).
+        XCTAssertTrue(store.session(id: begun.session.id)?.chunks.allSatisfy { !$0.recoveredFromCrash } == true)
+
+        let captureAttempts = LockedCounter()
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                return (Data("{\"text\":\"Full discussion from segment one.\"}".utf8), Self.httpResponse(url: url, status: 200))
+            }
+            if url.path == "/api/notes/vaults/v1/capture" {
+                if captureAttempts.next() == 1 {
+                    // Fail Notes ingest on attempt 1 to prove empty chunks are NOT deleted before confirmed save!
+                    return (Data("{\"error\":{\"message\":\"Server busy\"}}".utf8), Self.httpResponse(url: url, status: 503))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Inbox/good-plus-empty.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            }
+            return (Data(), Self.httpResponse(url: url, status: 404))
+        }
+
+        // Chunk 1 throws `.emptyAudioSegment`, chunk 2 returns clean empty PCM `(Data(), 0)`.
+        let transcoder = FakeMeetingTranscoder { fileURL in
+            if fileURL.lastPathComponent == chunk1.fileName {
+                throw MeetingRecorderError.emptyAudioSegment
+            }
+            if fileURL.lastPathComponent == chunk2.fileName {
+                return (Data(), 0)
+            }
+            return (Data(repeating: 0x05, count: 32_000), 1_000)
+        }
+
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: transcoder
+        )
+
+        // Attempt 1 fails on /capture -> verify empty chunk files were NOT deleted early!
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected notesSaveFailed on attempt 1")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .notesSaveFailed("Server busy"))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk2URL.path))
+        let midSession = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(midSession.transcribedChunkCount, 1)
+        XCTAssertEqual(midSession.emptyChunkCount, 2)
+
+        // Attempt 2 succeeds -> good chunk ingests cleanly without placeholder noise, and ALL 3 files delete together!
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.transcribedChunkCount, 1)
+        XCTAssertEqual(result.emptyChunkCount, 2)
+        XCTAssertEqual(result.unrecoverableChunkCount, 0)
+        XCTAssertEqual(result.localAudioFilesDeleted, 3)
+        XCTAssertEqual(result.savedNotePath, "Inbox/good-plus-empty.md")
+
+        let transcribeReqs = recorder.all.filter { $0.url?.path == "/api/voice/transcribe" }
+        XCTAssertEqual(transcribeReqs.count, 1, "Empty segments must not be uploaded to /api/voice/transcribe")
+
+        let captureReq = try XCTUnwrap(recorder.all.last { $0.url?.path == "/api/notes/vaults/v1/capture" })
+        let captureBody = try JSONSerialization.jsonObject(with: captureReq.httpBody ?? Data()) as? [String: Any]
+        let stitched = captureBody?["text"] as? String ?? ""
+        XCTAssertTrue(stitched.contains("Full discussion from segment one."))
+        XCTAssertFalse(stitched.contains("unrecoverable"), "Empty segments must be omitted neutrally without placeholder noise")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk2URL.path))
+        XCTAssertNil(store.session(id: begun.session.id))
+    }
+
+    func testSessionOfOnlyEmptyChunksRefusesIngestAndStaysPendingWithAudioIntact() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Only Empty Header Segments",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data("header-only-0".utf8).write(to: begun.fileURL)
+        let roll = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 0.1
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data("header-only-1".utf8).write(to: chunk1URL)
+        _ = try store.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: chunk1.id,
+            elapsedChunkSeconds: 0.1
+        )
+
+        let recorder = RecordedMeetingRequests()
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorder.append(req)
+                return (Data("{\"ok\":true,\"path\":\"Inbox/never.md\"}".utf8), Self.httpResponse(url: req.url!, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { _ in
+                throw MeetingRecorderError.emptyAudioSegment
+            }
+        )
+
+        // Attempt 1: refuses ingest, makes ZERO network calls, keeps session pending/failed & preserves audio!
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected noDecodableAudio when every chunk is empty")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .noDecodableAudio)
+        }
+        XCTAssertEqual(recorder.all.count, 0)
+        let failed = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.emptyChunkCount, 2)
+        XCTAssertEqual(failed.transcribedChunkCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
+
+        // Attempt 2: still refuses ingest and preserves all audio files on disk!
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected noDecodableAudio on retry too")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .noDecodableAudio)
+        }
+        XCTAssertEqual(recorder.all.count, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
     }
 }
