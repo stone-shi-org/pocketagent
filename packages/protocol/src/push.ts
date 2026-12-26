@@ -1,26 +1,45 @@
 import { z } from 'zod';
 
 /**
- * PA-73 / PA-337: Shared push notification types and schemas.
+ * PA-73 / PA-337 / PA-371: Shared push notification types and schemas.
  *
  * Web push is single-origin: under the Hub, the browser subscribes once to the Hub
  * origin. Bound backends stream notification events to the Hub, which rewrites
- * deep-link URLs to include the host ID and fans out push messages to both Web
- * Push subscriptions and registered native iOS/iPadOS APNs devices.
+ * deep-link URLs to include the host ID and fans out push messages to Web Push
+ * subscriptions and registered native iOS/iPadOS (APNs) and Android (FCM HTTP v1 /
+ * UnifiedPush webhook relay) devices.
  */
 
 export const DEFAULT_IOS_BUNDLE_ID = 'com.shifamily.pocketagent';
+export const DEFAULT_ANDROID_PACKAGE_ID = 'com.shifamily.pocketagent';
 export const NATIVE_PUSH_APPROVAL_CATEGORY = 'APPROVAL_CATEGORY';
 /** PA-337: Open-only foreground category used for approval alerts lacking an `approvalId` (local or AskUserQuestion). */
 export const NATIVE_PUSH_APPROVAL_OPEN_CATEGORY = 'APPROVAL_OPEN_CATEGORY';
 
+/** PA-371: Android NotificationChannel IDs shared by backend/Hub FCM payloads and `apps/android`. */
+export const ANDROID_PUSH_CHANNEL_APPROVALS = 'pocketagent_approvals';
+export const ANDROID_PUSH_CHANNEL_ACTIVITY = 'pocketagent_sessions';
+export const ANDROID_PUSH_CHANNEL_CI = 'pocketagent_ci_builds';
+
 /** APNs device tokens are hex-encoded bytes (historically 32 bytes / 64 hex chars; Apple allows longer). */
 export const NATIVE_PUSH_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{32,512}$/;
+/**
+ * PA-371: Android registration tokens (FCM instance-id:token strings or opaque UnifiedPush
+ * device identifiers). Case-sensitive printable URL-safe characters + colons, 16..512 chars.
+ */
+export const NATIVE_PUSH_ANDROID_TOKEN_RE = /^[A-Za-z0-9_.:-]{16,512}$/;
 export const NATIVE_PUSH_BUNDLE_ID_RE = /^[A-Za-z0-9.-]{1,255}$/;
 export const NATIVE_PUSH_OPAQUE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
-export const NativePushPlatform = z.literal('ios');
+export const NativePushPlatform = z.enum(['ios', 'android']);
 export type NativePushPlatform = z.infer<typeof NativePushPlatform>;
+
+export function isValidNativePushDeviceToken(platform: NativePushPlatform, token: string): boolean {
+  if (platform === 'ios') {
+    return NATIVE_PUSH_DEVICE_TOKEN_RE.test(token);
+  }
+  return token !== '.' && token !== '..' && NATIVE_PUSH_ANDROID_TOKEN_RE.test(token);
+}
 
 export const NativePushEnvironment = z.enum(['sandbox', 'production']);
 export type NativePushEnvironment = z.infer<typeof NativePushEnvironment>;
@@ -189,23 +208,49 @@ export const UnsubscribePushBody = z.object({
 });
 export type UnsubscribePushBody = z.infer<typeof UnsubscribePushBody>;
 
-export const NativePushRegisterBody = z.object({
-  platform: NativePushPlatform,
-  deviceToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE, 'Invalid APNs device token.'),
-  environment: NativePushEnvironment,
-  bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE, 'Invalid bundle identifier.'),
-  relayUrl: z
-    .string()
-    .max(2048)
-    .refine(isValidNativePushRelayUrl, 'Relay URL must be a public https:// URL without credentials.')
-    .optional(),
-});
+export const NativePushRegisterBody = z
+  .object({
+    platform: NativePushPlatform,
+    deviceToken: z.string().min(16).max(512),
+    environment: NativePushEnvironment,
+    bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE, 'Invalid bundle identifier.'),
+    relayUrl: z
+      .string()
+      .max(2048)
+      .refine(isValidNativePushRelayUrl, 'Relay URL must be a public https:// URL without credentials.')
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!isValidNativePushDeviceToken(data.platform, data.deviceToken)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['deviceToken'],
+        message:
+          data.platform === 'ios'
+            ? 'Invalid APNs device token.'
+            : 'Invalid Android push device token.',
+      });
+    }
+  });
 export type NativePushRegisterBody = z.infer<typeof NativePushRegisterBody>;
 
-export const NativePushUnregisterBody = z.object({
-  platform: NativePushPlatform,
-  deviceToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE, 'Invalid APNs device token.'),
-});
+export const NativePushUnregisterBody = z
+  .object({
+    platform: NativePushPlatform,
+    deviceToken: z.string().min(16).max(512),
+  })
+  .superRefine((data, ctx) => {
+    if (!isValidNativePushDeviceToken(data.platform, data.deviceToken)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['deviceToken'],
+        message:
+          data.platform === 'ios'
+            ? 'Invalid APNs device token.'
+            : 'Invalid Android push device token.',
+      });
+    }
+  });
 export type NativePushUnregisterBody = z.infer<typeof NativePushUnregisterBody>;
 
 export const NativePushApnsPayload = z.object({
@@ -233,7 +278,7 @@ export type NativePushApnsPayload = z.infer<typeof NativePushApnsPayload>;
  * server/Hub is not configured with its own `.p8` signing key.
  */
 export const NativePushRelayEnvelope = z.object({
-  platform: NativePushPlatform,
+  platform: z.literal('ios'),
   deviceToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE),
   environment: NativePushEnvironment,
   bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE),
@@ -244,6 +289,46 @@ export const NativePushRelayEnvelope = z.object({
   payload: NativePushApnsPayload,
 });
 export type NativePushRelayEnvelope = z.infer<typeof NativePushRelayEnvelope>;
+
+/**
+ * PA-371: Strictly generic, privacy-preserving Android push payload carried
+ * inside FCM HTTP v1 `message.data` or UnifiedPush/ntfy webhook relay envelopes.
+ *
+ * Never carries commands, diffs, prompts, session titles, branch names, or file paths.
+ */
+export const NativePushAndroidPayload = z.object({
+  title: z.string().max(120),
+  body: z.string().max(160),
+  url: z.string().max(512),
+  kind: NativePushKind,
+  channelId: z.enum([
+    ANDROID_PUSH_CHANNEL_APPROVALS,
+    ANDROID_PUSH_CHANNEL_ACTIVITY,
+    ANDROID_PUSH_CHANNEL_CI,
+  ]),
+  serverId: z.string().regex(NATIVE_PUSH_OPAQUE_ID_RE).optional(),
+  hostId: z.string().max(128).optional(),
+  sessionId: z.string().max(128).optional(),
+  approvalId: z.string().max(128).optional(),
+  tag: z.string().max(64).optional(),
+});
+export type NativePushAndroidPayload = z.infer<typeof NativePushAndroidPayload>;
+
+/**
+ * PA-371: Minimal, privacy-safe envelope POSTed to an operator Android push relay
+ * or per-device UnifiedPush/ntfy webhook endpoint when direct FCM HTTP v1 is unset.
+ */
+export const NativePushAndroidRelayEnvelope = z.object({
+  platform: z.literal('android'),
+  deviceToken: z.string().regex(NATIVE_PUSH_ANDROID_TOKEN_RE),
+  environment: NativePushEnvironment,
+  bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE),
+  collapseKey: z.string().max(64).optional(),
+  serverId: z.string().regex(NATIVE_PUSH_OPAQUE_ID_RE).optional(),
+  priority: z.enum(['normal', 'high']),
+  payload: NativePushAndroidPayload,
+});
+export type NativePushAndroidRelayEnvelope = z.infer<typeof NativePushAndroidRelayEnvelope>;
 
 // ---- PA-338: Live Activity push-to-update schemas ---------------------------
 
@@ -283,7 +368,7 @@ export const NativeLiveActivityContentState = z.object({
 export type NativeLiveActivityContentState = z.infer<typeof NativeLiveActivityContentState>;
 
 export const NativeLiveActivityRegisterBody = z.object({
-  platform: NativePushPlatform,
+  platform: z.literal('ios'),
   pushToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE, 'Invalid APNs Live Activity push token.'),
   activityKind: NativeLiveActivityKind,
   targetId: z
@@ -306,7 +391,7 @@ export const NativeLiveActivityRegisterBody = z.object({
 export type NativeLiveActivityRegisterBody = z.infer<typeof NativeLiveActivityRegisterBody>;
 
 export const NativeLiveActivityUnregisterBody = z.object({
-  platform: NativePushPlatform,
+  platform: z.literal('ios'),
   pushToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE, 'Invalid APNs Live Activity push token.'),
 });
 export type NativeLiveActivityUnregisterBody = z.infer<typeof NativeLiveActivityUnregisterBody>;
@@ -324,7 +409,7 @@ export const NativeLiveActivityApnsPayload = z.object({
 export type NativeLiveActivityApnsPayload = z.infer<typeof NativeLiveActivityApnsPayload>;
 
 export const NativeLiveActivityRelayEnvelope = z.object({
-  platform: NativePushPlatform,
+  platform: z.literal('ios'),
   deviceToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE),
   environment: NativePushEnvironment,
   bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE),

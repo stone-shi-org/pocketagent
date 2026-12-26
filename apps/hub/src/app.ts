@@ -332,6 +332,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   push.init(config.pushContact);
   const nativePush = createHubNativePush(db, config.apns, {
     logger: app.log,
+    androidPush: config.androidPush ?? null,
     ...(options.nativePushOptions ?? {}),
   });
   const unwireNativePush = wireHubNativePush(push, nativePush);
@@ -345,6 +346,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     registry,
     pushService: push,
     onLiveActivityUpdate: (update, ctx) => {
+      push.emitLiveActivity(update, ctx);
       void nativePush
         .sendLiveActivityUpdate({
           activityKind: update.activityKind,

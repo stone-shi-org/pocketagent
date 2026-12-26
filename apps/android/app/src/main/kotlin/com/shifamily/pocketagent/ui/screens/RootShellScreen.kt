@@ -87,6 +87,7 @@ import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
+import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -116,6 +117,7 @@ fun RootShellScreen(
     appLockManager: AppLockManager,
     audioFocusManager: AudioFocusManager,
     localNotificationManager: LocalNotificationManager,
+    nativePushCoordinator: NativePushCoordinator,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -126,6 +128,7 @@ fun RootShellScreen(
     val context = LocalContext.current
     val storeSnapshot by store.state.collectAsState()
     val appLockState by appLockManager.uiState.collectAsState()
+    val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
     val hasStylusHardware = rememberHasStylusHardware()
     val supportsNativeInk = remember(layoutProfile, hasStylusHardware) {
@@ -149,6 +152,7 @@ fun RootShellScreen(
     var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
+    var pendingEnableLiveConnection by remember { mutableStateOf(false) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
@@ -161,6 +165,12 @@ fun RootShellScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         localNotificationManager.onPermissionResult(granted)
+        if (pendingEnableLiveConnection) {
+            pendingEnableLiveConnection = false
+            if (granted) {
+                nativePushCoordinator.setBackgroundLiveConnectionEnabled(true)
+            }
+        }
     }
 
     val safCreateDocLauncher = rememberLauncherForActivityResult(
@@ -339,6 +349,7 @@ fun RootShellScreen(
 
     fun handleNotificationTapNow(tap: DeferredUnlockEvent.NotificationTap) {
         val targetOrigin = tap.expectedOriginSerialized?.let { Origin.fromUrlString(it) }
+            ?: nativePushCoordinator.originForServerId(tap.serverId)
         if (targetOrigin != null) {
             val matchingProfile = store.profiles.firstOrNull { it.origin == targetOrigin }
             if (matchingProfile != null && matchingProfile.id != store.activeProfileId) {
@@ -350,7 +361,7 @@ fun RootShellScreen(
             return
         }
         val safeHash = DeepLinkRouter.normalizeHashRoute(tap.hashRoute) ?: return
-        val action = if (tap.kind == NativeNotificationKind.APPROVAL) {
+        val action = tap.actionOverride ?: if (tap.kind == NativeNotificationKind.APPROVAL) {
             DeepLinkAction.APPROVAL_OPEN
         } else {
             null
@@ -444,9 +455,20 @@ fun RootShellScreen(
             isLockedProvider = { appLockManager.isLocked },
             onDidFinishLoad = { profileId, epochMs ->
                 store.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
+                val loadedProfile = store.profile(profileId) ?: latestActiveProfile
+                if (loadedProfile != null) {
+                    nativePushCoordinator.onActiveProfileChanged(loadedProfile)
+                }
             },
             onBridgeMessage = { message ->
                 when (message) {
+                    is BridgeMessage.SetAuthenticated -> {
+                        nativePushCoordinator.setAuthenticated(
+                            authenticated = message.authenticated,
+                            profile = latestActiveProfile,
+                        )
+                    }
+
                     BridgeMessage.OpenServerSwitcher -> {
                         if (!appLockManager.isLocked) {
                             showingSwitcher = true
@@ -492,7 +514,10 @@ fun RootShellScreen(
 
                     is BridgeMessage.Notify -> {
                         val origin = latestActiveProfile?.origin
-                        if (origin != null) {
+                        val suppressDuplicateLiveApproval = origin != null &&
+                            message.payload.kind == NativeNotificationKind.APPROVAL &&
+                            nativePushCoordinator.isLiveConnectedTo(origin)
+                        if (origin != null && !suppressDuplicateLiveApproval) {
                             localNotificationManager.schedule(
                                 payload = message.payload,
                                 serverOrigin = origin,
@@ -579,10 +604,27 @@ fun RootShellScreen(
         }
     }
 
-    // Dismiss active ink sheet immediately when switching or removing the active server.
-    LaunchedEffect(activeProfile?.id) {
+    // Dismiss active ink sheet and sync Background Live Connection when active server changes.
+    LaunchedEffect(activeProfile?.id, activeProfile?.urlString) {
         if (activeInkRequest != null) {
             activeInkRequest = null
+        }
+        nativePushCoordinator.onActiveProfileChanged(activeProfile)
+    }
+
+    // Keep live WebView state cleanly refreshed when a lock-screen/notification Allow/Deny resolves.
+    LaunchedEffect(nativePushCoordinator) {
+        nativePushCoordinator.approvalResolvedEvents.collect { resolved ->
+            val currentOrigin = latestActiveProfile?.origin?.serialized
+            if (!appLockManager.isLocked &&
+                resolved.originSerialized != null &&
+                resolved.originSerialized == currentOrigin
+            ) {
+                // Live WebSocket updates active session state immediately; dispatch a subtle
+                // confirmation toast only if unlocked and active.
+                val msg = if (resolved.allow) "Approval allowed" else "Approval denied"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -847,6 +889,7 @@ fun RootShellScreen(
                     if (activeOnboarding is ServerOnboardingMode.Edit) {
                         val mutation = ServerLifecycleCleanupPolicy.classifyEdit(activeOnboarding.profile, saved)
                         if (ServerLifecycleCleanupPolicy.plan(mutation).clearSessionState) {
+                            nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
                             controller.clearSessionCookiesAndState()
                             lastRouteStore.clear(saved.id)
                             localNotificationManager.cancelAll()
@@ -864,6 +907,7 @@ fun RootShellScreen(
                 activeProfileId = storeSnapshot.activeProfileId,
                 currentUrl = shellState.currentUrl,
                 appLockState = appLockState,
+                liveConnectionState = liveConnectionState,
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 layoutPostureLabel = postureLabel,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
@@ -880,6 +924,7 @@ fun RootShellScreen(
                 },
                 onDeleteServer = { target ->
                     val wasActive = target.id == store.activeProfileId
+                    nativePushCoordinator.onServerDetaching(target)
                     store.delete(target.id)
                     lastRouteStore.clear(target.id)
                     if (wasActive) {
@@ -895,6 +940,18 @@ fun RootShellScreen(
                 },
                 onClearWebCache = {
                     controller.clearWebCachePreservingCookies()
+                },
+                onToggleLiveConnection = { requested ->
+                    if (!requested) {
+                        pendingEnableLiveConnection = false
+                        nativePushCoordinator.setBackgroundLiveConnectionEnabled(false)
+                    } else if (localNotificationManager.hasNotificationPermission()) {
+                        nativePushCoordinator.setBackgroundLiveConnectionEnabled(true)
+                    } else {
+                        pendingEnableLiveConnection = true
+                        localNotificationManager.markPermissionRequested()
+                        requestPostNotificationsOnce()
+                    }
                 },
                 onToggleAppLock = { requested ->
                     appLockManager.requestToggle(activity, requested)

@@ -8,7 +8,9 @@ import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
+import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.security.AppLockManager
+import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,9 @@ class PocketAgentApplication : Application() {
     lateinit var localNotificationManager: LocalNotificationManager
         private set
 
+    lateinit var nativePushCoordinator: NativePushCoordinator
+        private set
+
     lateinit var lastRouteStore: LastRouteStore
         private set
 
@@ -49,14 +54,22 @@ class PocketAgentApplication : Application() {
         appLockManager = AppLockManager(this)
         audioFocusManager = AudioFocusManager(this)
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
+        nativePushCoordinator = NativePushCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            localNotificationManager = localNotificationManager,
+            persistence = EncryptedPushStatePersistence(this),
+        )
         lastRouteStore = LastRouteStore()
 
-        // Immediately abandon AudioFocus whenever App Lock engages (background or Lock Now).
+        // Immediately abandon AudioFocus and pause/redact live SSE notifications whenever App Lock engages.
         appScope.launch {
             appLockManager.uiState.collect { state ->
                 if (state.isLocked) {
                     audioFocusManager.releaseAll()
                 }
+                nativePushCoordinator.onAppLockChanged(state.isLocked)
             }
         }
 

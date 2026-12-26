@@ -94,7 +94,7 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
         platform: parsed.data.platform,
         environment: parsed.data.environment,
         bundleId: parsed.data.bundleId,
-        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken),
+        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken, parsed.data.platform),
         hasRelayUrl: Boolean(parsed.data.relayUrl),
       });
       return reply.header('cache-control', 'no-store').send({ ok: true });
@@ -122,7 +122,7 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
       nativePush.unregister(parsed.data.platform, parsed.data.deviceToken);
       auditConfigChange(request, 'native push device unregistered', {
         platform: parsed.data.platform,
-        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken),
+        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken, parsed.data.platform),
       });
       return reply.header('cache-control', 'no-store').send({ ok: true });
     },
@@ -239,6 +239,11 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
     const unsubscribeLiveActivities = push.subscribeLiveActivities((update) => {
       stream.writeEvent('live-activity', update);
     });
+
+    // PA-371: Advertise this server's opaque `serverId` so direct Foreground SSE
+    // clients (Android zero-cloud live connection) bind lock-screen actions strictly
+    // to the originating server. Ignored by Hub relays (`eventName !== 'message'`).
+    stream.writeEvent('ready', { serverId: nativePush.getServerId() });
 
     // Replay currently pending approvals on connect.
     const pending = [

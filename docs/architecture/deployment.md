@@ -93,6 +93,12 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_APNS_TEAM_ID` | unset | 10-character Apple Developer Team ID (required with `POCKETAGENT_APNS_KEY_PATH`). |
 | `POCKETAGENT_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | APNs `apns-topic` bundle identifier used for direct APNs delivery. |
 | `POCKETAGENT_APNS_RELAY_URL` | unset | Optional stateless `https://` APNs relay URL (no credentials) used when direct APNs is unset. |
+| `POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH` | unset | Boot-time path to Google FCM HTTP v1 service-account JSON for direct Android push (PA-371). Mutually exclusive with `POCKETAGENT_FCM_SERVICE_ACCOUNT_JSON`. Never commit or bundle in images. |
+| `POCKETAGENT_FCM_SERVICE_ACCOUNT_JSON` | unset | Boot-time inline Google FCM HTTP v1 service-account JSON string (PA-371). Mutually exclusive with `POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH`. Never stored in DB or exposed via API. |
+| `POCKETAGENT_FCM_PROJECT_ID` | service-account `project_id` | Optional Firebase project ID override for FCM HTTP v1 delivery. |
+| `POCKETAGENT_ANDROID_PUSH_PACKAGE_ID` | `com.shifamily.pocketagent` | Android application ID for native Android push metadata. |
+| `POCKETAGENT_ANDROID_PUSH_RELAY_URL` | unset | Optional `https://` UnifiedPush / ntfy / webhook relay URL (no embedded credentials) for Android push when direct FCM is unset. |
+| `POCKETAGENT_ANDROID_PUSH_RELAY_TOKEN` | unset | Optional Bearer token sent strictly to `POCKETAGENT_ANDROID_PUSH_RELAY_URL` (never to client-supplied per-device `relayUrl`s). |
 | `POCKETAGENT_CODE_SERVER_SOCKET` | unset | Local Unix socket path (preferred) or loopback `http://` URL proxied at `/code/` behind PocketAgent's auth gate (PA-228 standalone cookie session; PA-238 bound Hub `pah_` via `/h/<id>/code/`; boot-time only, non-loopback refused). |
 | `POCKETAGENT_CODE_SERVER_URL` | unset | Legacy external base URL for code-server deep links (ignored while `POCKETAGENT_CODE_SERVER_SOCKET` is set). |
 | `POCKETAGENT_WEB_DIST` | `<checkout>/apps/web/dist` | Directory where compiled frontend bundle is located. |
@@ -118,6 +124,12 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_HUB_APNS_TEAM_ID` | unset | 10-character Apple Developer Team ID for Hub direct APNs. |
 | `POCKETAGENT_HUB_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | APNs `apns-topic` bundle identifier for Hub direct APNs. |
 | `POCKETAGENT_HUB_APNS_RELAY_URL` | unset | Optional stateless `https://` APNs relay URL for Hub when direct APNs is unset. |
+| `POCKETAGENT_HUB_FCM_SERVICE_ACCOUNT_PATH` | unset | Boot-time path to Google FCM HTTP v1 service-account JSON for Hub Android push (PA-371). Never commit or bundle in images. |
+| `POCKETAGENT_HUB_FCM_SERVICE_ACCOUNT_JSON` | unset | Boot-time inline Google FCM HTTP v1 service-account JSON for Hub Android push (PA-371). |
+| `POCKETAGENT_HUB_FCM_PROJECT_ID` | service-account `project_id` | Optional Firebase project ID override for Hub FCM HTTP v1 delivery. |
+| `POCKETAGENT_HUB_ANDROID_PUSH_PACKAGE_ID` | `com.shifamily.pocketagent` | Android application ID for Hub native Android push metadata. |
+| `POCKETAGENT_HUB_ANDROID_PUSH_RELAY_URL` | unset | Optional `https://` UnifiedPush / ntfy / webhook relay URL for Hub Android push when direct FCM is unset. |
+| `POCKETAGENT_HUB_ANDROID_PUSH_RELAY_TOKEN` | unset | Optional Bearer token sent strictly to `POCKETAGENT_HUB_ANDROID_PUSH_RELAY_URL`. |
 | `POCKETAGENT_ALLOWED_ORIGINS` | same-origin | Allowed origins for Hub access. |
 | `POCKETAGENT_COOKIE_SECURE` | auto (`true` in prod) | `Secure` attribute for `pocketagent_hub_sid` cookie. |
 | `POCKETAGENT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` on Hub. |

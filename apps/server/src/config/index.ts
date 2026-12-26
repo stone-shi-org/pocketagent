@@ -5,11 +5,14 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import {
+  AndroidPushConfigError,
   ApnsConfigError,
   DEFAULT_SESSION_MAX_LIFETIME_HOURS,
   DEFAULT_SESSION_TTL_HOURS,
   MAX_SESSION_MAX_LIFETIME_HOURS,
+  parseAndroidPushEnvConfig,
   parseApnsEnvConfig,
+  type AndroidPushConfig,
   type ApnsConfig,
 } from '@pocketagent/node-kit';
 import { parseSettingsEncKey } from '../crypto/secret-box.js';
@@ -214,6 +217,13 @@ const RawEnv = z.object({
   POCKETAGENT_APNS_TEAM_ID: z.string().optional(),
   POCKETAGENT_APNS_BUNDLE_ID: z.string().optional(),
   POCKETAGENT_APNS_RELAY_URL: z.string().optional(),
+  /** PA-371: Boot-time-only Android push settings (FCM HTTP v1 service-account JSON or UnifiedPush/ntfy relay). */
+  POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH: z.string().optional(),
+  POCKETAGENT_FCM_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  POCKETAGENT_FCM_PROJECT_ID: z.string().optional(),
+  POCKETAGENT_ANDROID_PUSH_PACKAGE_ID: z.string().optional(),
+  POCKETAGENT_ANDROID_PUSH_RELAY_URL: z.string().optional(),
+  POCKETAGENT_ANDROID_PUSH_RELAY_TOKEN: z.string().optional(),
   POCKETAGENT_TMUX_BIN: z.string().default('tmux'),
   POCKETAGENT_TMUX_SOCKET: z.string().default('pocketagent'),
   POCKETAGENT_ADOPT_TMUX_SOCKET: z.string().default(''),
@@ -379,6 +389,8 @@ export interface Config {
   pushContact: string;
   /** PA-337: Boot-time-only APNs delivery configuration (never persisted or exposed via API). */
   apns?: ApnsConfig | null;
+  /** PA-371: Boot-time-only Android push delivery configuration (never persisted or exposed via API). */
+  androidPush?: AndroidPushConfig | null;
   /** True when bound to something other than loopback. */
   isNetworkExposed: boolean;
   /**
@@ -1041,6 +1053,13 @@ export function loadConfig(
     throw new ConfigError(err instanceof ApnsConfigError ? err.message : String(err));
   }
 
+  let androidPush: AndroidPushConfig | null = null;
+  try {
+    androidPush = parseAndroidPushEnvConfig(env, 'POCKETAGENT_');
+  } catch (err) {
+    throw new ConfigError(err instanceof AndroidPushConfigError ? err.message : String(err));
+  }
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -1083,6 +1102,7 @@ export function loadConfig(
     tmuxSessionScopeSlice,
     pushContact: e.POCKETAGENT_PUSH_CONTACT.trim(),
     apns,
+    androidPush,
     isNetworkExposed,
     mdnsAdvertise: e.POCKETAGENT_MDNS_ADVERTISE,
     codeServerBaseUrl: e.POCKETAGENT_CODE_SERVER_URL?.trim() || null,

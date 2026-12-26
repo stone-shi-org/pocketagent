@@ -29,6 +29,8 @@ enum class DeepLinkAction(val wireName: String) {
     SCAN_DOCUMENT("scan-document"),
     MEETING_RECORDER("meeting-recorder"),
     APPROVAL_OPEN("approval-open"),
+    APPROVAL_REVIEW_ALLOW("approval-review-allow"),
+    APPROVAL_REVIEW_DENY("approval-review-deny"),
 }
 
 /**

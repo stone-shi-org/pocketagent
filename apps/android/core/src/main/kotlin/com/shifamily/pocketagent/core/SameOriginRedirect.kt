@@ -12,7 +12,25 @@ data class HttpRequest(
     val url: String,
     val method: String = "GET",
     val headers: Map<String, String> = emptyMap(),
-)
+    val body: ByteArray? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HttpRequest) return false
+        return url == other.url &&
+            method == other.method &&
+            headers == other.headers &&
+            body.contentEquals(other.body)
+    }
+
+    override fun hashCode(): Int {
+        var result = url.hashCode()
+        result = 31 * result + method.hashCode()
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + (body?.contentHashCode() ?: 0)
+        return result
+    }
+}
 
 /** Minimal HTTP response model shared by `:core` network clients and tests. */
 data class HttpResponse(
@@ -91,6 +109,7 @@ class UrlConnectionHttpTransport(
             ?: throw IOException("Invalid request URL origin")
         var currentUrl = request.url
         var currentMethod = request.method
+        var currentBody = request.body
         var redirectCount = 0
 
         while (true) {
@@ -103,9 +122,19 @@ class UrlConnectionHttpTransport(
                 for ((k, v) in request.headers) {
                     setRequestProperty(k, v)
                 }
+                if (currentBody != null && currentMethod != "GET" && currentMethod != "HEAD") {
+                    doOutput = true
+                    setFixedLengthStreamingMode(currentBody.size)
+                }
             }
 
             try {
+                if (currentBody != null && currentMethod != "GET" && currentMethod != "HEAD") {
+                    connection.outputStream.use { out ->
+                        out.write(currentBody)
+                        out.flush()
+                    }
+                }
                 val statusCode = connection.responseCode
                 val responseHeaders = buildMap {
                     for ((k, values) in connection.headerFields) {
@@ -124,6 +153,7 @@ class UrlConnectionHttpTransport(
                             currentUrl = decision.resolvedUrl
                             if (statusCode == 303) {
                                 currentMethod = "GET"
+                                currentBody = null
                             }
                             redirectCount += 1
                             continue

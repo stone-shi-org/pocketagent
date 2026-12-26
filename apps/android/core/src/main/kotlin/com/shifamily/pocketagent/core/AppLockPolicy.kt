@@ -10,6 +10,7 @@ enum class AppLockGatedEvent {
     MEDIA_CAPTURE,
     WINDOW_CREATION,
     DOWNLOAD,
+    BACKGROUND_APPROVAL_ACTION,
 }
 
 /** Disposition for an incoming event evaluated against App Lock state. */
@@ -39,6 +40,8 @@ sealed class DeferredUnlockEvent {
         val expectedOriginSerialized: String?,
         val notificationTag: String? = null,
         val kind: NativeNotificationKind = NativeNotificationKind.INFO,
+        val serverId: String? = null,
+        val actionOverride: DeepLinkAction? = null,
     ) : DeferredUnlockEvent()
 }
 
@@ -97,6 +100,7 @@ object AppLockPolicy {
             AppLockGatedEvent.MEDIA_CAPTURE,
             AppLockGatedEvent.WINDOW_CREATION,
             AppLockGatedEvent.DOWNLOAD,
+            AppLockGatedEvent.BACKGROUND_APPROVAL_ACTION,
             -> AppLockAction.DENY
         }
     }
@@ -197,4 +201,24 @@ object AppLockPolicy {
 
     fun effectiveWindowTitle(requested: WindowTitlePayload, isLocked: Boolean): WindowTitlePayload =
         if (isLocked) WindowTitlePayload.DEFAULT else requested
+
+    /**
+     * Fail-closed App Lock gate for background notification Allow/Deny actions:
+     * when PocketAgent's own App Lock is enabled and locked, background actions must
+     * never submit decisions without unlocking PocketAgent first.
+     */
+    fun evaluateBackgroundApprovalAction(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): AppLockAction =
+        if (isAppLockEnabled && isAppLocked) AppLockAction.DENY else AppLockAction.ALLOW
+
+    /**
+     * Pauses and redacts the zero-cloud Background Live Connection SSE stream whenever
+     * App Lock is active so live session/approval indicators never leak while locked.
+     */
+    fun shouldPauseLiveConnection(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = isAppLockEnabled && isAppLocked
 }

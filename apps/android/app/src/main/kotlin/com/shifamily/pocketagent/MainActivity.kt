@@ -14,9 +14,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.DeepLinkAction
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockEvent
 import com.shifamily.pocketagent.core.NativeNotificationKind
+import com.shifamily.pocketagent.core.NativePushRoutingPayload
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
@@ -70,6 +72,7 @@ class MainActivity : AppCompatActivity() {
                     appLockManager = app.appLockManager,
                     audioFocusManager = app.audioFocusManager,
                     localNotificationManager = app.localNotificationManager,
+                    nativePushCoordinator = app.nativePushCoordinator,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,
@@ -164,15 +167,22 @@ class MainActivity : AppCompatActivity() {
             val rawHash = intent.getStringExtra(LocalNotificationManager.EXTRA_HASH_ROUTE) ?: return
             val safeHash = DeepLinkRouter.normalizeHashRoute(rawHash) ?: return
             val origin = intent.getStringExtra(LocalNotificationManager.EXTRA_ORIGIN)
+            val serverId = NativePushRoutingPayload.sanitizeOpaqueId(
+                intent.getStringExtra(LocalNotificationManager.EXTRA_SERVER_ID),
+            )
             val tag = intent.getStringExtra(LocalNotificationManager.EXTRA_TAG)
             val kind = intent.getStringExtra(LocalNotificationManager.EXTRA_KIND)
                 ?.let { NativeNotificationKind.fromWire(it) }
                 ?: NativeNotificationKind.INFO
+            val actionOverride = intent.getStringExtra(LocalNotificationManager.EXTRA_ACTION_OVERRIDE)
+                ?.let { wire -> DeepLinkAction.entries.firstOrNull { it.wireName == wire } }
             pendingIncomingEvent.value = DeferredUnlockEvent.NotificationTap(
                 hashRoute = safeHash,
                 expectedOriginSerialized = origin,
                 notificationTag = tag,
                 kind = kind,
+                serverId = serverId,
+                actionOverride = actionOverride,
             )
             return
         }

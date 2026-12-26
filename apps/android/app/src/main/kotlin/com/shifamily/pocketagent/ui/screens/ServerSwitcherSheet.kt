@@ -55,6 +55,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.shifamily.pocketagent.core.LiveConnectionStatus
+import com.shifamily.pocketagent.core.LiveConnectionUiState
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -70,6 +72,7 @@ fun ServerSwitcherSheet(
     activeProfileId: String?,
     currentUrl: String?,
     appLockState: AppLockUiState,
+    liveConnectionState: LiveConnectionUiState = LiveConnectionUiState(),
     supportsMultiWindow: Boolean = false,
     layoutPostureLabel: String? = null,
     onOpenNewWindow: (() -> Unit)? = null,
@@ -79,6 +82,7 @@ fun ServerSwitcherSheet(
     onDeleteServer: (ServerProfile) -> Unit,
     onReload: () -> Unit,
     onClearWebCache: () -> Unit,
+    onToggleLiveConnection: (Boolean) -> Unit = {},
     onToggleAppLock: (Boolean) -> Unit,
     onLockNow: () -> Unit,
     onDismiss: () -> Unit,
@@ -296,6 +300,66 @@ fun ServerSwitcherSheet(
                         tint = PocketColors.Accent,
                         testTag = "switcher.addServerButton",
                         onClick = onAddServer,
+                    )
+                }
+            }
+
+            SectionHeader("Notifications")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Background Live Connection",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Keep a low-priority LAN/Tailscale stream to /api/push/events for instant generic approval alerts without Firebase.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = liveConnectionState.enabled,
+                            onCheckedChange = { requested -> onToggleLiveConnection(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.liveConnectionToggle")
+                                .semantics { contentDescription = "Background Live Connection" },
+                        )
+                    }
+                    Text(
+                        text = "Status: ${liveConnectionState.statusBadgeLabel()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when (liveConnectionState.status) {
+                            LiveConnectionStatus.CONNECTED -> PocketColors.Ok
+                            LiveConnectionStatus.AUTH_REQUIRED -> PocketColors.Danger
+                            else -> PocketColors.TextDim
+                        },
+                        modifier = Modifier.testTag("switcher.liveConnectionStatus"),
                     )
                 }
             }

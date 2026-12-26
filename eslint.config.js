@@ -23,6 +23,9 @@ export default tseslint.config(
       'apps/ios/build/**',
       'apps/ios/xtool/**',
       'apps/ios/PocketAgent.xcodeproj/**',
+      'apps/android/.gradle/**',
+      'apps/android/.kotlin/**',
+      'apps/android/**/build/**',
       'helpers/**',
       'holder/**',
       'holder-artifacts/**',
@@ -138,8 +141,8 @@ export default tseslint.config(
     languageOptions: { globals: globals.browser },
   },
   {
-    // PA-335: WKUserScript injected into the iOS/iPadOS shell's WKWebView main frame.
-    files: ['apps/ios/Sources/**/*.js'],
+    // PA-335 / PA-368: Document-start bridge scripts injected into iOS WKWebView and Android WebView main frames.
+    files: ['apps/ios/Sources/**/*.js', 'apps/android/app/src/main/assets/**/*.js'],
     languageOptions: { globals: globals.browser },
   },
   {

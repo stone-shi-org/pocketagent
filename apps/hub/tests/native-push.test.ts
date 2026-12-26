@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ANDROID_PUSH_CHANNEL_APPROVALS,
+  DEFAULT_ANDROID_PACKAGE_ID,
   DEFAULT_IOS_BUNDLE_ID,
+  NativePushAndroidRelayEnvelope,
   NativePushRelayEnvelope,
   type PushPayload,
 } from '@pocketagent/protocol';
@@ -304,5 +307,151 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
     expect(relayEnvelopes).toHaveLength(1);
     expect(() => NativePushRelayEnvelope.parse(relayEnvelopes[0])).not.toThrow();
     expect(JSON.stringify(relayEnvelopes[0])).not.toContain('Top-secret prompt summary');
+  });
+
+  it('PA-371: validates Hub Android push config, fans out relayed events to Android FCM/relay + iOS APNs, and streams /api/push/events SSE to cookie sessions only', async () => {
+    const baseEnv = {
+      POCKETAGENT_HUB_AUTH_TOKEN: HUB_TOKEN,
+      POCKETAGENT_SETTINGS_ENC_KEY: testEncKey().toString('base64'),
+    };
+    expect(loadHubConfig(baseEnv).androidPush).toBeNull();
+    expect(
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_ANDROID_PUSH_RELAY_URL: 'https://ntfy.example.com/hub-push',
+        POCKETAGENT_HUB_ANDROID_PUSH_RELAY_TOKEN: 'relay-secret-123',
+      }).androidPush,
+    ).toMatchObject({
+      relayUrl: 'https://ntfy.example.com/hub-push',
+      relayAuthToken: 'relay-secret-123',
+    });
+    expect(() =>
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_ANDROID_PUSH_RELAY_URL: 'http://insecure.example.com/hub-push',
+      }),
+    ).toThrow(HubConfigError);
+
+    const androidToken = 'hUbAndRoidTokEn1:APA91bF9xYzAbCdEfGhIjKlMnOpQr';
+    const androidRelayCalls: Array<{ auth: string | null; body: unknown }> = [];
+    hub = await createTestHub({
+      config: {
+        androidPush: {
+          fcm: null,
+          relayUrl: 'https://ntfy.example.com/hub-push',
+          relayAuthToken: 'hub-relay-bearer',
+          packageId: DEFAULT_ANDROID_PACKAGE_ID,
+        },
+      },
+      nativePushOptions: {
+        fetchImpl: (async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          androidRelayCalls.push({
+            auth: headers.get('authorization'),
+            body: JSON.parse(String(init?.body ?? '{}')),
+          });
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+
+    // Register Android device via Hub cookie session
+    const reg = await fetch(`${hub.baseUrl}/api/push/native/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: hub.cookie },
+      body: JSON.stringify({
+        platform: 'android',
+        deviceToken: androidToken,
+        environment: 'production',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      }),
+    });
+    expect(reg.status).toBe(200);
+    expect(hub.context.nativePush.get('android', androidToken)?.deviceToken).toBe(androidToken);
+
+    // /api/push/events rejects unauthenticated and phm_ Hub MCP token
+    expect((await fetch(`${hub.baseUrl}/api/push/events`)).status).toBe(401);
+    const phm = hub.context.mcpTokens.mint('hub-mcp-sse', 'client', ['read'], null);
+    expect(
+      (
+        await fetch(`${hub.baseUrl}/api/push/events`, {
+          headers: { authorization: `Bearer ${phm.token}` },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Cookie-authenticated client connects to Hub GET /api/push/events SSE stream
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${hub.baseUrl}/api/push/events`, {
+      headers: { cookie: hub.cookie, accept: 'text/event-stream' },
+      signal: sseController.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Emit a relayed host approval + live-activity transition through Hub push service
+    await new Promise((r) => setTimeout(r, 40));
+    const sendResult = await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — approval needed',
+        body: 'sudo rm -rf /secret/hub-test',
+        url: '/#/h/mac02/s/sess-hub-9',
+        tag: 'mac02-approval-sess-hub-9',
+        approvalId: 'perm-hub-42',
+      },
+      { hostId: 'mac02' },
+    );
+    expect(sendResult).toEqual({ sent: 1, pruned: 0 });
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'sess-hub-9',
+        phase: 'waiting_approval',
+        pendingApprovals: 1,
+      },
+      { hostId: 'mac02' },
+    );
+
+    let sseText = '';
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+      if (sseText.includes('event: live-activity') && sseText.includes('perm-hub-42')) break;
+    }
+    sseController.abort();
+    reader.releaseLock();
+
+    expect(sseText).toContain('event: ready');
+    expect(sseText).toContain(hub.context.nativePush.getServerId());
+    expect(sseText).toContain('perm-hub-42');
+    expect(sseText).toContain('event: live-activity');
+    expect(sseText).toContain('"hostId":"mac02"');
+
+    // Verify Android webhook relay received strictly generic privacy-safe envelope + operator auth
+    expect(androidRelayCalls).toHaveLength(1);
+    expect(androidRelayCalls[0]!.auth).toBe('Bearer hub-relay-bearer');
+    const parsedEnv = NativePushAndroidRelayEnvelope.parse(androidRelayCalls[0]!.body);
+    expect(parsedEnv.payload).toMatchObject({
+      title: 'Approval needed',
+      channelId: ANDROID_PUSH_CHANNEL_APPROVALS,
+      url: '/#/h/mac02/s/sess-hub-9',
+      hostId: 'mac02',
+      sessionId: 'sess-hub-9',
+      approvalId: 'perm-hub-42',
+      serverId: hub.context.nativePush.getServerId(),
+    });
+    expect(JSON.stringify(parsedEnv)).not.toContain('sudo rm -rf');
+
+    // Hub logout removes the registered Android device
+    await fetch(`${hub.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { cookie: hub.cookie },
+    });
+    expect(hub.context.nativePush.count()).toBe(0);
   });
 });

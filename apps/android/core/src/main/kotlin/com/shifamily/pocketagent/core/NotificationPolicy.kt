@@ -1,24 +1,46 @@
 package com.shifamily.pocketagent.core
 
-/** Android NotificationChannel definitions for PocketAgent local notifications. */
+/** Importance level for Android NotificationChannels (maps to `NotificationManager.IMPORTANCE_*`). */
+enum class NotificationChannelImportance {
+    LOW,
+    DEFAULT,
+    HIGH,
+}
+
+/** Android NotificationChannel definitions for PocketAgent local and push notifications. */
 enum class NotificationChannelSpec(
     val channelId: String,
     val displayName: String,
     val description: String,
-    val highImportance: Boolean,
+    val importance: NotificationChannelImportance,
 ) {
     APPROVALS(
         channelId = "pocketagent_approvals",
-        displayName = "Approvals Needed",
+        displayName = "Approvals",
         description = "Alerts when an agent is waiting for your explicit approval",
-        highImportance = true,
+        importance = NotificationChannelImportance.HIGH,
     ),
     SESSIONS(
         channelId = "pocketagent_sessions",
         displayName = "Agent Activity",
         description = "Alerts when a turn completes or a session becomes idle",
-        highImportance = false,
+        importance = NotificationChannelImportance.DEFAULT,
     ),
+    CI_BUILDS(
+        channelId = "pocketagent_ci_builds",
+        displayName = "CI Builds",
+        description = "Alerts when watched CI builds pass or fail",
+        importance = NotificationChannelImportance.DEFAULT,
+    ),
+    LIVE_CONNECTION(
+        channelId = "pocketagent_live_connection",
+        displayName = "Background Live Connection",
+        description = "Low-priority status while connected to your PocketAgent server over LAN or Tailscale",
+        importance = NotificationChannelImportance.LOW,
+    );
+
+    val highImportance: Boolean
+        get() = importance == NotificationChannelImportance.HIGH
 }
 
 /**

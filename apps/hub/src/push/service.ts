@@ -1,5 +1,5 @@
 import webpush from 'web-push';
-import type { PushPayload } from '@pocketagent/protocol';
+import type { NativeLiveActivityStreamEvent, PushPayload } from '@pocketagent/protocol';
 import type { HubDb } from '../db.js';
 
 export interface HubPushSendContext {
@@ -11,6 +11,10 @@ export type HubPushEventListener = (
   payload: PushPayload,
   context?: HubPushSendContext,
 ) => void | HubPushDeliveryCounts | Promise<void | HubPushDeliveryCounts>;
+export type HubLiveActivityEventListener = (
+  update: NativeLiveActivityStreamEvent,
+  context?: HubPushSendContext,
+) => void | Promise<void>;
 
 interface SubscriptionRow {
   endpoint: string;
@@ -32,6 +36,7 @@ export class HubPushService {
   private publicKey: string | null = null;
   private enabled = false;
   private readonly listeners = new Set<HubPushEventListener>();
+  private readonly liveActivityListeners = new Set<HubLiveActivityEventListener>();
 
   constructor(
     private readonly db: HubDb,
@@ -106,6 +111,33 @@ export class HubPushService {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /**
+   * PA-371: Subscribe to generic Live Activity state transitions relayed from
+   * bound backends so Hub `/api/push/events` SSE clients (Android zero-cloud
+   * Background Live Connection) receive instant live status updates.
+   */
+  subscribeLiveActivities(listener: HubLiveActivityEventListener): () => void {
+    this.liveActivityListeners.add(listener);
+    return () => {
+      this.liveActivityListeners.delete(listener);
+    };
+  }
+
+  emitLiveActivity(update: NativeLiveActivityStreamEvent, context?: HubPushSendContext): void {
+    for (const listener of this.liveActivityListeners) {
+      try {
+        const res = listener(update, context);
+        if (res && typeof (res as Promise<unknown>).catch === 'function') {
+          void (res as Promise<unknown>).catch((err: unknown) => {
+            this.logger?.warn({ err }, 'hub live activity listener rejected');
+          });
+        }
+      } catch (err) {
+        this.logger?.warn({ err }, 'hub live activity listener threw');
+      }
+    }
   }
 
   /** Deliver to every browser subscription, pruning any the push service rejects. */
