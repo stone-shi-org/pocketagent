@@ -762,6 +762,72 @@ public enum DeviceAuthPairingState: Equatable, Sendable {
         }
         return nil
     }
+
+    /// True ONLY once PA-224 Device Auth has been approved with valid same-origin
+    /// session cookies. Prevents saving or selecting a `ServerProfile` prematurely
+    /// (which on fresh install would unmount onboarding and cancel device auth,
+    /// or leave a half-saved profile on cancel/denial/expiry).
+    public var shouldCommitProfile: Bool {
+        if case .approved = self {
+            return true
+        }
+        return false
+    }
+}
+
+/// Confirmed QR pairing target held strictly in view-local memory while PA-224
+/// Device Auth is in progress, so `ServerStore` is not mutated until approval
+/// succeeds (or the user explicitly chooses manual sign-in).
+public struct PendingQRPairingTarget: Equatable, Sendable {
+    public let payload: QRPairingPayload
+    public let probe: HealthProbeSuccess
+    public let displayName: String
+
+    public init(
+        payload: QRPairingPayload,
+        probe: HealthProbeSuccess,
+        displayName: String
+    ) {
+        self.payload = payload
+        self.probe = probe
+        self.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var resolvedNameForNewProfile: String {
+        if !displayName.isEmpty {
+            return displayName
+        }
+        return payload.name ?? ""
+    }
+}
+
+/// Commits a confirmed `PendingQRPairingTarget` into `ServerStore` (updating an
+/// existing profile with the same origin URL or adding a new profile) and selects it.
+@MainActor
+public enum QRPairingProfileCommitter {
+    public static func commit(
+        target: PendingQRPairingTarget,
+        into store: ServerStore
+    ) throws -> ServerProfile {
+        if let existing = store.profile(matchingURL: target.payload.normalizedURLString) {
+            let updated = try store.update(
+                id: existing.id,
+                name: target.displayName.isEmpty ? existing.name : target.displayName,
+                urlString: target.payload.normalizedURLString,
+                kind: target.probe.kind == .unknown ? existing.kind : target.probe.kind,
+                lastVersion: target.probe.version
+            )
+            store.select(id: updated.id)
+            return updated
+        }
+        return try store.add(
+            name: target.resolvedNameForNewProfile,
+            urlString: target.payload.normalizedURLString,
+            kind: target.probe.kind,
+            lastVersion: target.probe.version,
+            select: true
+        )
+    }
 }
 
 /// Pure Foundation state machine governing QR scan -> `/health` probe ->

@@ -30,6 +30,8 @@ public final class AttentionInboxStore: ObservableObject {
 
     private let service: AttentionInboxService
     private var stateGeneration: UInt64 = 0
+    private var activeRefreshToken: UInt64 = 0
+    private var mutationVersion: UInt64 = 0
 
     public init(service: AttentionInboxService) {
         self.service = service
@@ -48,6 +50,8 @@ public final class AttentionInboxStore: ObservableObject {
 
     public func clearAll() {
         stateGeneration &+= 1
+        activeRefreshToken &+= 1
+        mutationVersion &+= 1
         approvals = []
         ciFailures = []
         dueReviews = []
@@ -103,6 +107,9 @@ public final class AttentionInboxStore: ObservableObject {
         }
 
         let startGeneration = stateGeneration
+        activeRefreshToken &+= 1
+        let myRefreshToken = activeRefreshToken
+        let startMutationVersion = mutationVersion
         isLoading = true
         errorMessage = nil
 
@@ -117,21 +124,30 @@ public final class AttentionInboxStore: ObservableObject {
             guard !isLocked, stateGeneration == startGeneration else {
                 return
             }
+            if activeRefreshToken == myRefreshToken {
+                isLoading = false
+            }
+            // Discard stale refresh snapshots superseded by a newer refresh or a
+            // local triage mutation (e.g. approval resolved / CI sent / checkbox toggled)
+            // so resolved approvals never briefly reappear.
+            guard activeRefreshToken == myRefreshToken,
+                  mutationVersion == startMutationVersion else {
+                return
+            }
             approvals = snapshot.approvals
             ciFailures = snapshot.ciFailures
             dueReviews = snapshot.dueReviews
             digest = snapshot.digest
             partialWarnings = snapshot.partialErrors
             lastRefreshedAt = now
-            isLoading = false
             isAuthenticated = true
         } catch let error as HeadlessClientError where error == .signedOut {
-            guard !isLocked, stateGeneration == startGeneration else { return }
+            guard !isLocked, stateGeneration == startGeneration, activeRefreshToken == myRefreshToken else { return }
             clearAll()
             isAuthenticated = false
             errorMessage = "Sign in to load your Attention Inbox."
         } catch {
-            guard !isLocked, stateGeneration == startGeneration else { return }
+            guard !isLocked, stateGeneration == startGeneration, activeRefreshToken == myRefreshToken else { return }
             isLoading = false
             errorMessage = error.localizedDescription
         }
@@ -185,6 +201,7 @@ public final class AttentionInboxStore: ObservableObject {
 
         switch outcome {
         case .resolved, .alreadyResolved:
+            mutationVersion &+= 1
             approvals.removeAll { $0.id == itemID }
         case .needsReauth:
             errorMessage = "Sign in required to respond to approvals."
@@ -231,8 +248,10 @@ public final class AttentionInboxStore: ObservableObject {
 
         switch outcome {
         case .sent(_, let delivery, let targetRoute):
+            mutationVersion &+= 1
             ciFailures[currentIndex].sendState = .sent(delivery: delivery, targetRoute: targetRoute)
         case .notFound:
+            mutationVersion &+= 1
             ciFailures.remove(at: currentIndex)
         case .needsReauth:
             ciFailures[currentIndex].sendState = .failed("Sign in required.")
@@ -282,6 +301,7 @@ public final class AttentionInboxStore: ObservableObject {
 
         switch outcome {
         case .toggled(let updatedLine, let checked, let newVersion):
+            mutationVersion &+= 1
             if var updated = digest {
                 updated.version = newVersion
                 if let idx = updated.items.firstIndex(where: { $0.line == updatedLine || $0.line == line }) {

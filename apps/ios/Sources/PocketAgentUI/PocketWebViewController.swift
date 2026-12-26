@@ -608,7 +608,9 @@ public final class PocketWebViewController: UIViewController {
 
     public func reload() {
         shellState.loadError = nil
-        if shellState.hasLoadedOnce, webView.url != nil {
+        if shellState.hasLoadedOnce,
+           let currentURL = webView.url,
+           originGuard?.isAllowed(url: currentURL, isMainFrame: true) == true {
             webView.reload()
         } else if let activeURLString, let url = URL(string: activeURLString) {
             shellState.currentURL = url

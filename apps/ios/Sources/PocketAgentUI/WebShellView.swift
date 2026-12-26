@@ -218,18 +218,23 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             uiViewController.setLocked(isLocked)
         }
 
-        if context.coordinator.lastProfileID != profile.id
-            || context.coordinator.lastURLString != profile.urlString {
+        let profileChanged = context.coordinator.lastProfileID != profile.id
+            || context.coordinator.lastURLString != profile.urlString
+        let reloadRequested = context.coordinator.lastReloadToken != reloadToken
+        if profileChanged {
             context.coordinator.lastProfileID = profile.id
             context.coordinator.lastURLString = profile.urlString
+        }
+        if reloadRequested {
+            context.coordinator.lastReloadToken = reloadToken
+        }
+
+        if profileChanged {
             let updatedProfile = profile
             Task { @MainActor in
                 uiViewController.loadIfNeeded(profile: updatedProfile)
             }
-        }
-
-        if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
+        } else if reloadRequested {
             Task { @MainActor in
                 uiViewController.reload()
             }

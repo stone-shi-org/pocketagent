@@ -227,11 +227,20 @@ public struct AttentionInboxView: View {
             if !inboxStore.partialWarnings.isEmpty {
                 Section {
                     ForEach(inboxStore.partialWarnings, id: \.self) { warning in
-                        Label(warning, systemImage: "info.circle")
-                            .font(.caption)
-                            .foregroundStyle(PocketTheme.textDim)
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.warn)
+                                .padding(.top, 1)
+                            Text(warning)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.text)
+                        }
                     }
+                } header: {
+                    Text("Partial Load Warnings")
                 }
+                .accessibilityIdentifier("inbox.partialWarningsSection")
             }
         }
         .listStyle(.insetGrouped)
@@ -322,7 +331,9 @@ public struct AttentionInboxView: View {
 
                     Text(
                         item.canSwipeDecide
-                            ? "\(item.agentKind.shortLabel) · Swipe right Allow / left Deny"
+                            ? (item.pendingCount > 1
+                                ? "\(item.agentKind.shortLabel) · \(item.pendingCount) pending · Tap to inspect or swipe"
+                                : "\(item.agentKind.shortLabel) · Tap to inspect tool details · Swipe Allow/Deny")
                             : "\(item.agentKind.shortLabel) · Tap to answer in session"
                     )
                     .font(.caption)

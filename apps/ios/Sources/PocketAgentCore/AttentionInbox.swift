@@ -796,14 +796,30 @@ private struct InboxVaultKnowledgeConfigDTO: Decodable {
     let folders: InboxVaultKnowledgeFoldersDTO?
 }
 
+/// Real shape of `NoteVaultInfo` returned by `GET /api/notes/vaults`
+/// (`packages/protocol/src/notes.ts`). Note that Knowledge Studio config
+/// does NOT live on `NoteVaultInfo` — it must be fetched per vault from
+/// `GET /api/notes/vaults/:id/config`.
 private struct InboxVaultDTO: Decodable {
     let id: String
     let name: String
-    let knowledge: InboxVaultKnowledgeConfigDTO?
+    let inboxDir: String?
 }
 
 private struct InboxVaultListDTO: Decodable {
     let vaults: [InboxVaultDTO]
+}
+
+private struct InboxVaultConfigDataDTO: Decodable {
+    let knowledge: InboxVaultKnowledgeConfigDTO?
+}
+
+/// Real shape of `VaultConfigResponse` returned by `GET /api/notes/vaults/:id/config`
+/// (`packages/protocol/src/notes-config.ts`).
+private struct InboxVaultConfigResponseDTO: Decodable {
+    let vaultId: String?
+    let exists: Bool?
+    let config: InboxVaultConfigDataDTO?
 }
 
 private struct InboxVaultTreeDTO: Decodable {
@@ -920,12 +936,12 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
         )
 
         let (approvals, approvalsErr) = try await approvalsResult
-        let (ciFailures, ciErr) = await ciResult
-        let (dueReviews, digest, knowledgeErr) = await knowledgeResult
+        let (ciFailures, ciErr) = try await ciResult
+        let (dueReviews, digest, knowledgeWarnings) = try await knowledgeResult
 
         if let approvalsErr { partialErrors.append(approvalsErr) }
         if let ciErr { partialErrors.append(ciErr) }
-        if let knowledgeErr { partialErrors.append(knowledgeErr) }
+        partialErrors.append(contentsOf: knowledgeWarnings)
 
         return AttentionInboxSnapshot(
             approvals: approvals,
@@ -1163,6 +1179,8 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
                                 pendingCount: session.pendingApprovalsCount ?? 1
                             ))
                         }
+                    } else {
+                        firstError = firstError ?? "Could not load coding session approvals (HTTP \(http.statusCode))."
                     }
                 } catch let err as HeadlessClientError where err == .signedOut {
                     throw err
@@ -1205,6 +1223,8 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
                                 pendingCount: 1
                             ))
                         }
+                    } else {
+                        firstError = firstError ?? "Could not load Pocket Agent approvals (HTTP \(http.statusCode))."
                     }
                 } catch let err as HeadlessClientError where err == .signedOut {
                     throw err
@@ -1221,7 +1241,7 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
         profile: ServerProfile,
         originGuard: OriginGuard,
         cookieHeader: String
-    ) async -> ([AttentionCIFailureItem], String?) {
+    ) async throws -> ([AttentionCIFailureItem], String?) {
         let path = profile.kind == .hub ? "/api/hub/ci/agent-builds" : "/api/ci/agent-builds"
         guard let req = AttentionInboxRequestBuilder.getRequest(
             baseURLString: profile.urlString,
@@ -1232,12 +1252,17 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
         }
         do {
             let (data, http) = try await transport.data(for: req, originGuard: originGuard)
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw HeadlessClientError.signedOut
+            }
             if http.statusCode == 404 {
                 return ([], nil)
             }
-            guard (200...299).contains(http.statusCode),
-                  let decoded = try? JSONDecoder().decode(InboxCIBuildsListDTO.self, from: data) else {
-                return ([], nil)
+            guard (200...299).contains(http.statusCode) else {
+                return ([], "Could not load failed CI builds (HTTP \(http.statusCode)).")
+            }
+            guard let decoded = try? JSONDecoder().decode(InboxCIBuildsListDTO.self, from: data) else {
+                return ([], "Could not decode failed CI builds.")
             }
             let failed = decoded.items
                 .filter { $0.state == "failed" }
@@ -1287,6 +1312,8 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
                     )
                 }
             return (Array(failed), nil)
+        } catch let err as HeadlessClientError where err == .signedOut {
+            throw err
         } catch {
             return ([], "Could not load failed CI builds.")
         }
@@ -1298,34 +1325,106 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
         cookieHeader: String,
         hostID: String?,
         asOfDate: String
-    ) async -> ([AttentionDueReviewItem], AttentionDigestDocument?, String?) {
+    ) async throws -> ([AttentionDueReviewItem], AttentionDigestDocument?, [String]) {
         let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
         guard let vaultsReq = AttentionInboxRequestBuilder.getRequest(
             baseURLString: profile.urlString,
             path: "\(prefix)/api/notes/vaults",
             cookieHeader: cookieHeader
         ) else {
-            return ([], nil, nil)
+            return ([], nil, [])
         }
 
         let vaults: [InboxVaultDTO]
         do {
             let (data, http) = try await transport.data(for: vaultsReq, originGuard: originGuard)
-            guard (200...299).contains(http.statusCode),
-                  let decoded = try? JSONDecoder().decode(InboxVaultListDTO.self, from: data) else {
-                return ([], nil, nil)
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw HeadlessClientError.signedOut
+            }
+            if http.statusCode == 404 {
+                return ([], nil, [])
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return ([], nil, ["Could not load Knowledge Studio vaults (HTTP \(http.statusCode))."])
+            }
+            guard let decoded = try? JSONDecoder().decode(InboxVaultListDTO.self, from: data) else {
+                return ([], nil, ["Could not decode Knowledge Studio vaults."])
             }
             vaults = decoded.vaults
+        } catch let err as HeadlessClientError where err == .signedOut {
+            throw err
         } catch {
-            return ([], nil, "Could not load Knowledge Studio vaults.")
+            return ([], nil, ["Could not load Knowledge Studio vaults."])
         }
 
-        // Prefer a vault with Knowledge Studio explicitly enabled; fall back to first vault.
-        guard let selectedVault = vaults.first(where: { $0.knowledge?.enabled == true }) ?? vaults.first else {
-            return ([], nil, nil)
+        guard !vaults.isEmpty else {
+            return ([], nil, [])
         }
-        let encodedVault = AttentionInboxRequestBuilder.encodeSegment(selectedVault.id)
-        let inboxFolder = selectedVault.knowledge?.folders?.inbox ?? "inbox"
+
+        // `GET /api/notes/vaults` returns `NoteVaultInfo` without a `knowledge` section.
+        // Inspect each vault's `GET /api/notes/vaults/:id/config` (up to 25 vaults in order)
+        // to find the vault with `config.knowledge.enabled == true` and its custom inbox folder.
+        var selectedVault: InboxVaultDTO?
+        var selectedKnowledgeConfig: InboxVaultKnowledgeConfigDTO?
+        var firstVaultKnowledgeConfig: InboxVaultKnowledgeConfigDTO?
+        var configSuccessCount = 0
+        var configErrorCount = 0
+
+        for (index, vault) in vaults.prefix(25).enumerated() {
+            let encVault = AttentionInboxRequestBuilder.encodeSegment(vault.id)
+            guard let cfgReq = AttentionInboxRequestBuilder.getRequest(
+                baseURLString: profile.urlString,
+                path: "\(prefix)/api/notes/vaults/\(encVault)/config",
+                cookieHeader: cookieHeader
+            ) else {
+                continue
+            }
+            do {
+                let (cfgData, cfgHTTP) = try await transport.data(for: cfgReq, originGuard: originGuard)
+                if cfgHTTP.statusCode == 401 || cfgHTTP.statusCode == 403 {
+                    throw HeadlessClientError.signedOut
+                }
+                guard (200...299).contains(cfgHTTP.statusCode),
+                      let cfgResp = try? JSONDecoder().decode(InboxVaultConfigResponseDTO.self, from: cfgData) else {
+                    configErrorCount += 1
+                    continue
+                }
+                configSuccessCount += 1
+                let knowledge = cfgResp.config?.knowledge
+                if index == 0 {
+                    firstVaultKnowledgeConfig = knowledge
+                }
+                if knowledge?.enabled == true {
+                    selectedVault = vault
+                    selectedKnowledgeConfig = knowledge
+                    break
+                }
+            } catch let err as HeadlessClientError where err == .signedOut {
+                throw err
+            } catch {
+                configErrorCount += 1
+            }
+        }
+
+        var warnings: [String] = []
+        if selectedVault == nil {
+            if configSuccessCount == 0 && configErrorCount > 0 {
+                return ([], nil, ["Could not load Knowledge Studio vault configuration."])
+            }
+            selectedVault = vaults.first
+            selectedKnowledgeConfig = firstVaultKnowledgeConfig
+            if configErrorCount > 0 {
+                warnings.append("Some vault configurations could not be checked.")
+            }
+        }
+
+        guard let targetVault = selectedVault else {
+            return ([], nil, warnings)
+        }
+        let encodedVault = AttentionInboxRequestBuilder.encodeSegment(targetVault.id)
+        let rawInboxFolder = selectedKnowledgeConfig?.folders?.inbox?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let inboxFolder = rawInboxFolder.isEmpty ? "inbox" : rawInboxFolder
 
         var dueReviews: [AttentionDueReviewItem] = []
         if let learningReq = AttentionInboxRequestBuilder.getRequest(
@@ -1333,27 +1432,41 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
             path: "\(prefix)/api/notes/vaults/\(encodedVault)/learning/status?asOf=\(AttentionInboxRequestBuilder.encodeQueryValue(asOfDate))",
             cookieHeader: cookieHeader
         ) {
-            if let (data, http) = try? await transport.data(for: learningReq, originGuard: originGuard),
-               (200...299).contains(http.statusCode),
-               let decoded = try? JSONDecoder().decode(InboxLearningStatusDTO.self, from: data) {
-                dueReviews = decoded.dueForReview.prefix(20).map { lesson in
-                    AttentionDueReviewItem(
-                        vaultID: selectedVault.id,
-                        vaultName: selectedVault.name,
-                        hostID: hostID,
-                        path: lesson.path,
-                        title: AttentionDigestParser.sanitizeDisplayText(lesson.title, maxCodePoints: 120),
-                        trackTitle: AttentionDigestParser.sanitizeDisplayText(lesson.trackTitle, maxCodePoints: 80),
-                        mastery: lesson.mastery,
-                        overdueDays: lesson.overdueDays,
-                        nextReview: lesson.nextReview,
-                        route: AttentionInboxRequestBuilder.buildNoteHashRoute(
-                            vaultID: selectedVault.id,
-                            notePath: lesson.path,
-                            hostID: hostID
-                        )
-                    )
+            do {
+                let (data, http) = try await transport.data(for: learningReq, originGuard: originGuard)
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    throw HeadlessClientError.signedOut
                 }
+                if (200...299).contains(http.statusCode) {
+                    if let decoded = try? JSONDecoder().decode(InboxLearningStatusDTO.self, from: data) {
+                        dueReviews = decoded.dueForReview.prefix(20).map { lesson in
+                            AttentionDueReviewItem(
+                                vaultID: targetVault.id,
+                                vaultName: targetVault.name,
+                                hostID: hostID,
+                                path: lesson.path,
+                                title: AttentionDigestParser.sanitizeDisplayText(lesson.title, maxCodePoints: 120),
+                                trackTitle: AttentionDigestParser.sanitizeDisplayText(lesson.trackTitle, maxCodePoints: 80),
+                                mastery: lesson.mastery,
+                                overdueDays: lesson.overdueDays,
+                                nextReview: lesson.nextReview,
+                                route: AttentionInboxRequestBuilder.buildNoteHashRoute(
+                                    vaultID: targetVault.id,
+                                    notePath: lesson.path,
+                                    hostID: hostID
+                                )
+                            )
+                        }
+                    } else {
+                        warnings.append("Could not decode due learning reviews.")
+                    }
+                } else if http.statusCode != 404 {
+                    warnings.append("Could not load due learning reviews (HTTP \(http.statusCode)).")
+                }
+            } catch let err as HeadlessClientError where err == .signedOut {
+                throw err
+            } catch {
+                warnings.append("Could not load due learning reviews.")
             }
         }
 
@@ -1362,36 +1475,55 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
             baseURLString: profile.urlString,
             path: "\(prefix)/api/notes/vaults/\(encodedVault)/tree",
             cookieHeader: cookieHeader
-        ),
-           let (treeData, treeHTTP) = try? await transport.data(for: treeReq, originGuard: originGuard),
-           (200...299).contains(treeHTTP.statusCode),
-           let tree = try? JSONDecoder().decode(InboxVaultTreeDTO.self, from: treeData),
-           let latestPath = AttentionDigestParser.findLatestDigestPath(in: tree.entries, inboxFolder: inboxFolder),
-           let noteReq = AttentionInboxRequestBuilder.getRequest(
-               baseURLString: profile.urlString,
-               path: "\(prefix)/api/notes/vaults/\(encodedVault)/note?path=\(AttentionInboxRequestBuilder.encodeQueryValue(latestPath))",
-               cookieHeader: cookieHeader
-           ),
-           let (noteData, noteHTTP) = try? await transport.data(for: noteReq, originGuard: originGuard),
-           (200...299).contains(noteHTTP.statusCode),
-           let note = try? JSONDecoder().decode(InboxNoteDocumentDTO.self, from: noteData) {
-            let items = AttentionDigestParser.parseChecklistItems(from: note.content)
-            digestDoc = AttentionDigestDocument(
-                vaultID: selectedVault.id,
-                vaultName: selectedVault.name,
-                hostID: hostID,
-                path: note.path,
-                version: note.version,
-                route: AttentionInboxRequestBuilder.buildNoteHashRoute(
-                    vaultID: selectedVault.id,
-                    notePath: note.path,
-                    hostID: hostID
-                ),
-                items: items
-            )
+        ) {
+            do {
+                let (treeData, treeHTTP) = try await transport.data(for: treeReq, originGuard: originGuard)
+                if treeHTTP.statusCode == 401 || treeHTTP.statusCode == 403 {
+                    throw HeadlessClientError.signedOut
+                }
+                guard (200...299).contains(treeHTTP.statusCode),
+                      let tree = try? JSONDecoder().decode(InboxVaultTreeDTO.self, from: treeData) else {
+                    warnings.append("Could not load vault files for daily digest (HTTP \(treeHTTP.statusCode)).")
+                    return (dueReviews, nil, warnings)
+                }
+                if let latestPath = AttentionDigestParser.findLatestDigestPath(in: tree.entries, inboxFolder: inboxFolder),
+                   let noteReq = AttentionInboxRequestBuilder.getRequest(
+                       baseURLString: profile.urlString,
+                       path: "\(prefix)/api/notes/vaults/\(encodedVault)/note?path=\(AttentionInboxRequestBuilder.encodeQueryValue(latestPath))",
+                       cookieHeader: cookieHeader
+                   ) {
+                    let (noteData, noteHTTP) = try await transport.data(for: noteReq, originGuard: originGuard)
+                    if noteHTTP.statusCode == 401 || noteHTTP.statusCode == 403 {
+                        throw HeadlessClientError.signedOut
+                    }
+                    if (200...299).contains(noteHTTP.statusCode),
+                       let note = try? JSONDecoder().decode(InboxNoteDocumentDTO.self, from: noteData) {
+                        let items = AttentionDigestParser.parseChecklistItems(from: note.content)
+                        digestDoc = AttentionDigestDocument(
+                            vaultID: targetVault.id,
+                            vaultName: targetVault.name,
+                            hostID: hostID,
+                            path: note.path,
+                            version: note.version,
+                            route: AttentionInboxRequestBuilder.buildNoteHashRoute(
+                                vaultID: targetVault.id,
+                                notePath: note.path,
+                                hostID: hostID
+                            ),
+                            items: items
+                        )
+                    } else {
+                        warnings.append("Could not load daily digest note (HTTP \(noteHTTP.statusCode)).")
+                    }
+                }
+            } catch let err as HeadlessClientError where err == .signedOut {
+                throw err
+            } catch {
+                warnings.append("Could not load daily digest.")
+            }
         }
 
-        return (dueReviews, digestDoc, nil)
+        return (dueReviews, digestDoc, warnings)
     }
 
     private func extractErrorMessage(from data: Data) -> String? {

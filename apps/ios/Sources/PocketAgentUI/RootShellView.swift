@@ -338,6 +338,8 @@ public struct RootShellView: View {
                         pinnedProfileID = nil
                         initialURL = nil
                         shellState.loadError = nil
+                        reloadToken &+= 1
+                        flushCookiesToken &+= 1
                     }
                 )
                 .preferredColorScheme(.light)
@@ -467,6 +469,10 @@ public struct RootShellView: View {
                     initialURL = nil
                     onboardingSheetMode = nil
                     shellState.loadError = nil
+                    if !mode.isEditing {
+                        reloadToken &+= 1
+                        flushCookiesToken &+= 1
+                    }
                 },
                 onCancel: {
                     onboardingSheetMode = nil

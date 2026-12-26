@@ -59,7 +59,7 @@ public struct ServerOnboardingView: View {
     @State private var pairingMachine = DeviceAuthPairingStateMachine()
     @State private var pairingTask: Task<Void, Never>?
     @State private var countdownTick: Date = Date()
-    @State private var pairingSavedProfile: ServerProfile?
+    @State private var pendingPairingTarget: PendingQRPairingTarget?
     @StateObject private var bonjourBrowser = BonjourBrowser()
 
     private let probeClient = HealthProbeClient()
@@ -429,7 +429,7 @@ public struct ServerOnboardingView: View {
                     transportNoticeCard(notice)
                 }
 
-                Text("Verify this matches your desktop PocketAgent URL. Confirming saves the server and requests a one-time approval code.")
+                Text("Verify this matches your desktop PocketAgent URL. Confirming requests a one-time approval code; the server is saved once approved.")
                     .font(.caption)
                     .foregroundStyle(PocketTheme.textDim)
 
@@ -565,14 +565,25 @@ public struct ServerOnboardingView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(PocketTheme.textDim)
                     Spacer()
+                }
+
+                HStack(spacing: 10) {
                     Button("Sign in manually") {
-                        let saved = pairingSavedProfile
-                        cancelQRPairingFlow()
-                        if let saved {
-                            onComplete?(saved)
-                        }
+                        commitPendingPairingManually()
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("onboarding.deviceAuthManualSignInButton")
+
+                    Button("Cancel") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                    .accessibilityIdentifier("onboarding.deviceAuthCancelButton")
+
+                    Spacer()
                 }
             }
             .padding(16)
@@ -612,11 +623,15 @@ public struct ServerOnboardingView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(PocketTheme.accent)
                     Button("Sign in manually") {
-                        let saved = pairingSavedProfile
-                        cancelQRPairingFlow()
-                        if let saved { onComplete?(saved) }
+                        commitPendingPairingManually()
                     }
                     .buttonStyle(.bordered)
+                    Button("Cancel") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
                 }
             }
             .padding(16)
@@ -642,11 +657,15 @@ public struct ServerOnboardingView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(PocketTheme.accent)
                     Button("Sign in manually") {
-                        let saved = pairingSavedProfile
-                        cancelQRPairingFlow()
-                        if let saved { onComplete?(saved) }
+                        commitPendingPairingManually()
                     }
                     .buttonStyle(.bordered)
+                    Button("Cancel") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
                 }
             }
             .padding(16)
@@ -673,18 +692,18 @@ public struct ServerOnboardingView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(PocketTheme.accent)
                     }
-                    if let saved = pairingSavedProfile {
+                    if pendingPairingTarget != nil {
                         Button("Open Server Anyway") {
-                            cancelQRPairingFlow()
-                            onComplete?(saved)
-                        }
-                        .buttonStyle(.bordered)
-                    } else {
-                        Button("Dismiss") {
-                            cancelQRPairingFlow()
+                            commitPendingPairingManually()
                         }
                         .buttonStyle(.bordered)
                     }
+                    Button("Dismiss") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
                 }
             }
             .padding(16)
@@ -732,55 +751,48 @@ public struct ServerOnboardingView: View {
         probe: HealthProbeSuccess
     ) {
         validationError = nil
-        let saved: ServerProfile
-        do {
-            if let existing = store.profile(matchingURL: payload.normalizedURLString) {
-                saved = try store.update(
-                    id: existing.id,
-                    name: nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? existing.name
-                        : nameInput,
-                    urlString: payload.normalizedURLString,
-                    kind: probe.kind == .unknown ? existing.kind : probe.kind,
-                    lastVersion: probe.version
-                )
-                store.select(id: saved.id)
-            } else {
-                saved = try store.add(
-                    name: nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? (payload.name ?? "")
-                        : nameInput,
-                    urlString: payload.normalizedURLString,
-                    kind: probe.kind,
-                    lastVersion: probe.version,
-                    select: true
-                )
-            }
-        } catch {
-            validationError = error.localizedDescription
-            return
-        }
-
-        pairingSavedProfile = saved
+        // Keep the confirmed target strictly in local view state until PA-224
+        // approval & cookie injection succeed. Mutating `ServerStore` here would
+        // swap out initial onboarding on fresh installs (cancelling this task)
+        // and leave half-saved profiles on cancel, denial, or expiry.
+        let target = PendingQRPairingTarget(
+            payload: payload,
+            probe: probe,
+            displayName: nameInput
+        )
         guard pairingMachine.confirmAndStartAuth(explicitUserConfirmation: true) != nil else {
             return
         }
-        startDeviceAuthPollingLoop(for: saved, baseURLString: payload.normalizedURLString)
+        pendingPairingTarget = target
+        startDeviceAuthPollingLoop(for: target)
     }
 
     private func retryDeviceAuthFromTerminalState() {
-        guard let saved = pairingSavedProfile,
-              let payload = pairingMachine.confirmAndStartAuth(explicitUserConfirmation: true) else {
+        guard let target = pendingPairingTarget,
+              pairingMachine.confirmAndStartAuth(explicitUserConfirmation: true) != nil else {
             return
         }
-        startDeviceAuthPollingLoop(for: saved, baseURLString: payload.normalizedURLString)
+        startDeviceAuthPollingLoop(for: target)
     }
 
-    private func startDeviceAuthPollingLoop(
-        for savedProfile: ServerProfile,
-        baseURLString: String
-    ) {
+    private func commitPendingPairingManually() {
+        guard let target = pendingPairingTarget else {
+            cancelQRPairingFlow()
+            return
+        }
+        validationError = nil
+        do {
+            let saved = try QRPairingProfileCommitter.commit(target: target, into: store)
+            cancelQRPairingFlow()
+            onComplete?(saved)
+        } catch {
+            validationError = error.localizedDescription
+        }
+    }
+
+    private func startDeviceAuthPollingLoop(for target: PendingQRPairingTarget) {
         pairingTask?.cancel()
+        let baseURLString = target.payload.normalizedURLString
         let userAgent = "PocketAgent-iOS/\(AppMetadata.shortVersion) (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
 
         pairingTask = Task {
@@ -829,9 +841,31 @@ public struct ServerOnboardingView: View {
                     pairingMachine.receivePollOutcome(outcome, nowMs: pollNowMs)
 
                     if case .approved(_, let cookies, _) = pairingMachine.state {
-                        await injectSessionCookies(cookies, for: savedProfile)
+                        // 1. Inject HttpOnly session cookies into WKWebsiteDataStore BEFORE
+                        //    saving/selecting the profile so the first web load or reload
+                        //    immediately carries the authenticated session cookie.
+                        await injectCookiesIntoWebKitStore(cookies)
+                        guard !Task.isCancelled else { return }
+
+                        // 2. Commit and select the profile only after approval & cookie injection.
+                        let saved: ServerProfile
+                        do {
+                            saved = try QRPairingProfileCommitter.commit(target: target, into: store)
+                        } catch {
+                            validationError = error.localizedDescription
+                            pairingMachine.reset()
+                            pendingPairingTarget = nil
+                            return
+                        }
+
+                        // 3. Sync cookie into SharedSessionKeychain in an independent task so
+                        //    dismissing onboarding cannot cancel it, then trigger web reload/close.
+                        pendingPairingTarget = nil
+                        Task { @MainActor in
+                            await SharedContainerCoordinator.shared.syncSessionCookie(for: saved)
+                        }
                         HapticsManager.shared.trigger(.success, isLocked: false)
-                        onComplete?(savedProfile)
+                        onComplete?(saved)
                         return
                     }
                     if case .denied = pairingMachine.state {
@@ -854,24 +888,20 @@ public struct ServerOnboardingView: View {
         }
     }
 
-    private func injectSessionCookies(
-        _ sessionCookies: [DeviceAuthSessionCookie],
-        for profile: ServerProfile
-    ) async {
+    private func injectCookiesIntoWebKitStore(_ sessionCookies: [DeviceAuthSessionCookie]) async {
         let cookieStore = WKWebsiteDataStore.default().httpCookieStore
         for entry in sessionCookies {
             if let httpCookie = entry.makeHTTPCookie() {
                 await cookieStore.setCookie(httpCookie)
             }
         }
-        await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
     }
 
     private func cancelQRPairingFlow() {
         pairingTask?.cancel()
         pairingTask = nil
         pairingMachine.reset()
-        pairingSavedProfile = nil
+        pendingPairingTarget = nil
     }
 
     @ViewBuilder

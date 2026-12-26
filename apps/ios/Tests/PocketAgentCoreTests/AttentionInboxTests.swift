@@ -387,6 +387,43 @@ final class AttentionInboxTests: XCTestCase {
         XCTAssertFalse(store.isLoading)
     }
 
+    @MainActor
+    func testInFlightRefreshDoesNotResurrectJustResolvedApproval() async throws {
+        let profile = try Self.makeProfile()
+        let service = StubAttentionInboxService()
+        service.snapshotResult = .success(Self.makeSampleSnapshot())
+        let store = AttentionInboxStore(service: service)
+
+        // Initial load populates 2 approvals (ap-coding-1 + question prompt).
+        await store.refresh(for: profile)
+        XCTAssertEqual(store.approvals.count, 2)
+        let targetID = store.approvals[0].id
+
+        // Start a slow refresh whose stale response still contains `ap-coding-1`.
+        service.fetchDelayNs = 80_000_000
+        let staleRefreshTask = Task {
+            await store.refresh(for: profile)
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+
+        // Resolve `ap-coding-1` while the refresh is still in flight.
+        service.approvalOutcome = .resolved(approvalID: "ap-coding-1", decision: .allow)
+        let outcome = await store.resolveApproval(
+            itemID: targetID,
+            decision: .allow,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(outcome, .resolved(approvalID: "ap-coding-1", decision: .allow))
+        XCTAssertEqual(store.approvals.count, 1)
+
+        // Stale refresh finishes: it must NOT restore `ap-coding-1`, and `isLoading` clears.
+        await staleRefreshTask.value
+        XCTAssertFalse(store.isLoading)
+        XCTAssertEqual(store.approvals.count, 1)
+        XCTAssertFalse(store.approvals.contains(where: { $0.id == targetID }))
+    }
+
     // MARK: - CI Action Dispatch & Digest Checkbox Updates
 
     @MainActor
@@ -508,7 +545,7 @@ final class AttentionInboxTests: XCTestCase {
         )
     }
 
-    func testInboxClientFetchesStandaloneApprovalsCIAndDigest() async throws {
+    func testInboxClientFetchesStandaloneApprovalsCIAndDigestUsingRealVaultConfigShape() async throws {
         let profile = try Self.makeProfile(kind: .standalone)
         let transport = MockInboxTransport { request in
             let path = request.url?.path ?? ""
@@ -520,19 +557,34 @@ final class AttentionInboxTests: XCTestCase {
             case "/api/ci/agent-builds":
                 return (Data(#"{"items":[{"id":"w1","repoName":"pocketagent","branch":"main","chatKind":"session","sessionId":"s1","conversationId":null,"chatId":null,"chatTitle":"Refactor iOS","state":"failed","primaryBuildKey":"PA-101","finishedAt":1700000000}]}"#.utf8), 200, [:])
             case "/api/notes/vaults":
-                return (Data(#"{"vaults":[{"id":"v1","name":"KB","knowledge":{"enabled":true,"folders":{"inbox":"inbox"}}}]}"#.utf8), 200, [:])
-            case "/api/notes/vaults/v1/learning/status":
-                return (Data(#"{"dueForReview":[{"path":"curriculum/rl.md","title":"Policy Gradients","trackTitle":"RL","mastery":2,"overdueDays":1,"nextReview":"2026-12-24"}]}"#.utf8), 200, [:])
-            case "/api/notes/vaults/v1/tree":
-                return (Data(#"{"entries":[{"path":"inbox/digest-2026-12-25.md","name":"digest-2026-12-25.md","isDir":false,"mtimeMs":1000}]}"#.utf8), 200, [:])
-            case "/api/notes/vaults/v1/note":
-                return (Data(###"{"path":"inbox/digest-2026-12-25.md","version":"abcdef123456","content":"## Picks\n- [ ] [Paper A](https://arxiv.org/abs/2501.00001)\n"}"###.utf8), 200, [:])
+                // Real `NoteVaultListResponse` shape (`packages/protocol/src/notes.ts`):
+                // NO `knowledge` field on `NoteVaultInfo`. Vault 1 is a plain vault; Vault 2
+                // has Knowledge Studio enabled via `/api/notes/vaults/v-ml/config` with custom inbox folder.
+                return (Data(#"{"vaults":[{"id":"v-personal","name":"Personal","path":"/tmp/personal","workspaceLabel":"Personal","createdAt":1700000000,"kind":"notes","indexEnabled":true,"indexMode":"hybrid","autoApproveEdits":false,"inboxDir":"Inbox","versionStoreAvailable":true,"defaultWorktreeMode":"none","isGitRepo":true,"gitBranch":"main","gitStatus":null,"obsidianConfig":{}},{"id":"v-ml","name":"ML Wiki","path":"/tmp/ml","workspaceLabel":"ML Wiki","createdAt":1700000100,"kind":"notes","indexEnabled":true,"indexMode":"hybrid","autoApproveEdits":false,"inboxDir":"Inbox","versionStoreAvailable":true,"defaultWorktreeMode":"none","isGitRepo":true,"gitBranch":"main","gitStatus":null,"obsidianConfig":{}}]}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v-personal/config":
+                // Real `VaultConfigResponse` (`packages/protocol/src/notes-config.ts`) without Knowledge Studio.
+                return (Data(#"{"vaultId":"v-personal","exists":false,"version":null,"tier":"ok","sectionTiers":{},"malformed":false,"error":null,"readOnly":false,"readOnlySections":[],"requiredFormatVersion":null,"requiredRelease":null,"config":{"formatVersion":"1.0","minReaderVersion":"1.0","folderIcons":{},"dashboards":{}},"raw":null}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v-ml/config":
+                // Real `VaultConfigResponse` with Knowledge Studio enabled + custom inbox folder.
+                return (Data(#"{"vaultId":"v-ml","exists":true,"version":"cfgver123456","tier":"ok","sectionTiers":{"knowledge":"ok"},"malformed":false,"error":null,"readOnly":false,"readOnlySections":[],"requiredFormatVersion":null,"requiredRelease":null,"config":{"formatVersion":"1.0","minReaderVersion":"1.0","folderIcons":{},"dashboards":{},"knowledge":{"formatVersion":"1.0","minReaderVersion":"1.0","enabled":true,"folders":{"raw":"raw","wiki":"wiki","curriculum":"curriculum","inbox":"triage-inbox","labs":"labs"},"staleDays":90,"sources":[]}},"raw":null}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v-ml/learning/status":
+                return (Data(#"{"vaultId":"v-ml","asOf":"2026-12-25","stats":{"trackCount":1,"totalLessons":2,"masteredCount":0,"inProgressCount":1,"unseenCount":1,"dueCount":1,"overdueCount":1,"unlockedNextCount":1},"tracks":[],"dueForReview":[{"path":"curriculum/rl.md","title":"Policy Gradients","track":"rl","trackTitle":"RL","order":1,"mastery":2,"lastReviewed":"2026-12-10","nextReview":"2026-12-24","due":true,"overdueDays":1,"unlocked":true,"prereqs":[]}],"unlockedNext":[]}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v-ml/tree":
+                // Includes a decoy default `inbox/digest-2026-12-30.md` that MUST be ignored
+                // because `v-ml` configures `knowledge.folders.inbox = "triage-inbox"`.
+                return (Data(#"{"vault":{"id":"v-ml","name":"ML Wiki"},"entries":[{"path":"inbox/digest-2026-12-30.md","name":"digest-2026-12-30.md","isDir":false,"size":100,"mtimeMs":2000},{"path":"triage-inbox/digest-2026-12-25.md","name":"digest-2026-12-25.md","isDir":false,"size":120,"mtimeMs":1000}],"hasBrief":false}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v-ml/note":
+                let query = request.url?.query ?? ""
+                guard query.contains("triage-inbox") else {
+                    return (Data(#"{"error":{"code":"not_found","message":"Wrong inbox folder requested"}}"#.utf8), 404, [:])
+                }
+                return (Data(###"{"path":"triage-inbox/digest-2026-12-25.md","name":"digest-2026-12-25.md","version":"abcdef123456","size":64,"mtimeMs":1000,"content":"## Picks\n- [ ] [Paper A](https://arxiv.org/abs/2501.00001)\n"}"###.utf8), 200, [:])
             case "/api/sessions/s1/permissions/perm-1":
                 return (Data(#"{"ok":true}"#.utf8), 200, [:])
             case "/api/ci/agent-builds/w1/send-failure":
                 return (Data(#"{"ok":true,"watchId":"w1","chatKind":"session","sessionId":"s1","chatId":null,"delivery":"sent"}"#.utf8), 200, [:])
-            case "/api/notes/vaults/v1/tasks/toggle":
-                return (Data(#"{"ok":true,"version":"fedcba654321","line":2,"statusChar":"x"}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v-ml/tasks/toggle":
+                return (Data(#"{"ok":true,"path":"triage-inbox/digest-2026-12-25.md","version":"fedcba654321","line":2,"statusChar":"x","status":"done","recurrenceCreated":false,"nextTask":null,"warning":null}"#.utf8), 200, [:])
             default:
                 return (Data("{}".utf8), 404, [:])
             }
@@ -547,11 +599,21 @@ final class AttentionInboxTests: XCTestCase {
             activeHostID: nil,
             asOfDate: "2026-12-25"
         )
+        XCTAssertTrue(snapshot.partialErrors.isEmpty, "Unexpected partial errors: \(snapshot.partialErrors)")
         XCTAssertEqual(snapshot.approvals.count, 2)
         XCTAssertEqual(snapshot.ciFailures.count, 1)
         XCTAssertEqual(snapshot.dueReviews.count, 1)
+        XCTAssertEqual(snapshot.dueReviews[0].vaultID, "v-ml")
+        XCTAssertEqual(snapshot.digest?.vaultID, "v-ml")
+        XCTAssertEqual(snapshot.digest?.path, "triage-inbox/digest-2026-12-25.md")
         XCTAssertEqual(snapshot.digest?.items.count, 1)
         XCTAssertEqual(snapshot.digest?.items[0].line, 2)
+
+        // Confirm both vaults' `/config` endpoints were checked (never reading a nonexistent `knowledge` key on `/vaults`).
+        let paths = transport.recordedRequests.map(\.path)
+        XCTAssertTrue(paths.contains("/api/notes/vaults/v-personal/config"))
+        XCTAssertTrue(paths.contains("/api/notes/vaults/v-ml/config"))
+        XCTAssertFalse(paths.contains("/api/notes/vaults/v-personal/learning/status"))
 
         // Verify approval decision submission sends Allow JSON body with cookie.
         let decisionOutcome = await client.submitApprovalDecision(
@@ -565,13 +627,54 @@ final class AttentionInboxTests: XCTestCase {
         let ciOutcome = await client.sendCIFailureToAgent(profile: profile, item: snapshot.ciFailures[0])
         XCTAssertEqual(ciOutcome, .sent(watchID: "w1", delivery: "sent", targetRoute: "#/s/s1"))
 
-        // Verify digest toggle posts exact path/line/baseVersion.
+        // Verify digest toggle posts exact path/line/baseVersion to the Knowledge Studio vault.
         let toggleOutcome = await client.toggleDigestCheckbox(
             profile: profile,
             digest: try XCTUnwrap(snapshot.digest),
             line: 2
         )
         XCTAssertEqual(toggleOutcome, .toggled(line: 2, checked: true, newVersion: "fedcba654321"))
+    }
+
+    func testInboxClientSurfacesPartialErrorsWhenCIOrKnowledgeEndpointsFail() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let transport = MockInboxTransport { request in
+            switch request.url?.path ?? "" {
+            case "/api/sessions":
+                return (Data(#"{"sessions":[]}"#.utf8), 200, [:])
+            case "/api/planner/chats":
+                return (Data(#"{"chats":[]}"#.utf8), 200, [:])
+            case "/api/ci/agent-builds":
+                return (Data(#"{"error":{"code":"internal","message":"CI store down"}}"#.utf8), 500, [:])
+            case "/api/notes/vaults":
+                return (Data(#"{"vaults":[{"id":"v1","name":"KB","inboxDir":"Inbox"}]}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v1/config":
+                return (Data(#"{"vaultId":"v1","exists":true,"config":{"knowledge":{"enabled":true,"folders":{"inbox":"inbox"}}}}"#.utf8), 200, [:])
+            case "/api/notes/vaults/v1/learning/status":
+                return (Data(#"{"error":{"code":"internal","message":"index unavailable"}}"#.utf8), 503, [:])
+            case "/api/notes/vaults/v1/tree":
+                return (Data(#"{"error":{"code":"internal","message":"disk read failed"}}"#.utf8), 500, [:])
+            default:
+                return (Data("{}".utf8), 404, [:])
+            }
+        }
+        let client = AttentionInboxClient(
+            transport: transport,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=testcookie")
+        )
+
+        let snapshot = try await client.fetchSnapshot(
+            profile: profile,
+            activeHostID: nil,
+            asOfDate: "2026-12-25"
+        )
+        XCTAssertTrue(snapshot.ciFailures.isEmpty)
+        XCTAssertTrue(snapshot.dueReviews.isEmpty)
+        XCTAssertNil(snapshot.digest)
+        XCTAssertEqual(snapshot.partialErrors.count, 3)
+        XCTAssertTrue(snapshot.partialErrors.contains(where: { $0.contains("CI") }))
+        XCTAssertTrue(snapshot.partialErrors.contains(where: { $0.contains("learning reviews") }))
+        XCTAssertTrue(snapshot.partialErrors.contains(where: { $0.contains("digest") }))
     }
 
     func testNotificationRoutingPayloadDetectsInboxTargetsWithoutBreakingApprovals() {
