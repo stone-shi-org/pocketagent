@@ -519,6 +519,221 @@ final class MacCompanionTests: XCTestCase {
         )
     }
 
+    func testWindowSelectionExcludesMenuBarStatusPanelsSettingsHiddenAndNonMainWindows() {
+        let serverB = UUID()
+
+        let menuBarWindow = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isVisible: true,
+            canBecomeMain: false,
+            isPanel: false,
+            isSystemOrMenuBarWindow: true,
+            isKeyOrMain: true,
+            focusSequence: 100
+        )
+        let statusItemWindowOnlyFlag = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isVisible: true,
+            canBecomeMain: true,
+            isPanel: false,
+            isSystemOrMenuBarWindow: true,
+            isKeyOrMain: true,
+            focusSequence: 99
+        )
+        let floatingPanel = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isVisible: true,
+            canBecomeMain: false,
+            isPanel: true,
+            isSystemOrMenuBarWindow: false,
+            isKeyOrMain: true,
+            focusSequence: 98
+        )
+        let miniaturizedWindow = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isVisible: false,
+            canBecomeMain: true,
+            isPanel: false,
+            isSystemOrMenuBarWindow: false,
+            isKeyOrMain: false,
+            focusSequence: 97
+        )
+        let nonMainWindow = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isVisible: true,
+            canBecomeMain: false,
+            isPanel: false,
+            isSystemOrMenuBarWindow: false,
+            isKeyOrMain: false,
+            focusSequence: 96
+        )
+
+        let ineligible = [
+            menuBarWindow,
+            statusItemWindowOnlyFlag,
+            floatingPanel,
+            miniaturizedWindow,
+            nonMainWindow,
+        ]
+        for candidate in ineligible {
+            XCTAssertFalse(candidate.isEligibleShellWindow)
+        }
+
+        // Neither route navigation nor "Open Main Window" may ever focus MenuBarExtra / panels / Settings.
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForRoute(
+                candidates: ineligible,
+                targetProfileID: serverB,
+                preferNewWindow: false
+            ),
+            .openNewWindow
+        )
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForMainFocus(
+                candidates: ineligible,
+                activeProfileID: serverB
+            ),
+            .openNewWindow
+        )
+
+        // Adding a real registered shell window for serverB selects it over the MenuBarExtra window.
+        let realShell = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isBreakout: false,
+            isVisible: true,
+            canBecomeMain: true,
+            isPanel: false,
+            isSystemOrMenuBarWindow: false,
+            isKeyOrMain: false,
+            focusSequence: 1
+        )
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForRoute(
+                candidates: ineligible + [realShell],
+                targetProfileID: serverB,
+                preferNewWindow: false
+            ),
+            .reuseWindow(realShell.windowID)
+        )
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForMainFocus(
+                candidates: ineligible + [realShell],
+                activeProfileID: serverB
+            ),
+            .reuseWindow(realShell.windowID)
+        )
+    }
+
+    func testWindowSelectionIsolatesServerProfilesAndSkipsBreakouts() {
+        let serverA = UUID()
+        let serverB = UUID()
+
+        let serverAMain = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverA,
+            isBreakout: false,
+            isKeyOrMain: true,
+            focusSequence: 50
+        )
+        let serverBBreakout = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isBreakout: true,
+            isKeyOrMain: false,
+            focusSequence: 40
+        )
+        let onboardingWindow = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: nil,
+            isBreakout: false,
+            isKeyOrMain: false,
+            focusSequence: 10
+        )
+
+        // After switching from server A to B, opening B's approval MUST NOT navigate A's window
+        // or hijack B's breakout window or an unconfigured onboarding window.
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForRoute(
+                candidates: [serverAMain, serverBBreakout, onboardingWindow],
+                targetProfileID: serverB,
+                preferNewWindow: false
+            ),
+            .openNewWindow
+        )
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForMainFocus(
+                candidates: [serverAMain, serverBBreakout, onboardingWindow],
+                activeProfileID: serverB
+            ),
+            .openNewWindow
+        )
+
+        // When no server is configured yet, "Open Main Window" reuses the onboarding shell window.
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForMainFocus(
+                candidates: [serverAMain, onboardingWindow],
+                activeProfileID: nil
+            ),
+            .reuseWindow(onboardingWindow.windowID)
+        )
+
+        // With multiple server B main windows, prefers key/main first, then most recently focused.
+        let serverBOlder = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isBreakout: false,
+            isKeyOrMain: false,
+            focusSequence: 20
+        )
+        let serverBRecent = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isBreakout: false,
+            isKeyOrMain: false,
+            focusSequence: 60
+        )
+        let serverBKey = MacShellWindowCandidate(
+            windowID: UUID(),
+            profileID: serverB,
+            isBreakout: false,
+            isKeyOrMain: true,
+            focusSequence: 30
+        )
+
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForRoute(
+                candidates: [serverAMain, serverBOlder, serverBRecent],
+                targetProfileID: serverB,
+                preferNewWindow: false
+            ),
+            .reuseWindow(serverBRecent.windowID)
+        )
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForRoute(
+                candidates: [serverAMain, serverBOlder, serverBRecent, serverBKey],
+                targetProfileID: serverB,
+                preferNewWindow: false
+            ),
+            .reuseWindow(serverBKey.windowID)
+        )
+
+        // preferNewWindow always opens a fresh window even when a matching window exists.
+        XCTAssertEqual(
+            MacWindowRoutingPolicy.selectWindowForRoute(
+                candidates: [serverBKey],
+                targetProfileID: serverB,
+                preferNewWindow: true
+            ),
+            .openNewWindow
+        )
+    }
+
     @MainActor
     func testApprovalResolutionNeverAutoApprovesWithoutExplicitHumanClick() async throws {
         struct StubService: AttentionInboxService {

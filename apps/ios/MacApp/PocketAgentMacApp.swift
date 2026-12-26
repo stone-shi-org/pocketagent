@@ -76,8 +76,7 @@ struct PocketAgentMacApp: App {
                 appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
             }
         case .openSwitcher:
-            appState.openMainWindow()
-            NotificationCenter.default.post(name: .pocketAgentMacShowServerSwitcher, object: nil)
+            appState.openServerSwitcherInWindow()
         case .prefillServer, .pairServer:
             appState.openMainWindow()
         case .openDiffViewer(let req):
@@ -132,8 +131,7 @@ struct MacMenuCommands: Commands {
             .keyboardShortcut("r", modifiers: [.command])
 
             Button("Switch Server…") {
-                appState.openMainWindow()
-                NotificationCenter.default.post(name: .pocketAgentMacShowServerSwitcher, object: nil)
+                appState.openServerSwitcherInWindow()
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
 

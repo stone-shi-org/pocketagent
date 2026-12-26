@@ -507,8 +507,7 @@ public struct MacMenuBarView: View {
             } else {
                 menuRow(title: "Switch Server…", systemImage: "server.rack", shortcut: "⌘⇧S") {
                     wireWindowOpener()
-                    appState.openMainWindow()
-                    NotificationCenter.default.post(name: .pocketAgentMacShowServerSwitcher, object: nil)
+                    appState.openServerSwitcherInWindow()
                 }
             }
 

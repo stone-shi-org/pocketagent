@@ -1238,8 +1238,7 @@ private struct MacCommandPaletteView: View {
             case .quickCapture:
                 appState.openQuickCaptureAction?()
             case .switchServer:
-                appState.openMainWindow()
-                NotificationCenter.default.post(name: .pocketAgentMacShowServerSwitcher, object: nil)
+                appState.openServerSwitcherInWindow()
             case .newWindow:
                 appState.openNewWindow()
             case .openApprovals:

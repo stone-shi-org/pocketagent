@@ -103,12 +103,213 @@ private enum MacBridgeScriptLoader {
     }
 }
 
+/// Per-window bridge handle so `MacAppState` can route directly to a specific
+/// registered `MacShellWindowView` without relying on broadcast notifications
+/// or `isKeyWindow` timing races, keeping `loadedProfileID` in lockstep with
+/// `WKWebView`'s configured `OriginGuard`.
+@MainActor
+final class MacShellWindowBridgeController: ObservableObject {
+    var loadedProfileID: UUID?
+    var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
+
+    func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
+        navigateHandler?(payload, fallbackURL, expectedProfileID)
+    }
+}
+
+/// Zero-layout `NSViewRepresentable` that tracks the hosting `NSWindow` of a
+/// `MacShellWindowView`, registering it explicitly with `MacAppState` (alongside
+/// its loaded server profile ID and breakout flag) and keeping focus/close state
+/// synchronized so `MenuBarExtra` status windows or other servers' windows are
+/// never mistakenly targeted.
+private struct MacShellWindowRegistrar: NSViewRepresentable {
+    let windowID: UUID
+    let bridgeController: MacShellWindowBridgeController
+    let isBreakout: Bool
+    let appState: MacAppState
+    let onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
+    let onShowServerSwitcher: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            windowID: windowID,
+            bridgeController: bridgeController,
+            isBreakout: isBreakout,
+            appState: appState,
+            onNavigate: onNavigate,
+            onShowServerSwitcher: onShowServerSwitcher
+        )
+    }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        let coordinator = context.coordinator
+        view.onWindowChanged = { [weak coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        context.coordinator.update(
+            isBreakout: isBreakout,
+            onNavigate: onNavigate,
+            onShowServerSwitcher: onShowServerSwitcher
+        )
+        if let window = nsView.window {
+            context.coordinator.attach(to: window)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: ObserverView, coordinator: Coordinator) {
+        nsView.onWindowChanged = nil
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class ObserverView: NSView {
+        var onWindowChanged: (@MainActor (NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChanged?(window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        let windowID: UUID
+        let bridgeController: MacShellWindowBridgeController
+        var isBreakout: Bool
+        let appState: MacAppState
+        var onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
+        var onShowServerSwitcher: @MainActor () -> Void
+
+        private weak var attachedWindow: NSWindow?
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+        init(
+            windowID: UUID,
+            bridgeController: MacShellWindowBridgeController,
+            isBreakout: Bool,
+            appState: MacAppState,
+            onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
+            onShowServerSwitcher: @escaping @MainActor () -> Void
+        ) {
+            self.windowID = windowID
+            self.bridgeController = bridgeController
+            self.isBreakout = isBreakout
+            self.appState = appState
+            self.onNavigate = onNavigate
+            self.onShowServerSwitcher = onShowServerSwitcher
+        }
+
+        deinit {
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+
+        func update(
+            isBreakout: Bool,
+            onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
+            onShowServerSwitcher: @escaping @MainActor () -> Void
+        ) {
+            self.isBreakout = isBreakout
+            self.onNavigate = onNavigate
+            self.onShowServerSwitcher = onShowServerSwitcher
+            let profileID = bridgeController.loadedProfileID
+            if let window = attachedWindow {
+                appState.registerShellWindow(
+                    id: windowID,
+                    window: window,
+                    profileID: profileID,
+                    isBreakout: isBreakout,
+                    onNavigate: onNavigate,
+                    onShowServerSwitcher: onShowServerSwitcher
+                )
+            } else {
+                appState.updateShellWindow(id: windowID, profileID: profileID, isBreakout: isBreakout)
+            }
+        }
+
+        func attach(to window: NSWindow?) {
+            guard let window else {
+                detach()
+                return
+            }
+            let profileID = bridgeController.loadedProfileID
+            if attachedWindow === window {
+                appState.updateShellWindow(id: windowID, profileID: profileID, isBreakout: isBreakout)
+                return
+            }
+            removeObservers()
+            attachedWindow = window
+            appState.registerShellWindow(
+                id: windowID,
+                window: window,
+                profileID: profileID,
+                isBreakout: isBreakout,
+                onNavigate: onNavigate,
+                onShowServerSwitcher: onShowServerSwitcher
+            )
+
+            let nc = NotificationCenter.default
+            observers.append(nc.addObserver(
+                forName: NSWindow.didBecomeMainNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.appState.markShellWindowFocused(id: self.windowID)
+                }
+            })
+            observers.append(nc.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.appState.markShellWindowFocused(id: self.windowID)
+                }
+            })
+            observers.append(nc.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.detach()
+                }
+            })
+        }
+
+        func detach() {
+            removeObservers()
+            attachedWindow = nil
+            appState.unregisterShellWindow(id: windowID)
+        }
+
+        private func removeObservers() {
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
+            observers.removeAll()
+        }
+    }
+}
+
 /// Chromeless `WKWebView` wrapper sharing `WKWebsiteDataStore.default()` cookies
 /// across all macOS windows and enforcing `OriginGuard` on every JS<->Swift message.
 struct MacWebViewRepresentable: NSViewRepresentable {
+    let shellWindowID: UUID
+    let isBreakout: Bool
     let profile: ServerProfile
     let initialURL: URL
     let appState: MacAppState
+    let bridgeController: MacShellWindowBridgeController
     let onOpenNewWindow: (URL) -> Void
     let onShowServerSwitcher: () -> Void
     let onToast: (NativeToastPayload) -> Void
@@ -116,8 +317,11 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            shellWindowID: shellWindowID,
+            isBreakout: isBreakout,
             profile: profile,
             appState: appState,
+            bridgeController: bridgeController,
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
             onToast: onToast,
@@ -164,6 +368,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.detachBridgeController()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: BridgeMessageDecoder.handlerName)
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -171,8 +376,11 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        let shellWindowID: UUID
+        let isBreakout: Bool
         var profile: ServerProfile
         let appState: MacAppState
+        let bridgeController: MacShellWindowBridgeController
         var onOpenNewWindow: (URL) -> Void
         var onShowServerSwitcher: () -> Void
         var onToast: (NativeToastPayload) -> Void
@@ -184,15 +392,21 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
         init(
+            shellWindowID: UUID,
+            isBreakout: Bool,
             profile: ServerProfile,
             appState: MacAppState,
+            bridgeController: MacShellWindowBridgeController,
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
             onLoadError: @escaping (String?) -> Void
         ) {
+            self.shellWindowID = shellWindowID
+            self.isBreakout = isBreakout
             self.profile = profile
             self.appState = appState
+            self.bridgeController = bridgeController
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
@@ -200,6 +414,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.onLoadError = onLoadError
             super.init()
             installWindowNotifications()
+            attachBridgeController()
         }
 
         deinit {
@@ -208,10 +423,38 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             }
         }
 
+        private func attachBridgeController() {
+            bridgeController.navigateHandler = { [weak self] payload, fallbackURL, expectedProfileID in
+                self?.navigate(payload: payload, fallbackURL: fallbackURL, expectedProfileID: expectedProfileID)
+            }
+        }
+
+        func detachBridgeController() {
+            bridgeController.navigateHandler = nil
+            bridgeController.loadedProfileID = nil
+            appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
+        }
+
+        /// Routes strictly inside this window only when its active profile matches
+        /// `expectedProfileID`, preventing another server's route or IDs from ever
+        /// landing in the wrong server's window.
+        func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
+            guard profile.id == expectedProfileID, let webView, let originGuard else {
+                return
+            }
+            if originGuard.isAllowed(url: webView.url, isMainFrame: true) {
+                dispatchEvent(name: "pocketagent:navigate", payload: payload)
+            } else if let fallbackURL, originGuard.isSameOriginNavigation(url: fallbackURL) {
+                webView.load(URLRequest(url: fallbackURL))
+            }
+        }
+
         func attach(webView: WKWebView, profile: ServerProfile) {
             self.webView = webView
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
+            bridgeController.loadedProfileID = profile.id
+            appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
         }
 
         func updateCallbacks(
@@ -229,6 +472,8 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         func reconfigure(webView: WKWebView, profile: ServerProfile, targetURL: URL) {
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
+            bridgeController.loadedProfileID = profile.id
+            appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
 
             let ucc = webView.configuration.userContentController
             ucc.removeAllUserScripts()
@@ -276,27 +521,14 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             })
 
             observers.append(nc.addObserver(
-                forName: .pocketAgentMacNavigateActiveWindow,
-                object: nil,
-                queue: .main
-            ) { [weak self] note in
-                let payload = note.object as? NativeNavigateEventPayload
-                Task { @MainActor [weak self] in
-                    guard let self, let payload, let webView = self.webView,
-                          webView.window?.isKeyWindow == true else { return }
-                    self.dispatchEvent(name: "pocketagent:navigate", payload: payload)
-                }
-            })
-
-            observers.append(nc.addObserver(
                 forName: .pocketAgentMacAttentionAction,
                 object: nil,
                 queue: .main
             ) { [weak self] note in
-                let payload = note.object as? AttentionInboxWebEventPayload
+                let scoped = note.object as? MacScopedAttentionAction
                 Task { @MainActor [weak self] in
-                    guard let self, let payload else { return }
-                    self.dispatchEvent(name: "pocketagent:attention-inbox-action", payload: payload)
+                    guard let self, let scoped, scoped.profileID == self.profile.id else { return }
+                    self.dispatchEvent(name: "pocketagent:attention-inbox-action", payload: scoped.payload)
                 }
             })
         }
@@ -640,6 +872,8 @@ public struct MacShellWindowView: View {
     let launchRequest: WindowLaunchRequest?
 
     @Environment(\.openWindow) private var openWindow
+    @State private var shellWindowID = UUID()
+    @StateObject private var bridgeController = MacShellWindowBridgeController()
     @State private var showServerSwitcher = false
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
@@ -668,13 +902,26 @@ public struct MacShellWindowView: View {
         return activeProfile?.url
     }
 
+    private var isBreakoutWindow: Bool {
+        if launchRequest?.isBreakout == true {
+            return true
+        }
+        if let url = launchRequest?.url {
+            return URLRoutingPolicy.isBreakoutOrMultiWindowURL(url)
+        }
+        return false
+    }
+
     public var body: some View {
         ZStack(alignment: .top) {
             if let profile = activeProfile, let url = targetURL {
                 MacWebViewRepresentable(
+                    shellWindowID: shellWindowID,
+                    isBreakout: isBreakoutWindow,
                     profile: profile,
                     initialURL: url,
                     appState: appState,
+                    bridgeController: bridgeController,
                     onOpenNewWindow: { newURL in
                         let req = WindowLaunchRequest(
                             profileID: profile.id,
@@ -734,6 +981,26 @@ public struct MacShellWindowView: View {
             }
         }
         .frame(minWidth: 720, minHeight: 480)
+        .background(
+            MacShellWindowRegistrar(
+                windowID: shellWindowID,
+                bridgeController: bridgeController,
+                isBreakout: isBreakoutWindow,
+                appState: appState,
+                onNavigate: { payload, fallbackURL, expectedProfileID in
+                    bridgeController.navigate(
+                        payload: payload,
+                        fallbackURL: fallbackURL,
+                        expectedProfileID: expectedProfileID
+                    )
+                },
+                onShowServerSwitcher: {
+                    showServerSwitcher = true
+                }
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         .onAppear {
             appState.openWindowAction = { req in
                 if let req {
@@ -742,9 +1009,9 @@ public struct MacShellWindowView: View {
                     openWindow(id: WindowLaunchRequest.sceneID)
                 }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacShowServerSwitcher)) { _ in
-            showServerSwitcher = true
+            if appState.consumePendingServerSwitcherPresentation() {
+                showServerSwitcher = true
+            }
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)

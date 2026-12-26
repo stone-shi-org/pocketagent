@@ -68,10 +68,15 @@ public final class MacLoginItemManager: ObservableObject {
 /// App-wide notification names coordinating active macOS windows and menu commands.
 extension Notification.Name {
     static let pocketAgentMacReloadActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.reload")
-    static let pocketAgentMacNavigateActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.navigate")
     static let pocketAgentMacGoBackActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.goBack")
-    static let pocketAgentMacShowServerSwitcher = Notification.Name("com.shifamily.pocketagent.macos.showServerSwitcher")
     static let pocketAgentMacAttentionAction = Notification.Name("com.shifamily.pocketagent.macos.attentionAction")
+}
+
+/// Profile-scoped attention-inbox mutation event so Server A's window never
+/// receives refresh events triggered from Server B.
+struct MacScopedAttentionAction: Sendable {
+    let profileID: UUID
+    let payload: AttentionInboxWebEventPayload
 }
 
 /// Local macOS notification center wrapper (never auto-approves; clicking opens the window).
@@ -169,12 +174,26 @@ public final class MacAppState: ObservableObject {
     /// Injected from `PocketAgentMacApp` to present the floating Command Palette `NSPanel`.
     public var openCommandPaletteAction: (() -> Void)?
 
+    private struct RegisteredShellWindow {
+        let id: UUID
+        weak var window: NSWindow?
+        var profileID: UUID?
+        var isBreakout: Bool
+        var focusSequence: UInt64
+        var onNavigate: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
+        var onShowServerSwitcher: (@MainActor () -> Void)?
+    }
+
     private let summaryClient: WidgetSummaryClient
     private let transport: HeadlessHTTPTransport
     private let session: URLSession
     nonisolated(unsafe) private var pollTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     private var refreshGeneration: UInt64 = 0
+    private var registeredShellWindows: [UUID: RegisteredShellWindow] = [:]
+    private var shellWindowOrder: [UUID] = []
+    private var focusClock: UInt64 = 0
+    private var pendingServerSwitcherPresentation = false
 
     public init() {
         // Zero paid entitlements: always use local Application Support fallback & app-private Keychain.
@@ -347,21 +366,27 @@ public final class MacAppState: ObservableObject {
         guard explicitUserAction else {
             return .requiresExplicitUserAction
         }
+        let targetProfile = serverStore.activeProfile
         let outcome = await attentionInboxStore.resolveApproval(
             itemID: itemID,
             decision: decision,
             explicitUserAction: true,
-            profile: serverStore.activeProfile
+            profile: targetProfile
         )
         switch outcome {
         case .resolved(let approvalID, _), .alreadyResolved(let approvalID):
-            NotificationCenter.default.post(
-                name: .pocketAgentMacAttentionAction,
-                object: AttentionInboxWebEventPayload(kind: .approvalResolved, approvalId: approvalID)
-            )
+            if let targetProfile {
+                NotificationCenter.default.post(
+                    name: .pocketAgentMacAttentionAction,
+                    object: MacScopedAttentionAction(
+                        profileID: targetProfile.id,
+                        payload: AttentionInboxWebEventPayload(kind: .approvalResolved, approvalId: approvalID)
+                    )
+                )
+            }
             await refreshAll()
         case .requiresInApp(let route):
-            openRouteInWindow(route, preferNewWindow: false)
+            openRouteInWindow(route, preferNewWindow: false, forProfile: targetProfile)
         case .needsReauth:
             openMainWindow()
         case .deniedWhileLocked, .requiresExplicitUserAction, .notPending, .staleGeneration, .failed:
@@ -372,16 +397,22 @@ public final class MacAppState: ObservableObject {
 
     @discardableResult
     public func sendCIFailureToAgent(itemID: String) async -> AttentionCISendOutcome {
+        let targetProfile = serverStore.activeProfile
         let outcome = await attentionInboxStore.sendCIFailure(
             itemID: itemID,
-            profile: serverStore.activeProfile
+            profile: targetProfile
         )
         if case .sent(let watchID, _, let route) = outcome {
-            NotificationCenter.default.post(
-                name: .pocketAgentMacAttentionAction,
-                object: AttentionInboxWebEventPayload(kind: .ciFailureSent, watchId: watchID)
-            )
-            openRouteInWindow(route, preferNewWindow: false)
+            if let targetProfile {
+                NotificationCenter.default.post(
+                    name: .pocketAgentMacAttentionAction,
+                    object: MacScopedAttentionAction(
+                        profileID: targetProfile.id,
+                        payload: AttentionInboxWebEventPayload(kind: .ciFailureSent, watchId: watchID)
+                    )
+                )
+            }
+            openRouteInWindow(route, preferNewWindow: false, forProfile: targetProfile)
         }
         return outcome
     }
@@ -667,34 +698,180 @@ public final class MacAppState: ObservableObject {
         return hotkeyErrorMessage == nil
     }
 
-    // MARK: - Window Navigation & Web Cache
+    // MARK: - Explicit Shell Window Registry & Profile-Aware Navigation
+
+    func registerShellWindow(
+        id: UUID,
+        window: NSWindow,
+        profileID: UUID?,
+        isBreakout: Bool,
+        onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
+        onShowServerSwitcher: @escaping @MainActor () -> Void
+    ) {
+        pruneClosedShellWindows()
+        let existingSeq = registeredShellWindows[id]?.focusSequence ?? 0
+        let seq: UInt64
+        if existingSeq > 0 {
+            seq = existingSeq
+        } else {
+            focusClock &+= 1
+            seq = focusClock
+        }
+        registeredShellWindows[id] = RegisteredShellWindow(
+            id: id,
+            window: window,
+            profileID: profileID,
+            isBreakout: isBreakout,
+            focusSequence: seq,
+            onNavigate: onNavigate,
+            onShowServerSwitcher: onShowServerSwitcher
+        )
+        if !shellWindowOrder.contains(id) {
+            shellWindowOrder.append(id)
+        }
+    }
+
+    func updateShellWindow(id: UUID, profileID: UUID?, isBreakout: Bool) {
+        pruneClosedShellWindows()
+        guard var entry = registeredShellWindows[id] else { return }
+        entry.profileID = profileID
+        entry.isBreakout = isBreakout
+        registeredShellWindows[id] = entry
+    }
+
+    func markShellWindowFocused(id: UUID) {
+        pruneClosedShellWindows()
+        guard var entry = registeredShellWindows[id] else { return }
+        focusClock &+= 1
+        entry.focusSequence = focusClock
+        registeredShellWindows[id] = entry
+    }
+
+    func unregisterShellWindow(id: UUID) {
+        registeredShellWindows.removeValue(forKey: id)
+        shellWindowOrder.removeAll { $0 == id }
+    }
+
+    func consumePendingServerSwitcherPresentation() -> Bool {
+        guard pendingServerSwitcherPresentation else { return false }
+        pendingServerSwitcherPresentation = false
+        return true
+    }
+
+    private func pruneClosedShellWindows() {
+        let deadIDs = registeredShellWindows.compactMap { id, entry in
+            entry.window == nil ? id : nil
+        }
+        for id in deadIDs {
+            registeredShellWindows.removeValue(forKey: id)
+            shellWindowOrder.removeAll { $0 == id }
+        }
+    }
+
+    private static func isExcludedSystemOrMenuBarWindow(_ window: NSWindow) -> Bool {
+        if window.level != .normal {
+            return true
+        }
+        if window.identifier?.rawValue == "com_apple_SwiftUI_Settings_window" {
+            return true
+        }
+        let className = String(describing: type(of: window))
+        if className.contains("StatusBar") || className.contains("MenuBarExtra") {
+            return true
+        }
+        return false
+    }
+
+    private func shellWindowCandidates() -> [MacShellWindowCandidate] {
+        pruneClosedShellWindows()
+        return shellWindowOrder.compactMap { id -> MacShellWindowCandidate? in
+            guard let entry = registeredShellWindows[id],
+                  let window = entry.window else {
+                return nil
+            }
+            return MacShellWindowCandidate(
+                windowID: id,
+                profileID: entry.profileID,
+                isBreakout: entry.isBreakout,
+                isVisible: window.isVisible && !window.isMiniaturized,
+                canBecomeMain: window.canBecomeMain,
+                isPanel: window is NSPanel,
+                isSystemOrMenuBarWindow: Self.isExcludedSystemOrMenuBarWindow(window),
+                isKeyOrMain: window.isKeyWindow || window.isMainWindow,
+                focusSequence: entry.focusSequence
+            )
+        }
+    }
 
     public func openMainWindow(request: WindowLaunchRequest? = nil) {
         NSApp.activate(ignoringOtherApps: true)
-        if request == nil,
-           let existing = NSApp.windows.first(where: {
-               $0.isVisible && !($0 is NSPanel) && $0.identifier?.rawValue != "com_apple_SwiftUI_Settings_window"
-           }) {
-            existing.makeKeyAndOrderFront(nil)
+        if let request {
+            openWindowAction?(request)
             return
         }
-        openWindowAction?(request)
+
+        let activeProfile = serverStore.activeProfile
+        let decision = MacWindowRoutingPolicy.selectWindowForMainFocus(
+            candidates: shellWindowCandidates(),
+            activeProfileID: activeProfile?.id
+        )
+        switch decision {
+        case .reuseWindow(let windowID):
+            if let window = registeredShellWindows[windowID]?.window {
+                window.makeKeyAndOrderFront(nil)
+                markShellWindowFocused(id: windowID)
+                return
+            }
+        case .openNewWindow:
+            break
+        }
+
+        if let activeProfile {
+            openNewWindow(url: activeProfile.url, isBreakout: false, profileID: activeProfile.id)
+        } else {
+            openWindowAction?(nil)
+        }
     }
 
-    public func openNewWindow(url: URL? = nil, isBreakout: Bool = false) {
+    public func openServerSwitcherInWindow() {
         NSApp.activate(ignoringOtherApps: true)
+        let activeProfile = serverStore.activeProfile
+        let decision = MacWindowRoutingPolicy.selectWindowForMainFocus(
+            candidates: shellWindowCandidates(),
+            activeProfileID: activeProfile?.id
+        )
+        if case .reuseWindow(let windowID) = decision,
+           let entry = registeredShellWindows[windowID],
+           let window = entry.window {
+            window.makeKeyAndOrderFront(nil)
+            markShellWindowFocused(id: windowID)
+            entry.onShowServerSwitcher?()
+            return
+        }
+
+        pendingServerSwitcherPresentation = true
+        if let activeProfile {
+            openNewWindow(url: activeProfile.url, isBreakout: false, profileID: activeProfile.id)
+        } else {
+            openWindowAction?(nil)
+        }
+    }
+
+    public func openNewWindow(url: URL? = nil, isBreakout: Bool = false, profileID: UUID? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        let resolvedProfileID = profileID ?? serverStore.activeProfileID
         if let url {
             let req = WindowLaunchRequest(
-                profileID: serverStore.activeProfileID,
+                profileID: resolvedProfileID,
                 urlString: url.absoluteString,
                 isBreakout: isBreakout
             )
             openWindowAction?(req)
-        } else if let active = serverStore.activeProfile {
+        } else if let targetProfile = resolvedProfileID.flatMap({ serverStore.profile(id: $0) }) ?? serverStore.activeProfile {
             let req = WindowLaunchRequest(
-                profileID: active.id,
-                urlString: active.urlString,
-                isBreakout: false
+                profileID: targetProfile.id,
+                urlString: targetProfile.urlString,
+                isBreakout: isBreakout
             )
             openWindowAction?(req)
         } else {
@@ -702,35 +879,44 @@ public final class MacAppState: ObservableObject {
         }
     }
 
-    public func openRouteInWindow(_ hashOrPath: String, preferNewWindow: Bool) {
-        guard let profile = serverStore.activeProfile else {
+    public func openRouteInWindow(
+        _ hashOrPath: String,
+        preferNewWindow: Bool,
+        forProfile explicitProfile: ServerProfile? = nil
+    ) {
+        guard let profile = explicitProfile ?? serverStore.activeProfile else {
             openMainWindow()
             return
         }
         let targetURL = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hashOrPath)
             ?? profile.url
+        let isBreakoutRoute = targetURL.map(URLRoutingPolicy.isBreakoutOrMultiWindowURL) ?? false
 
-        if preferNewWindow, let targetURL {
-            openNewWindow(url: targetURL, isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(targetURL))
-            return
-        }
+        let decision = MacWindowRoutingPolicy.selectWindowForRoute(
+            candidates: shellWindowCandidates(),
+            targetProfileID: profile.id,
+            preferNewWindow: preferNewWindow || isBreakoutRoute
+        )
 
-        NSApp.activate(ignoringOtherApps: true)
-        if let existing = NSApp.windows.first(where: {
-            $0.isVisible && !($0 is NSPanel) && $0.identifier?.rawValue != "com_apple_SwiftUI_Settings_window"
-        }) {
-            existing.makeKeyAndOrderFront(nil)
+        if case .reuseWindow(let windowID) = decision,
+           let entry = registeredShellWindows[windowID],
+           let window = entry.window,
+           entry.profileID == profile.id {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            markShellWindowFocused(id: windowID)
             if let normalized = DeepLinkRouter.normalizeHashRoute(hashOrPath) {
-                NotificationCenter.default.post(
-                    name: .pocketAgentMacNavigateActiveWindow,
-                    object: NativeNavigateEventPayload(route: normalized)
-                )
+                entry.onNavigate?(NativeNavigateEventPayload(route: normalized), targetURL, profile.id)
             }
             return
         }
 
         if let targetURL {
-            openNewWindow(url: targetURL, isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(targetURL))
+            openNewWindow(
+                url: targetURL,
+                isBreakout: isBreakoutRoute,
+                profileID: profile.id
+            )
         } else {
             openMainWindow()
         }

@@ -955,7 +955,61 @@ public enum MacWindowRoutingDecision: Equatable, Sendable {
     case ignore
 }
 
-/// Pure origin-scoped URL routing policy for the native macOS multi-window shell.
+/// Snapshot of a candidate macOS window evaluated by `MacWindowRoutingPolicy`
+/// when deciding whether to focus/navigate an existing PocketAgent shell window
+/// or open a new window.
+///
+/// Foundation-only so window-selection invariants (excluding `MenuBarExtra`
+/// status windows, `NSPanel`s, Settings, breakouts, and windows pinned to other
+/// server profiles) are directly unit-tested in `PocketAgentCoreTests`.
+public struct MacShellWindowCandidate: Equatable, Hashable, Sendable {
+    public let windowID: UUID
+    public let profileID: UUID?
+    public let isBreakout: Bool
+    public let isVisible: Bool
+    public let canBecomeMain: Bool
+    public let isPanel: Bool
+    public let isSystemOrMenuBarWindow: Bool
+    public let isKeyOrMain: Bool
+    public let focusSequence: UInt64
+
+    public init(
+        windowID: UUID,
+        profileID: UUID?,
+        isBreakout: Bool = false,
+        isVisible: Bool = true,
+        canBecomeMain: Bool = true,
+        isPanel: Bool = false,
+        isSystemOrMenuBarWindow: Bool = false,
+        isKeyOrMain: Bool = false,
+        focusSequence: UInt64 = 0
+    ) {
+        self.windowID = windowID
+        self.profileID = profileID
+        self.isBreakout = isBreakout
+        self.isVisible = isVisible
+        self.canBecomeMain = canBecomeMain
+        self.isPanel = isPanel
+        self.isSystemOrMenuBarWindow = isSystemOrMenuBarWindow
+        self.isKeyOrMain = isKeyOrMain
+        self.focusSequence = focusSequence
+    }
+
+    /// True only for visible, main-capable PocketAgent shell windows — never
+    /// `MenuBarExtra` status windows, floating `NSPanel`s, or Settings windows.
+    public var isEligibleShellWindow: Bool {
+        isVisible && canBecomeMain && !isPanel && !isSystemOrMenuBarWindow
+    }
+}
+
+/// Result of selecting a target window for focusing or routing a server URL/hash.
+public enum MacWindowSelectionDecision: Equatable, Hashable, Sendable {
+    case reuseWindow(UUID)
+    case openNewWindow
+}
+
+/// Pure origin-scoped URL routing and profile-aware window selection policy for
+/// the native macOS multi-window shell.
 public enum MacWindowRoutingPolicy {
     public static func classifyNewWindow(
         url: URL,
@@ -986,5 +1040,67 @@ public enum MacWindowRoutingPolicy {
             profile: profile,
             originGuard: originGuard
         )
+    }
+
+    /// Selects an existing registered non-breakout shell window showing `targetProfileID`
+    /// to receive an in-app route (e.g. approval or CI build link), or `.openNewWindow`
+    /// if `preferNewWindow` is true or no eligible window matches `targetProfileID`.
+    ///
+    /// Invariants:
+    /// - Never selects a `MenuBarExtra` status window, `NSPanel`, Settings window, or
+    ///   hidden/non-main window (`isEligibleShellWindow == false`).
+    /// - Never routes a server's URL/IDs into a window pinned to a different server profile.
+    /// - Never hijacks a breakout window (`#/breakout/notes`, `#/breakout/ink`, `/code/`).
+    public static func selectWindowForRoute(
+        candidates: [MacShellWindowCandidate],
+        targetProfileID: UUID,
+        preferNewWindow: Bool = false
+    ) -> MacWindowSelectionDecision {
+        guard !preferNewWindow else {
+            return .openNewWindow
+        }
+        return selectBestMatchingWindow(
+            in: candidates,
+            requiredProfileID: targetProfileID
+        )
+    }
+
+    /// Selects an existing registered non-breakout shell window for "Open Main Window"
+    /// or server-switcher focus, scoped to `activeProfileID` (or an onboarding window
+    /// when `activeProfileID == nil`).
+    public static func selectWindowForMainFocus(
+        candidates: [MacShellWindowCandidate],
+        activeProfileID: UUID?
+    ) -> MacWindowSelectionDecision {
+        selectBestMatchingWindow(
+            in: candidates,
+            requiredProfileID: activeProfileID
+        )
+    }
+
+    private static func selectBestMatchingWindow(
+        in candidates: [MacShellWindowCandidate],
+        requiredProfileID: UUID?
+    ) -> MacWindowSelectionDecision {
+        let matching = candidates.enumerated().filter { _, candidate in
+            candidate.isEligibleShellWindow
+                && !candidate.isBreakout
+                && candidate.profileID == requiredProfileID
+        }
+        guard let best = matching.max(by: { lhs, rhs in
+            let a = lhs.element
+            let b = rhs.element
+            if a.isKeyOrMain != b.isKeyOrMain {
+                return !a.isKeyOrMain && b.isKeyOrMain
+            }
+            if a.focusSequence != b.focusSequence {
+                return a.focusSequence < b.focusSequence
+            }
+            // Prefer earlier index when focusSequence ties (front-to-back order).
+            return lhs.offset > rhs.offset
+        }) else {
+            return .openNewWindow
+        }
+        return .reuseWindow(best.element.windowID)
     }
 }
