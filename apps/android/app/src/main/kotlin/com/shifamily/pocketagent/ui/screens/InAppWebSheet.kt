@@ -1,6 +1,5 @@
 package com.shifamily.pocketagent.ui.screens
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,8 +45,11 @@ import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
+import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
+import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.webview.PocketWebViewController
@@ -65,6 +67,7 @@ fun InAppWebSheet(
     targetUrl: String,
     layoutProfile: DeviceLayoutProfile,
     webCacheManager: WebCacheManager? = null,
+    hapticsManager: HapticsManager? = null,
     supportsNativeInk: Boolean = false,
     isLockedProvider: () -> Boolean,
     onDownloadRequest: (url: String, userAgent: String, contentDisposition: String, mimeType: String) -> Unit,
@@ -73,11 +76,14 @@ fun InAppWebSheet(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val effectiveHaptics = remember(context, hapticsManager) { hapticsManager ?: HapticsManager(context) }
+    val reducedMotion = rememberReducedMotionEnabled()
     val sheetState = remember(targetUrl) { WebShellState() }
     val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
     var reloadToken by remember(targetUrl) { mutableIntStateOf(0) }
     var activeInkRequest by remember(targetUrl) { mutableStateOf<NativeInkRequest?>(null) }
     var sheetControllerRef by remember(targetUrl) { mutableStateOf<PocketWebViewController?>(null) }
+    var predictiveBackProgress by remember(targetUrl) { mutableStateOf<PredictiveBackProgressState?>(null) }
 
     val sheetController = remember(profile.id, targetUrl) {
         PocketWebViewController(
@@ -113,6 +119,12 @@ fun InAppWebSheet(
                             activeInkRequest = req
                         }
                     }
+                } else if (message is BridgeMessage.Haptic) {
+                    effectiveHaptics.trigger(
+                        style = message.style,
+                        isLocked = isLockedProvider(),
+                        view = sheetControllerRef?.webView,
+                    )
                 } else {
                     onBridgeMessage(message)
                 }
@@ -133,11 +145,61 @@ fun InAppWebSheet(
         }
     }
 
-    BackHandler(enabled = activeInkRequest == null) {
-        if (!sheetController.goBackIfPossible()) {
-            onDismiss()
-        }
+    val sheetOriginGuard = remember(profile.urlString) {
+        OriginGuard.fromUrlString(profile.urlString)
     }
+    val sheetBackDecision = remember(
+        activeInkRequest,
+        sheetState.loadError,
+        sheetState.swipeBackEnabled,
+        sheetState.currentUrl,
+        sheetOriginGuard,
+    ) {
+        PredictiveBackPolicy.evaluate(
+            isLocked = isLockedProvider(),
+            hasActiveServer = true,
+            hasLoadError = sheetState.loadError != null,
+            hasNativeModal = activeInkRequest != null,
+            swipeBackEnabledFromWeb = sheetState.swipeBackEnabled,
+            currentUrl = sheetState.currentUrl ?: targetUrl,
+            originGuard = sheetOriginGuard,
+        )
+    }
+    val sheetExcludeEdgeGestures = remember(
+        activeInkRequest,
+        sheetState.loadError,
+        sheetState.swipeBackEnabled,
+        sheetState.currentUrl,
+        sheetOriginGuard,
+    ) {
+        PredictiveBackPolicy.shouldExcludeEdgeSystemGestures(
+            isLocked = isLockedProvider(),
+            hasActiveServer = true,
+            hasLoadError = sheetState.loadError != null,
+            hasNativeModal = activeInkRequest != null,
+            swipeBackEnabledFromWeb = sheetState.swipeBackEnabled,
+            currentUrl = sheetState.currentUrl ?: targetUrl,
+            originGuard = sheetOriginGuard,
+        )
+    }
+
+    WebViewPredictiveBackEffect(
+        decision = sheetBackDecision,
+        excludeEdgeGestures = sheetExcludeEdgeGestures,
+        controller = sheetController,
+        hapticsManager = effectiveHaptics,
+        isLockedProvider = isLockedProvider,
+        onProgressChange = { predictiveBackProgress = it },
+        fallbackDismissHandler = if (activeInkRequest == null) {
+            {
+                if (!sheetController.goBackIfPossible()) {
+                    onDismiss()
+                }
+            }
+        } else {
+            null
+        },
+    )
 
     Surface(
         modifier = Modifier
@@ -240,6 +302,12 @@ fun InAppWebSheet(
                         },
                     )
                 }
+
+                PredictiveBackEdgeIndicator(
+                    state = predictiveBackProgress,
+                    reducedMotion = reducedMotion,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }

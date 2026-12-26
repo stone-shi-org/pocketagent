@@ -204,8 +204,8 @@ let activeViewTransitionSeq = 0;
 let activeViewTransition: ViewTransitionLike | null = null;
 
 /**
- * Cancels any currently active iOS View Transition and clears the navigation
- * direction attribute on `document.documentElement`.
+ * Cancels any currently active native View Transition and clears the navigation
+ * direction attributes on `document.documentElement`.
  */
 export function cancelActiveIosViewTransition(): void {
   activeViewTransitionSeq += 1;
@@ -213,6 +213,7 @@ export function cancelActiveIosViewTransition(): void {
   activeViewTransition = null;
   if (typeof document !== 'undefined' && document.documentElement) {
     delete document.documentElement.dataset.iosNavDirection;
+    delete document.documentElement.dataset.nativeNavDirection;
   }
   try {
     current?.skipTransition?.();
@@ -225,14 +226,18 @@ export function cancelActiveIosViewTransition(): void {
  * Checks whether the current runtime environment should animate a route change
  * with `document.startViewTransition`.
  *
- * Strictly gated on `html.ios-native`, `'startViewTransition' in document`,
- * `prefers-reduced-motion: no-preference`, and single-column (non-desktop)
- * layout so regular browsers and desktop/iPad split-pane tabs incur zero delay.
+ * Strictly gated on `html.ios-native` or `html.android-native`,
+ * `'startViewTransition' in document`, `prefers-reduced-motion: no-preference`,
+ * and single-column (non-desktop) layout so regular browsers and desktop/tablet
+ * split-pane tabs incur zero delay (PA-347 / PA-374).
  */
 export function canRunIosViewTransition(): boolean {
   if (typeof document === 'undefined' || typeof window === 'undefined') return false;
   const root = document.documentElement;
-  if (!root || !root.classList?.contains('ios-native')) return false;
+  const isNativeShell =
+    Boolean(root?.classList?.contains('ios-native')) ||
+    Boolean(root?.classList?.contains('android-native'));
+  if (!isNativeShell) return false;
   if (!('startViewTransition' in document)) return false;
   const doc = document as DocumentWithViewTransition;
   if (typeof doc.startViewTransition !== 'function') return false;
@@ -280,6 +285,9 @@ export function runIosViewTransition(
       if (root.dataset.iosNavDirection === direction) {
         delete root.dataset.iosNavDirection;
       }
+      if (root.dataset.nativeNavDirection === direction) {
+        delete root.dataset.nativeNavDirection;
+      }
     }
     options?.onSettle?.();
   };
@@ -298,6 +306,7 @@ export function runIosViewTransition(
   };
 
   root.dataset.iosNavDirection = direction;
+  root.dataset.nativeNavDirection = direction;
   let transition: ViewTransitionLike | undefined;
   try {
     transition = startViewTransition.call(doc, wrappedCommit);
@@ -305,6 +314,7 @@ export function runIosViewTransition(
     if (activeViewTransitionSeq === seq) {
       activeViewTransition = null;
       delete root.dataset.iosNavDirection;
+      delete root.dataset.nativeNavDirection;
     }
     if (!callbackCompleted) {
       commit();
@@ -322,6 +332,10 @@ export function runIosViewTransition(
   }
   return true;
 }
+
+export const canRunNativeViewTransition = canRunIosViewTransition;
+export const runNativeViewTransition = runIosViewTransition;
+export const cancelActiveNativeViewTransition = cancelActiveIosViewTransition;
 
 // ---- Active session transport registry (structured chat vs xterm.js) ------
 

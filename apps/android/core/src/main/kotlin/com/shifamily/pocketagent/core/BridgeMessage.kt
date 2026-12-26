@@ -75,6 +75,18 @@ data class BridgeCapabilities(
             supportsNativeInk = supportsNativeInk,
             supportsLiveActivities = supportsLiveActivities,
         )
+
+        /** Capabilities active in Android Phase 3B (PA-374): adds tactile native haptics (`haptics = true`). */
+        fun forAndroidPhase3B(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase2B(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+        ).copy(haptics = supportsHaptics)
     }
 }
 

@@ -3615,4 +3615,160 @@ describe('native-bridge (PA-335)', () => {
       reason: 'unavailable',
     });
   });
+
+  it('supports Android Phase 3B 7-style haptics, swipe-back bridge, html.android-native origin scoping, and Material CSS invariants (PA-374)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const runAndroidScript = (opts: {
+      platform: 'android' | 'android-tablet';
+      locationOrigin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+      haptics?: boolean;
+    }) => {
+      const posted: Array<Record<string, unknown>> = [];
+      const classes = new Set<string>();
+      const attrs = new Map<string, string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+            remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+            contains: (c: string) => classes.has(c),
+          },
+          setAttribute: (k: string, v: string) => attrs.set(k, v),
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        location: { origin: opts.locationOrigin, hash: '' },
+        __pocketAgentAndroidChannel: {
+          postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+        },
+      });
+      const config = {
+        platform: opts.platform,
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        serverId: 'srv-android-3b',
+        posture: opts.platform === 'android-tablet' ? 'fold-open' : 'phone',
+        capabilities: {
+          localNotify: true,
+          multiWindow: opts.platform === 'android-tablet',
+          audioSession: true,
+          liveActivities: true,
+          haptics: opts.haptics ?? true,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, attrs, posted };
+    };
+
+    // 1) Allowed main-frame origin on Android phone: tags `android-native` (not tablet),
+    //    advertises `capabilities.haptics = true`, accepts all 7 closed-enum styles, rejects
+    //    unknown styles, and forwards `setSwipeBackEnabled`.
+    const phone = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      haptics: true,
+    });
+    expect(phone.classes.has('android-native')).toBe(true);
+    expect(phone.classes.has('android-native-tablet')).toBe(false);
+    expect(phone.classes.has('ios-native')).toBe(false);
+
+    (globalThis as unknown as { window: unknown }).window = phone.sandboxWin;
+    expect(nativeBridge.capabilities.haptics).toBe(true);
+
+    const allStyles: NativeHapticStyle[] = [
+      'light',
+      'medium',
+      'heavy',
+      'selection',
+      'success',
+      'warning',
+      'error',
+    ];
+    for (const style of allStyles) {
+      nativeBridge.haptic(style);
+    }
+    // Invalid / uppercase styles are dropped silently in both wrapper and BridgeScript.js
+    nativeBridge.haptic('invalid-style' as NativeHapticStyle);
+    nativeBridge.haptic('LIGHT' as NativeHapticStyle);
+    phone.sandboxWin.__pocketAgentNative?.haptic?.('vibrate' as NativeHapticStyle);
+    nativeBridge.setSwipeBackEnabled(true);
+    nativeBridge.setSwipeBackEnabled(false);
+
+    expect(phone.posted).toEqual([
+      ...allStyles.map((style) => ({ type: 'haptic', style })),
+      { type: 'setSwipeBackEnabled', enabled: true },
+      { type: 'setSwipeBackEnabled', enabled: false },
+    ]);
+
+    // 2) Disabled haptics capability suppresses haptic calls cleanly
+    const noHaptics = runAndroidScript({
+      platform: 'android-tablet',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      haptics: false,
+    });
+    expect(noHaptics.classes.has('android-native')).toBe(true);
+    expect(noHaptics.classes.has('android-native-tablet')).toBe(true);
+    noHaptics.sandboxWin.__pocketAgentNative?.haptic?.('medium');
+    expect(noHaptics.posted).toEqual([]);
+
+    // 3) Off-origin and subframe documents NEVER receive `android-native` or bridge
+    const offOrigin = runAndroidScript({
+      platform: 'android-tablet',
+      locationOrigin: 'https://sso.other.example',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(offOrigin.classes.size).toBe(0);
+    expect(offOrigin.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    const subframe = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      isSubframe: true,
+    });
+    expect(subframe.classes.size).toBe(0);
+    expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    // 4) `styles.css` Material-aligned `html.android-native` polish preserves non-nested
+    //    `backdrop-filter: none` on `.turn-header.pinned.docked`, View Transitions, and
+    //    `prefers-reduced-transparency` / `prefers-reduced-motion` rules.
+    const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
+    expect(css).toContain('html.android-native .promptbar');
+    expect(css).toContain('html.android-native.android-native-tablet .promptbar');
+    expect(css).toContain('html.android-native .slash-picker');
+    expect(css).toContain('html.android-native .transcript-glass-panel');
+    expect(css).toContain('html.android-native .turn-header.pinned.docked');
+    expect(css).toContain('html.android-native .ink-nb-fab-pill');
+    expect(css).toContain('html.android-native .sheet,');
+    expect(css).toContain('html.android-native .approval-sheet,');
+    expect(css).toContain('html.android-native .dialog');
+    expect(css).toContain("html.android-native[data-native-nav-direction='push']::view-transition-new(root)");
+    expect(css).toContain("html.android-native[data-native-nav-direction='pop']::view-transition-old(root)");
+
+    const androidDockedRule = /html\.android-native\s+\.turn-header\.pinned\.docked\s*\{([^}]*)\}/.exec(css);
+    expect(androidDockedRule?.[1]).toBeTruthy();
+    expect(androidDockedRule![1]).toContain('backdrop-filter: none');
+    expect(androidDockedRule![1]).not.toMatch(/backdrop-filter:\s*(?:blur|var\(--android-surface-blur\))/);
+
+    const androidSlashRule = /html\.android-native\s+\.slash-picker\s*\{([^}]*)\}/.exec(css);
+    expect(androidSlashRule?.[1]).toBeTruthy();
+    expect(androidSlashRule![1]).not.toMatch(/backdrop-filter:/);
+
+    expect(css).toMatch(/@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*html\.android-native\s+\.promptbar/);
+    expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*html\.android-native\[data-native-nav-direction\]::view-transition-old\(root\)/);
+  });
 });

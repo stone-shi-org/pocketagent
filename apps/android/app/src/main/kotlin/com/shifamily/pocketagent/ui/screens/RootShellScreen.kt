@@ -5,7 +5,6 @@ import android.app.Activity
 import android.os.Build
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
@@ -79,6 +78,7 @@ import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
+import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
@@ -87,6 +87,7 @@ import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
@@ -130,6 +131,7 @@ fun RootShellScreen(
     captureQueueCoordinator: CaptureQueueCoordinator,
     widgetCoordinator: PocketAgentWidgetCoordinator,
     webCacheManager: WebCacheManager,
+    hapticsManager: HapticsManager,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -170,6 +172,7 @@ fun RootShellScreen(
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
+    var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
 
     val latestLayoutProfile by rememberUpdatedState(layoutProfile)
     val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
@@ -581,6 +584,14 @@ fun RootShellScreen(
                         }
                     }
 
+                    is BridgeMessage.Haptic -> {
+                        hapticsManager.trigger(
+                            style = message.style,
+                            isLocked = appLockManager.isLocked,
+                            view = webControllerRef?.webView,
+                        )
+                    }
+
                     is BridgeMessage.ShowToast -> {
                         Toast.makeText(context, message.payload.message, Toast.LENGTH_SHORT).show()
                     }
@@ -703,17 +714,63 @@ fun RootShellScreen(
         }
     }
 
-    // Hardware/gesture Back inside WebView navigates back cleanly when unlocked.
-    BackHandler(
-        enabled = !appLockState.isLocked &&
-            onboardingMode == null &&
-            !showingSwitcher &&
-            inAppSheetUrl == null &&
-            activeInkRequest == null &&
-            shellState.canGoBack,
-    ) {
-        controller.goBackIfPossible()
+    // Android 14+ Predictive Back wired to `setSwipeBackEnabled(enabled)` and `PredictiveBackPolicy`:
+    // pops safe detail routes via `pocketagent:navigate` `action: "back"`, protects Notes/Ink/xterm/`/code/`,
+    // and lets Android show Predictive Back-to-Home cleanly on top-level home routes.
+    val hasNativeModal = onboardingMode != null ||
+        showingSwitcher ||
+        inAppSheetUrl != null ||
+        activeInkRequest != null
+    val activeOriginGuard = remember(activeProfile?.urlString) {
+        activeProfile?.urlString?.let { OriginGuard.fromUrlString(it) }
     }
+    val backDecision = remember(
+        appLockState.isLocked,
+        activeProfile,
+        shellState.loadError,
+        hasNativeModal,
+        shellState.swipeBackEnabled,
+        shellState.currentUrl,
+        activeOriginGuard,
+    ) {
+        PredictiveBackPolicy.evaluate(
+            isLocked = appLockState.isLocked,
+            hasActiveServer = activeProfile != null,
+            hasLoadError = shellState.loadError != null,
+            hasNativeModal = hasNativeModal,
+            swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
+            currentUrl = shellState.currentUrl,
+            originGuard = activeOriginGuard,
+        )
+    }
+    val excludeEdgeGestures = remember(
+        appLockState.isLocked,
+        activeProfile,
+        shellState.loadError,
+        hasNativeModal,
+        shellState.swipeBackEnabled,
+        shellState.currentUrl,
+        activeOriginGuard,
+    ) {
+        PredictiveBackPolicy.shouldExcludeEdgeSystemGestures(
+            isLocked = appLockState.isLocked,
+            hasActiveServer = activeProfile != null,
+            hasLoadError = shellState.loadError != null,
+            hasNativeModal = hasNativeModal,
+            swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
+            currentUrl = shellState.currentUrl,
+            originGuard = activeOriginGuard,
+        )
+    }
+
+    WebViewPredictiveBackEffect(
+        decision = backDecision,
+        excludeEdgeGestures = excludeEdgeGestures,
+        controller = controller,
+        hapticsManager = hapticsManager,
+        isLockedProvider = { appLockManager.isLocked },
+        onProgressChange = { predictiveBackProgress = it },
+    )
 
     val effectiveSurface = remember(
         activeProfile,
@@ -917,6 +974,14 @@ fun RootShellScreen(
                             modifier = Modifier.align(Alignment.BottomCenter),
                         )
                     }
+
+                    if (!appLockState.isLocked) {
+                        PredictiveBackEdgeIndicator(
+                            state = predictiveBackProgress,
+                            reducedMotion = reducedMotion,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
         } else if (!appLockState.isLocked) {
@@ -935,6 +1000,7 @@ fun RootShellScreen(
                 targetUrl = sheetTarget,
                 layoutProfile = layoutProfile,
                 webCacheManager = webCacheManager,
+                hapticsManager = hapticsManager,
                 supportsNativeInk = supportsNativeInk,
                 isLockedProvider = { appLockManager.isLocked },
                 onDownloadRequest = { url, userAgent, disposition, mime ->

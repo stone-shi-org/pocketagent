@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity() {
                     captureQueueCoordinator = app.captureQueueCoordinator,
                     widgetCoordinator = app.widgetCoordinator,
                     webCacheManager = app.webCacheManager,
+                    hapticsManager = app.hapticsManager,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,

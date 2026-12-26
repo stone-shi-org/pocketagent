@@ -36,6 +36,7 @@
   // Never adds `ios-native` and never affects regular desktop or mobile browsers.
   function applyNativeRootClasses() {
     try {
+      if (!isOnAllowedMainFrame()) return false;
       if (typeof document === 'undefined' || !document) return false;
       const root = document.documentElement;
       if (!root || !root.classList || typeof root.classList.add !== 'function') return false;

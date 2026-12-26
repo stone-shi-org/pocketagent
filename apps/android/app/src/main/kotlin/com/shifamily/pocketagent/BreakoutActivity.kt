@@ -8,7 +8,6 @@ import android.view.KeyboardShortcutGroup
 import android.view.Menu
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -72,6 +71,7 @@ import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.URLRoutingPolicy
@@ -88,7 +88,10 @@ import com.shifamily.pocketagent.ui.screens.ConnectionBanner
 import com.shifamily.pocketagent.ui.screens.DownloadBanner
 import com.shifamily.pocketagent.ui.screens.LaunchSkeletonOverlay
 import com.shifamily.pocketagent.ui.screens.LockScreenOverlay
+import com.shifamily.pocketagent.ui.screens.PredictiveBackEdgeIndicator
+import com.shifamily.pocketagent.ui.screens.PredictiveBackProgressState
 import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
+import com.shifamily.pocketagent.ui.screens.WebViewPredictiveBackEffect
 import com.shifamily.pocketagent.ui.screens.parseHexColorOrDefault
 import com.shifamily.pocketagent.ui.screens.rememberReducedMotionEnabled
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
@@ -279,6 +282,7 @@ private fun BreakoutShellScreen(
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
+    var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -456,6 +460,14 @@ private fun BreakoutShellScreen(
                         }
                     }
 
+                    is BridgeMessage.Haptic -> {
+                        app.hapticsManager.trigger(
+                            style = message.style,
+                            isLocked = app.appLockManager.isLocked,
+                            view = webControllerRef?.webView,
+                        )
+                    }
+
                     is BridgeMessage.ShowToast -> {
                         Toast.makeText(context, message.payload.message, Toast.LENGTH_SHORT).show()
                     }
@@ -529,9 +541,54 @@ private fun BreakoutShellScreen(
         }
     }
 
-    BackHandler(enabled = !appLockState.isLocked && activeInkRequest == null && shellState.canGoBack) {
-        controller.goBackIfPossible()
+    val breakoutOriginGuard = remember(profile.urlString) {
+        OriginGuard.fromUrlString(profile.urlString)
     }
+    val backDecision = remember(
+        appLockState.isLocked,
+        shellState.loadError,
+        activeInkRequest,
+        shellState.swipeBackEnabled,
+        shellState.currentUrl,
+        breakoutOriginGuard,
+    ) {
+        PredictiveBackPolicy.evaluate(
+            isLocked = appLockState.isLocked,
+            hasActiveServer = true,
+            hasLoadError = shellState.loadError != null,
+            hasNativeModal = activeInkRequest != null,
+            swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
+            currentUrl = shellState.currentUrl ?: targetUrl,
+            originGuard = breakoutOriginGuard,
+        )
+    }
+    val excludeEdgeGestures = remember(
+        appLockState.isLocked,
+        shellState.loadError,
+        activeInkRequest,
+        shellState.swipeBackEnabled,
+        shellState.currentUrl,
+        breakoutOriginGuard,
+    ) {
+        PredictiveBackPolicy.shouldExcludeEdgeSystemGestures(
+            isLocked = appLockState.isLocked,
+            hasActiveServer = true,
+            hasLoadError = shellState.loadError != null,
+            hasNativeModal = activeInkRequest != null,
+            swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
+            currentUrl = shellState.currentUrl ?: targetUrl,
+            originGuard = breakoutOriginGuard,
+        )
+    }
+
+    WebViewPredictiveBackEffect(
+        decision = backDecision,
+        excludeEdgeGestures = excludeEdgeGestures,
+        controller = controller,
+        hapticsManager = app.hapticsManager,
+        isLockedProvider = { app.appLockManager.isLocked },
+        onProgressChange = { predictiveBackProgress = it },
+    )
 
     val reducedMotion = rememberReducedMotionEnabled()
     val effectiveSurface = remember(appLockState.isLocked, shellState.loadError, shellState.themeSurface) {
@@ -705,6 +762,14 @@ private fun BreakoutShellScreen(
                         },
                         onDismiss = { downloadManager.dismissBanner() },
                         modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                }
+
+                if (!appLockState.isLocked) {
+                    PredictiveBackEdgeIndicator(
+                        state = predictiveBackProgress,
+                        reducedMotion = reducedMotion,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }

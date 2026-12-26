@@ -9,6 +9,7 @@ import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
@@ -65,9 +66,13 @@ class PocketAgentApplication : Application() {
     lateinit var webCacheManager: WebCacheManager
         private set
 
+    lateinit var hapticsManager: HapticsManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
+        hapticsManager = HapticsManager(this)
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
         appLockManager = AppLockManager(this)

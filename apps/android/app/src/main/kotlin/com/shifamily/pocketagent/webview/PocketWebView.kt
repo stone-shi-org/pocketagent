@@ -5,11 +5,13 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -60,6 +62,8 @@ import com.shifamily.pocketagent.core.NativeKeyEventPayload
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
+import com.shifamily.pocketagent.core.PredictiveBackDecision
+import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
 import kotlinx.serialization.encodeToString
@@ -79,6 +83,7 @@ class WebShellState {
     var themeSurface: ThemeSurfacePayload by mutableStateOf(ThemeSurfacePayload.DEFAULT_LIGHT)
     var isAuthenticated: Boolean by mutableStateOf(false)
     var canGoBack: Boolean by mutableStateOf(false)
+    var swipeBackEnabled: Boolean by mutableStateOf(false)
     var isTerminalFocused: Boolean by mutableStateOf(false)
 }
 
@@ -138,11 +143,18 @@ class PocketWebViewController(
     private var initialPaintFallbackRunnable: Runnable? = null
     private var initialPaintCeilingRunnable: Runnable? = null
     private var revealRequestSeq: Long = 0L
+    private var excludeEdgeSystemGestures: Boolean = false
+    private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        applySystemGestureExclusionRects()
+    }
     @Volatile
     private var isDestroyed: Boolean = false
 
     val currentOriginGuard: OriginGuard?
         get() = activeOriginGuard
+
+    val currentLiveUrl: String?
+        get() = if (isDestroyed) null else webView.url
 
     val webView: WebView = createConfiguredWebView(context)
 
@@ -191,6 +203,7 @@ class PocketWebViewController(
 
             webViewClient = PocketWebViewClient()
             webChromeClient = PocketWebChromeClient()
+            addOnLayoutChangeListener(layoutChangeListener)
         }
     }
 
@@ -240,6 +253,7 @@ class PocketWebViewController(
             shellState.loadError = null
             shellState.isLoading = true
             shellState.estimatedProgress = 0.08f
+            shellState.swipeBackEnabled = false
             shellState.isTerminalFocused = false
             lastPrefetchedSignature = null
             if (profileChanged) {
@@ -270,6 +284,7 @@ class PocketWebViewController(
         shellState.loadError = null
         shellState.isLoading = true
         shellState.estimatedProgress = 0.08f
+        shellState.swipeBackEnabled = false
         lastPrefetchedSignature = null
         val current = webView.url
         val guard = activeOriginGuard
@@ -324,6 +339,61 @@ class PocketWebViewController(
         if (isLockedProvider()) return false
         if (goBackIfPossible()) return true
         return dispatchNativeKey(HardwareKeyCatalog.navigateBackFallbackWebPayload)
+    }
+
+    /**
+     * Dispatches `pocketagent:navigate` `{ action: "back" }` for Android 14+ Predictive Back
+     * only after re-verifying live URL provenance, App Lock state, and [PredictiveBackPolicy].
+     */
+    fun dispatchSwipeBackIfAllowed(): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val liveUrl = webView.url ?: return false
+        val decision = PredictiveBackPolicy.evaluate(
+            isLocked = false,
+            hasActiveServer = activeProfile != null,
+            hasLoadError = shellState.loadError != null,
+            hasNativeModal = false,
+            swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
+            currentUrl = liveUrl,
+            originGuard = guard,
+        )
+        if (decision != PredictiveBackDecision.DISPATCH_WEB_BACK) return false
+        return dispatchNavigateEvent(route = null, action = "back")
+    }
+
+    /**
+     * Updates Android's OS edge-gesture exclusion band on the WebView so finger strokes
+     * near screen edges in Ink canvases, Notes sidebars, xterm terminals, and `/code/`
+     * are delivered to the WebView instead of triggering OS edge-back.
+     */
+    fun setExcludeEdgeSystemGestures(exclude: Boolean) {
+        if (isDestroyed) return
+        if (excludeEdgeSystemGestures == exclude) return
+        excludeEdgeSystemGestures = exclude
+        applySystemGestureExclusionRects()
+    }
+
+    private fun applySystemGestureExclusionRects() {
+        if (isDestroyed) return
+        if (!excludeEdgeSystemGestures || webView.width <= 0 || webView.height <= 0) {
+            webView.systemGestureExclusionRects = emptyList()
+            return
+        }
+        val density = webView.resources.displayMetrics.density
+        val edgeWidthPx = (48f * density).toInt().coerceAtMost(webView.width / 4)
+        // Android caps system gesture exclusion height to 200dp per vertical edge.
+        val bandHeightPx = (200f * density).toInt().coerceAtMost(webView.height)
+        val top = ((webView.height - bandHeightPx) / 2).coerceAtLeast(0)
+        val bottom = (top + bandHeightPx).coerceAtMost(webView.height)
+        if (edgeWidthPx <= 0 || bottom <= top) {
+            webView.systemGestureExclusionRects = emptyList()
+            return
+        }
+        webView.systemGestureExclusionRects = listOf(
+            Rect(0, top, edgeWidthPx, bottom),
+            Rect(webView.width - edgeWidthPx, top, webView.width, bottom),
+        )
     }
 
     /**
@@ -492,6 +562,8 @@ class PocketWebViewController(
         cancelInitialPaintTimers()
         flushCookies()
         removeOriginScopedBridge()
+        webView.removeOnLayoutChangeListener(layoutChangeListener)
+        webView.systemGestureExclusionRects = emptyList()
         webView.setDownloadListener(null)
         webView.stopLoading()
         webView.destroy()
@@ -636,10 +708,11 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase2B(
+            capabilities = BridgeCapabilities.forAndroidPhase3B(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
+                supportsHaptics = true,
             ),
         )
 
@@ -680,6 +753,18 @@ class PocketWebViewController(
 
                             is BridgeMessage.SetTerminalFocused -> {
                                 shellState.isTerminalFocused = decodedMessage.focused
+                            }
+
+                            is BridgeMessage.SetSwipeBackEnabled -> {
+                                shellState.swipeBackEnabled = if (decodedMessage.enabled) {
+                                    PredictiveBackPolicy.canArmSwipeBack(
+                                        isLocked = isLockedProvider(),
+                                        currentUrl = view.url,
+                                        originGuard = guard,
+                                    )
+                                } else {
+                                    false
+                                }
                             }
 
                             else -> Unit
@@ -795,6 +880,7 @@ class PocketWebViewController(
             shellState.isLoading = true
             shellState.currentUrl = url
             shellState.canGoBack = view.canGoBack()
+            shellState.swipeBackEnabled = false
             shellState.isTerminalFocused = false
             val guard = activeOriginGuard
             if (url == null || guard == null || !guard.isAllowed(url, isMainFrame = true) || isCodePath(url)) {
@@ -809,7 +895,10 @@ class PocketWebViewController(
             val profile = activeProfile
             val guard = activeOriginGuard
             if (url == null || guard == null || !guard.isAllowed(url, isMainFrame = true) || isCodePath(url)) {
+                shellState.swipeBackEnabled = false
                 applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
+            } else if (PredictiveBackPolicy.isProtectedNotesOrInkUrl(url)) {
+                shellState.swipeBackEnabled = false
             }
             if (profile != null && url != null && guard != null && guard.isSameOriginNavigation(url)) {
                 onVisitedUrl(profile.id, url)
