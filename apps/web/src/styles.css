@@ -516,6 +516,98 @@ input[type='number']::-webkit-outer-spin-button {
   gap: 8px;
 }
 
+.device-auth-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.device-qr-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 14px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.device-qr-visual {
+  flex: 0 0 auto;
+  padding: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 2px);
+  line-height: 0;
+}
+
+.device-qr-svg {
+  display: block;
+  width: 168px;
+  height: 168px;
+}
+
+.device-qr-body {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.device-qr-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-qr-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-qr-label-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.device-qr-field-caption {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.device-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.device-qr-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.device-qr-uri {
+  display: block;
+  margin-top: 2px;
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-dim);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 4px);
+  word-break: break-all;
+}
+
 .device-approve-form {
   display: flex;
   flex-wrap: wrap;

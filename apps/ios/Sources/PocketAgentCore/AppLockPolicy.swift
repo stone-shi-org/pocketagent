@@ -134,7 +134,7 @@ public enum AppLockPolicy {
     ) -> AppLockAction {
         guard isLocked else { return .allow }
         switch deepLink {
-        case .openRoute, .quickAction, .prefillServer:
+        case .openRoute, .quickAction, .prefillServer, .pairServer:
             return .deferUntilUnlocked
         case .openSwitcher:
             return .deny
@@ -194,10 +194,25 @@ public enum AppLockPolicy {
              .openQuickLook,
              .syncOfflineNote,
              .openVoiceMode,
+             .openAttentionInbox,
              .haptic,
              .showToast:
             return .deny
         }
+    }
+
+    /// Native Attention & Triage Inbox may never open or display items while App Lock is active.
+    public static func allowsAttentionInboxPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Evaluates App Lock disposition for a Home Screen app-icon Quick Action.
+    /// Strictly deferred until unlock while App Lock is active.
+    public static func evaluate(
+        homeQuickAction: HomeQuickAction,
+        isLocked: Bool
+    ) -> AppLockAction {
+        evaluate(deepLink: homeQuickAction.deepLink, isLocked: isLocked)
     }
 
     /// Full-screen native Voice Mode may never open or remain visible while App Lock is active.
@@ -363,7 +378,7 @@ public enum AppLockPolicy {
         switch deepLink {
         case .openRoute, .quickAction:
             return true
-        case .openSwitcher, .prefillServer:
+        case .openSwitcher, .prefillServer, .pairServer:
             return false
         }
     }

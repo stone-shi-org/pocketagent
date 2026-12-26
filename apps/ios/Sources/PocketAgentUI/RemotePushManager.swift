@@ -7,7 +7,8 @@ import UserNotifications
 import WebKit
 
 /// Minimal `UIApplicationDelegate` bridging APNs device token callbacks and
-/// Home Screen Quick Actions (`pocketagent://voice-mode`) into the app shell.
+/// Home Screen Quick Actions (`Quick Capture`, `Voice Mode`, `Attention Inbox`,
+/// `Scan Document`) into the app shell.
 @MainActor
 public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
     public override init() {
@@ -21,6 +22,7 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
         WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
         WatchConnectivityBridge.shared.activate()
+        HomeQuickActionsManager.registerShortcutItems(on: application)
         if let shortcutItem = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
             Self.routeShortcutItem(shortcutItem)
         }
@@ -56,17 +58,7 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
 
     @discardableResult
     static func routeShortcutItem(_ shortcutItem: UIApplicationShortcutItem) -> Bool {
-        if let urlString = shortcutItem.userInfo?["url"] as? String,
-           let url = URL(string: urlString),
-           let link = PocketAgentDeepLink.parse(url) {
-            PendingIntentRouter.shared.enqueue(link)
-            return true
-        }
-        if shortcutItem.type == "com.shifamily.pocketagent.voice-mode" {
-            PendingIntentRouter.shared.enqueue(.quickAction(.voiceMode, hostID: nil))
-            return true
-        }
-        return false
+        HomeQuickActionsManager.handleShortcutItem(shortcutItem)
     }
 }
 

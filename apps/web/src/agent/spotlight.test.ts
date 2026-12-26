@@ -43,6 +43,7 @@ function installBridge(spotlight: boolean, serverId = 'srv-uuid-1') {
       offlineNotes: false,
       voiceMode: false,
       spokenCues: false,
+      attentionInbox: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

@@ -146,6 +146,7 @@
   const VOICE_TURN_EVENTS = new Set(['speech-start', 'turn-complete', 'pending-approval', 'clear-captions']);
   const VOICE_CAPTION_ROLES = new Set(['user', 'assistant']);
   const SPOKEN_CUE_KINDS = new Set(['agent-finished', 'approval-needed', 'build-failed', 'build-passed']);
+  const ATTENTION_INBOX_SECTIONS = new Set(['approvals', 'ci', 'digest']);
   const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
   const COMMAND_PALETTE_KINDS = new Set(['server', 'host', 'session', 'note', 'agent', 'action']);
   const COMMAND_PALETTE_MAX_ITEMS = 150;
@@ -301,6 +302,7 @@
     offlineNotes: Boolean(rawCaps.offlineNotes),
     voiceMode: Boolean(rawCaps.voiceMode),
     spokenCues: Boolean(rawCaps.spokenCues),
+    attentionInbox: Boolean(rawCaps.attentionInbox),
   });
 
   const configuredServerId =
@@ -749,6 +751,20 @@
         if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
           payload.hostLabel = cleanHost;
         }
+      }
+      post(payload);
+    },
+    openAttentionInbox: function openAttentionInbox(options) {
+      if (!capabilities.attentionInbox) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const payload = { type: 'openAttentionInbox' };
+      if (typeof opts.section === 'string' && ATTENTION_INBOX_SECTIONS.has(opts.section)) {
+        payload.section = opts.section;
       }
       post(payload);
     },

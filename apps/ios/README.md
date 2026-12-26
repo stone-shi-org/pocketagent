@@ -402,6 +402,14 @@ If distributing publicly on the App Store as a bring-your-own-server client:
             **Announce Status on Headphones** and verify completion/approval/build cues duck music cleanly on AirPods
             while staying silent on the phone speaker, and dictate a note inside Native Quick Capture in Airplane Mode
             using on-device `SFSpeechRecognizer`.
+      - [ ] Attention & Triage Inbox, zero-secret QR pairing & Home Screen Quick Actions (PA-357, `FreeDev` on `mbp`):
+            scan the desktop `Settings → Approve a device` QR code from `ServerOnboardingView` (**Scan QR from Desktop**),
+            confirm the probed server, enter the displayed `XXXX-XXXX` code on desktop to finish PA-224 Device Auth with
+            zero URL or token typing (verify over both LAN HTTP with `POCKETAGENT_COOKIE_SECURE=false` and HTTPS);
+            long-press the Home Screen app icon to verify all four Quick Actions (**Quick Capture**, **Voice Mode**,
+            **Attention Inbox**, **Scan Document**) on cold and warm launch plus App Lock deferral; swipe-right Allow /
+            swipe-left Deny a live blocking tool approval with haptics, tap **Send failure to agent** on a failed CI
+            build, and toggle a Knowledge Studio `inbox/digest-*.md` checkbox natively at 120 Hz.
 
 ---
 

@@ -404,6 +404,39 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `requiresOnDeviceRecognition = true` (explicitly disclosing when the on-device model is unavailable rather than
     silently sending audio to Apple cloud), powering offline dictation in `NativeQuickCaptureView` and voice search in
     `CommandPaletteView` and stopping immediately on cancel, background, or App Lock.
+- **Native 120 Hz Attention & Triage Inbox, zero-secret QR pairing & Home Screen Quick Actions (PA-357, `FreeDev` + `PaidRelease`):**
+  - **Attention & Triage Inbox:** `AttentionInbox.swift` + `AttentionInboxStore.swift` + `AttentionInboxView.swift` open
+    as a native SwiftUI sheet from the Bottom Dock, `pocketagent://inbox` Quick Action, approval/CI/digest notification
+    taps, or the JS bridge `openAttentionInbox` (`capabilities.attentionInbox = true`, denied while locked in
+    `AppLockPolicy`, strict no-op in regular browsers). State is strictly in memory (never written to disk,
+    `UserDefaults`, App Group, or Keychain) and cleared immediately with a monotonic `stateGeneration` guard on App Lock,
+    logout, server switch, or server deletion. Pending tool approvals (standalone `GET /api/agents/summary` or Hub
+    `GET /api/hub/agents/summary`) support pull-to-refresh, tap-to-open session, and non-full-swipe swipe-right Allow /
+    swipe-left Deny with confirmation haptics — strictly gated by `explicitUserAction == true` (zero timers, never
+    auto-approves, refused while App Lock is active; interactive/409 prompts open in `WKWebView`). Failed CI builds
+    (`GET [/api/hub]/api/ci/agent-builds`) support one-tap **Send failure to agent** and **Open session**; Knowledge
+    Studio due reviews (`GET /api/notes/vaults/:id/learning/status`) and latest `inbox/digest-*.md` checklist tasks
+    toggle live via `POST /api/notes/vaults/:id/tasks/toggle` (handling `baseVersion` 409 conflicts by reloading) and
+    notify the active `WKWebView` via `OriginGuard`-checked `pocketagent:attention-inbox-action`.
+  - **Zero-secret QR onboarding with PA-224 Device Auth:** `apps/web/src/agent/qr-pairing.ts` +
+    `apps/web/src/agent/qr-code.ts` + `apps/web/src/components/DeviceAuthSection.tsx` (mounted in `SettingsPage` and
+    `HubPage` alongside `ApproveDevicePanel`) render a pure-TS ISO/IEC 18004 inline SVG QR code encoding **only**
+    `pocketagent://pair?url=<encoded_origin>&name=<optional_label>` — never master tokens, bearer credentials, device
+    secrets, or session cookies. On iOS, `QRPairingScannerView` (`AVFoundation` metadata scanner reusing
+    `NSCameraUsageDescription`, with manual paste fallback when camera is unavailable) and `ServerOnboardingView`
+    ("Scan QR from Desktop") validate the URL via `QRPairingParser` / `ServerURLNormalizer` / `OriginGuard` (rejecting
+    non-`http(s)`, embedded userinfo, secret query keys, and token-like fragments), run a live `GET /health` probe,
+    require explicit user confirmation before saving, and drive PA-224 Device Auth (`POST /api/auth/device/start` →
+    display short `XXXX-XXXX` verification code → poll `POST /api/auth/device/poll` → extract same-origin `HttpOnly`
+    `pocketagent_sid` / `pocketagent_hub_sid` cookie → inject into `WKWebsiteDataStore.default().httpCookieStore` and
+    `SharedSessionKeychain`).
+  - **Home Screen Quick Actions:** `HomeQuickActions.swift` + `HomeQuickActionsManager.swift` + static
+    `UIApplicationShortcutItems` in both `Info.plist` and `Info-PaidRelease.plist` register all four App Icon shortcuts
+    (extending PA-356's Voice Mode item rather than duplicating it): **Quick Capture** (`pocketagent://native-capture`),
+    **Voice Mode** (`pocketagent://voice-mode`), **Attention Inbox** (`pocketagent://inbox`), and **Scan Document**
+    (`pocketagent://scan-document`). Cold launch (`connectionOptions.shortcutItem`) and warm launch
+    (`windowScene(_:performActionFor:completionHandler:)`) route through `PendingIntentRouter` and `DeepLinkRouter` and
+    are deferred in `DeferredUnlockBuffer` until unlock while App Lock is active.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -411,16 +444,18 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   the container's IP (`hostname -i`), bound to `0.0.0.0`, with a throwaway `POCKETAGENT_DATA_DIR`.
 - **App Lock (`AppLockPolicy`, PA-334):** Optional Face ID / Touch ID / passcode lock renders in a dedicated per-scene
   `UIWindow` (`.alert + 1`) above all sheets/modals, dismisses open sheets/modals on lock, and requires fresh device-owner
-  authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`, and
-  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window and Spotlight
-  (`CSSearchableItemActionType`) user activities are held in a latest-wins `DeferredUnlockBuffer` until unlock (with
-  `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
-  background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
-  type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `openQuickLook`, `syncOfflineNote`, `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`,
-  `setSwipeBackEnabled(true)`) are denied; `pocketagent://native-capture` is deferred in
-  `DeferredUnlockBuffer` until unlock while any open `NativeQuickCaptureView` sheet is dismissed and staged voice/media
-  files are wiped on lock; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
+  authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`
+  (including all four Home Screen Quick Actions: `native-capture`, `voice-mode`, `inbox`, `scan-document`),
+  `.prefillServer`, and `.pairServer` deep links (from `onOpenURL`, Quick Actions, widgets, and Live Activities) plus
+  window and Spotlight (`CSSearchableItemActionType`) user activities are held in a latest-wins `DeferredUnlockBuffer`
+  until unlock (with `.prefillServer` and `.pairServer` still opening the confirmation sheet for unsaved URLs, and the
+  buffer cleared on background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge
+  messages are gated per type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`,
+  `openDocumentScanner`, `openQuickLook`, `openVoiceMode`, `openAttentionInbox`, `syncOfflineNote`, `haptic`,
+  `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are denied;
+  `pocketagent://native-capture` and `pocketagent://inbox` are deferred in `DeferredUnlockBuffer` until unlock while any
+  open `NativeQuickCaptureView` or `AttentionInboxView` sheet is dismissed and staged voice/media files and in-memory
+  inbox items are wiped on lock; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
   refuse with `"Unlock PocketAgent to continue"` whenever App Lock is active or signed out;
   `showApprovalBanner` (in `NativeApprovalBannerQueue`), `syncSpotlightItems` (in bounded in-memory
   `SpotlightSyncState`), `syncCommandPaletteIndex` (in strictly in-memory `CommandPaletteIndexState`), and

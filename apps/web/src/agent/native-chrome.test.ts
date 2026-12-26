@@ -37,6 +37,7 @@ function installMockNativeWindow(syncVoiceState = vi.fn()): {
       offlineNotes: false,
       voiceMode: true,
       spokenCues: true,
+      attentionInbox: true,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

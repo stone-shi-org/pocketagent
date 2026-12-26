@@ -468,4 +468,70 @@ final class DeepLinkRouterTests: XCTestCase {
             )
         }
     }
+
+    func testHomeQuickActionsAllFourShortcutTypesResolveThroughDeepLinkRouter() throws {
+        let standalone = DeepLinkContext(serverKind: .standalone)
+        let hub = DeepLinkContext(serverKind: .hub)
+
+        let cases: [(HomeQuickAction, String, DeepLinkAction)] = [
+            (.quickCapture, "pocketagent://native-capture", .nativeCapture),
+            (.voiceMode, "pocketagent://voice-mode", .voiceMode),
+            (.attentionInbox, "pocketagent://inbox", .openInbox),
+            (.scanDocument, "pocketagent://scan-document", .scanDocument),
+        ]
+
+        for (shortcut, expectedURL, expectedAction) in cases {
+            let parsedURL = try XCTUnwrap(URL(string: expectedURL))
+            XCTAssertEqual(PocketAgentDeepLink.parse(parsedURL), .quickAction(shortcut.quickAction, hostID: nil))
+
+            // Both shortcut type resolution and userInfo fallback resolve identically.
+            XCTAssertEqual(
+                HomeQuickAction.resolveDeepLink(type: shortcut.rawValue, userInfo: shortcut.userInfo),
+                .quickAction(shortcut.quickAction, hostID: nil)
+            )
+            XCTAssertEqual(
+                HomeQuickAction.resolveDeepLink(type: "com.shifamily.pocketagent.legacy", userInfo: ["url": expectedURL]),
+                .quickAction(shortcut.quickAction, hostID: nil)
+            )
+
+            // Standalone & Hub resolution preserve the expected follow-up action and host scoping.
+            XCTAssertEqual(
+                DeepLinkRouter.resolve(url: parsedURL, context: standalone),
+                ResolvedRoute(hashRoute: "#/", action: expectedAction)
+            )
+            let hostScopedURL = try XCTUnwrap(URL(string: "\(expectedURL)?host=dev02"))
+            XCTAssertEqual(
+                DeepLinkRouter.resolve(url: hostScopedURL, context: hub),
+                ResolvedRoute(hashRoute: "#/h/dev02", action: expectedAction)
+            )
+        }
+
+        // Open shorthand routes also resolve inbox and scan-document.
+        XCTAssertEqual(
+            DeepLinkRouter.resolve(rawRoute: "inbox", context: standalone),
+            ResolvedRoute(hashRoute: "#/", action: .openInbox)
+        )
+        XCTAssertEqual(
+            DeepLinkRouter.resolve(rawRoute: "scan-document", context: standalone),
+            ResolvedRoute(hashRoute: "#/", action: .scanDocument)
+        )
+
+        // Rejects disallowed switcher/prefill/pair links smuggled into shortcut userInfo.
+        XCTAssertNil(HomeQuickAction.resolveDeepLink(type: "unknown", userInfo: ["url": "pocketagent://switch"]))
+        XCTAssertNil(HomeQuickAction.resolveDeepLink(type: "unknown", userInfo: ["url": "pocketagent://pair?url=https%3A%2F%2Fevil.example.com"]))
+
+        // `pocketagent://pair` parses via QRPairingParser and never resolves to an automatic route.
+        let validPairURL = try XCTUnwrap(URL(string: "pocketagent://pair?url=https%3A%2F%2Fhub.example.com&name=Home"))
+        if case .pairServer(let payload) = PocketAgentDeepLink.parse(validPairURL) {
+            XCTAssertEqual(payload.normalizedURLString, "https://hub.example.com")
+            XCTAssertEqual(payload.name, "Home")
+        } else {
+            XCTFail("Expected .pairServer deep link")
+        }
+        XCTAssertNil(DeepLinkRouter.resolve(url: validPairURL, context: standalone))
+
+        // Secret-bearing `pocketagent://pair` deep links are rejected at parse time.
+        let secretPairURL = try XCTUnwrap(URL(string: "pocketagent://pair?url=https%3A%2F%2Fhub.example.com&token=leak"))
+        XCTAssertNil(PocketAgentDeepLink.parse(secretPairURL))
+    }
 }

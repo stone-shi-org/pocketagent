@@ -755,6 +755,28 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     enabled: phoneLiveEnabled && phoneHubMode,
     onApiError: handleApiError,
   });
+
+  // PA-357: Keep open SPA counts & CI status immediately fresh after triage
+  // actions submitted directly from the native SwiftUI Attention Inbox.
+  useEffect(() => {
+    if (!nativeChromeEnabled) return;
+    return nativeBridge.onAttentionInboxAction((detail) => {
+      if (detail.kind === 'approval-resolved') {
+        if (detail.approvalId) {
+          bannerTrackerRef.current?.markActed(detail.approvalId);
+        }
+        void phoneSummary.refresh();
+      } else if (detail.kind === 'ci-failure-sent') {
+        void phoneSummary.refresh();
+        if (phoneHubMode) {
+          void phoneHubCiBuilds.refresh();
+        } else {
+          void phoneCiBuilds.refresh();
+        }
+      }
+    });
+  }, [nativeChromeEnabled, phoneHubMode, phoneSummary, phoneCiBuilds, phoneHubCiBuilds]);
+
   const [phoneStatusSheetOpen, setPhoneStatusSheetOpen] = useState(false);
 
   const openPhoneBuildChat = useCallback(

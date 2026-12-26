@@ -24,6 +24,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeCommandPaletteResyncEventName = "pocketagent:native-command-palette-resync"
     public static let nativeDropEventName = "pocketagent:native-drop"
     public static let nativeOfflineNotesResyncEventName = "pocketagent:native-offline-notes-resync"
+    public static let attentionInboxActionEventName = "pocketagent:attention-inbox-action"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
@@ -105,7 +106,8 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 nativeDrop: true,
                 offlineNotes: true,
                 voiceMode: true,
-                spokenCues: true
+                spokenCues: true,
+                attentionInbox: true
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -205,6 +207,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeOfflineNotesResyncEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchAttentionInboxAction(
+        _ payload: AttentionInboxWebEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: attentionInboxActionEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     /// Hands off validated in-memory drag-and-drop payloads to `window` via

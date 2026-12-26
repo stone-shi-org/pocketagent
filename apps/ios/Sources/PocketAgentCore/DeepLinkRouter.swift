@@ -129,6 +129,14 @@ public enum DeepLinkRouter {
             }
             let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
             return ResolvedRoute(hashRoute: hash, action: .openDailyNote)
+
+        case .openInbox:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .openInbox)
+
+        case .scanDocument:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .scanDocument)
         }
     }
 
@@ -155,6 +163,10 @@ public enum DeepLinkRouter {
             return resolve(action: .voiceMode, context: context, hostID: hostID)
         case "daily-note", "daily":
             return resolve(action: .openDailyNote, context: context, hostID: hostID)
+        case "inbox", "attention", "attention-inbox":
+            return resolve(action: .openInbox, context: context, hostID: hostID)
+        case "scan-document", "scandocument", "scan":
+            return resolve(action: .scanDocument, context: context, hostID: hostID)
         default:
             break
         }
@@ -189,7 +201,7 @@ public enum DeepLinkRouter {
             return resolve(rawRoute: rawRoute, context: context, hostID: hostID)
         case .quickAction(let action, let hostID):
             return resolve(action: action, context: context, hostID: hostID)
-        case .openSwitcher, .prefillServer:
+        case .openSwitcher, .prefillServer, .pairServer:
             return nil
         }
     }

@@ -212,6 +212,7 @@ function installNativeBridge(
       offlineNotes: false,
       voiceMode: false,
       spokenCues: false,
+      attentionInbox: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

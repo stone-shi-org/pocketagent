@@ -168,6 +168,26 @@ extension LocalNotificationService: UNUserNotificationCenterDelegate {
         let payload = NotificationRoutingPayload(userInfo: response.notification.request.content.userInfo)
         let deliveredIdentifier = response.notification.request.identifier
 
+        if payload.requestsAttentionInbox,
+           actionID == NotificationIdentifiers.openAction || actionID == UNNotificationDefaultActionIdentifier {
+            let resolvedOrigin: Origin?
+            if let origin = payload.origin {
+                resolvedOrigin = origin
+            } else {
+                resolvedOrigin = await RemotePushManager.shared.origin(forServerID: payload.serverID)
+            }
+            let inboxRequest = PendingNavigationRequest(
+                deepLink: .quickAction(.openInbox, hostID: payload.hostID),
+                actionOverride: .openInbox,
+                notificationTag: payload.tag,
+                expectedOrigin: resolvedOrigin
+            )
+            await MainActor.run {
+                PendingIntentRouter.shared.enqueue(inboxRequest)
+            }
+            return
+        }
+
         guard let hashRoute = payload.resolveHashRoute(allowedOrigin: payload.origin) else {
             return
         }

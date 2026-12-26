@@ -114,7 +114,8 @@ export type IconName =
   | 'panel-left'
   | 'bookmark'
   | 'image'
-  | 'scan';
+  | 'scan'
+  | 'qr-code';
 
 interface Props {
   name: IconName;
@@ -981,6 +982,20 @@ const PATHS: Record<IconName, JSX.Element> = {
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <circle cx="8.5" cy="9.5" r="1.5" />
       <path d="m21 16-5-5L5 20" />
+    </>
+  ),
+  'qr-code': (
+    <>
+      <rect x="3" y="3" width="6" height="6" rx="1" />
+      <rect x="15" y="3" width="6" height="6" rx="1" />
+      <rect x="3" y="15" width="6" height="6" rx="1" />
+      <path d="M15 15h2v2h-2z" />
+      <path d="M19 15h2v2h-2z" />
+      <path d="M15 19h2v2h-2z" />
+      <path d="M19 19h2v2h-2z" />
+      <path d="M11 3v4" />
+      <path d="M11 11h2" />
+      <path d="M3 11h4" />
     </>
   ),
 };

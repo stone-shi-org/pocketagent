@@ -32,7 +32,7 @@ import { HubsSection } from '../components/HubsSection.js';
 import { McpClientsSection } from '../components/McpClientsSection.js';
 import { PageWatchSection } from '../components/PageWatchSection.js';
 import { PasskeysSection } from '../components/PasskeysSection.js';
-import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
+import { DeviceAuthSection } from '../components/DeviceAuthSection.js';
 import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
 import { ClientErrorsSection } from '../components/ClientErrorsSection.js';
 import { PromptHistorySection } from '../components/PromptHistorySection.js';
@@ -495,7 +495,7 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
               : 'Approve another browser signing into this server using a short code (works over plain HTTP).'
           }
         >
-          <ApproveDevicePanel
+          <DeviceAuthSection
             onApiError={onApiError}
             scope={hubVersion !== null ? 'hub' : 'server'}
             onApproved={handleDeviceApproved}

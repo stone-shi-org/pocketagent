@@ -10,6 +10,7 @@ import {
   MAX_TOAST_MESSAGE_LENGTH,
   MAX_WINDOW_SUBTITLE_LENGTH,
   MAX_WINDOW_TITLE_LENGTH,
+  NATIVE_ATTENTION_INBOX_ACTION_EVENT,
   NATIVE_CHROME_ACTION_EVENT,
   NATIVE_COMMAND_PALETTE_RESYNC_EVENT,
   NATIVE_DROP_EVENT,
@@ -28,6 +29,7 @@ import {
   consumePendingNotesQuickCapture,
   consumePendingOpenDailyNote,
   consumePendingPlannerChatVoiceStart,
+  consumePendingScanDocument,
   consumePendingVoiceAssist,
   getNativeBridge,
   hasUnpairedSurrogate,
@@ -41,6 +43,7 @@ import {
   subscribeNotesQuickCapture,
   subscribeOpenDailyNote,
   subscribePlannerChatVoiceStart,
+  subscribeScanDocument,
   subscribeVoiceAssist,
   truncateSafeUnicode,
   utf8ByteLength,
@@ -110,6 +113,7 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       offlineNotes: false,
       voiceMode: false,
       spokenCues: false,
+      attentionInbox: false,
       ...caps,
     },
     setAudioActive,
@@ -163,6 +167,7 @@ describe('native-bridge (PA-335)', () => {
       offlineNotes: false,
       voiceMode: false,
       spokenCues: false,
+      attentionInbox: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -2021,6 +2026,7 @@ describe('native-bridge (PA-335)', () => {
       offlineNotes: false,
       voiceMode: false,
       spokenCues: false,
+      attentionInbox: false,
     });
     const paletteSpy = vi.fn();
     const offlineSpy = vi.fn();
@@ -2500,6 +2506,146 @@ describe('native-bridge (PA-335)', () => {
         type: 'announceStatusCue',
         kind: 'build-failed',
       },
+    ]);
+  });
+
+  it('keeps PA-357 openAttentionInbox and attention-inbox events no-ops in regular browsers and validates in native shell', () => {
+    // Regular browser: strict no-op.
+    const { win: browserWin } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = browserWin;
+    expect(nativeBridge.capabilities.attentionInbox).toBe(false);
+    expect(() => nativeBridge.openAttentionInbox({ section: 'approvals' })).not.toThrow();
+    const browserInboxListener = vi.fn();
+    const unsubBrowser = nativeBridge.onAttentionInboxAction(browserInboxListener);
+    unsubBrowser();
+    expect(browserInboxListener).not.toHaveBeenCalled();
+
+    // Native shell with attentionInbox capability enabled.
+    const openAttentionInbox = vi.fn();
+    const { win } = createFakeWindow({
+      platform: 'ios',
+      appVersion: '0.1.0',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: false,
+        audioSession: true,
+        pencilKit: false,
+        liveActivities: false,
+        documentScanner: true,
+        spotlight: true,
+        haptics: true,
+        nativeChrome: true,
+        quickLook: true,
+        commandPalette: true,
+        nativeDrop: true,
+        offlineNotes: true,
+        voiceMode: true,
+        spokenCues: true,
+        attentionInbox: true,
+      },
+      setAudioActive: vi.fn(),
+      notify: vi.fn(),
+      openWindow: vi.fn(),
+      setTerminalFocused: vi.fn(),
+      openServerSwitcher: vi.fn(),
+      openAttentionInbox,
+    });
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    expect(nativeBridge.capabilities.attentionInbox).toBe(true);
+    nativeBridge.openAttentionInbox({ section: 'ci' });
+    expect(openAttentionInbox).toHaveBeenCalledWith({ section: 'ci' });
+
+    openAttentionInbox.mockClear();
+    nativeBridge.openAttentionInbox({ section: 'bogus' as 'approvals' });
+    expect(openAttentionInbox).toHaveBeenCalledWith({});
+
+    // Dispatches validated pocketagent:attention-inbox-action events and ignores invalid kinds.
+    const inboxActionListener = vi.fn();
+    const unsubInbox = nativeBridge.onAttentionInboxAction(inboxActionListener);
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_ATTENTION_INBOX_ACTION_EVENT, {
+        detail: { kind: 'approval-resolved', approvalId: 'ap-99', hostId: 'dev01', secret: 'drop' },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_ATTENTION_INBOX_ACTION_EVENT, {
+        detail: { kind: 'unknown-kind' },
+      }),
+    );
+    expect(inboxActionListener).toHaveBeenCalledTimes(1);
+    expect(inboxActionListener.mock.calls[0]![0]).toEqual({
+      kind: 'approval-resolved',
+      approvalId: 'ap-99',
+      hostId: 'dev01',
+    });
+    unsubInbox();
+
+    // pocketagent:navigate handles both inbox and scan-document quick actions.
+    openAttentionInbox.mockClear();
+    const cleanup = installNativeBridgeHandlers();
+    const onScan = vi.fn();
+    const unsubScan = subscribeScanDocument(onScan);
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NAVIGATE_EVENT, {
+        detail: { route: '#/', action: 'inbox' },
+      }),
+    );
+    expect(openAttentionInbox).toHaveBeenCalledTimes(1);
+
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NAVIGATE_EVENT, {
+        detail: { route: '#/', action: 'scan-document' },
+      }),
+    );
+    expect(onScan).toHaveBeenCalledTimes(1);
+    expect(consumePendingScanDocument()).toBe(true);
+    expect(consumePendingScanDocument()).toBe(false);
+    unsubScan();
+    cleanup();
+  });
+
+  it('installs BridgeScript.js PA-357 openAttentionInbox with strict section allowlist', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: Array<Record<string, unknown>> = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ios',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        attentionInbox: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.attentionInbox).toBe(true);
+
+    installed.openAttentionInbox!({ section: 'digest' });
+    installed.openAttentionInbox!({ section: 'invalid' as 'digest' });
+    installed.openAttentionInbox!();
+
+    expect(posted).toEqual([
+      { type: 'openAttentionInbox', section: 'digest' },
+      { type: 'openAttentionInbox' },
+      { type: 'openAttentionInbox' },
     ]);
   });
 });

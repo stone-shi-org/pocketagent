@@ -19,6 +19,9 @@ public struct RootShellView: View {
     @StateObject private var shellState = WebShellState()
     @StateObject private var chromeStore = NativeChromeStore()
     @StateObject private var toastPresenter = ToastPresenter()
+    @StateObject private var attentionInboxStore = AttentionInboxStore(
+        service: AttentionInboxClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -28,6 +31,7 @@ public struct RootShellView: View {
     @State private var navigationCommand: WebNavigationCommand?
     @State private var hardwareKeyCommand: WebHardwareKeyCommand?
     @State private var chromeActionCommand: WebChromeActionCommand?
+    @State private var inboxEventCommand: WebAttentionInboxEventCommand?
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     @State private var showingSwitcher = false
@@ -36,6 +40,9 @@ public struct RootShellView: View {
     @State private var pendingOpenOfflineReader = false
     @State private var showingNativeQuickCapture = false
     @State private var nativeQuickCaptureHostID: String?
+    @State private var nativeQuickCaptureAutoScan = false
+    @State private var showingAttentionInbox = false
+    @State private var attentionInboxSection: AttentionInboxSection?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingOnboardingMode: ServerOnboardingMode?
     @State private var didAttemptAutoUnlock = false
@@ -111,6 +118,18 @@ public struct RootShellView: View {
         )
     }
 
+    private var attentionInboxBinding: Binding<Bool> {
+        Binding(
+            get: { showingAttentionInbox && !appLock.isLocked },
+            set: { newValue in
+                showingAttentionInbox = appLock.isLocked ? false : newValue
+                if !showingAttentionInbox {
+                    attentionInboxSection = nil
+                }
+            }
+        )
+    }
+
     public var body: some View {
         ZStack {
             activeSurfaceColor
@@ -130,6 +149,7 @@ public struct RootShellView: View {
                         navigationCommand: navigationCommand,
                         hardwareKeyCommand: hardwareKeyCommand,
                         chromeActionCommand: chromeActionCommand,
+                        inboxEventCommand: inboxEventCommand,
                         isLocked: appLock.isLocked,
                         isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
                         onDidFinishLoad: { profileID, date in
@@ -153,6 +173,15 @@ public struct RootShellView: View {
                         },
                         onOpenCommandPalette: {
                             toggleCommandPaletteIfUnlocked()
+                        },
+                        onOpenAttentionInbox: { section in
+                            openAttentionInboxIfUnlocked(section: section)
+                        },
+                        onAuthenticatedChanged: { authenticated in
+                            attentionInboxStore.setAuthenticated(authenticated)
+                            if !authenticated {
+                                showingAttentionInbox = false
+                            }
                         },
                         onOpenWindow: { request in
                             guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
@@ -394,22 +423,61 @@ public struct RootShellView: View {
             )
             .preferredColorScheme(.light)
         }
-        .sheet(isPresented: nativeQuickCaptureBinding) {
+        .sheet(isPresented: nativeQuickCaptureBinding, onDismiss: {
+            nativeQuickCaptureAutoScan = false
+        }) {
             NativeQuickCaptureView(
                 profile: activeProfile,
                 initialHostID: nativeQuickCaptureHostID,
                 appLock: appLock,
+                autoLaunchDocumentScanner: nativeQuickCaptureAutoScan,
                 onCancel: {
                     showingNativeQuickCapture = false
+                    nativeQuickCaptureAutoScan = false
                 },
                 onCompleted: { confirmationMessage in
                     showingNativeQuickCapture = false
+                    nativeQuickCaptureAutoScan = false
                     toastPresenter.show(
                         NativeToastPayload(kind: .success, message: confirmationMessage),
                         isLocked: appLock.isLocked
                     )
                 }
             )
+        }
+        .sheet(isPresented: attentionInboxBinding) {
+            AttentionInboxView(
+                inboxStore: attentionInboxStore,
+                appLock: appLock,
+                profile: activeProfile,
+                activeHostID: activeProfile.flatMap { lastRouteStore.lastHostID(for: $0.id) },
+                initialSection: attentionInboxSection,
+                onOpenRoute: { rawRoute in
+                    guard let profile = activeProfile else { return }
+                    let context = deepLinkContext(for: profile)
+                    if let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: context) {
+                        dispatchResolvedRoute(
+                            resolved,
+                            profile: profile,
+                            actionOverride: nil,
+                            notificationTag: nil
+                        )
+                    }
+                },
+                onInboxWebEvent: { payload in
+                    inboxEventCommand = WebAttentionInboxEventCommand(payload: payload)
+                    if let approvalID = payload.approvalId, payload.kind == .approvalResolved {
+                        chromeStore.applyDismissApprovalBanner(
+                            DismissApprovalBannerPayload(approvalId: approvalID)
+                        )
+                    }
+                },
+                onDismiss: {
+                    showingAttentionInbox = false
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .onOpenURL { url in
             handleDeepLink(url)
@@ -439,6 +507,7 @@ public struct RootShellView: View {
         )
         .onChange(of: appLock.isLocked) { _, newLocked in
             chromeStore.setLocked(newLocked)
+            attentionInboxStore.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
@@ -492,6 +561,8 @@ public struct RootShellView: View {
                 SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
                 commandPaletteStore.handleServerSwitched(from: oldID)
                 showingCommandPalette = false
+                showingAttentionInbox = false
+                attentionInboxStore.handleServerSwitched()
                 chromeStore.resetStateOnLogoutOrServerSwitch()
                 SpokenCueService.shared.handleServerSwitched()
                 toastPresenter.dismiss()
@@ -515,6 +586,8 @@ public struct RootShellView: View {
             )
             SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
             if newProfiles.isEmpty {
+                showingAttentionInbox = false
+                attentionInboxStore.handleServerDeleted()
                 WatchConnectivityBridge.shared.handleServerSwitched(
                     to: nil,
                     isLocked: appLock.isLocked
@@ -575,6 +648,7 @@ public struct RootShellView: View {
         }
         .task {
             chromeStore.setLocked(appLock.isLocked)
+            attentionInboxStore.setLocked(appLock.isLocked)
             KeepAwakeManager.shared.setLocked(appLock.isLocked)
             SpokenCueService.shared.setLocked(appLock.isLocked)
             commandPaletteStore.setLocked(appLock.isLocked)
@@ -685,6 +759,9 @@ public struct RootShellView: View {
                         },
                         onOpenVoiceMode: {
                             openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
+                        },
+                        onOpenAttentionInbox: {
+                            openAttentionInboxIfUnlocked(section: nil)
                         }
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -939,15 +1016,33 @@ public struct RootShellView: View {
         )
     }
 
-    private func openNativeQuickCaptureIfUnlocked(hostID: String?) {
+    private func openNativeQuickCaptureIfUnlocked(
+        hostID: String?,
+        autoLaunchDocumentScanner: Bool = false
+    ) {
         guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
               activeProfile != nil else { return }
         showingSwitcher = false
         showingCommandPalette = false
+        showingAttentionInbox = false
         onboardingSheetMode = nil
         pendingOnboardingMode = nil
         nativeQuickCaptureHostID = hostID
+        nativeQuickCaptureAutoScan = autoLaunchDocumentScanner
         showingNativeQuickCapture = true
+    }
+
+    private func openAttentionInboxIfUnlocked(section: AttentionInboxSection?) {
+        guard AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        showingSwitcher = false
+        showingCommandPalette = false
+        showingOfflineReader = false
+        showingNativeQuickCapture = false
+        onboardingSheetMode = nil
+        pendingOnboardingMode = nil
+        attentionInboxSection = section
+        showingAttentionInbox = true
     }
 
     private func dismissPresentedSwiftUISheets() {
@@ -957,6 +1052,10 @@ public struct RootShellView: View {
         pendingOpenOfflineReader = false
         showingNativeQuickCapture = false
         nativeQuickCaptureHostID = nil
+        nativeQuickCaptureAutoScan = false
+        showingAttentionInbox = false
+        attentionInboxSection = nil
+        attentionInboxStore.clearAll()
         onboardingSheetMode = nil
         pendingOnboardingMode = nil
     }
@@ -1089,6 +1188,18 @@ public struct RootShellView: View {
                 onboardingSheetMode = .add(prefillURL: urlString, prefillName: name)
             }
 
+        case .pairServer(let payload):
+            // Never auto-connect to a QR URL: open onboarding with `/health` probe
+            // and require explicit user confirmation before saving & starting PA-224 auth.
+            if showingSwitcher {
+                pendingOnboardingMode = .pair(payload)
+                showingSwitcher = false
+            } else {
+                showingCommandPalette = false
+                showingAttentionInbox = false
+                onboardingSheetMode = .pair(payload)
+            }
+
         case .openRoute(let rawRoute, let hostID):
             guard let profile = activeProfile else { return }
             let context = deepLinkContext(for: profile)
@@ -1105,6 +1216,14 @@ public struct RootShellView: View {
         case .quickAction(let action, let hostID):
             if action == .nativeCapture {
                 openNativeQuickCaptureIfUnlocked(hostID: hostID)
+                return
+            }
+            if action == .scanDocument {
+                openNativeQuickCaptureIfUnlocked(hostID: hostID, autoLaunchDocumentScanner: true)
+                return
+            }
+            if action == .openInbox {
+                openAttentionInboxIfUnlocked(section: nil)
                 return
             }
             guard let profile = activeProfile else { return }

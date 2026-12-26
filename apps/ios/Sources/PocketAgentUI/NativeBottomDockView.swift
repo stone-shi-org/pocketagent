@@ -23,6 +23,7 @@ public struct NativeBottomDockView: View {
     public let onOpenServerSwitcher: () -> Void
     public let onOpenCommandPalette: (() -> Void)?
     public let onOpenVoiceMode: (() -> Void)?
+    public let onOpenAttentionInbox: (() -> Void)?
 
     public init(
         state: NativeDockStateMachine,
@@ -31,7 +32,8 @@ public struct NativeBottomDockView: View {
         onQuickCapture: @escaping () -> Void,
         onOpenServerSwitcher: @escaping () -> Void,
         onOpenCommandPalette: (() -> Void)? = nil,
-        onOpenVoiceMode: (() -> Void)? = nil
+        onOpenVoiceMode: (() -> Void)? = nil,
+        onOpenAttentionInbox: (() -> Void)? = nil
     ) {
         self.state = state
         self.isDarkSurface = isDarkSurface
@@ -40,6 +42,7 @@ public struct NativeBottomDockView: View {
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenVoiceMode = onOpenVoiceMode
+        self.onOpenAttentionInbox = onOpenAttentionInbox
     }
 
     private var isCompactWidth: Bool {
@@ -79,6 +82,40 @@ public struct NativeBottomDockView: View {
                     .accessibilityLabel("Command palette")
                     .accessibilityHint("Opens quick search and actions.")
                     .accessibilityIdentifier("dock.commandPaletteButton")
+                }
+
+                if let onOpenAttentionInbox {
+                    Button {
+                        guard !state.isLocked else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: state.isLocked)
+                        onOpenAttentionInbox()
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: state.nav.pendingApprovals > 0 ? "tray.full.fill" : "tray.full")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(
+                                    state.nav.pendingApprovals > 0
+                                        ? PocketTheme.danger
+                                        : (isDarkSurface ? Color.white.opacity(0.86) : PocketTheme.text.opacity(0.76))
+                                )
+                                .frame(width: isCompactWidth ? 28 : 34, height: 40)
+                            if state.nav.pendingApprovals > 0 {
+                                Circle()
+                                    .fill(PocketTheme.danger)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: -3, y: 7)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        state.nav.pendingApprovals > 0
+                            ? "Attention Inbox, \(state.nav.pendingApprovals) pending approvals"
+                            : "Attention Inbox"
+                    )
+                    .accessibilityHint("Opens native approvals, CI failures, and daily digest triage.")
+                    .accessibilityIdentifier("dock.inboxButton")
                 }
 
                 if let onOpenVoiceMode {

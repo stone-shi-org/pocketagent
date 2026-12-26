@@ -223,6 +223,15 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   Lock unless explicitly opted in). `OnDeviceSpeechRecognizer` (`#if canImport(Speech)`, `requiresOnDeviceRecognition = true`
   preferred with explicit cloud disclosure) powers offline dictation in `NativeQuickCaptureView` and `CommandPaletteView`
   with single-mic `AudioSessionManager` coordination. See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
+- Attention & Triage Inbox, zero-secret QR pairing & Home Screen Quick Actions (PA-357, `FreeDev` + `PaidRelease`):
+  `AttentionInboxView` / `AttentionInboxStore` (`pocketagent://inbox`, Bottom Dock, `openAttentionInbox`, notification
+  taps) renders strictly memory-only pending tool approvals (swipe-right Allow / swipe-left Deny, explicit human action
+  only, never auto-approving, cleared/hidden on App Lock/logout/server switch), failed CI builds (Send failure / Open),
+  and Knowledge Studio due reviews + `inbox/digest-*.md` checkbox toggles. `DeviceAuthSection.tsx` +
+  `QRPairingScannerView` encode strictly zero-secret `pocketagent://pair?url=<origin>&name=<label>` QR codes into
+  `/health` probe → explicit user confirmation → PA-224 `/api/auth/device/start` + `poll` → `WKWebsiteDataStore` cookie
+  injection. `HomeQuickActions` registers all 4 App Icon shortcuts (`native-capture`, `voice-mode`, `inbox`,
+  `scan-document`) routed through `DeepLinkRouter` with App Lock deferral.
 
 ## Architecture
 

@@ -31,6 +31,7 @@ function makeNativeBridge(localNotify = true) {
       offlineNotes: false,
       voiceMode: false,
       spokenCues: false,
+      attentionInbox: false,
     },
     setAudioActive: vi.fn(),
     notify,

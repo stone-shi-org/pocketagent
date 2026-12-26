@@ -8,6 +8,7 @@ import {
 } from '../agent/device-auth.js';
 import { ApproveDevicePanel } from './ApproveDevicePanel.js';
 import { AuthSessionsSection } from './AuthSessionsSection.js';
+import { DeviceAuthSection } from './DeviceAuthSection.js';
 
 describe('device-auth formatting helpers (PA-224)', () => {
   it('formats and validates 8-character device codes', () => {
@@ -103,5 +104,37 @@ describe('ApproveDevicePanel & AuthSessionsSection rendering (PA-224)', () => {
     expect(html).toContain('aaaabbbbcccc…');
     expect(html).toContain('111122223333…');
     expect(html).toContain('Sign out');
+  });
+
+  it('renders DeviceAuthSection with zero-secret QR SVG and optional approval toggle (PA-357)', () => {
+    const html = renderToStaticMarkup(
+      <DeviceAuthSection
+        onApiError={() => {}}
+        scope="hub"
+        originOverride="https://hub.example.com"
+        defaultLabel="Home Hub"
+      />,
+    );
+    expect(html).toContain('Pair iPhone or iPad via QR');
+    expect(html).toContain('Zero secrets in QR');
+    expect(html).toContain(
+      'pocketagent://pair?url=https%3A%2F%2Fhub.example.com&amp;name=Home%20Hub',
+    );
+    expect(html).toContain('<svg');
+    expect(html).toContain('Device sign-in code');
+    expect(html).not.toContain('pocketagent_sid');
+    expect(html).not.toContain('pocketagent_hub_sid');
+    expect(html).not.toContain('deviceSecret');
+
+    const collapsedHtml = renderToStaticMarkup(
+      <DeviceAuthSection
+        onApiError={() => {}}
+        scope="server"
+        originOverride="http://192.168.1.50:8787"
+        defaultShowApprovalInput={false}
+      />,
+    );
+    expect(collapsedHtml).toContain('Approve a device code');
+    expect(collapsedHtml).not.toContain('Device sign-in code');
   });
 });

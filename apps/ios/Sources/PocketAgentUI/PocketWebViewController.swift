@@ -42,6 +42,18 @@ public struct WebChromeActionCommand: Equatable, Sendable {
     }
 }
 
+/// Request delivered from SwiftUI `AttentionInboxView` to notify the open SPA
+/// after an approval decision, CI failure send, or digest checkbox toggle.
+public struct WebAttentionInboxEventCommand: Equatable, Sendable {
+    public let id: UUID
+    public let payload: AttentionInboxWebEventPayload
+
+    public init(id: UUID = UUID(), payload: AttentionInboxWebEventPayload) {
+        self.id = id
+        self.payload = payload
+    }
+}
+
 /// Request delivered from SwiftUI into `PocketWebViewController` to navigate the SPA.
 public struct WebNavigationCommand: Equatable, Sendable {
     public let id: UUID
@@ -176,6 +188,8 @@ public final class PocketWebViewController: UIViewController {
     private var onDidFinishLoad: ((UUID, Date) -> Void)?
     private var onOpenServerSwitcher: (() -> Void)?
     private var onOpenCommandPalette: (() -> Void)?
+    private var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
+    private var onAuthenticatedChanged: ((Bool) -> Void)?
     private var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     private var onRequestNewWindow: (() -> Void)?
 
@@ -230,6 +244,8 @@ public final class PocketWebViewController: UIViewController {
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenCommandPalette: (() -> Void)? = nil,
+        onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
+        onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
     ) {
@@ -241,6 +257,8 @@ public final class PocketWebViewController: UIViewController {
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
 
@@ -412,6 +430,8 @@ public final class PocketWebViewController: UIViewController {
         onDidFinishLoad: ((UUID, Date) -> Void)?,
         onOpenServerSwitcher: (() -> Void)?,
         onOpenCommandPalette: (() -> Void)? = nil,
+        onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
+        onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)?,
         onRequestNewWindow: (() -> Void)?
     ) {
@@ -421,6 +441,8 @@ public final class PocketWebViewController: UIViewController {
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
     }
@@ -719,6 +741,15 @@ public final class PocketWebViewController: UIViewController {
         )
     }
 
+    public func dispatchAttentionInboxAction(_ payload: AttentionInboxWebEventPayload) {
+        guard !isTornDown, !isCurrentlyLocked else { return }
+        NativeBridgeHandler.dispatchAttentionInboxAction(
+            payload,
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
     private func handleRemoteMediaCommand(_ command: NativeRemoteMediaCommand) {
         guard !isTornDown else { return }
         let action: NativeChromeActionPayload?
@@ -827,6 +858,7 @@ public final class PocketWebViewController: UIViewController {
 
         case .setAuthenticated(let authenticated):
             chromeStore?.setAuthenticated(authenticated)
+            onAuthenticatedChanged?(authenticated)
             windowTitleState.setAuthenticated(authenticated)
             applyWindowSceneTitle()
             if !authenticated {
@@ -990,6 +1022,12 @@ public final class PocketWebViewController: UIViewController {
 
         case .announceStatusCue(let request):
             SpokenCueService.shared.announce(request, isLocked: isCurrentlyLocked)
+
+        case .openAttentionInbox(let request):
+            guard AppLockPolicy.allowsAttentionInboxPresentation(isLocked: isCurrentlyLocked) else {
+                return
+            }
+            onOpenAttentionInbox?(request.section)
         }
     }
 

@@ -642,8 +642,10 @@ public struct NativeQuickCaptureView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showingCameraPicker = false
     @State private var showingDocumentScanner = false
+    @State private var didAttemptAutoScan = false
     @FocusState private var isBodyFocused: Bool
 
+    public let autoLaunchDocumentScanner: Bool
     public let onCancel: () -> Void
     public let onCompleted: (String) -> Void
 
@@ -651,10 +653,12 @@ public struct NativeQuickCaptureView: View {
         profile: ServerProfile?,
         initialHostID: String? = nil,
         appLock: AppLockManager,
+        autoLaunchDocumentScanner: Bool = false,
         onCancel: @escaping () -> Void,
         onCompleted: @escaping (String) -> Void
     ) {
         self.appLock = appLock
+        self.autoLaunchDocumentScanner = autoLaunchDocumentScanner
         _viewModel = StateObject(
             wrappedValue: NativeQuickCaptureViewModel(
                 profile: profile,
@@ -767,6 +771,12 @@ public struct NativeQuickCaptureView: View {
                     base: dictationBaseText,
                     dictated: recognized
                 )
+            }
+            if autoLaunchDocumentScanner && !didAttemptAutoScan && !appLock.isLocked {
+                didAttemptAutoScan = true
+                if DocumentScannerPresenter.isSupportedOnCurrentDevice {
+                    showingDocumentScanner = true
+                }
             }
             await viewModel.refreshLiveMetadata()
         }

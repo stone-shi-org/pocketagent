@@ -24,6 +24,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let offlineNotes: Bool
     public let voiceMode: Bool
     public let spokenCues: Bool
+    public let attentionInbox: Bool
 
     public init(
         localNotify: Bool = true,
@@ -41,7 +42,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         nativeDrop: Bool = false,
         offlineNotes: Bool = false,
         voiceMode: Bool = true,
-        spokenCues: Bool = true
+        spokenCues: Bool = true,
+        attentionInbox: Bool = true
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -59,6 +61,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.offlineNotes = offlineNotes
         self.voiceMode = voiceMode
         self.spokenCues = spokenCues
+        self.attentionInbox = attentionInbox
     }
 }
 
@@ -167,6 +170,7 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case syncOfflineNote
     case openVoiceMode
     case announceStatusCue
+    case openAttentionInbox
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -197,6 +201,7 @@ public enum BridgeMessage: Equatable, Sendable {
     case syncOfflineNote(OfflineNoteSyncRequest)
     case openVoiceMode(VoiceModeOpenRequest)
     case announceStatusCue(SpokenCueRequest)
+    case openAttentionInbox(AttentionInboxOpenRequest)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -226,6 +231,7 @@ public enum BridgeMessage: Equatable, Sendable {
         case .syncOfflineNote: return .syncOfflineNote
         case .openVoiceMode: return .openVoiceMode
         case .announceStatusCue: return .announceStatusCue
+        case .openAttentionInbox: return .openAttentionInbox
         }
     }
 }
@@ -818,6 +824,15 @@ public enum BridgeMessageDecoder {
             }
             return .announceStatusCue(
                 try SpokenCueRequestValidator.decode(from: rawDict)
+            )
+
+        case .openAttentionInbox:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .openAttentionInbox(
+                try AttentionInboxRequestValidator.decodeOpenRequest(from: rawDict)
             )
 
         case .openWindow:

@@ -631,6 +631,23 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
         )
     }
 
+    /// True when a notification specifically targets the native Attention & Triage Inbox
+    /// (e.g., `pocketagent://inbox`, `#/inbox`, or `kind` of `inbox` / `digest`).
+    public var requestsAttentionInbox: Bool {
+        if let rawURL = url?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if rawURL.hasPrefix("pocketagent://inbox")
+                || rawURL.hasPrefix("pocketagent://attention")
+                || rawURL == "#/inbox"
+                || rawURL == "/#/inbox" {
+                return true
+            }
+        }
+        if let kind = kind?.lowercased(), kind == "inbox" || kind == "digest" {
+            return true
+        }
+        return false
+    }
+
     /// Resolves the canonical `#/...` hash route for opening the notification or falling back on re-auth.
     public func resolveHashRoute(allowedOrigin: Origin? = nil) -> String? {
         let guardOrigin = allowedOrigin ?? origin

@@ -903,6 +903,7 @@ function installNativeEventWindow(): {
         offlineNotes: false,
         voiceMode: false,
         spokenCues: false,
+        attentionInbox: false,
       },
       setAudioActive: () => {},
       notify: () => {},

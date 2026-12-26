@@ -179,6 +179,7 @@ final class AppLockPolicyTests: XCTestCase {
             (.syncOfflineNote, .syncOfflineNote(offlineNoteReq), .deny),
             (.openVoiceMode, .openVoiceMode(VoiceModeOpenRequest(mode: .geminiLive, hostLabel: "homesrv")), .deny),
             (.announceStatusCue, .announceStatusCue(SpokenCueRequest(kind: .agentFinished, hostLabel: "homesrv")), .allow),
+            (.openAttentionInbox, .openAttentionInbox(AttentionInboxOpenRequest(section: .approvals)), .deny),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -218,7 +219,7 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .haptic, .showToast:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .openAttentionInbox, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -631,5 +632,47 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertEqual(buffer.enqueue(.deepLink(nativeCaptureLink), isLocked: true), .deferUntilUnlocked)
         XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
         XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .deepLink(nativeCaptureLink))
+    }
+
+    func testHomeQuickActionsAllFourShortcutTypesDeferWhileLocked() throws {
+        // Verify all 4 UIApplicationShortcutItem types exist and map to the exact PA-357 actions.
+        let expected: [(HomeQuickAction, QuickAction, String)] = [
+            (.quickCapture, .nativeCapture, "pocketagent://native-capture"),
+            (.voiceMode, .voiceMode, "pocketagent://voice-mode"),
+            (.attentionInbox, .openInbox, "pocketagent://inbox"),
+            (.scanDocument, .scanDocument, "pocketagent://scan-document"),
+        ]
+        XCTAssertEqual(HomeQuickAction.allCases.count, 4)
+
+        for (shortcut, expectedQuickAction, expectedURL) in expected {
+            XCTAssertEqual(shortcut.quickAction, expectedQuickAction)
+            XCTAssertEqual(shortcut.deepLinkURLString, expectedURL)
+            XCTAssertEqual(AppLockPolicy.evaluate(homeQuickAction: shortcut, isLocked: false), .allow)
+            XCTAssertEqual(AppLockPolicy.evaluate(homeQuickAction: shortcut, isLocked: true), .deferUntilUnlocked)
+            XCTAssertEqual(HomeQuickAction.appLockDisposition(for: shortcut, isLocked: true), .deferUntilUnlocked)
+
+            // Confirm deferred unlock buffering holds each shortcut while locked and drains on unlock.
+            var buffer = DeferredUnlockBuffer()
+            XCTAssertEqual(buffer.enqueue(.deepLink(shortcut.deepLink), isLocked: true), .deferUntilUnlocked)
+            XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
+            XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .deepLink(shortcut.deepLink))
+
+            // PendingIntentRouter consumption is refused while locked and allowed once unlocked.
+            XCTAssertFalse(AppLockPolicy.shouldConsumePendingIntent(deepLink: shortcut.deepLink, isLocked: true))
+            XCTAssertTrue(AppLockPolicy.shouldConsumePendingIntent(deepLink: shortcut.deepLink, isLocked: false))
+        }
+
+        // Attention Inbox presentation is strictly denied while locked.
+        XCTAssertFalse(AppLockPolicy.allowsAttentionInboxPresentation(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsAttentionInboxPresentation(isLocked: false))
+
+        // QR pairing deep links defer until unlock and never execute via PendingIntentRouter.
+        let pairPayload = try QRPairingParser.parse(
+            "pocketagent://pair?url=https%3A%2F%2Fhub.example.com&name=Home"
+        ).get()
+        let pairLink = PocketAgentDeepLink.pairServer(pairPayload)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: pairLink, isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: pairLink, isLocked: false), .allow)
+        XCTAssertFalse(AppLockPolicy.shouldConsumePendingIntent(deepLink: pairLink, isLocked: false))
     }
 }

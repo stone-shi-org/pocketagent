@@ -140,6 +140,7 @@ export interface NativeCapabilities {
   readonly offlineNotes: boolean;
   readonly voiceMode: boolean;
   readonly spokenCues: boolean;
+  readonly attentionInbox: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -196,6 +197,26 @@ export type NativeSpokenCueKind =
 export interface NativeSpokenCuePayload {
   readonly kind: NativeSpokenCueKind;
   readonly hostLabel?: string;
+}
+
+export type NativeAttentionInboxSection = 'approvals' | 'ci' | 'digest';
+
+export interface NativeAttentionInboxOpenOptions {
+  readonly section?: NativeAttentionInboxSection;
+}
+
+export type NativeAttentionInboxActionKind =
+  | 'approval-resolved'
+  | 'ci-failure-sent'
+  | 'digest-toggled';
+
+export interface NativeAttentionInboxActionDetail {
+  readonly kind: NativeAttentionInboxActionKind;
+  readonly approvalId?: string;
+  readonly watchId?: string;
+  readonly hostId?: string;
+  readonly vaultId?: string;
+  readonly path?: string;
 }
 
 export const MAX_VOICE_CAPTION_LENGTH = 280;
@@ -320,6 +341,17 @@ const VALID_SPOKEN_CUE_KINDS: ReadonlySet<string> = new Set<NativeSpokenCueKind>
   'build-failed',
   'build-passed',
 ]);
+const VALID_ATTENTION_INBOX_SECTIONS: ReadonlySet<string> = new Set<NativeAttentionInboxSection>([
+  'approvals',
+  'ci',
+  'digest',
+]);
+const VALID_ATTENTION_INBOX_ACTION_KINDS: ReadonlySet<string> =
+  new Set<NativeAttentionInboxActionKind>([
+    'approval-resolved',
+    'ci-failure-sent',
+    'digest-toggled',
+  ]);
 const VALID_CHROME_ACTIONS: ReadonlySet<string> = new Set<NativeChromeActionKind>([
   'dock-tab',
   'quick-capture',
@@ -1266,6 +1298,8 @@ export interface PocketAgentNativeBridge {
   openVoiceMode?(options?: NativeVoiceModeOpenOptions): void;
   /** PA-356: Trigger an opt-in headphone-only strictly generic spoken status cue. */
   announceStatusCue?(payload: NativeSpokenCuePayload): void;
+  /** PA-357: Present the native 120 Hz SwiftUI Attention & Triage Inbox sheet. */
+  openAttentionInbox?(options?: NativeAttentionInboxOpenOptions): void;
 }
 
 declare global {
@@ -1286,9 +1320,11 @@ export const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-resul
 export const NATIVE_COMMAND_PALETTE_RESYNC_EVENT = 'pocketagent:native-command-palette-resync';
 export const NATIVE_DROP_EVENT = 'pocketagent:native-drop';
 export const NATIVE_OFFLINE_NOTES_RESYNC_EVENT = 'pocketagent:native-offline-notes-resync';
+export const NATIVE_ATTENTION_INBOX_ACTION_EVENT = 'pocketagent:attention-inbox-action';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 export const VOICE_ASSIST_EVENT = 'pocketagent:open-voice-assist';
 export const OPEN_DAILY_NOTE_EVENT = 'pocketagent:open-daily-note';
+export const SCAN_DOCUMENT_EVENT = 'pocketagent:open-scan-document';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   localNotify: false,
@@ -1307,6 +1343,7 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   offlineNotes: false,
   voiceMode: false,
   spokenCues: false,
+  attentionInbox: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -1761,6 +1798,27 @@ export const nativeBridge = {
     );
   },
 
+  openAttentionInbox(options?: NativeAttentionInboxOpenOptions): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.attentionInbox ||
+      typeof bridge.openAttentionInbox !== 'function'
+    ) {
+      return;
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const section =
+      typeof opts.section === 'string' && VALID_ATTENTION_INBOX_SECTIONS.has(opts.section)
+        ? opts.section
+        : undefined;
+    safeCall(() =>
+      bridge.openAttentionInbox?.({
+        ...(section !== undefined ? { section } : {}),
+      }),
+    );
+  },
+
   showToast(payload: NativeToastPayload): void {
     const bridge = getNativeBridge();
     if (!bridge || typeof bridge.showToast !== 'function') return;
@@ -2050,6 +2108,59 @@ export const nativeBridge = {
     window.addEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
     return () => window.removeEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
   },
+
+  onAttentionInboxAction(
+    listener: (
+      detail: NativeAttentionInboxActionDetail,
+      event: CustomEvent<NativeAttentionInboxActionDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window === 'undefined') return () => {};
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeAttentionInboxActionDetail>;
+      const rawDetail = event.detail;
+      if (!rawDetail || typeof rawDetail !== 'object') return;
+      if (
+        typeof rawDetail.kind !== 'string' ||
+        !VALID_ATTENTION_INBOX_ACTION_KINDS.has(rawDetail.kind)
+      ) {
+        return;
+      }
+      const approvalId =
+        typeof rawDetail.approvalId === 'string' && OPAQUE_ID_RE.test(rawDetail.approvalId.trim())
+          ? rawDetail.approvalId.trim()
+          : undefined;
+      const watchId =
+        typeof rawDetail.watchId === 'string' && OPAQUE_ID_RE.test(rawDetail.watchId.trim())
+          ? rawDetail.watchId.trim()
+          : undefined;
+      const hostId =
+        typeof rawDetail.hostId === 'string' && OPAQUE_ID_RE.test(rawDetail.hostId.trim())
+          ? rawDetail.hostId.trim()
+          : undefined;
+      const vaultId =
+        typeof rawDetail.vaultId === 'string' && OPAQUE_ID_RE.test(rawDetail.vaultId.trim())
+          ? rawDetail.vaultId.trim()
+          : undefined;
+      const path =
+        typeof rawDetail.path === 'string' && rawDetail.path.trim().length > 0 && rawDetail.path.length <= 512
+          ? rawDetail.path.trim()
+          : undefined;
+      listener(
+        {
+          kind: rawDetail.kind,
+          ...(approvalId !== undefined ? { approvalId } : {}),
+          ...(watchId !== undefined ? { watchId } : {}),
+          ...(hostId !== undefined ? { hostId } : {}),
+          ...(vaultId !== undefined ? { vaultId } : {}),
+          ...(path !== undefined ? { path } : {}),
+        },
+        event,
+      );
+    };
+    window.addEventListener(NATIVE_ATTENTION_INBOX_ACTION_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_ATTENTION_INBOX_ACTION_EVENT, handler);
+  },
 };
 
 /**
@@ -2084,6 +2195,8 @@ let pendingPlannerChatVoiceId: string | null = null;
 const plannerChatVoiceListeners = new Set<(chatId: string) => void>();
 let pendingOpenDailyNote = false;
 const openDailyNoteListeners = new Set<() => void>();
+let pendingScanDocument = false;
+const scanDocumentListeners = new Set<() => void>();
 
 type NetworkChangeListener = (
   detail: NativeNetworkChangeDetail,
@@ -2435,6 +2548,34 @@ export function subscribeOpenDailyNote(listener: () => void): () => void {
   };
 }
 
+/**
+ * PA-357: Requests opening document scanning from a native
+ * `pocketagent://scan-document` quick action. Strict no-op in browsers.
+ */
+export function requestScanDocument(): void {
+  pendingScanDocument = true;
+  for (const listener of [...scanDocumentListeners]) {
+    listener();
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    safeCall(() => window.dispatchEvent(new CustomEvent(SCAN_DOCUMENT_EVENT)));
+  }
+}
+
+export function consumePendingScanDocument(): boolean {
+  if (!pendingScanDocument) return false;
+  pendingScanDocument = false;
+  return true;
+}
+
+export function subscribeScanDocument(listener: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  scanDocumentListeners.add(listener);
+  return () => {
+    scanDocumentListeners.delete(listener);
+  };
+}
+
 export function resetNativeBridgePendingState(): void {
   pendingQuickCapture = false;
   quickCaptureListeners.clear();
@@ -2444,6 +2585,8 @@ export function resetNativeBridgePendingState(): void {
   plannerChatVoiceListeners.clear();
   pendingOpenDailyNote = false;
   openDailyNoteListeners.clear();
+  pendingScanDocument = false;
+  scanDocumentListeners.clear();
   networkChangeListeners.clear();
   removeNetworkChangeWindowListener?.();
   removeNetworkChangeWindowListener = null;
@@ -2488,6 +2631,10 @@ export function installNativeBridgeHandlers(): () => void {
       requestVoiceAssist();
     } else if (detail.action === 'daily-note') {
       requestOpenDailyNote();
+    } else if (detail.action === 'inbox') {
+      nativeBridge.openAttentionInbox();
+    } else if (detail.action === 'scan-document') {
+      requestScanDocument();
     }
   });
 
