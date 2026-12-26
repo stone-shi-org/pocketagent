@@ -1,9 +1,13 @@
 package com.shifamily.pocketagent.ui.screens
 
+import android.Manifest
 import android.app.Activity
+import android.os.Build
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,10 +39,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -47,51 +53,235 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DeepLinkAction
+import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockBuffer
 import com.shifamily.pocketagent.core.DeferredUnlockEvent
+import com.shifamily.pocketagent.core.DeviceLayoutKind
+import com.shifamily.pocketagent.core.DownloadValidationResult
+import com.shifamily.pocketagent.core.HardwareKeyAction
+import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.NativeNotificationKind
+import com.shifamily.pocketagent.core.NewWindowRoutingDecision
+import com.shifamily.pocketagent.core.Origin
+import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
-import com.shifamily.pocketagent.core.QuickAction
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
-import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.URLRoutingPolicy
+import com.shifamily.pocketagent.core.WindowLaunchRequest
+import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
+import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
+import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.input.HardwareKeyRouter
+import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
+import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.security.AppLockManager
-import com.shifamily.pocketagent.ui.layout.rememberDeviceFormFactor
+import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
+import java.util.UUID
+
+/** Callbacks exposing live key-handling & layout state to the hosting [FragmentActivity]. */
+data class ShellActivityHooks(
+    val handleHardwareAction: (HardwareKeyAction) -> Boolean,
+    val supportsMultiWindow: () -> Boolean,
+    val isTerminalFocused: () -> Boolean,
+    val isShowingNativeModal: () -> Boolean,
+)
 
 /**
  * Top-level universal Phone / Foldable / Tablet shell coordinating onboarding, the persistent
- * Chromium [PocketWebViewHost], [ConnectionBanner], [ServerSwitcherSheet], and [LockScreenOverlay].
+ * Chromium [PocketWebViewHost], multi-window breakouts, hardware keyboard shortcuts,
+ * [AudioFocusManager], authenticated [OkHttp] downloads + SAF export, [DeepLinkRouter],
+ * [LocalNotificationManager], [ServerSwitcherSheet], and [LockScreenOverlay].
  */
 @Composable
 fun RootShellScreen(
     activity: FragmentActivity,
     store: ServerStore,
     appLockManager: AppLockManager,
-    incomingDeepLink: PocketAgentDeepLink?,
-    onDeepLinkConsumed: () -> Unit,
+    audioFocusManager: AudioFocusManager,
+    localNotificationManager: LocalNotificationManager,
+    lastRouteStore: LastRouteStore,
+    hardwareKeyRouter: HardwareKeyRouter,
+    incomingEvent: DeferredUnlockEvent?,
+    onIncomingEventConsumed: () -> Unit,
     onControllerReady: (PocketWebViewController?) -> Unit,
+    onActivityHooksReady: (ShellActivityHooks?) -> Unit,
 ) {
     val context = LocalContext.current
     val storeSnapshot by store.state.collectAsState()
     val appLockState by appLockManager.uiState.collectAsState()
-    val formFactor = rememberDeviceFormFactor()
+    val layoutProfile = rememberDeviceLayoutProfile()
     val activeProfile = storeSnapshot.activeProfile
 
+    val windowInstanceId = remember { "main-${UUID.randomUUID()}" }
     val shellState = remember { WebShellState() }
     val deferredUnlock = remember { DeferredUnlockBuffer() }
+    val downloadManager = remember(activity) {
+        AuthenticatedDownloadManager(
+            context = activity,
+            isLockedProvider = { appLockManager.isLocked },
+        )
+    }
+    val downloadBanner by downloadManager.bannerState.collectAsState()
+
     var showingSwitcher by remember { mutableStateOf(false) }
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
+    var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
+    var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
-
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
+
+    val latestLayoutProfile by rememberUpdatedState(layoutProfile)
+    val latestActiveProfile by rememberUpdatedState(activeProfile)
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        localNotificationManager.onPermissionResult(granted)
+    }
+
+    val safCreateDocLauncher = rememberLauncherForActivityResult(
+        contract = CreateDocumentWithMimeContract(),
+    ) { destUri ->
+        val source = pendingSafSource
+        pendingSafSource = null
+        if (destUri != null && source != null && !appLockManager.isLocked) {
+            downloadManager.copyToSafUri(
+                sourceUri = source.savedUri,
+                destinationUri = destUri,
+                filename = source.filename,
+                mimeType = source.mimeType,
+            )
+        }
+    }
+
+    fun requestPostNotificationsOnce() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    fun routeNewWindowUrl(urlString: String) {
+        val profile = latestActiveProfile ?: return
+        val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+        val decision = URLRoutingPolicy.classifyNewWindow(
+            urlString = urlString,
+            originGuard = guard,
+            supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
+        )
+        when (decision) {
+            is NewWindowRoutingDecision.OpenAdjacentWindow -> {
+                val launched = MultiWindowLauncher.launchAdjacentWindow(
+                    activity = activity,
+                    request = WindowLaunchRequest(
+                        profileId = profile.id,
+                        urlString = decision.urlString,
+                        isBreakout = decision.isBreakout,
+                    ),
+                    originGuard = guard,
+                    isLocked = appLockManager.isLocked,
+                )
+                if (!launched) {
+                    inAppSheetUrl = decision.urlString
+                }
+            }
+
+            is NewWindowRoutingDecision.PresentInAppSheet -> {
+                if (!appLockManager.isLocked) {
+                    inAppSheetUrl = decision.urlString
+                }
+            }
+
+            is NewWindowRoutingDecision.NavigateInPlace -> {
+                webControllerRef?.loadSameOriginUrl(decision.urlString)
+            }
+
+            is NewWindowRoutingDecision.OpenCustomTab -> {
+                webControllerRef?.openExternalUrlInCustomTab(decision.urlString)
+            }
+
+            is NewWindowRoutingDecision.OpenSystemUrl -> {
+                webControllerRef?.openSystemUrl(decision.urlString)
+            }
+
+            NewWindowRoutingDecision.Ignore -> Unit
+        }
+    }
+
+    fun launchNewAdjacentWindowForCurrentPage() {
+        val profile = latestActiveProfile ?: return
+        val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+        val current = shellState.currentUrl?.takeIf { guard?.isSameOriginNavigation(it) == true }
+            ?: profile.urlString
+        MultiWindowLauncher.launchAdjacentWindow(
+            activity = activity,
+            request = WindowLaunchRequest(
+                profileId = profile.id,
+                urlString = current,
+                isBreakout = URLRoutingPolicy.isBreakoutOrMultiWindowUrl(current),
+            ),
+            originGuard = guard,
+            isLocked = appLockManager.isLocked,
+        )
+    }
+
+    fun dispatchResolvedRoute(
+        hashRoute: String,
+        action: DeepLinkAction?,
+        prefersAdjacentWindow: Boolean,
+        notificationTag: String? = null,
+    ) {
+        val profile = latestActiveProfile ?: return
+        val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+
+        if (prefersAdjacentWindow && latestLayoutProfile.supportsMultiWindow) {
+            val fullUrl = DeepLinkRouter.buildUrl(profile.urlString, hashRoute)
+            if (fullUrl != null) {
+                val launched = MultiWindowLauncher.launchAdjacentWindow(
+                    activity = activity,
+                    request = WindowLaunchRequest(
+                        profileId = profile.id,
+                        urlString = fullUrl,
+                        isBreakout = true,
+                    ),
+                    originGuard = guard,
+                    isLocked = appLockManager.isLocked,
+                )
+                if (launched) return
+            }
+        }
+
+        val actionWire = when (action) {
+            // Phase 1 maps native-capture gracefully onto the web Quick Capture dialog until Wave 2 adds Compose capture.
+            DeepLinkAction.NATIVE_CAPTURE -> DeepLinkAction.QUICK_CAPTURE.wireName
+            null -> null
+            else -> action.wireName
+        }
+
+        val dispatched = webControllerRef?.dispatchNavigateEvent(
+            route = hashRoute.ifEmpty { null },
+            action = actionWire,
+            notificationTag = notificationTag,
+        ) == true
+
+        if (!dispatched && hashRoute.isNotEmpty()) {
+            val fullUrl = DeepLinkRouter.buildUrl(profile.urlString, hashRoute)
+            if (fullUrl != null) {
+                webControllerRef?.loadSameOriginUrl(fullUrl)
+            }
+        }
+    }
 
     fun handleDeepLinkNow(link: PocketAgentDeepLink) {
         when (link) {
@@ -120,35 +310,118 @@ fun RootShellScreen(
                 )
             }
 
-            is PocketAgentDeepLink.OpenRoute -> {
-                webControllerRef?.dispatchNavigateEvent(route = link.rawRoute)
-            }
-
-            is PocketAgentDeepLink.RunQuickAction -> {
-                val route = when (link.action) {
-                    QuickAction.OPEN_AGENTS -> "#/agents"
-                    QuickAction.OPEN_INK_NOTEBOOK -> "#/notes"
-                    QuickAction.OPEN_DAILY_NOTE -> "#/notes"
-                    else -> "#/"
-                }
-                val actionWire = when (link.action) {
-                    QuickAction.QUICK_CAPTURE -> DeepLinkAction.QUICK_CAPTURE.wireName
-                    QuickAction.VOICE_ASSIST -> DeepLinkAction.VOICE_ASSIST.wireName
-                    QuickAction.OPEN_DAILY_NOTE -> DeepLinkAction.OPEN_DAILY_NOTE.wireName
-                    QuickAction.SCAN_DOCUMENT -> DeepLinkAction.SCAN_DOCUMENT.wireName
-                    else -> null
-                }
-                webControllerRef?.dispatchNavigateEvent(route = route, action = actionWire)
+            is PocketAgentDeepLink.OpenRoute,
+            is PocketAgentDeepLink.RunQuickAction,
+            -> {
+                val profile = latestActiveProfile ?: return
+                val ctx = lastRouteStore.contextFor(profile)
+                val resolved = DeepLinkRouter.resolve(link, ctx) ?: return
+                dispatchResolvedRoute(
+                    hashRoute = resolved.hashRoute,
+                    action = resolved.action,
+                    prefersAdjacentWindow = resolved.prefersAdjacentWindowOnLargeScreen,
+                )
             }
         }
     }
 
-    fun routeDeepLink(link: PocketAgentDeepLink) {
-        when (deferredUnlock.enqueue(DeferredUnlockEvent.DeepLink(link), isLocked = appLockManager.isLocked)) {
-            AppLockAction.ALLOW -> handleDeepLinkNow(link)
+    fun handleNotificationTapNow(tap: DeferredUnlockEvent.NotificationTap) {
+        val targetOrigin = tap.expectedOriginSerialized?.let { Origin.fromUrlString(it) }
+        if (targetOrigin != null) {
+            val matchingProfile = store.profiles.firstOrNull { it.origin == targetOrigin }
+            if (matchingProfile != null && matchingProfile.id != store.activeProfileId) {
+                store.select(matchingProfile.id)
+            }
+        }
+        val activeOrigin = latestActiveProfile?.origin
+        if (targetOrigin != null && activeOrigin != null && targetOrigin != activeOrigin) {
+            return
+        }
+        val safeHash = DeepLinkRouter.normalizeHashRoute(tap.hashRoute) ?: return
+        val action = if (tap.kind == NativeNotificationKind.APPROVAL) {
+            DeepLinkAction.APPROVAL_OPEN
+        } else {
+            null
+        }
+        dispatchResolvedRoute(
+            hashRoute = safeHash,
+            action = action,
+            prefersAdjacentWindow = DeepLinkRouter.isBreakoutHash(safeHash),
+            notificationTag = tap.notificationTag,
+        )
+    }
+
+    fun routeIncomingEvent(event: DeferredUnlockEvent) {
+        when (deferredUnlock.enqueue(event, isLocked = appLockManager.isLocked)) {
+            AppLockAction.ALLOW -> when (event) {
+                is DeferredUnlockEvent.DeepLink -> handleDeepLinkNow(event.link)
+                is DeferredUnlockEvent.NotificationTap -> handleNotificationTapNow(event)
+            }
+
             AppLockAction.DEFER_UNTIL_UNLOCKED,
             AppLockAction.DENY,
             -> Unit
+        }
+    }
+
+    fun handleHardwareAction(action: HardwareKeyAction): Boolean {
+        if (appLockManager.isLocked) return false
+        if (onboardingMode != null) return false
+        return when (action) {
+            is HardwareKeyAction.ForwardToWeb -> {
+                webControllerRef?.dispatchNativeKey(action.payload) == true
+            }
+
+            HardwareKeyAction.OpenCommandPalette -> {
+                val payload = HardwareKeyCatalog.commandPaletteFallbackWebPayload(
+                    isTerminalFocused = shellState.isTerminalFocused,
+                )
+                webControllerRef?.dispatchNativeKey(payload) == true
+            }
+
+            HardwareKeyAction.Reload -> {
+                reloadToken += 1
+                true
+            }
+
+            HardwareKeyAction.NavigateBack -> {
+                webControllerRef?.goBackSameOriginOrDispatchFallback() == true
+            }
+
+            HardwareKeyAction.NewWindow -> {
+                if (!latestLayoutProfile.supportsMultiWindow) {
+                    false
+                } else {
+                    launchNewAdjacentWindowForCurrentPage()
+                    true
+                }
+            }
+
+            HardwareKeyAction.OpenServerSwitcher -> {
+                showingSwitcher = !showingSwitcher
+                true
+            }
+        }
+    }
+
+    fun handleDownloadStart(
+        url: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimeType: String,
+    ) {
+        val guard = webControllerRef?.currentOriginGuard
+            ?: latestActiveProfile?.let { OriginGuard.fromUrlString(it.urlString) }
+        val result = downloadManager.startDownload(
+            urlString = url,
+            userAgent = userAgent,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            originGuard = guard,
+        )
+        if (result is DownloadValidationResult.CrossOriginBlocked) {
+            // Never attach PocketAgent session cookies to cross-origin downloads; hand off to Custom Tabs.
+            webControllerRef?.openExternalUrlInCustomTab(result.urlString)
         }
     }
 
@@ -165,6 +438,40 @@ fun RootShellScreen(
                     BridgeMessage.OpenServerSwitcher -> {
                         if (!appLockManager.isLocked) {
                             showingSwitcher = true
+                        }
+                    }
+
+                    is BridgeMessage.SetAudioActive -> {
+                        audioFocusManager.setWebVoiceActive(
+                            instanceId = windowInstanceId,
+                            active = message.active,
+                        )
+                    }
+
+                    is BridgeMessage.Notify -> {
+                        val origin = latestActiveProfile?.origin
+                        if (origin != null) {
+                            localNotificationManager.schedule(
+                                payload = message.payload,
+                                serverOrigin = origin,
+                                requestPermissionOnce = { requestPostNotificationsOnce() },
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.OpenWindow -> {
+                        val profile = latestActiveProfile
+                        val guard = webControllerRef?.currentOriginGuard
+                            ?: profile?.let { OriginGuard.fromUrlString(it.urlString) }
+                        if (profile != null) {
+                            val resolvedUrl = URLRoutingPolicy.resolveBridgeWindowUrl(
+                                hashOrUrl = message.hashOrUrl,
+                                profile = profile,
+                                originGuard = guard,
+                            )
+                            if (resolvedUrl != null) {
+                                routeNewWindowUrl(resolvedUrl)
+                            }
                         }
                     }
 
@@ -186,32 +493,56 @@ fun RootShellScreen(
                     else -> Unit
                 }
             },
-            onDeepLink = { link -> routeDeepLink(link) },
+            onDeepLink = { link -> routeIncomingEvent(DeferredUnlockEvent.DeepLink(link)) },
+            onNewWindowUrl = { targetUrl -> routeNewWindowUrl(targetUrl) },
+            onDownloadRequest = { url, userAgent, disposition, mime ->
+                handleDownloadStart(url, userAgent, disposition, mime)
+            },
+            onVisitedUrl = { profileId, url ->
+                lastRouteStore.recordUrl(url, profileId)
+            },
         )
     }
 
     DisposableEffect(controller) {
         webControllerRef = controller
         onControllerReady(controller)
+        onActivityHooksReady(
+            ShellActivityHooks(
+                handleHardwareAction = { action -> handleHardwareAction(action) },
+                supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
+                isTerminalFocused = { shellState.isTerminalFocused },
+                isShowingNativeModal = { onboardingMode != null || showingSwitcher || inAppSheetUrl != null },
+            ),
+        )
         onDispose {
+            onActivityHooksReady(null)
             onControllerReady(null)
+            audioFocusManager.releaseInstance(windowInstanceId)
+            downloadManager.cancelAllAndClear()
             controller.destroy()
         }
     }
 
-    // Incoming intent deep links
-    LaunchedEffect(incomingDeepLink) {
-        if (incomingDeepLink != null) {
-            routeDeepLink(incomingDeepLink)
-            onDeepLinkConsumed()
+    // Incoming intent deep links or notification taps
+    LaunchedEffect(incomingEvent) {
+        if (incomingEvent != null) {
+            routeIncomingEvent(incomingEvent)
+            onIncomingEventConsumed()
         }
     }
 
-    // Dismiss sheets & prompt unlock when locked; drain deferred deep links when unlocked.
+    // Dismiss overlays, release audio/downloads & prompt unlock when locked; drain deferred events when unlocked.
     LaunchedEffect(appLockState.isLocked) {
+        controller.setLockedMode(appLockState.isLocked)
         if (appLockState.isLocked) {
             showingSwitcher = false
             onboardingMode = null
+            inAppSheetUrl = null
+            pendingSafSource = null
+            shellState.isTerminalFocused = false
+            audioFocusManager.releaseAll()
+            downloadManager.cancelAllAndClear()
             if (!didAutoPromptUnlock) {
                 didAutoPromptUnlock = true
                 appLockManager.requestUnlock(activity)
@@ -220,13 +551,20 @@ fun RootShellScreen(
             didAutoPromptUnlock = false
             when (val deferred = deferredUnlock.takeIfUnlocked(isLocked = false)) {
                 is DeferredUnlockEvent.DeepLink -> handleDeepLinkNow(deferred.link)
+                is DeferredUnlockEvent.NotificationTap -> handleNotificationTapNow(deferred)
                 null -> Unit
             }
         }
     }
 
     // Hardware/gesture Back inside WebView navigates back cleanly when unlocked.
-    BackHandler(enabled = !appLockState.isLocked && onboardingMode == null && !showingSwitcher && shellState.canGoBack) {
+    BackHandler(
+        enabled = !appLockState.isLocked &&
+            onboardingMode == null &&
+            !showingSwitcher &&
+            inAppSheetUrl == null &&
+            shellState.canGoBack,
+    ) {
         controller.goBackIfPossible()
     }
 
@@ -238,10 +576,27 @@ fun RootShellScreen(
         }
     }
 
+    val postureLabel = remember(layoutProfile) {
+        formatPostureLabel(layoutProfile.layoutKind, layoutProfile.supportsMultiWindow)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(backgroundColor),
+            .background(backgroundColor)
+            .onPreviewKeyEvent { keyEvent ->
+                if (onboardingMode != null || showingSwitcher) {
+                    false
+                } else {
+                    hardwareKeyRouter.handleComposeKeyEvent(
+                        composeEvent = keyEvent,
+                        supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
+                        isTerminalFocused = shellState.isTerminalFocused,
+                        isLocked = appLockManager.isLocked,
+                        onAction = { action -> handleHardwareAction(action) },
+                    )
+                }
+            },
     ) {
         if (activeProfile != null) {
             val isDarkChrome = shellState.loadError == null && shellState.themeSurface.prefersLightStatusBarContent
@@ -256,8 +611,6 @@ fun RootShellScreen(
                     .navigationBarsPadding()
                     .imePadding(),
             ) {
-                // Compact non-overlapping native server bar giving consistent 1-tap access
-                // to ServerSwitcherSheet on every form factor (phone, foldable, tablet) and route.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -331,7 +684,7 @@ fun RootShellScreen(
                     PocketWebViewHost(
                         controller = controller,
                         profile = activeProfile,
-                        platform = formFactor.bridgePlatform,
+                        layoutProfile = layoutProfile,
                         reloadToken = reloadToken,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -370,6 +723,19 @@ fun RootShellScreen(
                             },
                         )
                     }
+
+                    val activeBanner = downloadBanner
+                    if (activeBanner != null && !appLockState.isLocked) {
+                        DownloadBanner(
+                            state = activeBanner,
+                            onSaveAsSaf = { completed ->
+                                pendingSafSource = completed
+                                safCreateDocLauncher.launch(completed.filename to completed.mimeType)
+                            },
+                            onDismiss = { downloadManager.dismissBanner() },
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
                 }
             }
         } else if (!appLockState.isLocked) {
@@ -377,6 +743,33 @@ fun RootShellScreen(
                 mode = ServerOnboardingMode.Initial,
                 store = store,
                 onComplete = { /* activeProfile automatically switches to the newly added server */ },
+            )
+        }
+
+        // Phone / closed-foldable in-app sheet for same-origin breakouts or raw artifacts.
+        val sheetTarget = inAppSheetUrl
+        if (sheetTarget != null && activeProfile != null && !appLockState.isLocked) {
+            InAppWebSheet(
+                profile = activeProfile,
+                targetUrl = sheetTarget,
+                layoutProfile = layoutProfile,
+                isLockedProvider = { appLockManager.isLocked },
+                onDownloadRequest = { url, userAgent, disposition, mime ->
+                    handleDownloadStart(url, userAgent, disposition, mime)
+                },
+                onBridgeMessage = { message ->
+                    if (message is BridgeMessage.SetAudioActive) {
+                        audioFocusManager.setWebVoiceActive("sheet-$windowInstanceId", message.active)
+                    }
+                },
+                onDeepLink = { link ->
+                    inAppSheetUrl = null
+                    routeIncomingEvent(DeferredUnlockEvent.DeepLink(link))
+                },
+                onDismiss = {
+                    audioFocusManager.releaseInstance("sheet-$windowInstanceId")
+                    inAppSheetUrl = null
+                },
             )
         }
 
@@ -391,6 +784,8 @@ fun RootShellScreen(
                         val mutation = ServerLifecycleCleanupPolicy.classifyEdit(activeOnboarding.profile, saved)
                         if (ServerLifecycleCleanupPolicy.plan(mutation).clearSessionState) {
                             controller.clearSessionCookiesAndState()
+                            lastRouteStore.clear(saved.id)
+                            localNotificationManager.cancelAll()
                         }
                     }
                     onboardingMode = null
@@ -405,6 +800,9 @@ fun RootShellScreen(
                 activeProfileId = storeSnapshot.activeProfileId,
                 currentUrl = shellState.currentUrl,
                 appLockState = appLockState,
+                supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                layoutPostureLabel = postureLabel,
+                onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
                 onSelectServer = { selected ->
                     store.select(selected.id)
                 },
@@ -419,8 +817,10 @@ fun RootShellScreen(
                 onDeleteServer = { target ->
                     val wasActive = target.id == store.activeProfileId
                     store.delete(target.id)
+                    lastRouteStore.clear(target.id)
                     if (wasActive) {
                         controller.clearWebCachePreservingCookies()
+                        localNotificationManager.cancelAll()
                     }
                     if (store.activeProfile == null) {
                         showingSwitcher = false
@@ -451,7 +851,19 @@ fun RootShellScreen(
     }
 }
 
-private fun parseHexColorOrDefault(hex: String, fallback: Color): Color = try {
+internal fun formatPostureLabel(kind: DeviceLayoutKind, supportsMultiWindow: Boolean): String {
+    val base = when (kind) {
+        DeviceLayoutKind.PHONE -> "Phone Layout"
+        DeviceLayoutKind.FOLD_CLOSED -> "Foldable · Closed"
+        DeviceLayoutKind.FOLD_OPEN -> "Foldable · Open"
+        DeviceLayoutKind.FOLD_HALF_OPENED_TABLETOP -> "Foldable · Tabletop"
+        DeviceLayoutKind.FOLD_HALF_OPENED_BOOK -> "Foldable · Half-Opened"
+        DeviceLayoutKind.TABLET -> "Tablet Layout"
+    }
+    return if (supportsMultiWindow) "$base · Multi-Window Ready" else base
+}
+
+internal fun parseHexColorOrDefault(hex: String, fallback: Color): Color = try {
     Color(android.graphics.Color.parseColor(hex))
 } catch (_: Exception) {
     fallback

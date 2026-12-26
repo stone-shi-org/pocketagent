@@ -6,6 +6,7 @@ import java.net.URLDecoder
 /** High-level actions exposed via `pocketagent://` custom scheme links and shortcuts. */
 enum class QuickAction(val wireName: String) {
     OPEN_AGENTS("agents"),
+    OPEN_NOTES("notes"),
     QUICK_CAPTURE("quick-capture"),
     NATIVE_CAPTURE("native-capture"),
     OPEN_INK_NOTEBOOK("ink"),
@@ -76,6 +77,15 @@ sealed class PocketAgentDeepLink {
             return when (host) {
                 "switch", "servers" -> OpenSwitcher
                 "agents", "approvals" -> RunQuickAction(QuickAction.OPEN_AGENTS, hostParam)
+                "notes" -> {
+                    val rawPath = uri.rawPath.orEmpty().trim('/')
+                    if (rawPath.isEmpty()) {
+                        RunQuickAction(QuickAction.OPEN_NOTES, hostParam)
+                    } else {
+                        val safeRoute = DeepLinkRouter.normalizeHashRoute("#/notes/$rawPath") ?: return null
+                        OpenRoute(rawRoute = safeRoute, hostId = hostParam)
+                    }
+                }
                 "quick-capture", "capture" -> RunQuickAction(QuickAction.QUICK_CAPTURE, hostParam)
                 "native-capture", "nativecapture" -> RunQuickAction(QuickAction.NATIVE_CAPTURE, hostParam)
                 "ink", "notebook" -> RunQuickAction(QuickAction.OPEN_INK_NOTEBOOK, hostParam)
@@ -131,6 +141,7 @@ sealed class PocketAgentDeepLink {
 
         private fun parseQuickActionShorthand(raw: String): QuickAction? = when (raw.lowercase()) {
             "agents", "approvals" -> QuickAction.OPEN_AGENTS
+            "notes" -> QuickAction.OPEN_NOTES
             "quick-capture", "quickcapture", "capture" -> QuickAction.QUICK_CAPTURE
             "native-capture", "nativecapture" -> QuickAction.NATIVE_CAPTURE
             "ink", "ink-notebook", "notebook" -> QuickAction.OPEN_INK_NOTEBOOK

@@ -1,0 +1,334 @@
+package com.shifamily.pocketagent.core
+
+import kotlinx.serialization.Serializable
+
+/** Native keyboard shortcut menu groups (also surfaced in Android Meta+/ Keyboard Shortcuts HUD). */
+enum class HardwareKeyMenuGroup(val title: String) {
+    NAVIGATION("Navigation"),
+    SESSION("Session"),
+    WINDOW("Window"),
+}
+
+/** Platform-neutral modifier flags for the closed hardware shortcut catalog. */
+enum class HardwareKeyModifier {
+    CTRL,
+    META,
+    SHIFT,
+    ALT,
+}
+
+/** Platform-neutral key input mapped from Android `KeyEvent` and Compose `Key`. */
+sealed class HardwareKeyInput {
+    data object Escape : HardwareKeyInput()
+    data class Character(val value: String) : HardwareKeyInput()
+}
+
+/**
+ * Serialized detail payload dispatched to `window` via `pocketagent:native-key`.
+ *
+ * Matches `NativeKeyEventDetail` in `apps/web/src/native-bridge.ts`.
+ */
+@Serializable
+data class NativeKeyEventPayload(
+    val key: String,
+    val code: String? = null,
+    val ctrlKey: Boolean = false,
+    val metaKey: Boolean = false,
+    val altKey: Boolean = false,
+    val shiftKey: Boolean = false,
+    val sequence: String? = null,
+    val source: String = "hardware",
+)
+
+/** Semantic action triggered by a matched hardware keyboard shortcut. */
+sealed class HardwareKeyAction {
+    data class ForwardToWeb(val payload: NativeKeyEventPayload) : HardwareKeyAction()
+    data object OpenCommandPalette : HardwareKeyAction()
+    data object Reload : HardwareKeyAction()
+    data object NavigateBack : HardwareKeyAction()
+    data object NewWindow : HardwareKeyAction()
+    data object OpenServerSwitcher : HardwareKeyAction()
+}
+
+/** Single closed-catalog shortcut specification shared by Android key handlers and HUD groups. */
+data class HardwareKeyCommandSpec(
+    val id: String,
+    val input: HardwareKeyInput,
+    val modifiers: Set<HardwareKeyModifier>,
+    val discoverabilityTitle: String,
+    val menuGroup: HardwareKeyMenuGroup,
+    val action: HardwareKeyAction,
+    val multiWindowOnly: Boolean = false,
+    val terminalFocusedOnly: Boolean = false,
+)
+
+/** Platform-neutral representation of a hardware key-down event for pure JVM catalog matching. */
+data class HardwareKeyEventInput(
+    val input: HardwareKeyInput,
+    val ctrlPressed: Boolean = false,
+    val metaPressed: Boolean = false,
+    val shiftPressed: Boolean = false,
+    val altPressed: Boolean = false,
+    val repeatCount: Int = 0,
+) {
+    val modifiers: Set<HardwareKeyModifier>
+        get() = buildSet {
+            if (ctrlPressed) add(HardwareKeyModifier.CTRL)
+            if (metaPressed) add(HardwareKeyModifier.META)
+            if (shiftPressed) add(HardwareKeyModifier.SHIFT)
+            if (altPressed) add(HardwareKeyModifier.ALT)
+        }
+}
+
+/**
+ * Pure JVM source of truth for PocketAgent's closed Android hardware keyboard shortcut catalog.
+ *
+ * Covers:
+ * - Session / Terminal: `Esc`, `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+L`, `Ctrl+R` (history search when terminal focused)
+ * - Navigation: `Ctrl+K` (Quick Search / Command, or terminal clear fallback), `Ctrl+R` (Reload when not in terminal; `Meta+R` always),
+ *   `Ctrl+Shift+S` (Server Switcher), `Ctrl+[` (Back with web fallback)
+ * - Window (tablet / unfolded foldable): `Ctrl+N` (New adjacent window)
+ *
+ * Also accepts `Meta` (`Cmd`) as a primary modifier alias for navigation/window shortcuts on
+ * Bluetooth Apple/Chromebook keyboards. Blocks ALL shortcut routing while App Lock is active.
+ */
+object HardwareKeyCatalog {
+    /**
+     * Web fallback payload dispatched when `Ctrl+K` / `Meta+K` is invoked while no native
+     * Command Palette sheet is active. In a focused terminal, `metaKey = true` triggers
+     * `TerminalPage`'s `term.clear()` shortcut; elsewhere `ctrlKey = true` dispatches the
+     * web fallback keydown.
+     */
+    fun commandPaletteFallbackWebPayload(isTerminalFocused: Boolean): NativeKeyEventPayload =
+        if (isTerminalFocused) {
+            NativeKeyEventPayload(
+                key = "k",
+                code = "KeyK",
+                metaKey = true,
+            )
+        } else {
+            NativeKeyEventPayload(
+                key = "k",
+                code = "KeyK",
+                ctrlKey = true,
+            )
+        }
+
+    /** Web fallback payload dispatched when `Ctrl+[` / `Meta+[` cannot go back in WebView history. */
+    val navigateBackFallbackWebPayload: NativeKeyEventPayload = NativeKeyEventPayload(
+        key = "[",
+        code = "BracketLeft",
+        ctrlKey = true,
+    )
+
+    val allSpecs: List<HardwareKeyCommandSpec> = listOf(
+        // Navigation
+        HardwareKeyCommandSpec(
+            id = "ctrl-k",
+            input = HardwareKeyInput.Character("k"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Quick Search / Command",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenCommandPalette,
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-r-reload",
+            input = HardwareKeyInput.Character("r"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Reload",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.Reload,
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-s",
+            input = HardwareKeyInput.Character("s"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Server Switcher",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenServerSwitcher,
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-left-bracket",
+            input = HardwareKeyInput.Character("["),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Back",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.NavigateBack,
+        ),
+
+        // Window (tablets and unfolded foldables)
+        HardwareKeyCommandSpec(
+            id = "ctrl-n",
+            input = HardwareKeyInput.Character("n"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "New Window",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.NewWindow,
+            multiWindowOnly = true,
+        ),
+
+        // Session / Terminal
+        HardwareKeyCommandSpec(
+            id = "esc",
+            input = HardwareKeyInput.Escape,
+            modifiers = emptySet(),
+            discoverabilityTitle = "Escape",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.ForwardToWeb(
+                NativeKeyEventPayload(
+                    key = "Escape",
+                    code = "Escape",
+                    sequence = "\u001b",
+                ),
+            ),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-c",
+            input = HardwareKeyInput.Character("c"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Interrupt",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.ForwardToWeb(
+                NativeKeyEventPayload(
+                    key = "c",
+                    code = "KeyC",
+                    ctrlKey = true,
+                    sequence = "\u0003",
+                ),
+            ),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-d",
+            input = HardwareKeyInput.Character("d"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "EOF",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.ForwardToWeb(
+                NativeKeyEventPayload(
+                    key = "d",
+                    code = "KeyD",
+                    ctrlKey = true,
+                    sequence = "\u0004",
+                ),
+            ),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-z",
+            input = HardwareKeyInput.Character("z"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Suspend",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.ForwardToWeb(
+                NativeKeyEventPayload(
+                    key = "z",
+                    code = "KeyZ",
+                    ctrlKey = true,
+                    sequence = "\u001a",
+                ),
+            ),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-l",
+            input = HardwareKeyInput.Character("l"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Clear",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.ForwardToWeb(
+                NativeKeyEventPayload(
+                    key = "l",
+                    code = "KeyL",
+                    ctrlKey = true,
+                    sequence = "\u000c",
+                ),
+            ),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-r-history",
+            input = HardwareKeyInput.Character("r"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "History Search",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.ForwardToWeb(
+                NativeKeyEventPayload(
+                    key = "r",
+                    code = "KeyR",
+                    ctrlKey = true,
+                    sequence = "\u0012",
+                ),
+            ),
+            terminalFocusedOnly = true,
+        ),
+    )
+
+    private val specsById: Map<String, HardwareKeyCommandSpec> = allSpecs.associateBy { it.id }
+
+    fun specs(supportsMultiWindow: Boolean, isLocked: Boolean = false): List<HardwareKeyCommandSpec> {
+        if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
+            return emptyList()
+        }
+        return allSpecs.filter { !it.multiWindowOnly || supportsMultiWindow }
+    }
+
+    fun specs(
+        group: HardwareKeyMenuGroup,
+        supportsMultiWindow: Boolean,
+        isLocked: Boolean = false,
+    ): List<HardwareKeyCommandSpec> =
+        specs(supportsMultiWindow = supportsMultiWindow, isLocked = isLocked)
+            .filter { it.menuGroup == group }
+
+    fun spec(id: String, isLocked: Boolean = false): HardwareKeyCommandSpec? {
+        if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
+            return null
+        }
+        return specsById[id]
+    }
+
+    /**
+     * Resolves a hardware key-down event against the closed catalog.
+     *
+     * Returns `null` when App Lock is active, when `repeatCount > 0`, when unexpected
+     * modifier combinations (e.g. `Alt`) are held, or when the key is outside the catalog.
+     */
+    fun match(
+        event: HardwareKeyEventInput,
+        supportsMultiWindow: Boolean,
+        isTerminalFocused: Boolean = false,
+        isLocked: Boolean = false,
+    ): HardwareKeyCommandSpec? {
+        if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
+            return null
+        }
+        if (event.repeatCount > 0 || event.altPressed) {
+            return null
+        }
+
+        val ctrlOnly = event.ctrlPressed && !event.metaPressed && !event.shiftPressed
+        val metaOnly = event.metaPressed && !event.ctrlPressed && !event.shiftPressed
+        val primaryOnly = ctrlOnly || metaOnly
+        val primaryShift = (event.ctrlPressed xor event.metaPressed) && event.shiftPressed
+        val noMods = !event.ctrlPressed && !event.metaPressed && !event.shiftPressed
+
+        return when (val input = event.input) {
+            HardwareKeyInput.Escape -> if (noMods) specsById["esc"] else null
+
+            is HardwareKeyInput.Character -> when (input.value.lowercase()) {
+                "c" -> if (ctrlOnly) specsById["ctrl-c"] else null
+                "d" -> if (ctrlOnly) specsById["ctrl-d"] else null
+                "z" -> if (ctrlOnly) specsById["ctrl-z"] else null
+                "l" -> if (ctrlOnly) specsById["ctrl-l"] else null
+                "r" -> when {
+                    ctrlOnly && isTerminalFocused -> specsById["ctrl-r-history"]
+                    primaryOnly -> specsById["ctrl-r-reload"]
+                    else -> null
+                }
+
+                "k" -> if (primaryOnly) specsById["ctrl-k"] else null
+                "s" -> if (primaryShift) specsById["ctrl-shift-s"] else null
+                "[" -> if (primaryOnly) specsById["ctrl-left-bracket"] else null
+                "n" -> if (primaryOnly && supportsMultiWindow) specsById["ctrl-n"] else null
+                else -> null
+            }
+        }
+    }
+}

@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -69,6 +70,9 @@ fun ServerSwitcherSheet(
     activeProfileId: String?,
     currentUrl: String?,
     appLockState: AppLockUiState,
+    supportsMultiWindow: Boolean = false,
+    layoutPostureLabel: String? = null,
+    onOpenNewWindow: (() -> Unit)? = null,
     onSelectServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onEditServer: (ServerProfile) -> Unit,
@@ -101,12 +105,22 @@ fun ServerSwitcherSheet(
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text(
-                text = "Servers & Security",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Text,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Servers & Security",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PocketColors.Text,
+                )
+                if (!layoutPostureLabel.isNullOrBlank()) {
+                    Text(
+                        text = layoutPostureLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.TextDim,
+                        modifier = Modifier.testTag("switcher.layoutPostureLabel"),
+                    )
+                }
+            }
 
             if (activeProfile != null) {
                 SectionHeader("Current Page")
@@ -116,6 +130,18 @@ fun ServerSwitcherSheet(
                     border = BorderStroke(1.dp, PocketColors.Border),
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        if (supportsMultiWindow && onOpenNewWindow != null) {
+                            SwitcherActionRow(
+                                icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                                label = "Open in Adjacent Window",
+                                testTag = "switcher.openNewWindowButton",
+                                onClick = {
+                                    onOpenNewWindow()
+                                    onDismiss()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
                         SwitcherActionRow(
                             icon = Icons.Rounded.Refresh,
                             label = "Reload",

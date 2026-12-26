@@ -70,7 +70,34 @@ class DeepLinkAndAppLockPolicyTest {
         )
         assertNull(buffer.takeIfUnlocked(isLocked = false))
 
+        // Notification tap received while locked is deferred until unlock
+        val notifTap = DeferredUnlockEvent.NotificationTap(
+            hashRoute = "#/s/sess-1",
+            expectedOriginSerialized = "https://hub.example.com",
+            notificationTag = "approval-sess-1",
+            kind = NativeNotificationKind.APPROVAL,
+        )
+        assertEquals(AppLockAction.DEFER_UNTIL_UNLOCKED, buffer.enqueue(notifTap, isLocked = true))
+        assertNull(buffer.takeIfUnlocked(isLocked = true))
+        assertEquals(notifTap, buffer.takeIfUnlocked(isLocked = false))
+
+        // Phase 1 AppLockGatedEvent checks
+        assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(AppLockGatedEvent.KEY_COMMAND, isLocked = true))
+        assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(AppLockGatedEvent.WINDOW_CREATION, isLocked = true))
+        assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(AppLockGatedEvent.DOWNLOAD, isLocked = true))
+        assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(AppLockGatedEvent.DOWNLOAD, isLocked = false))
+
         // Bridge message gating
+        assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.SetAudioActive(true), isLocked = true))
+        assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(BridgeMessage.SetAudioActive(false), isLocked = true))
+        assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.OpenWindow("#/breakout/ink/v1"), isLocked = true))
+        assertEquals(
+            AppLockAction.ALLOW,
+            AppLockPolicy.evaluate(
+                BridgeMessage.Notify(NativeNotificationPayload("T", "B", "#/s/1")),
+                isLocked = true,
+            ),
+        )
         assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.OpenServerSwitcher, isLocked = true))
         assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.ShowToast(NativeToastPayload(NativeToastKind.INFO, "hi")), isLocked = true))
         assertEquals(AppLockAction.DEFER_UNTIL_UNLOCKED, AppLockPolicy.evaluate(BridgeMessage.SetKeepAwake(true), isLocked = true))

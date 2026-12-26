@@ -3390,4 +3390,115 @@ describe('native-bridge (PA-335)', () => {
       expect(content, filePath).not.toMatch(/class=["'][^"']*android-native/);
     }
   });
+
+  it('supports Android Phase 1 capabilities and live fold/unfold layout sync in BridgeScript.js (PA-369)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const posted: Array<Record<string, unknown>> = [];
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const fakeDoc = {
+      documentElement: {
+        classList: {
+          add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+          remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      location: { origin: 'https://hub.example.com', hash: '' },
+      __pocketAgentAndroidChannel: {
+        postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+      },
+    });
+    const config = {
+      platform: 'android-tablet',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-fold-1',
+      posture: 'fold-open',
+      capabilities: {
+        localNotify: true,
+        multiWindow: true,
+        audioSession: true,
+      },
+    };
+    const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, fakeDoc, config);
+
+    (globalThis as unknown as { window: unknown }).window = sandboxWin;
+    expect(nativeBridge.platform).toBe('android-tablet');
+    expect(nativeBridge.capabilities.localNotify).toBe(true);
+    expect(nativeBridge.capabilities.multiWindow).toBe(true);
+    expect(nativeBridge.capabilities.audioSession).toBe(true);
+    expect(classes.has('android-native-tablet')).toBe(true);
+    expect(attrs.get('data-android-posture')).toBe('fold-open');
+
+    nativeBridge.setAudioActive(true);
+    nativeBridge.notify({
+      title: 'Approval',
+      body: 'Check',
+      url: '/#/s/sess-1',
+      tag: 'approval-sess-1',
+      kind: 'approval',
+    });
+    expect(nativeBridge.openWindow('#/breakout/ink/v1')).toBe(true);
+    nativeBridge.setTerminalFocused(true);
+
+    expect(posted).toEqual([
+      { type: 'setAudioActive', active: true },
+      {
+        type: 'notify',
+        title: 'Approval',
+        body: 'Check',
+        url: '/#/s/sess-1',
+        tag: 'approval-sess-1',
+        kind: 'approval',
+      },
+      { type: 'openWindow', hashOrUrl: '#/breakout/ink/v1' },
+      { type: 'setTerminalFocused', focused: true },
+    ]);
+
+    // Live fold closed without reload -> drops tablet class and multiWindow capability
+    sandboxWin.dispatchEvent(
+      new CustomEvent('__pa_android_layout_sync', {
+        detail: {
+          platform: 'android',
+          multiWindow: false,
+          posture: 'fold-closed',
+        },
+      }),
+    );
+    expect(nativeBridge.platform).toBe('android');
+    expect(nativeBridge.capabilities.multiWindow).toBe(false);
+    expect(classes.has('android-native-tablet')).toBe(false);
+    expect(attrs.get('data-android-posture')).toBe('fold-closed');
+    expect(nativeBridge.openWindow('#/breakout/notes/v1')).toBe(false);
+
+    // Live fold half-opened tabletop -> restores multiWindow & tablet class
+    sandboxWin.dispatchEvent(
+      new CustomEvent('__pa_android_layout_sync', {
+        detail: {
+          platform: 'android-tablet',
+          multiWindow: true,
+          posture: 'fold-tabletop',
+        },
+      }),
+    );
+    expect(nativeBridge.platform).toBe('android-tablet');
+    expect(nativeBridge.capabilities.multiWindow).toBe(true);
+    expect(classes.has('android-native-tablet')).toBe(true);
+    expect(attrs.get('data-android-posture')).toBe('fold-tabletop');
+  });
 });

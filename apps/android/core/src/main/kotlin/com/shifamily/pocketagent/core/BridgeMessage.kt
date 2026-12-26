@@ -49,7 +49,16 @@ data class BridgeCapabilities(
     val pipStatusMonitor: Boolean = false,
     val diffViewer: Boolean = false,
     val terminalControls: Boolean = false,
-)
+) {
+    companion object {
+        /** Capabilities active in Android Phase 1 (PA-369). */
+        fun forAndroidPhase1(supportsMultiWindow: Boolean): BridgeCapabilities = BridgeCapabilities(
+            localNotify = true,
+            multiWindow = supportsMultiWindow,
+            audioSession = true,
+        )
+    }
+}
 
 /** Configuration injected into `BridgeScript.js` at document start on the active server origin. */
 @Serializable
@@ -58,6 +67,7 @@ data class BridgeBootstrapConfig(
     val appVersion: String,
     val allowedOrigin: String,
     val serverId: String? = null,
+    val posture: String? = null,
     val capabilities: BridgeCapabilities = BridgeCapabilities(),
 ) {
     fun toJson(): String = bridgeJson.encodeToString(this)
@@ -463,9 +473,14 @@ object BridgeMessageDecoder {
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || trimmed.length > MAX_URL_LENGTH) return null
         if (trimmed.any { it.code < 0x20 || it.code == 0x7f || it == '\\' }) return null
-        if (trimmed.startsWith("#/") && !trimmed.startsWith("#//")) return trimmed
-        if (trimmed.startsWith("/#/") && !trimmed.startsWith("/#//")) return trimmed.substring(1)
-        if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed
+        if (trimmed.startsWith("#/") || trimmed.startsWith("/#/")) {
+            return DeepLinkRouter.normalizeHashRoute(trimmed)
+        }
+        if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+            val pathPart = trimmed.substringBefore('?').substringBefore('#')
+            if (pathPart.split('/').any { it == ".." }) return null
+            return trimmed
+        }
         if (originGuard.isSameOriginNavigation(trimmed)) return trimmed
         return null
     }

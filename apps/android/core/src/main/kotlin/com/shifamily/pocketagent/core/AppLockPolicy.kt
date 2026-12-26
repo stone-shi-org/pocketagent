@@ -9,6 +9,7 @@ enum class AppLockGatedEvent {
     EXTERNAL_NAVIGATION,
     MEDIA_CAPTURE,
     WINDOW_CREATION,
+    DOWNLOAD,
 }
 
 /** Disposition for an incoming event evaluated against App Lock state. */
@@ -33,6 +34,12 @@ data class AppLockState(
 /** A launch/navigation event received while App Lock was active, held until unlock. */
 sealed class DeferredUnlockEvent {
     data class DeepLink(val link: PocketAgentDeepLink) : DeferredUnlockEvent()
+    data class NotificationTap(
+        val hashRoute: String,
+        val expectedOriginSerialized: String?,
+        val notificationTag: String? = null,
+        val kind: NativeNotificationKind = NativeNotificationKind.INFO,
+    ) : DeferredUnlockEvent()
 }
 
 /**
@@ -48,6 +55,7 @@ class DeferredUnlockBuffer(initialPending: DeferredUnlockEvent? = null) {
     fun enqueue(event: DeferredUnlockEvent, isLocked: Boolean): AppLockAction {
         val action = when (event) {
             is DeferredUnlockEvent.DeepLink -> AppLockPolicy.evaluate(event.link, isLocked)
+            is DeferredUnlockEvent.NotificationTap -> AppLockPolicy.evaluate(AppLockGatedEvent.DEEP_LINK, isLocked)
         }
         if (action == AppLockAction.DEFER_UNTIL_UNLOCKED) {
             pending = event
@@ -88,6 +96,7 @@ object AppLockPolicy {
             AppLockGatedEvent.EXTERNAL_NAVIGATION,
             AppLockGatedEvent.MEDIA_CAPTURE,
             AppLockGatedEvent.WINDOW_CREATION,
+            AppLockGatedEvent.DOWNLOAD,
             -> AppLockAction.DENY
         }
     }

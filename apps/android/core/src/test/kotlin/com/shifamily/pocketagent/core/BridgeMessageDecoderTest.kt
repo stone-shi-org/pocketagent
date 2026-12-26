@@ -81,6 +81,65 @@ class BridgeMessageDecoderTest {
         assertTrue(crossOriginWindow is BridgeDecodeResult.Failure)
         assertTrue((crossOriginWindow as BridgeDecodeResult.Failure).error is BridgeMessageError.UnsafeUrl)
 
+        // Traversal in openWindow and notify rejected
+        val traversalWindow = BridgeMessageDecoder.decode(
+            """{"type":"openWindow","hashOrUrl":"#/notes/../../etc/passwd"}""",
+            allowedFrame,
+            guard,
+        )
+        assertTrue(traversalWindow is BridgeDecodeResult.Failure)
+        assertTrue((traversalWindow as BridgeDecodeResult.Failure).error is BridgeMessageError.UnsafeUrl)
+
+        // Valid Phase 1 messages: setAudioActive, setTerminalFocused, openWindow, notify
+        assertEquals(
+            BridgeDecodeResult.Success(BridgeMessage.SetAudioActive(true)),
+            BridgeMessageDecoder.decode("""{"type":"setAudioActive","active":true}""", allowedFrame, guard),
+        )
+        assertEquals(
+            BridgeDecodeResult.Success(BridgeMessage.SetTerminalFocused(true)),
+            BridgeMessageDecoder.decode("""{"type":"setTerminalFocused","focused":true}""", allowedFrame, guard),
+        )
+        assertEquals(
+            BridgeDecodeResult.Success(BridgeMessage.OpenWindow("#/breakout/ink/v1")),
+            BridgeMessageDecoder.decode("""{"type":"openWindow","hashOrUrl":"/#/ink-breakout/v1"}""", allowedFrame, guard),
+        )
+        assertEquals(
+            BridgeDecodeResult.Success(
+                BridgeMessage.Notify(
+                    NativeNotificationPayload(
+                        title = "PocketAgent",
+                        body = "Approval needed",
+                        url = "#/s/sess-1",
+                        tag = "approval-sess-1",
+                        kind = NativeNotificationKind.APPROVAL,
+                    ),
+                ),
+            ),
+            BridgeMessageDecoder.decode(
+                """{"type":"notify","title":"PocketAgent","body":"Approval needed","url":"/#/s/sess-1","tag":"approval-sess-1","kind":"approval"}""",
+                allowedFrame,
+                guard,
+            ),
+        )
+        // Extra field on notify rejected
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.DisallowedField("autoApprove")),
+            BridgeMessageDecoder.decode(
+                """{"type":"notify","title":"T","body":"B","url":"#/s/1","autoApprove":true}""",
+                allowedFrame,
+                guard,
+            ),
+        )
+        // Invalid kind on notify rejected
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("kind")),
+            BridgeMessageDecoder.decode(
+                """{"type":"notify","title":"T","body":"B","url":"#/s/1","kind":"force-allow"}""",
+                allowedFrame,
+                guard,
+            ),
+        )
+
         // Oversized payload rejected
         val huge = """{"type":"showToast","kind":"info","message":"${"a".repeat(70_000)}"}"""
         assertEquals(
@@ -96,10 +155,14 @@ class BridgeMessageDecoderTest {
             appVersion = "0.1.0",
             allowedOrigin = "https://hub.example.com",
             serverId = "srv-1",
+            capabilities = BridgeCapabilities.forAndroidPhase1(supportsMultiWindow = true),
         )
         val json = config.toJson()
         assertTrue(json.contains("\"platform\":\"android-tablet\""))
         assertTrue(json.contains("\"allowedOrigin\":\"https://hub.example.com\""))
+        assertTrue(json.contains("\"localNotify\":true"))
+        assertTrue(json.contains("\"multiWindow\":true"))
+        assertTrue(json.contains("\"audioSession\":true"))
         assertTrue(json.contains("\"nativeChrome\":false"))
     }
 }

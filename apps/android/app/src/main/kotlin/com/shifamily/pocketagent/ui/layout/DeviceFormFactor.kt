@@ -13,40 +13,36 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import androidx.window.layout.WindowMetricsCalculator
-import com.shifamily.pocketagent.core.BridgePlatform
+import com.shifamily.pocketagent.core.DeviceLayoutClassifier
+import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.FoldingFeatureOrientation
+import com.shifamily.pocketagent.core.FoldingFeatureSnapshot
+import com.shifamily.pocketagent.core.FoldingFeatureState
 
-enum class FoldingPosture {
-    NONE,
-    HALF_OPENED,
-    FLAT_OPEN,
+/**
+ * Process-scoped memory of whether this device has ever emitted a Jetpack `FoldingFeature`
+ * so closing a foldable (when `displayFeatures` becomes empty) is classified as `FOLD_CLOSED`
+ * rather than losing foldable awareness.
+ */
+object FoldableDeviceTracker {
+    @Volatile
+    var hasObservedFoldingFeature: Boolean = false
 }
 
 /**
- * Live responsive form-factor metadata computed from Jetpack WindowManager metrics
- * across phones, closed/half-opened/unfolded foldables, and tablets.
+ * Observes Jetpack WindowManager `WindowInfoTracker` (`FoldingFeature`) and
+ * `WindowMetricsCalculator` (current & maximum display metrics) to classify
+ * `pixel` / `fold` (`closed`, `open`, `half`-opened tabletop/book) / `tablet` layouts
+ * and expose `supportsMultiWindow` (`capabilities.multiWindow`) live without WebView reload.
  */
-data class DeviceFormFactor(
-    val windowWidthDp: Int,
-    val windowHeightDp: Int,
-    val foldingPosture: FoldingPosture,
-) {
-    /** Matches Material 3 Medium/Expanded width breakpoint (`>= 600dp`). */
-    val isTabletOrExpanded: Boolean
-        get() = windowWidthDp >= 600
-
-    /** Platform advertised to `window.__pocketAgentNative.platform` and root CSS classes. */
-    val bridgePlatform: BridgePlatform
-        get() = if (isTabletOrExpanded) BridgePlatform.ANDROID_TABLET else BridgePlatform.ANDROID
-}
-
 @Composable
-fun rememberDeviceFormFactor(): DeviceFormFactor {
+fun rememberDeviceLayoutProfile(): DeviceLayoutProfile {
     val context = LocalContext.current
     val activity = context as? Activity
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
 
-    var foldingPosture by remember { mutableStateOf(FoldingPosture.NONE) }
+    var foldingFeature by remember { mutableStateOf<FoldingFeatureSnapshot?>(null) }
 
     LaunchedEffect(activity) {
         if (activity == null) return@LaunchedEffect
@@ -54,28 +50,60 @@ fun rememberDeviceFormFactor(): DeviceFormFactor {
             .windowLayoutInfo(activity)
             .collect { layoutInfo ->
                 val fold = layoutInfo.displayFeatures.filterIsInstance<FoldingFeature>().firstOrNull()
-                foldingPosture = when (fold?.state) {
-                    FoldingFeature.State.HALF_OPENED -> FoldingPosture.HALF_OPENED
-                    FoldingFeature.State.FLAT -> FoldingPosture.FLAT_OPEN
-                    else -> FoldingPosture.NONE
+                if (fold != null) {
+                    FoldableDeviceTracker.hasObservedFoldingFeature = true
+                    val state = when (fold.state) {
+                        FoldingFeature.State.HALF_OPENED -> FoldingFeatureState.HALF_OPENED
+                        else -> FoldingFeatureState.FLAT
+                    }
+                    val orientation = when (fold.orientation) {
+                        FoldingFeature.Orientation.HORIZONTAL -> FoldingFeatureOrientation.HORIZONTAL
+                        else -> FoldingFeatureOrientation.VERTICAL
+                    }
+                    foldingFeature = FoldingFeatureSnapshot(
+                        state = state,
+                        orientation = orientation,
+                        isSeparating = fold.isSeparating,
+                    )
+                } else {
+                    foldingFeature = null
                 }
             }
     }
 
-    val (widthDp, heightDp) = remember(activity, configuration.screenWidthDp, configuration.screenHeightDp, density.density) {
+    val metrics = remember(
+        activity,
+        configuration.screenWidthDp,
+        configuration.screenHeightDp,
+        configuration.orientation,
+        density.density,
+    ) {
         if (activity != null) {
-            val bounds = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(activity).bounds
-            val wDp = (bounds.width() / density.density).toInt()
-            val hDp = (bounds.height() / density.density).toInt()
-            wDp to hDp
+            val calc = WindowMetricsCalculator.getOrCreate()
+            val currentBounds = calc.computeCurrentWindowMetrics(activity).bounds
+            val maxBounds = calc.computeMaximumWindowMetrics(activity).bounds
+            val curW = (currentBounds.width() / density.density).toInt()
+            val curH = (currentBounds.height() / density.density).toInt()
+            val maxW = (maxBounds.width() / density.density).toInt()
+            val maxH = (maxBounds.height() / density.density).toInt()
+            intArrayOf(curW, curH, maxW, maxH)
         } else {
-            configuration.screenWidthDp to configuration.screenHeightDp
+            intArrayOf(
+                configuration.screenWidthDp,
+                configuration.screenHeightDp,
+                configuration.screenWidthDp,
+                configuration.screenHeightDp,
+            )
         }
     }
 
-    return DeviceFormFactor(
-        windowWidthDp = widthDp,
-        windowHeightDp = heightDp,
-        foldingPosture = foldingPosture,
+    return DeviceLayoutClassifier.classify(
+        windowWidthDp = metrics[0],
+        windowHeightDp = metrics[1],
+        maxDisplayWidthDp = metrics[2],
+        maxDisplayHeightDp = metrics[3],
+        foldingFeature = foldingFeature,
+        isInMultiWindowMode = activity?.isInMultiWindowMode == true,
+        hasObservedFoldingFeature = FoldableDeviceTracker.hasObservedFoldingFeature,
     )
 }

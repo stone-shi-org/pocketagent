@@ -1,0 +1,620 @@
+package com.shifamily.pocketagent
+
+import android.Manifest
+import android.os.Build
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.Menu
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.BridgeMessage
+import com.shifamily.pocketagent.core.DownloadValidationResult
+import com.shifamily.pocketagent.core.HardwareKeyAction
+import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.NewWindowRoutingDecision
+import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.URLRoutingPolicy
+import com.shifamily.pocketagent.core.WindowLaunchRequest
+import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
+import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
+import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.input.HardwareKeyRouter
+import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
+import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
+import com.shifamily.pocketagent.ui.screens.ConnectionBanner
+import com.shifamily.pocketagent.ui.screens.DownloadBanner
+import com.shifamily.pocketagent.ui.screens.LockScreenOverlay
+import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
+import com.shifamily.pocketagent.ui.screens.parseHexColorOrDefault
+import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
+import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.webview.PocketWebViewController
+import com.shifamily.pocketagent.webview.PocketWebViewHost
+import com.shifamily.pocketagent.webview.WebShellState
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+/**
+ * Secondary multi-window / Split-Screen breakout Activity launched adjacent to [MainActivity]
+ * (`FLAG_ACTIVITY_LAUNCH_ADJACENT | FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_MULTIPLE_TASK`)
+ * for Notes/Ink Breakout windows and Agent sessions on tablets and unfolded foldables.
+ *
+ * Non-exported (`android:exported="false"`), shares process-scoped [ServerStore],
+ * [AppLockManager], [AudioFocusManager], and Chromium `CookieManager`, enforces
+ * `OriginGuard` and `FLAG_SECURE`, and owns an independent audio lease ID so closing
+ * this window cannot wedge the main window's microphone or focus.
+ */
+class BreakoutActivity : AppCompatActivity() {
+
+    private var webViewController: PocketWebViewController? = null
+    private var shellHooks: ShellActivityHooks? = null
+    private val hardwareKeyRouter = HardwareKeyRouter()
+
+    private val app: PocketAgentApplication
+        get() = application as PocketAgentApplication
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+
+        val profileId = intent?.getStringExtra(MultiWindowLauncher.EXTRA_PROFILE_ID)
+        val targetUrl = intent?.getStringExtra(MultiWindowLauncher.EXTRA_TARGET_URL)
+        val isBreakout = intent?.getBooleanExtra(MultiWindowLauncher.EXTRA_IS_BREAKOUT, false) == true
+
+        val profile = profileId?.let { app.serverStore.profile(it) } ?: app.serverStore.activeProfile
+        val originGuard = profile?.let { OriginGuard.fromUrlString(it.urlString) }
+        if (profile == null ||
+            targetUrl.isNullOrBlank() ||
+            originGuard == null ||
+            !originGuard.isSameOriginNavigation(targetUrl)
+        ) {
+            finish()
+            return
+        }
+
+        applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                app.appLockManager.uiState.collect { state ->
+                    applyFlagSecure(state.shouldSetFlagSecure)
+                }
+            }
+        }
+
+        setContent {
+            PocketAgentTheme {
+                BreakoutShellScreen(
+                    activity = this,
+                    app = app,
+                    profile = profile,
+                    targetUrl = targetUrl,
+                    isBreakout = isBreakout,
+                    hardwareKeyRouter = hardwareKeyRouter,
+                    onControllerReady = { controller -> webViewController = controller },
+                    onActivityHooksReady = { hooks -> shellHooks = hooks },
+                    onCloseWindow = { finish() },
+                )
+            }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val hooks = shellHooks
+        if (hooks != null && !hooks.isShowingNativeModal()) {
+            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                event = event,
+                supportsMultiWindow = hooks.supportsMultiWindow(),
+                isTerminalFocused = hooks.isTerminalFocused(),
+                isLocked = app.appLockManager.isLocked,
+                onAction = hooks.handleHardwareAction,
+            )
+            if (handled) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
+        if (app.appLockManager.isLocked) return true
+        val hooks = shellHooks
+        if (hooks != null && !hooks.isShowingNativeModal()) {
+            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                event = event,
+                supportsMultiWindow = hooks.supportsMultiWindow(),
+                isTerminalFocused = hooks.isTerminalFocused(),
+                isLocked = app.appLockManager.isLocked,
+                onAction = hooks.handleHardwareAction,
+            )
+            if (handled) return true
+        }
+        return super.onKeyShortcut(keyCode, event)
+    }
+
+    override fun onProvideKeyboardShortcuts(
+        data: MutableList<KeyboardShortcutGroup>,
+        menu: Menu?,
+        deviceId: Int,
+    ) {
+        super.onProvideKeyboardShortcuts(data, menu, deviceId)
+        val hooks = shellHooks ?: return
+        val groups = hardwareKeyRouter.buildKeyboardShortcutGroups(
+            supportsMultiWindow = hooks.supportsMultiWindow(),
+            isLocked = app.appLockManager.isLocked,
+        )
+        data.addAll(groups)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        app.appLockManager.refreshAvailability()
+        applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
+        webViewController?.onResume()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (AppLockPolicy.shouldLockOnBackground(app.appLockManager.isEnabled)) {
+            applyFlagSecure(true)
+        }
+    }
+
+    override fun onPause() {
+        webViewController?.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        webViewController?.flushCookies()
+        super.onStop()
+    }
+
+    private fun applyFlagSecure(secure: Boolean) {
+        if (secure) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+}
+
+@Composable
+private fun BreakoutShellScreen(
+    activity: FragmentActivity,
+    app: PocketAgentApplication,
+    profile: ServerProfile,
+    targetUrl: String,
+    isBreakout: Boolean,
+    hardwareKeyRouter: HardwareKeyRouter,
+    onControllerReady: (PocketWebViewController?) -> Unit,
+    onActivityHooksReady: (ShellActivityHooks?) -> Unit,
+    onCloseWindow: () -> Unit,
+) {
+    val context = LocalContext.current
+    val appLockState by app.appLockManager.uiState.collectAsState()
+    val layoutProfile = rememberDeviceLayoutProfile()
+    val latestLayoutProfile by rememberUpdatedState(layoutProfile)
+
+    val windowInstanceId = remember { "breakout-${UUID.randomUUID()}" }
+    val shellState = remember { WebShellState() }
+    val downloadManager = remember(activity) {
+        AuthenticatedDownloadManager(
+            context = activity,
+            isLockedProvider = { app.appLockManager.isLocked },
+        )
+    }
+    val downloadBanner by downloadManager.bannerState.collectAsState()
+
+    var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
+    var reloadToken by remember { mutableIntStateOf(0) }
+    var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        app.localNotificationManager.onPermissionResult(granted)
+    }
+
+    val safCreateDocLauncher = rememberLauncherForActivityResult(
+        contract = CreateDocumentWithMimeContract(),
+    ) { destUri ->
+        val source = pendingSafSource
+        pendingSafSource = null
+        if (destUri != null && source != null && !app.appLockManager.isLocked) {
+            downloadManager.copyToSafUri(
+                sourceUri = source.savedUri,
+                destinationUri = destUri,
+                filename = source.filename,
+                mimeType = source.mimeType,
+            )
+        }
+    }
+
+    fun routeSecondaryNewWindow(urlString: String) {
+        val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+        when (val decision = URLRoutingPolicy.classifyNewWindow(urlString, guard, latestLayoutProfile.supportsMultiWindow)) {
+            is NewWindowRoutingDecision.OpenAdjacentWindow -> {
+                MultiWindowLauncher.launchAdjacentWindow(
+                    activity = activity,
+                    request = WindowLaunchRequest(
+                        profileId = profile.id,
+                        urlString = decision.urlString,
+                        isBreakout = decision.isBreakout,
+                    ),
+                    originGuard = guard,
+                    isLocked = app.appLockManager.isLocked,
+                )
+            }
+
+            is NewWindowRoutingDecision.NavigateInPlace -> {
+                webControllerRef?.loadSameOriginUrl(decision.urlString)
+            }
+
+            is NewWindowRoutingDecision.PresentInAppSheet -> {
+                webControllerRef?.loadSameOriginUrl(decision.urlString)
+            }
+
+            is NewWindowRoutingDecision.OpenCustomTab -> {
+                webControllerRef?.openExternalUrlInCustomTab(decision.urlString)
+            }
+
+            is NewWindowRoutingDecision.OpenSystemUrl -> {
+                webControllerRef?.openSystemUrl(decision.urlString)
+            }
+
+            NewWindowRoutingDecision.Ignore -> Unit
+        }
+    }
+
+    fun handleHardwareAction(action: HardwareKeyAction): Boolean {
+        if (app.appLockManager.isLocked) return false
+        return when (action) {
+            is HardwareKeyAction.ForwardToWeb -> {
+                webControllerRef?.dispatchNativeKey(action.payload) == true
+            }
+
+            HardwareKeyAction.OpenCommandPalette -> {
+                val payload = HardwareKeyCatalog.commandPaletteFallbackWebPayload(shellState.isTerminalFocused)
+                webControllerRef?.dispatchNativeKey(payload) == true
+            }
+
+            HardwareKeyAction.Reload -> {
+                reloadToken += 1
+                true
+            }
+
+            HardwareKeyAction.NavigateBack -> {
+                webControllerRef?.goBackSameOriginOrDispatchFallback() == true
+            }
+
+            HardwareKeyAction.NewWindow -> {
+                if (!latestLayoutProfile.supportsMultiWindow) {
+                    false
+                } else {
+                    val current = shellState.currentUrl ?: targetUrl
+                    routeSecondaryNewWindow(current)
+                    true
+                }
+            }
+
+            HardwareKeyAction.OpenServerSwitcher -> false
+        }
+    }
+
+    val controller = remember(activity, profile.id, targetUrl) {
+        PocketWebViewController(
+            context = activity,
+            shellState = shellState,
+            isLockedProvider = { app.appLockManager.isLocked },
+            initialUrlOverride = targetUrl,
+            onDidFinishLoad = { profileId, epochMs ->
+                app.serverStore.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
+            },
+            onBridgeMessage = { message ->
+                when (message) {
+                    is BridgeMessage.SetAudioActive -> {
+                        app.audioFocusManager.setWebVoiceActive(windowInstanceId, message.active)
+                    }
+
+                    is BridgeMessage.Notify -> {
+                        val origin = profile.origin
+                        if (origin != null) {
+                            app.localNotificationManager.schedule(
+                                payload = message.payload,
+                                serverOrigin = origin,
+                                requestPermissionOnce = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.OpenWindow -> {
+                        val guard = webControllerRef?.currentOriginGuard
+                            ?: OriginGuard.fromUrlString(profile.urlString)
+                        val resolved = URLRoutingPolicy.resolveBridgeWindowUrl(
+                            hashOrUrl = message.hashOrUrl,
+                            profile = profile,
+                            originGuard = guard,
+                        )
+                        if (resolved != null) {
+                            routeSecondaryNewWindow(resolved)
+                        }
+                    }
+
+                    is BridgeMessage.ShowToast -> {
+                        Toast.makeText(context, message.payload.message, Toast.LENGTH_SHORT).show()
+                    }
+
+                    is BridgeMessage.SetKeepAwake -> {
+                        if (message.active) {
+                            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+
+                    else -> Unit
+                }
+            },
+            onDeepLink = { _ -> },
+            onNewWindowUrl = { url -> routeSecondaryNewWindow(url) },
+            onDownloadRequest = { url, userAgent, disposition, mime ->
+                val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+                val result = downloadManager.startDownload(
+                    urlString = url,
+                    userAgent = userAgent,
+                    contentDisposition = disposition,
+                    mimeType = mime,
+                    originGuard = guard,
+                )
+                if (result is DownloadValidationResult.CrossOriginBlocked) {
+                    webControllerRef?.openExternalUrlInCustomTab(result.urlString)
+                }
+            },
+            onVisitedUrl = { profileId, url ->
+                app.lastRouteStore.recordUrl(url, profileId)
+            },
+        )
+    }
+
+    DisposableEffect(controller) {
+        webControllerRef = controller
+        onControllerReady(controller)
+        onActivityHooksReady(
+            ShellActivityHooks(
+                handleHardwareAction = { action -> handleHardwareAction(action) },
+                supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
+                isTerminalFocused = { shellState.isTerminalFocused },
+                isShowingNativeModal = { false },
+            ),
+        )
+        onDispose {
+            onActivityHooksReady(null)
+            onControllerReady(null)
+            app.audioFocusManager.releaseInstance(windowInstanceId)
+            downloadManager.cancelAllAndClear()
+            controller.destroy()
+        }
+    }
+
+    LaunchedEffect(appLockState.isLocked) {
+        controller.setLockedMode(appLockState.isLocked)
+        if (appLockState.isLocked) {
+            pendingSafSource = null
+            shellState.isTerminalFocused = false
+            app.audioFocusManager.releaseAll()
+            downloadManager.cancelAllAndClear()
+        }
+    }
+
+    BackHandler(enabled = !appLockState.isLocked && shellState.canGoBack) {
+        controller.goBackIfPossible()
+    }
+
+    val backgroundColor = remember(appLockState.isLocked, shellState.loadError, shellState.themeSurface) {
+        if (!appLockState.isLocked && shellState.loadError == null) {
+            parseHexColorOrDefault(shellState.themeSurface.backgroundHex, PocketColors.Background)
+        } else {
+            PocketColors.Background
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(backgroundColor)
+            .onPreviewKeyEvent { keyEvent ->
+                hardwareKeyRouter.handleComposeKeyEvent(
+                    composeEvent = keyEvent,
+                    supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
+                    isTerminalFocused = shellState.isTerminalFocused,
+                    isLocked = app.appLockManager.isLocked,
+                    onAction = { action -> handleHardwareAction(action) },
+                )
+            }
+            .testTag("breakout.root"),
+    ) {
+        val isDarkChrome = shellState.loadError == null && shellState.themeSurface.prefersLightStatusBarContent
+        val barFg = if (isDarkChrome) PocketColors.ConsoleText else PocketColors.Text
+        val barSubFg = if (isDarkChrome) PocketColors.ConsoleText.copy(alpha = 0.72f) else PocketColors.TextDim
+        val barBorder = if (isDarkChrome) Color.White.copy(alpha = 0.12f) else PocketColors.Border
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp)
+                    .padding(horizontal = 8.dp)
+                    .testTag("breakout.topBar"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 6.dp),
+                ) {
+                    Text(
+                        text = if (isBreakout) "${profile.name} · Breakout" else "${profile.name} · Window",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = barFg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { reloadToken += 1 },
+                        enabled = !appLockState.isLocked,
+                        modifier = Modifier.testTag("breakout.reloadButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Reload",
+                            tint = barSubFg,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onCloseWindow,
+                        modifier = Modifier.testTag("breakout.closeButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close Window",
+                            tint = barSubFg,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = barBorder)
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                PocketWebViewHost(
+                    controller = controller,
+                    profile = profile,
+                    layoutProfile = layoutProfile,
+                    reloadToken = reloadToken,
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                if (shellState.isLoading && !appLockState.isLocked) {
+                    LinearProgressIndicator(
+                        progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
+                        color = PocketColors.Accent,
+                        trackColor = Color.Transparent,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .align(Alignment.TopCenter),
+                    )
+                }
+
+                val loadError = shellState.loadError
+                if (loadError != null && !appLockState.isLocked) {
+                    ConnectionBanner(
+                        failure = loadError,
+                        serverName = profile.name,
+                        serverUrl = shellState.currentUrl ?: targetUrl,
+                        onRetry = {
+                            if (!app.appLockManager.isLocked) {
+                                reloadToken += 1
+                            }
+                        },
+                        onSwitchServer = onCloseWindow,
+                    )
+                }
+
+                val activeBanner = downloadBanner
+                if (activeBanner != null && !appLockState.isLocked) {
+                    DownloadBanner(
+                        state = activeBanner,
+                        onSaveAsSaf = { completed ->
+                            pendingSafSource = completed
+                            safCreateDocLauncher.launch(completed.filename to completed.mimeType)
+                        },
+                        onDismiss = { downloadManager.dismissBanner() },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                }
+            }
+        }
+
+        if (appLockState.isLocked) {
+            LockScreenOverlay(
+                appLockState = appLockState,
+                onUnlockClick = { app.appLockManager.requestUnlock(activity) },
+            )
+        }
+    }
+}

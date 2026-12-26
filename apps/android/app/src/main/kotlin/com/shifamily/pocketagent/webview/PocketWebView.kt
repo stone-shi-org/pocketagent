@@ -7,6 +7,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -27,7 +29,6 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -45,9 +46,14 @@ import com.shifamily.pocketagent.core.BridgeDecodeResult
 import com.shifamily.pocketagent.core.BridgeFrameContext
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.BridgeMessageDecoder
-import com.shifamily.pocketagent.core.BridgePlatform
+import com.shifamily.pocketagent.core.DeviceLayoutClassifier
+import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
+import com.shifamily.pocketagent.core.LocalNetworkClassifier
+import com.shifamily.pocketagent.core.NativeKeyEventPayload
+import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.ServerProfile
@@ -67,48 +73,70 @@ class WebShellState {
     var themeSurface: ThemeSurfacePayload by mutableStateOf(ThemeSurfacePayload.DEFAULT_LIGHT)
     var isAuthenticated: Boolean by mutableStateOf(false)
     var canGoBack: Boolean by mutableStateOf(false)
+    var isTerminalFocused: Boolean by mutableStateOf(false)
 }
 
 /**
- * Controller managing a single persistent Chromium [WebView] instance locked to the
- * active [ServerProfile]'s exact origin.
+ * Controller managing a persistent Chromium [WebView] instance locked to the active
+ * [ServerProfile]'s exact origin.
  *
  * - Persists `HttpOnly` session cookies in Chromium's [CookieManager] (explicitly flushed).
  * - Injects `assets/BridgeScript.js` via `WebViewCompat.addDocumentStartJavaScript` strictly
- *   on `originGuard.allowedOriginRules()`.
+ *   on `originGuard.allowedOriginRules()`, exposing Phase 1 capabilities (`localNotify`,
+ *   `audioSession`, and live `multiWindow`).
  * - Receives JS -> Kotlin bridge messages via `WebViewCompat.addWebMessageListener` strictly
- *   on `originGuard.allowedOriginRules()`, double-checking `isMainFrame` + [OriginGuard] +
+ *   on `originGuard.allowedOriginRules()`, verifying `isMainFrame` + [OriginGuard] +
  *   [BridgeMessageDecoder] + [AppLockPolicy].
- * - Enforces same-origin navigation/redirect rules and hands external HTTP(S) links to
- *   Chrome Custom Tabs.
+ * - Dispatches origin-verified `pocketagent:native-key` and `pocketagent:navigate` events
+ *   with `cancelable: true` so `TerminalPage` and web fallback handlers coordinate cleanly.
+ * - Routes `window.open` / `target="_blank"` through `WebViewTransport` and hands downloads
+ *   to `onDownloadRequest` (same-origin OkHttp / cross-origin Custom Tabs without cookies).
  */
 class PocketWebViewController(
     context: Context,
     val shellState: WebShellState,
     private val isLockedProvider: () -> Boolean,
+    private val initialUrlOverride: String? = null,
     private val onDidFinishLoad: (profileId: String, epochMs: Long) -> Unit,
     private val onBridgeMessage: (BridgeMessage) -> Unit,
     private val onDeepLink: (PocketAgentDeepLink) -> Unit,
+    private val onNewWindowUrl: (String) -> Unit = {},
+    private val onDownloadRequest: (
+        url: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimeType: String,
+    ) -> Unit = { _, _, _, _ -> },
+    private val onVisitedUrl: (profileId: String, url: String) -> Unit = { _, _ -> },
 ) {
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val bridgeTemplate: String by lazy {
         appContext.assets.open(BRIDGE_ASSET_NAME).bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
+    private val keyPayloadJson = Json { encodeDefaults = true }
 
     private var activeProfile: ServerProfile? = null
     private var activeOriginGuard: OriginGuard? = null
-    private var activePlatform: BridgePlatform = BridgePlatform.ANDROID
+    private var activeLayoutProfile: DeviceLayoutProfile = DeviceLayoutClassifier.classify(412, 915)
     private var scriptHandler: ScriptHandler? = null
     private var webMessageListenerRegistered: Boolean = false
+    private var installedBridgeProfileId: String? = null
+    private var installedBridgeOrigin: String? = null
     private var lastLoadedProfileId: String? = null
     private var lastLoadedUrl: String? = null
+    private var isDestroyed: Boolean = false
+
+    val currentOriginGuard: OriginGuard?
+        get() = activeOriginGuard
 
     val webView: WebView = createConfiguredWebView(context)
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createConfiguredWebView(context: Context): WebView {
-        if (BuildConfig.DEBUG) {
+        if (BuildConfig.DEBUG && !webContentsDebuggingEnabled) {
             WebView.setWebContentsDebuggingEnabled(true)
+            webContentsDebuggingEnabled = true
         }
         return WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -137,46 +165,86 @@ class PocketWebViewController(
             cookieManager.setAcceptCookie(true)
             cookieManager.setAcceptThirdPartyCookies(this, false)
 
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                if (isDestroyed || isLockedProvider()) return@setDownloadListener
+                onDownloadRequest(
+                    url.orEmpty(),
+                    userAgent.orEmpty(),
+                    contentDisposition.orEmpty(),
+                    mimetype.orEmpty(),
+                )
+            }
+
             webViewClient = PocketWebViewClient()
             webChromeClient = PocketWebChromeClient()
         }
     }
 
-    fun bindServer(profile: ServerProfile, platform: BridgePlatform, forceReload: Boolean = false) {
+    fun bindServer(
+        profile: ServerProfile,
+        layoutProfile: DeviceLayoutProfile,
+        forceReload: Boolean = false,
+    ) {
+        if (isDestroyed) return
         val guard = OriginGuard.fromUrlString(profile.urlString)
-        val profileChanged = lastLoadedProfileId != profile.id || lastLoadedUrl != profile.urlString
-        val platformChanged = activePlatform != platform
+        val desiredUrl = initialUrlOverride?.takeIf { guard?.isSameOriginNavigation(it) == true }
+            ?: profile.urlString
+        val profileChanged = lastLoadedProfileId != profile.id || lastLoadedUrl != desiredUrl
+        val layoutChanged = activeLayoutProfile.bridgePlatform != layoutProfile.bridgePlatform ||
+            activeLayoutProfile.supportsMultiWindow != layoutProfile.supportsMultiWindow ||
+            activeLayoutProfile.layoutKind != layoutProfile.layoutKind
 
         activeProfile = profile
         activeOriginGuard = guard
-        activePlatform = platform
+        activeLayoutProfile = layoutProfile
 
-        if (profileChanged || platformChanged) {
-            installOriginScopedBridge(profile = profile, originGuard = guard, platform = platform)
-        }
-
-        if (!profileChanged && platformChanged && guard != null) {
-            // Live foldable open/close or tablet rotation: update the tablet CSS class in-place
-            // without reloading the active page or dropping terminal/chat WebSockets.
-            syncLiveTabletClass(platform == BridgePlatform.ANDROID_TABLET, guard)
+        val desiredOrigin = guard?.allowedOrigin?.serialized
+        val bridgeOriginChanged = installedBridgeProfileId != profile.id || installedBridgeOrigin != desiredOrigin
+        if (bridgeOriginChanged) {
+            // Only (re-)register WebMessageListener and DocumentStartJavaScript when the profile
+            // or allowed origin actually changes. Removing/re-adding them mid-navigation on posture
+            // updates triggers a Chromium WebView native crash (OriginMatcher / JsCommunicationHost).
+            installOriginScopedBridge(
+                profile = profile,
+                originGuard = guard,
+                layoutProfile = layoutProfile,
+            )
+            installedBridgeProfileId = profile.id
+            installedBridgeOrigin = desiredOrigin
+        } else if (!profileChanged && layoutChanged && guard != null) {
+            // Live foldable open/half/close or tablet split-screen transition: update
+            // `platform`, `capabilities.multiWindow`, posture attribute, and root CSS classes
+            // in-place without reloading the page or touching WebMessageListener registrations.
+            syncLiveLayout(layoutProfile, guard)
         }
 
         if (profileChanged || forceReload) {
             shellState.loadError = null
             shellState.isLoading = true
             shellState.estimatedProgress = 0.08f
+            shellState.isTerminalFocused = false
             if (profileChanged) {
                 shellState.hasLoadedOnce = false
-                shellState.currentUrl = profile.urlString
+                shellState.currentUrl = desiredUrl
                 shellState.themeSurface = ThemeSurfacePayload.DEFAULT_LIGHT
             }
             lastLoadedProfileId = profile.id
-            lastLoadedUrl = profile.urlString
-            webView.loadUrl(profile.urlString)
+            lastLoadedUrl = desiredUrl
+            webView.loadUrl(desiredUrl)
         }
     }
 
+    fun loadSameOriginUrl(urlString: String) {
+        if (isDestroyed || isLockedProvider()) return
+        val guard = activeOriginGuard ?: return
+        if (!guard.isSameOriginNavigation(urlString)) return
+        shellState.loadError = null
+        shellState.currentUrl = urlString
+        webView.loadUrl(urlString)
+    }
+
     fun reload() {
+        if (isDestroyed) return
         val profile = activeProfile ?: return
         shellState.loadError = null
         shellState.isLoading = true
@@ -186,15 +254,19 @@ class PocketWebViewController(
         if (current != null && guard != null && guard.isSameOriginNavigation(current)) {
             webView.reload()
         } else {
-            webView.loadUrl(profile.urlString)
+            val target = initialUrlOverride?.takeIf { guard?.isSameOriginNavigation(it) == true }
+                ?: profile.urlString
+            webView.loadUrl(target)
         }
     }
 
     fun clearWebCachePreservingCookies() {
+        if (isDestroyed) return
         webView.clearCache(true)
     }
 
     fun clearSessionCookiesAndState() {
+        if (isDestroyed) return
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
         webView.clearCache(true)
@@ -210,49 +282,165 @@ class PocketWebViewController(
     }
 
     fun goBackIfPossible(): Boolean {
+        if (isDestroyed) return false
         if (webView.canGoBack()) {
-            webView.goBack()
-            return true
+            val history = webView.copyBackForwardList()
+            val prevIndex = history.currentIndex - 1
+            val prevUrl = if (prevIndex >= 0) history.getItemAtIndex(prevIndex)?.url else null
+            val guard = activeOriginGuard
+            if (prevUrl != null && guard != null && guard.isSameOriginNavigation(prevUrl)) {
+                webView.goBack()
+                return true
+            }
         }
         return false
     }
 
-    fun dispatchNavigateEvent(route: String?, action: String? = null) {
-        val guard = activeOriginGuard ?: return
-        val currentUrl = webView.url ?: return
-        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return
-        if (isLockedProvider()) return
+    /** Goes back inside same-origin WebView history or dispatches `Ctrl+[` web fallback. */
+    fun goBackSameOriginOrDispatchFallback(): Boolean {
+        if (isLockedProvider()) return false
+        if (goBackIfPossible()) return true
+        return dispatchNativeKey(HardwareKeyCatalog.navigateBackFallbackWebPayload)
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-key` `CustomEvent`
+     * (`cancelable: true`) to the active main frame. Blocked while App Lock is active.
+     */
+    fun dispatchNativeKey(payload: NativeKeyEventPayload): Boolean {
+        if (isDestroyed) return false
+        if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLockedProvider())) {
+            return false
+        }
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+
+        val detailJson = keyPayloadJson.encodeToString(payload)
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-key', {
+                  detail: $detailJson,
+                  cancelable: true
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:navigate` `CustomEvent`
+     * (`cancelable: true`) to the active main frame. Blocked while App Lock is active.
+     */
+    fun dispatchNavigateEvent(
+        route: String?,
+        action: String? = null,
+        notificationTag: String? = null,
+    ): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
 
         val detailJson = Json.encodeToString(
             buildJsonObject {
                 if (route != null) put("route", route)
                 if (action != null) put("action", action)
+                if (notificationTag != null) put("notificationTag", notificationTag)
             },
         )
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
         val js = """
             (function() {
               try {
                 if (window !== window.top) return;
-                if (window.location.origin !== ${Json.encodeToString(guard.allowedOrigin.serialized)}) return;
-                window.dispatchEvent(new CustomEvent('pocketagent:navigate', { detail: $detailJson }));
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:navigate', {
+                  detail: $detailJson,
+                  cancelable: true
+                }));
               } catch (_) {}
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    fun openExternalUrlInCustomTab(urlString: String) {
+        if (!AppLockPolicy.allows(AppLockGatedEvent.EXTERNAL_NAVIGATION, isLocked = isLockedProvider())) {
+            return
+        }
+        val uri = Uri.parse(urlString)
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return
+
+        val customTabsIntent = CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .build()
+        customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            customTabsIntent.launchUrl(appContext, uri)
+        } catch (_: ActivityNotFoundException) {
+            try {
+                val fallback = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                appContext.startActivity(fallback)
+            } catch (_: Exception) {
+                // No browser installed on device.
+            }
+        }
+    }
+
+    fun openSystemUrl(urlString: String) {
+        if (!AppLockPolicy.allows(AppLockGatedEvent.EXTERNAL_NAVIGATION, isLocked = isLockedProvider())) {
+            return
+        }
+        val uri = Uri.parse(urlString)
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "mailto" && scheme != "tel") return
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+        } catch (_: Exception) {
+        }
     }
 
     fun onPause() {
+        if (isDestroyed) return
         flushCookies()
         webView.onPause()
     }
 
     fun onResume() {
+        if (isDestroyed) return
         webView.onResume()
     }
 
+    /** Prevents hardware keystrokes or focus from leaking into the hidden WebView while locked. */
+    fun setLockedMode(locked: Boolean) {
+        if (isDestroyed) return
+        if (locked) {
+            shellState.isTerminalFocused = false
+            webView.clearFocus()
+            webView.isFocusable = false
+            webView.isFocusableInTouchMode = false
+        } else {
+            webView.isFocusable = true
+            webView.isFocusableInTouchMode = true
+        }
+    }
+
     fun destroy() {
+        if (isDestroyed) return
+        isDestroyed = true
         flushCookies()
         removeOriginScopedBridge()
+        webView.setDownloadListener(null)
         webView.stopLoading()
         webView.destroy()
     }
@@ -271,23 +459,28 @@ class PocketWebViewController(
             }
         }
         webMessageListenerRegistered = false
+        installedBridgeProfileId = null
+        installedBridgeOrigin = null
     }
 
     private fun installOriginScopedBridge(
         profile: ServerProfile,
         originGuard: OriginGuard?,
-        platform: BridgePlatform,
+        layoutProfile: DeviceLayoutProfile,
     ) {
         removeOriginScopedBridge()
         if (originGuard == null) return
 
         val allowedOrigins = originGuard.allowedOriginRules()
         val config = BridgeBootstrapConfig(
-            platform = platform,
+            platform = layoutProfile.bridgePlatform,
             appVersion = BuildConfig.VERSION_NAME,
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
-            capabilities = BridgeCapabilities(),
+            posture = layoutProfile.layoutKind.wireValue,
+            capabilities = BridgeCapabilities.forAndroidPhase1(
+                supportsMultiWindow = layoutProfile.supportsMultiWindow,
+            ),
         )
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
@@ -296,6 +489,7 @@ class PocketWebViewController(
                 BRIDGE_CHANNEL_NAME,
                 allowedOrigins,
             ) { view: WebView, message: WebMessageCompat, sourceOrigin: Uri, isMainFrame: Boolean, _ ->
+                if (isDestroyed) return@addWebMessageListener
                 val guard = activeOriginGuard
                 val frameContext = BridgeFrameContext(
                     sourceOrigin = sourceOrigin.toString(),
@@ -321,6 +515,10 @@ class PocketWebViewController(
                                 shellState.themeSurface = decodedMessage.payload
                             }
 
+                            is BridgeMessage.SetTerminalFocused -> {
+                                shellState.isTerminalFocused = decodedMessage.focused
+                            }
+
                             else -> Unit
                         }
                         onBridgeMessage(decodedMessage)
@@ -340,46 +538,27 @@ class PocketWebViewController(
         }
     }
 
-    private fun syncLiveTabletClass(isTablet: Boolean, guard: OriginGuard) {
+    private fun syncLiveLayout(layoutProfile: DeviceLayoutProfile, guard: OriginGuard) {
+        if (isDestroyed) return
         val currentUrl = webView.url ?: return
         if (!guard.isAllowed(currentUrl, isMainFrame = true)) return
         val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val detailJson = Json.encodeToString(
+            buildJsonObject {
+                put("platform", layoutProfile.bridgePlatform.wireValue)
+                put("multiWindow", layoutProfile.supportsMultiWindow)
+                put("posture", layoutProfile.layoutKind.wireValue)
+            },
+        )
         val js = """
             (function() {
               try {
                 if (window !== window.top || window.location.origin !== $expectedOrigin) return;
-                var root = document.documentElement;
-                if (!root || !root.classList) return;
-                root.classList.add('android-native');
-                root.classList.toggle('android-native-tablet', ${if (isTablet) "true" else "false"});
+                window.dispatchEvent(new CustomEvent('__pa_android_layout_sync', { detail: $detailJson }));
               } catch (_) {}
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
-    }
-
-    private fun openExternalUrlInCustomTab(urlString: String) {
-        if (!AppLockPolicy.allows(AppLockGatedEvent.EXTERNAL_NAVIGATION, isLocked = isLockedProvider())) {
-            return
-        }
-        val uri = Uri.parse(urlString)
-        val scheme = uri.scheme?.lowercase()
-        if (scheme != "http" && scheme != "https") return
-
-        val customTabsIntent = CustomTabsIntent.Builder()
-            .setShowTitle(true)
-            .build()
-        customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            customTabsIntent.launchUrl(appContext, uri)
-        } catch (_: ActivityNotFoundException) {
-            try {
-                val fallback = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                appContext.startActivity(fallback)
-            } catch (_: Exception) {
-                // No browser installed on device.
-            }
-        }
     }
 
     private inner class PocketWebViewClient : WebViewClient() {
@@ -392,6 +571,13 @@ class PocketWebViewController(
                 val parsed = PocketAgentDeepLink.parse(urlString)
                 if (parsed != null) {
                     onDeepLink(parsed)
+                }
+                return true
+            }
+
+            if (scheme == "mailto" || scheme == "tel") {
+                if (request.isForMainFrame) {
+                    openSystemUrl(urlString)
                 }
                 return true
             }
@@ -418,6 +604,26 @@ class PocketWebViewController(
             shellState.isLoading = true
             shellState.currentUrl = url
             shellState.canGoBack = view.canGoBack()
+            shellState.isTerminalFocused = false
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            super.doUpdateVisitedHistory(view, url, isReload)
+            shellState.currentUrl = url
+            shellState.canGoBack = view.canGoBack()
+            val profile = activeProfile
+            val guard = activeOriginGuard
+            if (profile != null && url != null && guard != null && guard.isSameOriginNavigation(url)) {
+                onVisitedUrl(profile.id, url)
+            }
+        }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            super.onPageCommitVisible(view, url)
+            val guard = activeOriginGuard
+            if (url != null && guard != null && guard.isSameOriginNavigation(url)) {
+                syncLiveLayout(activeLayoutProfile, guard)
+            }
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
@@ -434,6 +640,8 @@ class PocketWebViewController(
             val guard = activeOriginGuard
             if (profile != null && shellState.loadError == null && url != null && guard != null && guard.isSameOriginNavigation(url)) {
                 shellState.hasLoadedOnce = true
+                syncLiveLayout(activeLayoutProfile, guard)
+                onVisitedUrl(profile.id, url)
                 onDidFinishLoad(profile.id, System.currentTimeMillis())
             }
         }
@@ -520,22 +728,62 @@ class PocketWebViewController(
             isUserGesture: Boolean,
             resultMsg: Message?,
         ): Boolean {
-            if (!isUserGesture) return false
-            val targetUrl = view.hitTestResult.extra ?: return false
-            val guard = activeOriginGuard
-            if (guard != null && guard.isSameOriginNavigation(targetUrl)) {
-                view.loadUrl(targetUrl)
-            } else {
-                openExternalUrlInCustomTab(targetUrl)
+            if (!isUserGesture || isDestroyed || isLockedProvider()) return false
+
+            val transport = resultMsg?.obj as? WebView.WebViewTransport
+            if (transport == null) {
+                val hitUrl = view.hitTestResult.extra
+                if (!hitUrl.isNullOrBlank()) {
+                    onNewWindowUrl(hitUrl)
+                }
+                return false
             }
-            return false
+
+            // Capture window.open(url) / target="_blank" URLs reliably even from <button> click
+            // handlers (Notes Breakout, Ink Breakout, Artifacts) where hitTestResult.extra is null.
+            val tempWebView = WebView(view.context).apply {
+                settings.javaScriptEnabled = false
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+            }
+            var cleanedUp = false
+            val cleanup = Runnable {
+                if (!cleanedUp) {
+                    cleanedUp = true
+                    try {
+                        tempWebView.stopLoading()
+                        tempWebView.destroy()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            tempWebView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    tempView: WebView,
+                    request: WebResourceRequest,
+                ): Boolean {
+                    if (!cleanedUp) {
+                        mainHandler.removeCallbacks(cleanup)
+                        val targetUrl = request.url?.toString()
+                        cleanup.run()
+                        if (!targetUrl.isNullOrBlank()) {
+                            onNewWindowUrl(targetUrl)
+                        }
+                    }
+                    return true
+                }
+            }
+            mainHandler.postDelayed(cleanup, TEMP_WINDOW_CLEANUP_TIMEOUT_MS)
+            transport.webView = tempWebView
+            resultMsg.sendToTarget()
+            return true
         }
     }
 
     private fun mapWebViewError(errorCode: Int, description: String?, failingUrl: String?): HealthProbeFailure {
         val desc = description?.takeIf { it.isNotBlank() } ?: "Unable to load page."
-        val isLoopback = failingUrl?.let { com.shifamily.pocketagent.core.Origin.fromUrlString(it)?.host }
-            ?.let { com.shifamily.pocketagent.core.LocalNetworkClassifier.isLoopback(it) } == true
+        val isLoopback = failingUrl?.let { Origin.fromUrlString(it)?.host }
+            ?.let { LocalNetworkClassifier.isLoopback(it) } == true
 
         return when (errorCode) {
             WebViewClient.ERROR_TIMEOUT -> HealthProbeFailure(
@@ -581,6 +829,10 @@ class PocketWebViewController(
     companion object {
         const val BRIDGE_CHANNEL_NAME = "__pocketAgentAndroidChannel"
         private const val BRIDGE_ASSET_NAME = "BridgeScript.js"
+        private const val TEMP_WINDOW_CLEANUP_TIMEOUT_MS = 5_000L
+
+        @Volatile
+        private var webContentsDebuggingEnabled: Boolean = false
     }
 }
 
@@ -588,12 +840,22 @@ class PocketWebViewController(
 fun PocketWebViewHost(
     controller: PocketWebViewController,
     profile: ServerProfile,
-    platform: BridgePlatform,
+    layoutProfile: DeviceLayoutProfile,
     reloadToken: Int,
     modifier: Modifier = Modifier,
 ) {
-    LaunchedEffect(profile.id, profile.urlString, platform) {
-        controller.bindServer(profile = profile, platform = platform, forceReload = false)
+    LaunchedEffect(
+        profile.id,
+        profile.urlString,
+        layoutProfile.bridgePlatform,
+        layoutProfile.supportsMultiWindow,
+        layoutProfile.layoutKind,
+    ) {
+        controller.bindServer(
+            profile = profile,
+            layoutProfile = layoutProfile,
+            forceReload = false,
+        )
     }
 
     LaunchedEffect(reloadToken) {

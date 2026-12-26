@@ -70,6 +70,7 @@ dependencies {
   implementation(libs.androidx.browser)
   implementation(libs.androidx.webkit)
   implementation(libs.androidx.window)
+  implementation(libs.okhttp)
   implementation(libs.tink.android)
 
   // Jetpack Compose + Material 3

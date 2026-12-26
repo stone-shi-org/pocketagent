@@ -4,17 +4,28 @@ import android.app.Application
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
- * Application container owning the encrypted [ServerStore] and process-scoped [AppLockManager].
+ * Application container owning the encrypted [ServerStore], process-scoped [AppLockManager],
+ * ref-counted [AudioFocusManager], [LocalNotificationManager], and [LastRouteStore].
  *
  * Uses [ProcessLifecycleOwner] so App Lock engages when the whole app backgrounds,
- * without falsely locking on configuration changes, fold/unfold transitions, or BiometricPrompt overlays.
+ * without falsely locking on configuration changes, fold/unfold transitions, Split-Screen
+ * breakout launches, or BiometricPrompt overlays.
  */
 class PocketAgentApplication : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     lateinit var serverStore: ServerStore
         private set
@@ -22,11 +33,32 @@ class PocketAgentApplication : Application() {
     lateinit var appLockManager: AppLockManager
         private set
 
+    lateinit var audioFocusManager: AudioFocusManager
+        private set
+
+    lateinit var localNotificationManager: LocalNotificationManager
+        private set
+
+    lateinit var lastRouteStore: LastRouteStore
+        private set
+
     override fun onCreate() {
         super.onCreate()
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
         appLockManager = AppLockManager(this)
+        audioFocusManager = AudioFocusManager(this)
+        localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
+        lastRouteStore = LastRouteStore()
+
+        // Immediately abandon AudioFocus whenever App Lock engages (background or Lock Now).
+        appScope.launch {
+            appLockManager.uiState.collect { state ->
+                if (state.isLocked) {
+                    audioFocusManager.releaseAll()
+                }
+            }
+        }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {

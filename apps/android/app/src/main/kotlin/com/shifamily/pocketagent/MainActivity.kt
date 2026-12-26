@@ -2,6 +2,9 @@ package com.shifamily.pocketagent
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.Menu
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -11,24 +14,35 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.DeepLinkRouter
+import com.shifamily.pocketagent.core.DeferredUnlockEvent
+import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
+import com.shifamily.pocketagent.input.HardwareKeyRouter
+import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.ui.screens.RootShellScreen
+import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import kotlinx.coroutines.launch
 
 /**
- * Single-activity universal shell for Android Phones, Foldables, and Tablets.
+ * Primary universal shell Activity for Android Phones, Foldables, and Tablets.
  *
- * Extends [AppCompatActivity] (`FragmentActivity`) so `BiometricPrompt` works reliably.
- * Applies `WindowManager.LayoutParams.FLAG_SECURE` whenever App Lock is active (and
- * proactively on user-leave when App Lock is enabled) so screenshots and Recents thumbnails
- * never leak session content.
+ * - Extends [AppCompatActivity] (`FragmentActivity`) for `BiometricPrompt`.
+ * - Coordinates `WindowManager.LayoutParams.FLAG_SECURE` whenever App Lock is active (and
+ *   proactively on user-leave when App Lock is enabled).
+ * - Routes `pocketagent://` deep links and local notification taps through `DeferredUnlockBuffer`.
+ * - Captures closed-catalog hardware keyboard shortcuts via `dispatchKeyEvent` / `onKeyShortcut`
+ *   / Compose `onPreviewKeyEvent` and exposes them in Android's `Meta+/` shortcut HUD
+ *   (`onProvideKeyboardShortcuts`), blocking all routing while App Lock is active.
  */
 class MainActivity : AppCompatActivity() {
 
-    private val pendingDeepLink = mutableStateOf<PocketAgentDeepLink?>(null)
+    private val pendingIncomingEvent = mutableStateOf<DeferredUnlockEvent?>(null)
     private var webViewController: PocketWebViewController? = null
+    private var shellHooks: ShellActivityHooks? = null
+    private val hardwareKeyRouter = HardwareKeyRouter()
 
     private val app: PocketAgentApplication
         get() = application as PocketAgentApplication
@@ -54,9 +68,14 @@ class MainActivity : AppCompatActivity() {
                     activity = this,
                     store = app.serverStore,
                     appLockManager = app.appLockManager,
-                    incomingDeepLink = pendingDeepLink.value,
-                    onDeepLinkConsumed = { pendingDeepLink.value = null },
+                    audioFocusManager = app.audioFocusManager,
+                    localNotificationManager = app.localNotificationManager,
+                    lastRouteStore = app.lastRouteStore,
+                    hardwareKeyRouter = hardwareKeyRouter,
+                    incomingEvent = pendingIncomingEvent.value,
+                    onIncomingEventConsumed = { pendingIncomingEvent.value = null },
                     onControllerReady = { controller -> webViewController = controller },
+                    onActivityHooksReady = { hooks -> shellHooks = hooks },
                 )
             }
         }
@@ -66,6 +85,51 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val hooks = shellHooks
+        if (hooks != null && !hooks.isShowingNativeModal()) {
+            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                event = event,
+                supportsMultiWindow = hooks.supportsMultiWindow(),
+                isTerminalFocused = hooks.isTerminalFocused(),
+                isLocked = app.appLockManager.isLocked,
+                onAction = hooks.handleHardwareAction,
+            )
+            if (handled) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
+        if (app.appLockManager.isLocked) return true
+        val hooks = shellHooks
+        if (hooks != null && !hooks.isShowingNativeModal()) {
+            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                event = event,
+                supportsMultiWindow = hooks.supportsMultiWindow(),
+                isTerminalFocused = hooks.isTerminalFocused(),
+                isLocked = app.appLockManager.isLocked,
+                onAction = hooks.handleHardwareAction,
+            )
+            if (handled) return true
+        }
+        return super.onKeyShortcut(keyCode, event)
+    }
+
+    override fun onProvideKeyboardShortcuts(
+        data: MutableList<KeyboardShortcutGroup>,
+        menu: Menu?,
+        deviceId: Int,
+    ) {
+        super.onProvideKeyboardShortcuts(data, menu, deviceId)
+        val hooks = shellHooks ?: return
+        val groups = hardwareKeyRouter.buildKeyboardShortcutGroups(
+            supportsMultiWindow = hooks.supportsMultiWindow(),
+            isLocked = app.appLockManager.isLocked,
+        )
+        data.addAll(groups)
     }
 
     override fun onResume() {
@@ -94,9 +158,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        val dataUri = intent?.dataString ?: return
+        if (intent == null) return
+
+        if (intent.action == LocalNotificationManager.ACTION_OPEN_FROM_NOTIFICATION) {
+            val rawHash = intent.getStringExtra(LocalNotificationManager.EXTRA_HASH_ROUTE) ?: return
+            val safeHash = DeepLinkRouter.normalizeHashRoute(rawHash) ?: return
+            val origin = intent.getStringExtra(LocalNotificationManager.EXTRA_ORIGIN)
+            val tag = intent.getStringExtra(LocalNotificationManager.EXTRA_TAG)
+            val kind = intent.getStringExtra(LocalNotificationManager.EXTRA_KIND)
+                ?.let { NativeNotificationKind.fromWire(it) }
+                ?: NativeNotificationKind.INFO
+            pendingIncomingEvent.value = DeferredUnlockEvent.NotificationTap(
+                hashRoute = safeHash,
+                expectedOriginSerialized = origin,
+                notificationTag = tag,
+                kind = kind,
+            )
+            return
+        }
+
+        val dataUri = intent.dataString ?: return
         val parsed = PocketAgentDeepLink.parse(dataUri) ?: return
-        pendingDeepLink.value = parsed
+        pendingIncomingEvent.value = DeferredUnlockEvent.DeepLink(parsed)
     }
 
     private fun applyFlagSecure(secure: Boolean) {

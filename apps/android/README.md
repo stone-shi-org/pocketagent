@@ -11,15 +11,23 @@ This directory intentionally contains **zero `package.json` files** so `pnpm` wo
   - `ServerProfile`, `ServerKind`, `ServerURLNormalizer`, `LocalNetworkClassifier` — URL validation/normalization and local/remote network classification.
   - `ServerStore`, `ServerStorePersistence`, `ServerLifecycleCleanupPolicy` — Saved server profiles CRUD and cleanup classification.
   - `HealthProbeClient`, `HealthPayload`, `TransportNotice`, `SameOriginRedirectPolicy`, `UrlConnectionHttpTransport` — Live `GET /health` probing, Hub vs standalone detection (`GET /api/auth/hub-bind`), and cross-origin redirect refusal.
-  - `BridgeMessage`, `BridgeBootstrapConfig`, `BridgeCapabilities`, `BridgeMessageDecoder` — Strict origin-verified, allowlisted JS ↔ Kotlin bridge codec.
-  - `PocketAgentDeepLink`, `QuickAction`, `DeepLinkAction` — Zero-secret `pocketagent://` URI parser (never auto-connecting untrusted URLs).
-  - `AppLockPolicy`, `DeferredUnlockBuffer` — Exhaustive App Lock gating rules for deep links, bridge messages, toggles, and `FLAG_SECURE`.
+  - `BridgeMessage`, `BridgeBootstrapConfig`, `BridgeCapabilities`, `BridgeMessageDecoder` — Strict origin-verified, allowlisted JS ↔ Kotlin bridge codec (Phase 1 enables `localNotify`, `audioSession`, and live `multiWindow`).
+  - `DeviceLayoutPolicy`, `WindowLaunchRequest`, `URLRoutingPolicy` — Jetpack WindowManager `FoldingFeature` posture classification (`phone`, `fold-closed`, `fold-open`, `fold-tabletop`, `fold-book`, `tablet`) and Split-Screen / in-app sheet routing.
+  - `HardwareKeyCatalog` — Closed hardware keyboard shortcut catalog (`Esc`, `Ctrl+C/D/Z/L/R`, `Ctrl+K`, `Ctrl+R`, `Ctrl+Shift+S`, `Ctrl+[`, `Ctrl+N`) with App Lock blocking.
+  - `PocketAgentDeepLink`, `DeepLinkRouter`, `LastRouteStore` — Zero-secret `pocketagent://` URI parser and safe `#/...` hash router (`agents`, `notes`, `daily-note`, `ink`, `native-capture`, `voice`, `inbox`).
+  - `AudioFocusPolicy`, `DownloadPolicy` (`FilenameSanitizer`, `DownloadRequestValidator`), `NotificationPolicy` — Ref-counted audio lease tracker, download sanitization/origin checks, and strictly generic local notification alerts.
+  - `AppLockPolicy`, `DeferredUnlockBuffer` — Exhaustive App Lock gating rules for deep links, notification taps, bridge messages, hardware shortcuts, downloads, toggles, and `FLAG_SECURE`.
 - **`:app`** (`apps/android/app/`) — Android application (`com.shifamily.pocketagent`):
+  - `MainActivity.kt` & `BreakoutActivity.kt` + `multiwindow/MultiWindowLauncher.kt` — Adjacent Split-Screen breakout windows (`FLAG_ACTIVITY_LAUNCH_ADJACENT | FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_MULTIPLE_TASK`) on tablets and unfolded foldables, plus `InAppWebSheet` on phones / closed foldables.
+  - `input/HardwareKeyRouter.kt` — Activity (`dispatchKeyEvent`, `onKeyShortcut`, `onProvideKeyboardShortcuts`) + Compose (`onPreviewKeyEvent`) hardware keyboard capture dispatching `OriginGuard`-checked `pocketagent:native-key` (`cancelable: true`).
+  - `audio/AudioFocusManager.kt` — Process-scoped `AudioFocusRequest` (`USAGE_VOICE_COMMUNICATION`, BLE Audio / Bluetooth SCO routing via API 31+ `setCommunicationDevice`) with clean release on teardown/lock.
+  - `download/AuthenticatedDownloadManager.kt` — `OkHttp` authenticated downloads (same-origin cookies, `SameOriginRedirectPolicy`, `FilenameSanitizer`) into scoped `MediaStore.Downloads` with 1-tap Android SAF `ACTION_CREATE_DOCUMENT` ("Save As…").
+  - `notifications/LocalNotificationManager.kt` — Notification Channels (`pocketagent_approvals`, `pocketagent_sessions`), strictly generic text (never auto-approving), and API 33+ `POST_NOTIFICATIONS` permission flow.
   - `security/EncryptedServerStorePersistence.kt` — Android Keystore + Google Tink AEAD (`AES256_GCM`) encrypted `ServerStore` storage in `noBackupFilesDir`, excluded from Auto Backup via `backup_rules.xml` and `data_extraction_rules.xml`.
   - `security/AppLockManager.kt` — Opt-in `BiometricPrompt` (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL`), process-lifecycle background locking, and `WindowManager.LayoutParams.FLAG_SECURE` when locked.
-  - `webview/PocketWebView.kt` + `assets/BridgeScript.js` — Persistent Chromium `WebView` with flushed `CookieManager` (`HttpOnly` cookies), `WebViewCompat.addDocumentStartJavaScript` (tagging `html.android-native` / `html.android-native-tablet`), `WebViewCompat.addWebMessageListener` with strict `allowedOriginRules`, same-origin enforcement, Chrome Custom Tabs external link handoff, and strict TLS verification (`network_security_config.xml` trusting system + user CAs).
-  - `ui/screens/` — Responsive Phone/Foldable/Tablet `ServerOnboardingScreen`, `ServerSwitcherSheet`, `ConnectionBanner`, `LockScreenOverlay`, and `RootShellScreen`.
-  - `ui/layout/DeviceFormFactor.kt` — Live Jetpack WindowManager form-factor & foldable posture detection (`>= 600dp` → `android-tablet`, `< 600dp` → `android`).
+  - `webview/PocketWebView.kt` + `assets/BridgeScript.js` — Persistent Chromium `WebView` with flushed `CookieManager` (`HttpOnly` cookies), origin-scoped `WebViewCompat` document-start script & `WebMessageListener`, `WebViewTransport` `onCreateWindow`, `setDownloadListener`, Chrome Custom Tabs external link handoff, and strict TLS verification (`network_security_config.xml` trusting system + user CAs).
+  - `ui/screens/` — Responsive Phone/Foldable/Tablet `ServerOnboardingScreen`, `ServerSwitcherSheet`, `ConnectionBanner`, `DownloadBanner`, `InAppWebSheet`, `LockScreenOverlay`, and `RootShellScreen`.
+  - `ui/layout/DeviceFormFactor.kt` — Live Jetpack WindowManager `WindowInfoTracker` (`FoldingFeature`) & `WindowMetricsCalculator` posture and multi-window tracking.
 
 ## Development Workflow on `homesrv`
 
