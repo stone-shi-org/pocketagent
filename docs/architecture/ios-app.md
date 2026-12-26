@@ -385,6 +385,125 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     Lock before resync. Engaging App Lock, logging out, switching servers, or deleting a server immediately clears
     iPhone's tracked pending approvals and pushes a neutral/locked/unauthenticated/unconfigured summary (zero counts,
     empty cards) that clears Watch cards and overwrites the watch complication snapshot.
+- **Full-screen native Voice Mode, AirPods spoken status cues & on-device offline dictation (PA-356, `FreeDev` + `PaidRelease`):**
+  - `VoiceMode.swift` (`VoiceModeState`, `VoiceModeValidator`, bounded strictly in-memory active-turn captions) +
+    `VoiceModeView.swift` (`TimelineView(.animation(minimumInterval: 1/120))` + `Canvas` reactive orb, giant eyes-free
+    Push-to-Talk/Interrupt surface, Mute/End/Minimize controls, turn-boundary haptics `.light`/`.success`/`.warning`,
+    and automatic `KeepAwakeManager` native lease) launch from `VoiceHUDView` expand, `NativeBottomDockView`,
+    Home Screen Quick Action / `OpenVoiceModeIntent` (`pocketagent://voice-mode`), or `openVoiceMode(...)`
+    (`capabilities.voiceMode = true`, denied while locked in `AppLockPolicy`; captions wiped immediately on dismiss,
+    App Lock, logout, server switch, or session end). `syncVoiceState` optionally carries bounded `playbackLevel`,
+    `phase`, `caption`, and `turnEvent` while keeping `transcript` and `prompt` strictly disallowed.
+  - `SpokenCuePolicy.swift` + `SpokenCueService.swift` gate **Announce Status on Headphones** (default OFF in
+    `ServerSwitcherView`, plus default-OFF locked-cue opt-in) strictly to connected `.headphones`, `.bluetoothA2DP`,
+    `.bluetoothHFP`, or `.bluetoothLE` routes with zero active voice/dictation leases, ducking music with `.duckOthers`
+    and enforcing strictly fixed generic templates (`"Agent finished"` / `"Approval needed"` + optional validated host
+    label, `"Build failed"`, `"Build passed"`) while rejecting commands, prompts, paths, diffs, and secrets.
+  - `OnDeviceSpeechPolicy.swift` (`AudioMicOwnershipState` single-mic ownership) + `OnDeviceSpeechRecognizer.swift`
+    (`#if canImport(Speech)`, `NSSpeechRecognitionUsageDescription` in both plists) prefer
+    `requiresOnDeviceRecognition = true` (explicitly disclosing when the on-device model is unavailable rather than
+    silently sending audio to Apple cloud), powering offline dictation in `NativeQuickCaptureView` and voice search in
+    `CommandPaletteView` and stopping immediately on cancel, background, or App Lock.
+- **Native 120 Hz Attention & Triage Inbox, zero-secret QR pairing & Home Screen Quick Actions (PA-357, `FreeDev` + `PaidRelease`):**
+  - **Attention & Triage Inbox:** `AttentionInbox.swift` + `AttentionInboxStore.swift` + `AttentionInboxView.swift` open
+    as a native SwiftUI sheet from the Bottom Dock, `pocketagent://inbox` Quick Action, approval/CI/digest notification
+    taps, or the JS bridge `openAttentionInbox` (`capabilities.attentionInbox = true`, denied while locked in
+    `AppLockPolicy`, strict no-op in regular browsers). State is strictly in memory (never written to disk,
+    `UserDefaults`, App Group, or Keychain) and cleared immediately with a monotonic `stateGeneration` guard on App Lock,
+    logout, server switch, or server deletion. Pending tool approvals (standalone `GET /api/agents/summary` or Hub
+    `GET /api/hub/agents/summary`) support pull-to-refresh, tap-to-open session, and non-full-swipe swipe-right Allow /
+    swipe-left Deny with confirmation haptics — strictly gated by `explicitUserAction == true` (zero timers, never
+    auto-approves, refused while App Lock is active; interactive/409 prompts open in `WKWebView`). Failed CI builds
+    (`GET [/api/hub]/api/ci/agent-builds`) support one-tap **Send failure to agent** and **Open session**; Knowledge
+    Studio due reviews (`GET /api/notes/vaults/:id/learning/status`) and latest `inbox/digest-*.md` checklist tasks
+    toggle live via `POST /api/notes/vaults/:id/tasks/toggle` (handling `baseVersion` 409 conflicts by reloading) and
+    notify the active `WKWebView` via `OriginGuard`-checked `pocketagent:attention-inbox-action`.
+  - **Zero-secret QR onboarding with PA-224 Device Auth:** `apps/web/src/agent/qr-pairing.ts` +
+    `apps/web/src/agent/qr-code.ts` + `apps/web/src/components/DeviceAuthSection.tsx` (mounted in `SettingsPage` and
+    `HubPage` alongside `ApproveDevicePanel`) render a pure-TS ISO/IEC 18004 inline SVG QR code encoding **only**
+    `pocketagent://pair?url=<encoded_origin>&name=<optional_label>` — never master tokens, bearer credentials, device
+    secrets, or session cookies. On iOS, `QRPairingScannerView` (`AVFoundation` metadata scanner reusing
+    `NSCameraUsageDescription`, with manual paste fallback when camera is unavailable) and `ServerOnboardingView`
+    ("Scan QR from Desktop") validate the URL via `QRPairingParser` / `ServerURLNormalizer` / `OriginGuard` (rejecting
+    non-`http(s)`, embedded userinfo, secret query keys, and token-like fragments), run a live `GET /health` probe,
+    require explicit user confirmation before saving, and drive PA-224 Device Auth (`POST /api/auth/device/start` →
+    display short `XXXX-XXXX` verification code → poll `POST /api/auth/device/poll` → extract same-origin `HttpOnly`
+    `pocketagent_sid` / `pocketagent_hub_sid` cookie → inject into `WKWebsiteDataStore.default().httpCookieStore` and
+    `SharedSessionKeychain`).
+  - **Home Screen Quick Actions:** `HomeQuickActions.swift` + `HomeQuickActionsManager.swift` + static
+    `UIApplicationShortcutItems` in both `Info.plist` and `Info-PaidRelease.plist` register all four App Icon shortcuts
+    (extending PA-356's Voice Mode item rather than duplicating it): **Quick Capture** (`pocketagent://native-capture`),
+    **Voice Mode** (`pocketagent://voice-mode`), **Attention Inbox** (`pocketagent://inbox`), and **Scan Document**
+    (`pocketagent://scan-document`). Cold launch (`connectionOptions.shortcutItem`) and warm launch
+    (`windowScene(_:performActionFor:completionHandler:)`) route through `PendingIntentRouter` and `DeepLinkRouter` and
+    are deferred in `DeferredUnlockBuffer` until unlock while App Lock is active.
+- **Apple Handoff Continuity, VisionKit Live Text OCR, iPad pointer/external display polish & FreeDev PiP mini-monitor (PA-358, `FreeDev` + `PaidRelease`):**
+  - **Handoff Continuity (`HandoffManager.swift`, `Info.plist`, `Info-PaidRelease.plist`, `DeepLinkRouter.swift`):**
+    Declares `NSUserActivityTypes = ["com.shifamily.pocketagent.view-route"]` in both plists. Opt-in
+    (`HandoffManager.isEnabled`, default OFF in `ServerSwitcherView`); `HandoffCodec` builds same-origin SPA
+    `webpageURL`s with fixed generic titles (`"PocketAgent — Session"`, `"PocketAgent — Notes"`, etc.) and rejects
+    cross-origin URLs, `/code/` paths, credentials, sensitive query keys, and secret-like path segments. Per-scene
+    `HandoffManager` mirrors onto `UIWindowScene.userActivity` and immediately invokes `resignCurrent()` +
+    `invalidate()` on App Lock, logout, disconnect, load error, off-origin navigation, server switch/delete, or
+    toggle-off. Incoming activities pass through `RootShellView.onContinueUserActivity` → `DeepLinkRouter.resolve`
+    validated against saved `ServerStore` profiles via `OriginGuard` (never auto-connecting unknown URLs, deferred in
+    `DeferredUnlockBuffer` while locked).
+  - **VisionKit Live Text OCR (`LiveTextScanner.swift`, `LiveTextScannerView.swift`, `apps/web/src/agent/live-text-scanner.ts`):**
+    `#if canImport(VisionKit)` `DataScannerViewController` (reusing `NSCameraUsageDescription`, zero paid
+    entitlements) advertises `capabilities.liveTextScanner` via `LiveTextScannerPolicy.shouldAdvertiseCapability`
+    whenever `DataScannerViewController.isSupported` and camera authorization is `.notDetermined` or `.authorized`
+    (hidden when `.denied`, `.restricted`, or unsupported). `openLiveTextScanner({ requestId, mode: 'text' | 'barcode' | 'all' })`
+    (strict top-level allowlist) requests `AVCaptureDevice.requestAccess(for: .video)` off-main when undetermined and
+    re-checks App Lock, request ID, busy state, permission outcome, and `isAvailable` via
+    `LiveTextScannerPolicy.evaluatePostAuthorization` before presenting (returning a requestId-correlated `denied` /
+    `unavailable` result if blocked). Delivers sanitized text strictly in memory over `OriginGuard`-checked
+    `pocketagent:native-live-text-result` into `PromptBox` and `NotesQuickCaptureSheet` (denied/dismissed while locked,
+    strict no-op in regular browsers).
+  - **iPad trackpad pointer effects & external display scaling (`Theme.swift`, `ExternalDisplayLayout.swift`, `DownloadHandler.swift`, `WebUIDelegate.swift`):**
+    Adds `.pocketPointerEffect(.lift / .highlight)` (`.contentShape(.hoverEffect, ...)` + `.hoverEffect(...)`) to
+    interactive controls in `NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, `VoiceModeView`,
+    `LiveStatusPillView`, `CommandPaletteView`, `AttentionInboxView`, and `FloatingShellMenuButton`.
+    `ExternalDisplayLayout` (Foundation-only) scales overlay widths, sheet `preferredContentSize`, and
+    `UIActivityViewController` popover anchor rects cleanly for Stage Manager and wide external displays.
+  - **FreeDev PiP mini-monitor (`PiPStatusPolicy.swift`, `PiPStatusMonitor.swift`, `LiveStatusPillView.swift`, `AudioSessionManager.swift`):**
+    `#if canImport(AVKit)` opt-in PiP (`capabilities.pipStatusMonitor`, `setPiPMonitor`, `syncPiPStatus`) renders a
+    480×160 in-memory `CVPixelBuffer`/`CMSampleBuffer` status card into `AVSampleBufferDisplayLayer` +
+    `AVPictureInPictureController.ContentSource` using strictly closed enums and fixed generic templates
+    (`"Coding Agent · Running 1m 20s"`, `"Pocket Agent · Running ..."`, `"Approval Needed"`,
+    `"CI Build · Running/Failed/Passed"`). Never captures screen/terminal content; tears down immediately when idle,
+    locked, logged out, or on server switch/delete; `AudioSessionManager.setPiPPlaybackLease` yields to any active
+    voice/mic lease.
+- **On-device Diagnostics & Network Inspector sheet (`FreeDev` + `PaidRelease`) and iOS StandBy desk monitor widget (`PaidRelease`, PA-359):**
+  - **Diagnostics & Network Inspector (`DiagnosticsSnapshot.swift`, `DiagnosticsView.swift`, `ServerSwitcherView.swift`):**
+    `BuildTier` (`FreeDev` / `FreeRelease` / `PaidRelease`), `DiagnosticsSnapshot`, and `DiagnosticsSanitizer` live
+    Foundation-only in `PocketAgentCore`, surfaced from `ServerSwitcherView` → **Diagnostics** via `DiagnosticsView`
+    (strictly gated by `AppLockPolicy.allowsDiagnosticsPresentation`, dismissed on lock and via `RootShellView`'s shared
+    native sheet coordinator whenever another native sheet, overlay, deep link, or notification is routed). Shows
+    Connectivity & Server (origin-only URL, Hub vs standalone, `/health` latency via `HealthProbeSuccess.latencyMs`,
+    server vs app version, live `NWPathMonitor` state `Wi-Fi`/`Cellular`/`VPN/Tailscale`/`Wired`/`Offline`, and
+    `NetworkPathObserver.reconnectCount`), Cache & Offline (`URLCache.shared` memory/disk + this-launch prefetch hit
+    count `WebCacheManager.urlCacheHitCount` & `lastPrefetchStatus`, active-server-scoped `OfflineCaptureQueueStore`
+    counts via `ScopedCaptureQueueCounts` with Retry Now & confirmation-gated Discard plus a separate other-servers
+    count, `OfflineNotesCache` count & bytes with Clear Cache), Push & Capabilities (`BuildTier`,
+    `UNUserNotificationCenter` auth, APNs state with strictly 8-hex-char prefix + active-server-scoped
+    `lastRegisteredAt` timestamp — never full token, `LiveActivityManager.activeActivityCount`, and
+    `haptics`/`pencilKit`/`documentScanner`/`liveTextScanner`/`quickLook`), plus **Copy Sanitized Summary** passed
+    through boundary-anchored `DiagnosticsSanitizer.scrubReportText` so zero tokens, cookies, `Authorization` headers,
+    credentials, or user content can appear without mangling hostnames such as `desk-host`.
+  - **iOS StandBy Desk Monitor Widget (`StandByWidgetModel.swift`, `Extensions/WidgetExtension/PocketAgentStandByWidget.swift`, `PaidRelease` only):**
+    High-contrast, oversized-typography `systemSmall` / `systemMedium` widget registered in `PocketAgentWidgetBundle`
+    (`com.shifamily.pocketagent.standby`; `Package.swift` / `FreeDev` unaffected). `StandByWidgetModel` (Foundation-only)
+    maps counts-only `WidgetSummarySnapshot` (extended with backward-compatible counts-only `ciRunningCount`,
+    `ciPassedCount`, `ciFailedCount`, `ciStatusKnown`, and `ciFetchedAt` from existing `/api/ci/agent-builds` /
+    `/api/hub/ci/agent-builds` endpoints—counting unseen failures, inspecting Hub `hosts[].status` so unreachable or
+    unavailable hosts with zero reported failures never show `"CI OK"` while failures from `ok` hosts are still
+    reported, discarding all private strings, and retaining the same server's previous known CI counts with age or
+    hiding the CI badge on fetch failure/degradation) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked`
+    states with distinct SF Symbols + uppercase badges and `StandByRenderPolicy` adapting to
+    `@Environment(\.showsWidgetContainerBackground)` and `@Environment(\.widgetRenderingMode)` for StandBy Night Mode
+    red tint (transparent card fills, emphasized strokes, `.widgetAccentable` hero cues, zero private strings). Reuses
+    PA-353's `RefreshPocketAgentSummaryIntent` (reloading both status and StandBy timelines) and deep-links to
+    `pocketagent://inbox` and `pocketagent://agents`.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -392,16 +511,22 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   the container's IP (`hostname -i`), bound to `0.0.0.0`, with a throwaway `POCKETAGENT_DATA_DIR`.
 - **App Lock (`AppLockPolicy`, PA-334):** Optional Face ID / Touch ID / passcode lock renders in a dedicated per-scene
   `UIWindow` (`.alert + 1`) above all sheets/modals, dismisses open sheets/modals on lock, and requires fresh device-owner
-  authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`, and
-  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window and Spotlight
-  (`CSSearchableItemActionType`) user activities are held in a latest-wins `DeferredUnlockBuffer` until unlock (with
-  `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
-  background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
-  type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `openQuickLook`, `syncOfflineNote`, `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`,
-  `setSwipeBackEnabled(true)`) are denied; `pocketagent://native-capture` is deferred in
-  `DeferredUnlockBuffer` until unlock while any open `NativeQuickCaptureView` sheet is dismissed and staged voice/media
-  files are wiped on lock; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
+  authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`
+  (including all four Home Screen Quick Actions: `native-capture`, `voice-mode`, `inbox`, `scan-document`),
+  `.prefillServer`, and `.pairServer` deep links (from `onOpenURL`, Quick Actions, widgets, and Live Activities) plus
+  window, Spotlight (`CSSearchableItemActionType`), and Handoff (`com.shifamily.pocketagent.view-route`) user
+  activities are held in a latest-wins `DeferredUnlockBuffer`
+  until unlock (with `.prefillServer` and `.pairServer` still opening the confirmation sheet for unsaved URLs, incoming
+  Handoff activities re-validated against saved `ServerStore` profiles via `OriginGuard`, and the
+  buffer cleared on background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge
+  messages are gated per type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`,
+  `openDocumentScanner`, `openLiveTextScanner`, `openQuickLook`, `openVoiceMode`, `openAttentionInbox`,
+  `setPiPMonitor(true)`, `syncOfflineNote`, `haptic`,
+  `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are denied;
+  `pocketagent://native-capture` and `pocketagent://inbox` are deferred in `DeferredUnlockBuffer` until unlock while any
+  open `NativeQuickCaptureView` or `AttentionInboxView` sheet is dismissed and staged voice/media files and in-memory
+  inbox items are wiped on lock; any published Handoff activity is immediately resigned/invalidated and any active PiP
+  mini-monitor is torn down on lock, logout, disconnect, or server switch; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
   refuse with `"Unlock PocketAgent to continue"` whenever App Lock is active or signed out;
   `showApprovalBanner` (in `NativeApprovalBannerQueue`), `syncSpotlightItems` (in bounded in-memory
   `SpotlightSyncState`), `syncCommandPaletteIndex` (in strictly in-memory `CommandPaletteIndexState`), and
@@ -409,10 +534,12 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   deferred until unlock (hidden/silent and never indexed/shown/applied while locked, cleared by `dismissApprovalBanner`,
   `setKeepAwake(false)`, logout, disable, server delete, or server switch; interactive Open/Allow/Deny actions,
   `CommandPaletteView`, `DropTargetController`, and `OfflineReaderView` are strictly denied/dismissed while locked);
+  `DiagnosticsView` is strictly denied and dismissed while locked via `AppLockPolicy.allowsDiagnosticsPresentation`;
   non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
-  unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
-  `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass through (notification tap
+  unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `syncPiPStatus`, `setPiPMonitor(false)`,
+  `setAudioActive(false)`, `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass
+  through (notification tap
   routing remains deferred until unlock via `PendingIntentRouter`, `pocketagent:network-change` defers latest-wins while
   locked, all native chrome/toast overlays stay hidden and `isIdleTimerDisabled` stays `false` while locked, and
   hardware remote media controls while locked permit only muting/stopping an existing active voice lease — never

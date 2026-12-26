@@ -110,6 +110,8 @@ public struct HealthProbeSuccess: Equatable, Sendable {
     public let protocolRange: ProtocolRange
     public let uptimeSeconds: Double
     public let transportNotice: TransportNotice?
+    /// Measured round-trip latency of `GET /health` in milliseconds, when timed.
+    public let latencyMs: Int?
 
     public init(
         normalizedURLString: String,
@@ -117,7 +119,8 @@ public struct HealthProbeSuccess: Equatable, Sendable {
         version: String,
         protocolRange: ProtocolRange,
         uptimeSeconds: Double,
-        transportNotice: TransportNotice?
+        transportNotice: TransportNotice?,
+        latencyMs: Int? = nil
     ) {
         self.normalizedURLString = normalizedURLString
         self.kind = kind
@@ -125,6 +128,7 @@ public struct HealthProbeSuccess: Equatable, Sendable {
         self.protocolRange = protocolRange
         self.uptimeSeconds = uptimeSeconds
         self.transportNotice = transportNotice
+        self.latencyMs = latencyMs.map { max(0, $0) }
     }
 }
 
@@ -296,6 +300,7 @@ public struct HealthProbeClient: Sendable {
 
         let data: Data
         let response: HTTPURLResponse
+        let startedAt = Date()
         do {
             (data, response) = try await transport.data(for: request)
         } catch let failure as HealthProbeFailure {
@@ -303,6 +308,7 @@ public struct HealthProbeClient: Sendable {
         } catch {
             return .failure(HealthProbeFailure.from(error: error, targetURL: baseURL))
         }
+        let elapsedMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000.0).rounded()))
 
         guard response.statusCode == 200 else {
             let guidance: String?
@@ -349,7 +355,8 @@ public struct HealthProbeClient: Sendable {
             version: payload.version,
             protocolRange: payload.protocolRange,
             uptimeSeconds: payload.uptimeSeconds,
-            transportNotice: TransportNotice.forURLString(normalized)
+            transportNotice: TransportNotice.forURLString(normalized),
+            latencyMs: elapsedMs
         ))
     }
 

@@ -1366,4 +1366,417 @@ final class BridgeMessageTests: XCTestCase {
             XCTAssertEqual(error as? BridgeMessageError, .invalidField("path"))
         }
     }
+
+    func testOpenLiveTextScannerValidationSanitizationAndOriginCheckedResultScript() throws {
+        // Valid modes (`text`, `barcode`, `all`) and default mode (`all`).
+        for mode in LiveTextScanMode.allCases {
+            let json = #"{"type":"openLiveTextScanner","requestId":"lt_1","mode":""# + mode.rawValue + #""}"#
+            XCTAssertEqual(
+                try BridgeMessageDecoder.decodeAndAuthorize(
+                    jsonString: json,
+                    frame: mainFrame,
+                    originGuard: originGuard
+                ),
+                .openLiveTextScanner(LiveTextScanRequest(requestId: "lt_1", mode: mode))
+            )
+        }
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openLiveTextScanner","requestId":"lt_default"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openLiveTextScanner(LiveTextScanRequest(requestId: "lt_default", mode: .all))
+        )
+
+        // Invalid fields and disallowed extra keys are strictly rejected.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"openLiveTextScanner"}"#, .invalidField("requestId")),
+            (#"{"type":"openLiveTextScanner","requestId":""}"#, .invalidField("requestId")),
+            (#"{"type":"openLiveTextScanner","requestId":"bad id"}"#, .invalidField("requestId")),
+            (#"{"type":"openLiveTextScanner","requestId":"lt_1","mode":"qr"}"#, .invalidField("mode")),
+            (#"{"type":"openLiveTextScanner","requestId":"lt_1","mode":123}"#, .invalidField("mode")),
+            (#"{"type":"openLiveTextScanner","requestId":"lt_1","mode":"all","secret":"nope"}"#, .disallowedField("secret")),
+            (#"{"type":"openLiveTextScanner","requestId":"lt_1","mode":"text","prompt":"inject"}"#, .disallowedField("prompt")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Subframe & cross-origin calls rejected.
+        let subframe = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openLiveTextScanner","requestId":"lt_sub","mode":"all"}"#,
+                frame: subframe,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
+        }
+
+        // In-memory text cleaning preserves stack trace newlines/tabs, strips control/null bytes, deduplicates, and caps length.
+        let cleaned = try XCTUnwrap(LiveTextRequestValidator.cleanExtractedText([
+            "  Error: ENOENT\u{0000}\u{0007}\r\n\tat main.ts:42  ",
+            "  Error: ENOENT\n\tat main.ts:42  ",
+            "   ",
+            "https://example.com/docs",
+        ]))
+        XCTAssertEqual(cleaned.text, "Error: ENOENT\n\tat main.ts:42\nhttps://example.com/docs")
+        XCTAssertEqual(cleaned.itemCount, 2)
+        XCTAssertFalse(cleaned.truncated)
+
+        let hugeBlock = String(repeating: "x", count: LiveTextScanLimits.maxTextScalars + 200)
+        let capped = try XCTUnwrap(LiveTextRequestValidator.cleanExtractedText([hugeBlock]))
+        XCTAssertTrue(capped.truncated)
+        XCTAssertEqual(capped.text.unicodeScalars.count, LiveTextScanLimits.maxTextScalars)
+
+        // Result event script enforces OriginGuard + top-frame checks.
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let resultPayload = LiveTextScanResultPayload.done(
+            requestId: "lt_1",
+            mode: .all,
+            kind: .text,
+            text: "TypeError: undefined is not a function",
+            itemCount: 1,
+            truncated: false,
+            createdAt: "2026-12-25T16:00:00.000Z"
+        )
+        let script = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-live-text-result",
+            payload: resultPayload,
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(script.contains(#"new CustomEvent("pocketagent:native-live-text-result""#))
+        XCTAssertTrue(script.contains("window.location.origin"))
+        XCTAssertTrue(script.contains("window !== window.top"))
+
+        // Denied cancellation payload correlates by requestId and encodes `"denied"`.
+        let deniedPayload = LiveTextScanResultPayload.cancelled(requestId: "lt_denied_1", reason: .denied)
+        let deniedScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-live-text-result",
+            payload: deniedPayload,
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(deniedScript.contains(#""requestId":"lt_denied_1""#))
+        XCTAssertTrue(deniedScript.contains(#""status":"cancelled""#))
+        XCTAssertTrue(deniedScript.contains(#""reason":"denied""#))
+    }
+
+    func testLiveTextCapabilityGatingAndPostAuthorizationRecheck() {
+        // Supported device advertises capability on fresh install (`.notDetermined`) and when `.authorized`,
+        // but hides it when camera permission is `.denied` or `.restricted`.
+        XCTAssertTrue(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .notDetermined
+            )
+        )
+        XCTAssertTrue(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .authorized
+            )
+        )
+        XCTAssertFalse(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .denied
+            )
+        )
+        XCTAssertFalse(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .restricted
+            )
+        )
+
+        // Unsupported device never advertises capability regardless of camera authorization status.
+        for status in LiveTextCameraAuthorizationStatus.allCases {
+            XCTAssertFalse(
+                LiveTextScannerPolicy.shouldAdvertiseCapability(
+                    isSupported: false,
+                    authorizationStatus: status
+                ),
+                "Unsupported device must hide Live Text for status \(status)"
+            )
+        }
+
+        // Post-await re-check: happy path presents.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .present
+        )
+
+        // Torn-down controller or superseded/cleared request ID drops silently without double-notifying.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: true,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .dropStale
+        )
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: nil,
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .dropStale
+        )
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_other",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .dropStale
+        )
+
+        // App Lock activating mid-prompt denies presentation with `.locked`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: true,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .cancel(.locked)
+        )
+
+        // Another modal appearing mid-prompt cancels with `.busy`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: true,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .cancel(.busy)
+        )
+
+        // Denying camera access at the prompt cancels cleanly with `.denied`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: false,
+                isScannerAvailable: false
+            ),
+            .cancel(.denied)
+        )
+
+        // Camera granted but DataScannerViewController still unavailable cancels with `.unavailable`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: false
+            ),
+            .cancel(.unavailable)
+        )
+    }
+
+    func testPiPStatusMonitorBridgeValidationAndPrivacyBoundedGenericLabels() throws {
+        // setPiPMonitor: strict boolean + key allowlist.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setPiPMonitor","active":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setPiPMonitor(true)
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setPiPMonitor","active":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setPiPMonitor(false)
+        )
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"setPiPMonitor","active":"yes"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidField("active"))
+        }
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"setPiPMonitor","active":true,"title":"secret chat"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .disallowedField("title"))
+        }
+
+        // syncPiPStatus: accepts strictly closed enums and bounded integers.
+        let validSync = #"{"type":"syncPiPStatus","activeKind":"agent","agentKind":"coding","phase":"running","pendingApprovals":0,"runningAgents":1,"ciPhase":"running","startedAtEpochSec":1735150000}"#
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: validSync,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncPiPStatus(PiPStatusSyncPayload(
+                activeKind: .agent,
+                agentKind: .coding,
+                phase: .running,
+                pendingApprovals: 0,
+                runningAgents: 1,
+                ciPhase: .running,
+                startedAtEpochSec: 1_735_150_000
+            ))
+        )
+
+        // Rejects any dynamic/sensitive fields (`title`, `prompt`, `command`, `terminalOutput`, `repo`, `branch`, `secret`).
+        let forbiddenFields = ["title", "prompt", "command", "terminalOutput", "repo", "branch", "secret", "body"]
+        for field in forbiddenFields {
+            let json = #"{"type":"syncPiPStatus","activeKind":"agent","phase":"running","pendingApprovals":0,"runningAgents":1,""# + field + #"":"sensitive"}"#
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: json, frame: mainFrame, originGuard: originGuard),
+                "Expected disallowedField(\(field)) for syncPiPStatus"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, .disallowedField(field))
+            }
+        }
+
+        // Fixed generic formatter labels strictly match PA-358 specification.
+        let runningSnap = try XCTUnwrap(PiPStatusFormatter.snapshot(
+            for: PiPStatusSyncPayload(
+                activeKind: .agent,
+                agentKind: .coding,
+                phase: .running,
+                pendingApprovals: 0,
+                runningAgents: 1,
+                startedAtEpochSec: 1_000
+            ),
+            nowEpochSec: 1_080
+        ))
+        XCTAssertEqual(runningSnap.headline, "Coding Agent · Running 1m 20s")
+        XCTAssertEqual(runningSnap.tone, .running)
+
+        let approvalSnap = try XCTUnwrap(PiPStatusFormatter.snapshot(
+            for: PiPStatusSyncPayload(
+                activeKind: .agent,
+                agentKind: .coding,
+                phase: .waitingApproval,
+                pendingApprovals: 2,
+                runningAgents: 1
+            ),
+            nowEpochSec: 1_100
+        ))
+        XCTAssertEqual(approvalSnap.headline, "Approval Needed")
+        XCTAssertEqual(approvalSnap.subtitle, "2 approvals waiting")
+        XCTAssertEqual(approvalSnap.tone, .approval)
+
+        for (ciPhase, expectedHeadline, expectedTone): (PiPStatusPhase, String, PiPStatusTone) in [
+            (.running, "CI Build · Running", .running),
+            (.failed, "CI Build · Failed", .failed),
+            (.passed, "CI Build · Passed", .passed),
+        ] {
+            let ciSnap = try XCTUnwrap(PiPStatusFormatter.snapshot(
+                for: PiPStatusSyncPayload(
+                    activeKind: .ci,
+                    phase: ciPhase,
+                    pendingApprovals: 0,
+                    runningAgents: 0,
+                    ciPhase: ciPhase
+                ),
+                nowEpochSec: 1_200
+            ))
+            XCTAssertEqual(ciSnap.headline, expectedHeadline)
+            XCTAssertEqual(ciSnap.tone, expectedTone)
+        }
+
+        // Idle yields nil snapshot and tears down PiP immediately.
+        XCTAssertNil(PiPStatusFormatter.snapshot(for: .idle, nowEpochSec: 1_200))
+
+        var state = PiPStatusStateMachine(
+            status: PiPStatusSyncPayload(activeKind: .ci, phase: .running, pendingApprovals: 0, runningAgents: 0, ciPhase: .running),
+            isSupported: true,
+            isAuthenticated: true,
+            isLocked: false
+        )
+        XCTAssertTrue(state.setOptedIn(true))
+        XCTAssertTrue(state.shouldRunPiP)
+        state.applyStatus(.idle)
+        XCTAssertFalse(state.shouldRunPiP)
+        XCTAssertFalse(state.isOptedIn)
+
+        // Logout immediately stops and wipes PiP.
+        state.applyStatus(PiPStatusSyncPayload(activeKind: .agent, phase: .running, pendingApprovals: 0, runningAgents: 1))
+        XCTAssertTrue(state.setOptedIn(true))
+        XCTAssertFalse(state.isEffectivelyActive, "PiP must not report active before controller confirms start")
+        XCTAssertTrue(state.markDidStart())
+        XCTAssertTrue(state.isEffectivelyActive)
+
+        state.setAuthenticated(false)
+        XCTAssertFalse(state.shouldRunPiP)
+        XCTAssertFalse(state.isPresenting)
+        XCTAssertFalse(state.isEffectivelyActive)
+        XCTAssertEqual(state.status, .idle)
+
+        // Failed PiP start resets opt-in and never reports active.
+        state.setAuthenticated(true)
+        state.applyStatus(PiPStatusSyncPayload(activeKind: .agent, phase: .running, pendingApprovals: 0, runningAgents: 1))
+        XCTAssertTrue(state.setOptedIn(true))
+        XCTAssertFalse(state.isEffectivelyActive)
+        state.markFailedToStart()
+        XCTAssertFalse(state.isOptedIn)
+        XCTAssertFalse(state.shouldRunPiP)
+        XCTAssertFalse(state.isPresenting)
+        XCTAssertFalse(state.isEffectivelyActive)
+
+        // Locking mid-start causes `markDidStart()` to return false so runtime tears down immediately.
+        XCTAssertTrue(state.setOptedIn(true))
+        state.setLocked(true)
+        XCTAssertFalse(state.markDidStart())
+        XCTAssertFalse(state.isEffectivelyActive)
+    }
 }

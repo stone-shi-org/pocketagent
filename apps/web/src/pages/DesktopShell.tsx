@@ -1,6 +1,6 @@
 import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../hosts/tree-pref.js';
 import { useCiDockSummary } from '../agent/ci-dock.js';
-import { useCiBuildsLiveActivity } from '../agent/live-activity.js';
+import { useCiBuildsLiveActivity, usePiPStatusSync } from '../agent/live-activity.js';
 import {
   CALENDAR_VIRTUAL_PATH,
   KNOWLEDGE_HUB_VIRTUAL_PATH,
@@ -431,6 +431,16 @@ export function DesktopShell({
   const desktopCiItems = hubMode ? hubCiBuilds.items : ciBuilds.items;
   const ciDock = useCiDockSummary(desktopCiItems);
   useCiBuildsLiveActivity(desktopCiItems, { enabled: hosts.length > 0 });
+  usePiPStatusSync({
+    enabled: hosts.length > 0,
+    runningAgents: agentSummary.totals?.running ?? 0,
+    pendingApprovals: agentSummary.totals?.needYou ?? 0,
+    codingRunning: agentSummary.totals?.byKind.coding.running,
+    pocketRunning: agentSummary.totals?.byKind.pocket.running,
+    codingNeedYou: agentSummary.totals?.byKind.coding.needYou,
+    pocketNeedYou: agentSummary.totals?.byKind.pocket.needYou,
+    ciItems: desktopCiItems,
+  });
   const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
   const setStatusPanelOpen = useCallback((open: boolean) => {
     setStatusPanelOpenState(open);

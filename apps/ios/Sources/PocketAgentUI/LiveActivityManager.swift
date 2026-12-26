@@ -47,6 +47,15 @@ public final class LiveActivityManager: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Number of currently active (or stale) on-device ActivityKit Live Activities.
+    public var activeActivityCount: Int {
+        #if canImport(ActivityKit) && PAID_RELEASE
+        return Self.currentActiveActivityCount()
+        #else
+        return 0
+        #endif
+    }
+
     public func sync(_ request: LiveActivitySyncRequest, profile: ServerProfile?) {
         #if canImport(ActivityKit) && PAID_RELEASE
         guard let profile, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
@@ -175,6 +184,12 @@ public final class LiveActivityManager: ObservableObject {
     }
 
     #if canImport(ActivityKit) && PAID_RELEASE
+    private nonisolated static func currentActiveActivityCount() -> Int {
+        Activity<PocketAgentActivityAttributes>.activities.filter {
+            $0.activityState == .active || $0.activityState == .stale
+        }.count
+    }
+
     private struct ActiveActivitySnapshot: Sendable {
         let id: String
         let progressPct: Int?

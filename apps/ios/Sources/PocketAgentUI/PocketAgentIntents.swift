@@ -109,9 +109,37 @@ public struct OpenInkNotebookIntent: AppIntent {
     }
 }
 
+/// Opens PocketAgent's full-screen native Voice Mode overlay (`pocketagent://voice-mode`).
+public struct OpenVoiceModeIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Open Voice Mode"
+    public static let description = IntentDescription(
+        "Opens PocketAgent's full-screen hands-free Voice Mode."
+    )
+    public static let openAppWhenRun: Bool = true
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            PendingIntentRouter.shared.enqueue(.quickAction(.voiceMode, hostID: nil))
+        }
+        return .result()
+    }
+}
+
 /// Exposes PocketAgent intents to Siri, Spotlight, Shortcuts, and the iPhone Action Button.
 public struct PocketAgentShortcuts: AppShortcutsProvider {
     public static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: OpenVoiceModeIntent(),
+            phrases: [
+                "Voice mode in \(.applicationName)",
+                "Start \(.applicationName) voice mode",
+                "Talk to \(.applicationName)",
+            ],
+            shortTitle: "Voice Mode",
+            systemImageName: "waveform.circle.fill"
+        )
         AppShortcut(
             intent: OpenAgentsIntent(),
             phrases: [

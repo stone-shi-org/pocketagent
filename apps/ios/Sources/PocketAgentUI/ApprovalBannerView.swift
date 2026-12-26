@@ -16,6 +16,7 @@ public struct ApprovalBannerView: View {
     public let additionalQueuedCount: Int
     public let isLocked: Bool
     public let isDarkSurface: Bool
+    public let containerSize: CGSize
     public let onOpen: () -> Void
     public let onAllow: () -> Void
     public let onDeny: () -> Void
@@ -26,6 +27,7 @@ public struct ApprovalBannerView: View {
         additionalQueuedCount: Int = 0,
         isLocked: Bool = false,
         isDarkSurface: Bool = false,
+        containerSize: CGSize = .zero,
         onOpen: @escaping () -> Void,
         onAllow: @escaping () -> Void,
         onDeny: @escaping () -> Void,
@@ -35,10 +37,16 @@ public struct ApprovalBannerView: View {
         self.additionalQueuedCount = additionalQueuedCount
         self.isLocked = isLocked
         self.isDarkSurface = isDarkSurface
+        self.containerSize = containerSize
         self.onOpen = onOpen
         self.onAllow = onAllow
         self.onDeny = onDeny
         self.onHideLocally = onHideLocally
+    }
+
+    private var adaptiveMaxWidth: CGFloat {
+        guard containerSize.width > 0 else { return 460 }
+        return CGFloat(ExternalDisplayLayout.approvalBannerMaxWidth(sceneWidth: Double(containerSize.width)))
     }
 
     public var body: some View {
@@ -81,6 +89,7 @@ public struct ApprovalBannerView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Circle())
                 .accessibilityLabel("Dismiss banner")
                 .accessibilityHint("Hides this notification banner without approving or denying.")
                 .accessibilityIdentifier("approvalBanner.dismissButton")
@@ -102,6 +111,7 @@ public struct ApprovalBannerView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Capsule())
                 .accessibilityIdentifier("approvalBanner.openButton")
 
                 Button {
@@ -119,6 +129,7 @@ public struct ApprovalBannerView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Capsule())
                 .accessibilityIdentifier("approvalBanner.denyButton")
 
                 Button {
@@ -133,12 +144,13 @@ public struct ApprovalBannerView: View {
                         .background(PocketTheme.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Capsule())
                 .accessibilityIdentifier("approvalBanner.allowButton")
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(maxWidth: 460)
+        .frame(maxWidth: adaptiveMaxWidth)
         .pocketGlassSurface(
             in: RoundedRectangle(cornerRadius: 20, style: .continuous),
             interactive: true,

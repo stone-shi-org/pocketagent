@@ -43,6 +43,7 @@ public enum DeferredUnlockEvent: Equatable, Sendable {
     case deepLink(PocketAgentDeepLink)
     case userActivity(WindowLaunchRequest)
     case spotlightActivity(SpotlightActivityTarget)
+    case handoffActivity(HandoffActivityTarget)
 }
 
 /// Bounded (capacity 1, latest-wins) holder for `DeferredUnlockEvent`s.
@@ -66,7 +67,7 @@ public struct DeferredUnlockBuffer: Equatable, Sendable {
         switch event {
         case .deepLink(let link):
             action = AppLockPolicy.evaluate(deepLink: link, isLocked: isLocked)
-        case .userActivity, .spotlightActivity:
+        case .userActivity, .spotlightActivity, .handoffActivity:
             action = AppLockPolicy.evaluate(.userActivity, isLocked: isLocked)
         }
         switch action {
@@ -134,7 +135,7 @@ public enum AppLockPolicy {
     ) -> AppLockAction {
         guard isLocked else { return .allow }
         switch deepLink {
-        case .openRoute, .quickAction, .prefillServer:
+        case .openRoute, .quickAction, .prefillServer, .pairServer:
             return .deferUntilUnlocked
         case .openSwitcher:
             return .deny
@@ -172,6 +173,8 @@ public enum AppLockPolicy {
             return enabled ? .deny : .allow
         case .setKeepAwake(let active):
             return active ? .deferUntilUnlocked : .allow
+        case .setPiPMonitor(let active):
+            return active ? .deny : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
@@ -180,7 +183,9 @@ public enum AppLockPolicy {
              .setWindowTitle,
              .syncNavState,
              .dismissApprovalBanner,
-             .syncVoiceState:
+             .syncVoiceState,
+             .announceStatusCue,
+             .syncPiPStatus:
             return .allow
         case .showApprovalBanner,
              .syncSpotlightItems,
@@ -190,12 +195,60 @@ public enum AppLockPolicy {
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
+             .openLiveTextScanner,
              .openQuickLook,
              .syncOfflineNote,
+             .openVoiceMode,
+             .openAttentionInbox,
              .haptic,
              .showToast:
             return .deny
         }
+    }
+
+    /// VisionKit Live Text camera OCR may never open while App Lock is active.
+    public static func allowsLiveTextScanner(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked) && allows(.mediaCapture, isLocked: isLocked)
+    }
+
+    /// FreeDev Picture-in-Picture status mini-monitor is strictly denied and torn down while App Lock is active.
+    public static func allowsPiPMonitor(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Handoff Continuity `NSUserActivity` publication is immediately invalidated while App Lock is active.
+    public static func allowsHandoffPublish(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Attention & Triage Inbox may never open or display items while App Lock is active.
+    public static func allowsAttentionInboxPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// On-device Diagnostics & Network Inspector sheet may never open or copy summaries while App Lock is active.
+    public static func allowsDiagnosticsPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Evaluates App Lock disposition for a Home Screen app-icon Quick Action.
+    /// Strictly deferred until unlock while App Lock is active.
+    public static func evaluate(
+        homeQuickAction: HomeQuickAction,
+        isLocked: Bool
+    ) -> AppLockAction {
+        evaluate(deepLink: homeQuickAction.deepLink, isLocked: isLocked)
+    }
+
+    /// Full-screen native Voice Mode may never open or remain visible while App Lock is active.
+    public static func allowsVoiceModePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked) && allows(.mediaCapture, isLocked: isLocked)
+    }
+
+    /// Spoken headphone status cues are muted while App Lock is active unless the user
+    /// explicitly opted into locked cues.
+    public static func allowsSpokenCue(isLocked: Bool, allowWhileLocked: Bool) -> Bool {
+        !isLocked || allowWhileLocked
     }
 
     /// Headless Siri / Shortcuts `AppIntents` may never execute while App Lock is
@@ -245,6 +298,10 @@ public enum AppLockPolicy {
              .voiceMute,
              .voiceUnmute,
              .voiceStop,
+             .voiceInterrupt,
+             .voicePttToggle,
+             .voiceStart,
+             .voiceModeClose,
              .statusPillOpenAgents:
             return .deny
         }
@@ -346,7 +403,7 @@ public enum AppLockPolicy {
         switch deepLink {
         case .openRoute, .quickAction:
             return true
-        case .openSwitcher, .prefillServer:
+        case .openSwitcher, .prefillServer, .pairServer:
             return false
         }
     }

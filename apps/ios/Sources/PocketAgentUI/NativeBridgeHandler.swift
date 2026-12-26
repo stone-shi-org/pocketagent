@@ -16,6 +16,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let navigateEventName = "pocketagent:navigate"
     public static let nativeInkResultEventName = "pocketagent:native-ink-result"
     public static let nativeScanResultEventName = "pocketagent:native-scan-result"
+    public static let nativeLiveTextResultEventName = "pocketagent:native-live-text-result"
     public static let nativeSpotlightResyncEventName = "pocketagent:native-spotlight-resync"
     public static let nativeChromeActionEventName = "pocketagent:native-chrome-action"
     public static let networkChangeEventName = "pocketagent:network-change"
@@ -24,6 +25,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeCommandPaletteResyncEventName = "pocketagent:native-command-palette-resync"
     public static let nativeDropEventName = "pocketagent:native-drop"
     public static let nativeOfflineNotesResyncEventName = "pocketagent:native-offline-notes-resync"
+    public static let attentionInboxActionEventName = "pocketagent:attention-inbox-action"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
@@ -103,7 +105,12 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 quickLook: QuickLookPresenter.isSupportedOnCurrentDevice,
                 commandPalette: true,
                 nativeDrop: true,
-                offlineNotes: true
+                offlineNotes: true,
+                voiceMode: true,
+                spokenCues: true,
+                attentionInbox: true,
+                liveTextScanner: LiveTextScannerPresenter.isSupportedOnCurrentDevice,
+                pipStatusMonitor: PiPStatusMonitor.isSupportedOnCurrentDevice
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -147,6 +154,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeScanResultEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNativeLiveTextResult(
+        _ payload: LiveTextScanResultPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeLiveTextResultEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     public static func dispatchSpotlightResync(
@@ -203,6 +218,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeOfflineNotesResyncEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchAttentionInboxAction(
+        _ payload: AttentionInboxWebEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: attentionInboxActionEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     /// Hands off validated in-memory drag-and-drop payloads to `window` via

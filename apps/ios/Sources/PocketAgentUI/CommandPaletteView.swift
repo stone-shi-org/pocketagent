@@ -20,9 +20,11 @@ public struct CommandPaletteView: View {
     public let hasOfflineNotes: Bool
     public let isLocked: Bool
     public let isDarkSurface: Bool
+    public let containerSize: CGSize
     public let onSelectItem: (CommandPaletteItem, Bool) -> Void
     public let onDismiss: () -> Void
 
+    @StateObject private var speechRecognizer = OnDeviceSpeechRecognizer()
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
     @FocusState private var isSearchFocused: Bool
@@ -35,6 +37,7 @@ public struct CommandPaletteView: View {
         hasOfflineNotes: Bool,
         isLocked: Bool,
         isDarkSurface: Bool = false,
+        containerSize: CGSize = .zero,
         onSelectItem: @escaping (CommandPaletteItem, Bool) -> Void,
         onDismiss: @escaping () -> Void
     ) {
@@ -45,8 +48,17 @@ public struct CommandPaletteView: View {
         self.hasOfflineNotes = hasOfflineNotes
         self.isLocked = isLocked
         self.isDarkSurface = isDarkSurface
+        self.containerSize = containerSize
         self.onSelectItem = onSelectItem
         self.onDismiss = onDismiss
+    }
+
+    private var layoutMetrics: CommandPaletteLayoutMetrics {
+        ExternalDisplayLayout.commandPaletteMetrics(
+            sceneWidth: containerSize.width > 0 ? Double(containerSize.width) : (horizontalSizeClass == .compact ? 390 : 820),
+            sceneHeight: containerSize.height > 0 ? Double(containerSize.height) : 800,
+            isCompactWidth: horizontalSizeClass == .compact
+        )
     }
 
     private var results: [CommandPaletteItem] {
@@ -96,35 +108,44 @@ public struct CommandPaletteView: View {
 
             VStack(spacing: 0) {
                 searchHeader
+                voiceSearchStatusBanner
                 Divider().overlay(dividerColor)
                 resultsList
                 Divider().overlay(dividerColor)
                 footerBar
             }
-            .frame(maxWidth: horizontalSizeClass == .compact ? .infinity : 600)
+            .frame(maxWidth: CGFloat(layoutMetrics.maxWidth))
             .pocketGlassSurface(
                 in: RoundedRectangle(cornerRadius: 20, style: .continuous),
                 interactive: false,
                 isDarkSurface: isDarkSurface
             )
-            .padding(.horizontal, horizontalSizeClass == .compact ? 14 : 32)
-            .padding(.top, horizontalSizeClass == .compact ? 24 : 72)
+            .padding(.horizontal, CGFloat(layoutMetrics.horizontalPadding))
+            .padding(.top, CGFloat(layoutMetrics.topPadding))
             .padding(.bottom, 20)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("commandPalette.container")
         .onAppear {
             selectedIndex = 0
+            speechRecognizer.onTranscriptChanged = { recognized, _ in
+                guard !isLocked else { return }
+                query = recognized
+            }
             paletteStore.requestResyncIfEmpty(for: activeProfile)
             Task { @MainActor in
                 isSearchFocused = true
             }
+        }
+        .onDisappear {
+            speechRecognizer.cancel()
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
         }
         .onChange(of: isLocked) { _, locked in
             if locked {
+                speechRecognizer.handleAppLock()
                 onDismiss()
             }
         }
@@ -183,11 +204,38 @@ public struct CommandPaletteView: View {
                         .foregroundStyle(secondaryTextColor)
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Circle())
                 .accessibilityLabel("Clear search")
                 .accessibilityIdentifier("commandPalette.clearButton")
             }
 
+            if OnDeviceSpeechRecognizer.isFrameworkSupported {
+                Button {
+                    guard !isLocked else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: isLocked)
+                    if speechRecognizer.isListening {
+                        speechRecognizer.stop()
+                    } else {
+                        Task {
+                            await speechRecognizer.start(isLocked: isLocked, allowCloudFallback: false)
+                        }
+                    }
+                } label: {
+                    Image(systemName: speechRecognizer.isListening ? "mic.circle.fill" : "mic")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(speechRecognizer.isListening ? PocketTheme.danger : PocketTheme.accent)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
+                .disabled(isLocked || speechRecognizer.isRequestingPermission)
+                .accessibilityLabel(speechRecognizer.isListening ? "Stop voice search" : "Voice search")
+                .accessibilityHint("Uses on-device speech recognition to search hosts, notes, and actions.")
+                .accessibilityIdentifier("commandPalette.voiceSearchButton")
+            }
+
             Button {
+                speechRecognizer.cancel()
                 onDismiss()
             } label: {
                 Text("Esc")
@@ -201,12 +249,76 @@ public struct CommandPaletteView: View {
                     )
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .keyboardShortcut(.escape, modifiers: [])
             .accessibilityLabel("Close command palette")
             .accessibilityIdentifier("commandPalette.closeButton")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
+    }
+
+    @ViewBuilder
+    private var voiceSearchStatusBanner: some View {
+        if speechRecognizer.isListening {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(PocketTheme.danger)
+                    .frame(width: 8, height: 8)
+                Text(speechRecognizer.isOnDeviceActive ? "Listening on device…" : "Listening via Apple Speech…")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(primaryTextColor)
+                Spacer(minLength: 8)
+                Button("Stop") {
+                    speechRecognizer.stop()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PocketTheme.danger)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("commandPalette.voiceSearchStopButton")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(PocketTheme.accent.opacity(isDarkSurface ? 0.16 : 0.08))
+            .accessibilityIdentifier("commandPalette.voiceSearchListeningBar")
+        } else if let disclosure = speechRecognizer.cloudDisclosureMessage {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(disclosure)
+                    .font(.caption)
+                    .foregroundStyle(primaryTextColor)
+                HStack(spacing: 12) {
+                    Button("Use Apple Speech") {
+                        Task {
+                            await speechRecognizer.start(isLocked: isLocked, allowCloudFallback: true)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.accent)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("commandPalette.voiceCloudConfirmButton")
+
+                    Button("Cancel") {
+                        speechRecognizer.dismissCloudDisclosure()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(secondaryTextColor)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PocketTheme.warn.opacity(0.12))
+            .accessibilityIdentifier("commandPalette.cloudDisclosureBanner")
+        } else if let error = speechRecognizer.errorMessage {
+            Text(error)
+                .font(.caption)
+                .foregroundStyle(PocketTheme.danger)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("commandPalette.voiceErrorBanner")
+        }
     }
 
     @ViewBuilder
@@ -240,7 +352,7 @@ public struct CommandPaletteView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
-                .frame(maxHeight: horizontalSizeClass == .compact ? 320 : 380)
+                .frame(maxHeight: CGFloat(layoutMetrics.maxListHeight))
                 .onChange(of: clampedSelectedIndex) { _, newIdx in
                     guard results.indices.contains(newIdx) else { return }
                     let targetID = results[newIdx].id
@@ -321,6 +433,7 @@ public struct CommandPaletteView: View {
                         .background(PocketTheme.accent.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
                 .accessibilityLabel("Open \(item.title) in new window")
                 .accessibilityIdentifier("commandPalette.newWindowRowButton.\(index)")
             }
@@ -328,6 +441,7 @@ public struct CommandPaletteView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(rowBG, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture {
             selectedIndex = index
@@ -365,6 +479,7 @@ public struct CommandPaletteView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Capsule())
                 .disabled(selectedItem?.supportsOpenInNewWindow != true)
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityIdentifier("commandPalette.openInNewWindowButton")
@@ -391,6 +506,7 @@ public struct CommandPaletteView: View {
 
     private func activateSelected(openInNewWindow: Bool) {
         guard !isLocked, let item = selectedItem else { return }
+        speechRecognizer.stop()
         HapticsManager.shared.trigger(.light, isLocked: isLocked)
         let shouldOpenNewWindow = openInNewWindow && isMultiWindowSupported && item.supportsOpenInNewWindow
         onSelectItem(item, shouldOpenNewWindow)

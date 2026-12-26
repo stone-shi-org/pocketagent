@@ -141,6 +141,12 @@ public struct PocketGlassSurfaceModifier<S: Shape>: ViewModifier {
     }
 }
 
+/// Pointer interaction style applied to interactive SwiftUI chrome on iPadOS (`PA-358`).
+public enum PocketPointerEffectKind: Equatable, Sendable {
+    case lift
+    case highlight
+}
+
 public extension View {
     func pocketGlassSurface<S: Shape>(
         in shape: S,
@@ -154,6 +160,25 @@ public extension View {
                 isDarkSurface: isDarkSurface
             )
         )
+    }
+
+    /// Applies native iPadOS trackpad pointer magnetism (`.hoverEffect(.lift)` or
+    /// `.hoverEffect(.highlight)`) scoped to an explicit hover shape (no-op on iPhone).
+    @ViewBuilder
+    func pocketPointerEffect<S: Shape>(
+        _ kind: PocketPointerEffectKind = .highlight,
+        in shape: S
+    ) -> some View {
+        switch kind {
+        case .lift:
+            self
+                .contentShape(.hoverEffect, shape)
+                .hoverEffect(.lift)
+        case .highlight:
+            self
+                .contentShape(.hoverEffect, shape)
+                .hoverEffect(.highlight)
+        }
     }
 }
 #endif

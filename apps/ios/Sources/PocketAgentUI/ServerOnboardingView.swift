@@ -1,10 +1,13 @@
 #if canImport(UIKit)
 import PocketAgentCore
 import SwiftUI
+import UIKit
+import WebKit
 
 public enum ServerOnboardingMode: Identifiable, Equatable {
     case initial
     case add(prefillURL: String? = nil, prefillName: String? = nil)
+    case pair(QRPairingPayload)
     case edit(ServerProfile)
 
     public var id: String {
@@ -13,6 +16,8 @@ public enum ServerOnboardingMode: Identifiable, Equatable {
             return "initial"
         case .add(let url, let name):
             return "add-\(url ?? "")-\(name ?? "")"
+        case .pair(let payload):
+            return "pair-\(payload.normalizedURLString)-\(payload.name ?? "")"
         case .edit(let profile):
             return "edit-\(profile.id.uuidString)"
         }
@@ -50,9 +55,15 @@ public struct ServerOnboardingView: View {
     @State private var probeTask: Task<Void, Never>?
     @State private var suppressNextURLChangeReset = false
     @State private var lastAutoFilledBonjourName: String?
+    @State private var showingQRScanner = false
+    @State private var pairingMachine = DeviceAuthPairingStateMachine()
+    @State private var pairingTask: Task<Void, Never>?
+    @State private var countdownTick: Date = Date()
+    @State private var pendingPairingTarget: PendingQRPairingTarget?
     @StateObject private var bonjourBrowser = BonjourBrowser()
 
     private let probeClient = HealthProbeClient()
+    private let deviceAuthClient = DeviceAuthClient()
 
     public init(
         mode: ServerOnboardingMode,
@@ -72,6 +83,9 @@ public struct ServerOnboardingView: View {
         case .add(let prefillURL, let prefillName):
             _urlInput = State(initialValue: prefillURL ?? "")
             _nameInput = State(initialValue: prefillName ?? "")
+        case .pair(let payload):
+            _urlInput = State(initialValue: payload.normalizedURLString)
+            _nameInput = State(initialValue: payload.name ?? "")
         case .edit(let profile):
             _urlInput = State(initialValue: profile.urlString)
             _nameInput = State(initialValue: profile.name)
@@ -94,6 +108,12 @@ public struct ServerOnboardingView: View {
                     if mode.isInitial {
                         headerView
                     }
+
+                    if !mode.isEditing {
+                        qrPairingHeroSection
+                    }
+
+                    qrPairingFlowCard
 
                     VStack(alignment: .leading, spacing: 16) {
                         VStack(alignment: .leading, spacing: 6) {
@@ -250,10 +270,25 @@ public struct ServerOnboardingView: View {
             if !mode.isEditing {
                 bonjourBrowser.start()
             }
+            if case .pair(let payload) = mode, pairingMachine.state == .idle {
+                beginQRPairing(with: payload)
+            }
         }
         .onDisappear {
             bonjourBrowser.stop()
             probeTask?.cancel()
+            cancelQRPairingFlow()
+        }
+        .sheet(isPresented: $showingQRScanner) {
+            QRPairingScannerView(
+                onScanned: { payload in
+                    showingQRScanner = false
+                    beginQRPairing(with: payload)
+                },
+                onCancel: {
+                    showingQRScanner = false
+                }
+            )
         }
         .interactiveDismissDisabled(mode.isInitial)
     }
@@ -264,6 +299,8 @@ public struct ServerOnboardingView: View {
             return ""
         case .add:
             return "Add Server"
+        case .pair:
+            return "Pair with Desktop"
         case .edit:
             return "Edit Server"
         }
@@ -281,6 +318,590 @@ public struct ServerOnboardingView: View {
                 .foregroundStyle(PocketTheme.textDim)
                 .multilineTextAlignment(.center)
         }
+    }
+
+    // MARK: - Zero-Secret QR Pairing + PA-224 Device Auth (PA-357)
+
+    private var qrPairingHeroSection: some View {
+        Button {
+            HapticsManager.shared.trigger(.light, isLocked: false)
+            showingQRScanner = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(PocketTheme.accent)
+                    .frame(width: 40, height: 40)
+                    .background(PocketTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Scan QR from Desktop")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                    Text("Zero secrets in QR · completes with one-time desktop approval code")
+                        .font(.caption)
+                        .foregroundStyle(PocketTheme.textDim)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+            }
+            .padding(14)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.accent.opacity(0.32), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("onboarding.scanQRButton")
+    }
+
+    @ViewBuilder
+    private var qrPairingFlowCard: some View {
+        switch pairingMachine.state {
+        case .idle:
+            EmptyView()
+
+        case .probing(let payload):
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Verifying scanned server…")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                        Text(payload.normalizedURLString)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                    Spacer()
+                }
+                Button("Cancel") {
+                    cancelQRPairingFlow()
+                }
+                .font(.caption.weight(.semibold))
+            }
+            .padding(16)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.border, lineWidth: 1)
+            )
+            .accessibilityIdentifier("onboarding.qrProbingCard")
+
+        case .awaitingConfirmation(let payload, let probe):
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(PocketTheme.ok)
+                    Text("Confirm Scanned Server")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                    Spacer()
+                    Text("v\(probe.version)")
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(PocketTheme.ok.opacity(0.14), in: Capsule())
+                        .foregroundStyle(PocketTheme.ok)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if let name = payload.name, !name.isEmpty {
+                        Text(name)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    Text(payload.normalizedURLString)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(PocketTheme.textDim)
+                    Text("\(probe.kind.displayName) · protocol v\(probe.protocolRange.min)–\(probe.protocolRange.max)")
+                        .font(.caption)
+                        .foregroundStyle(PocketTheme.textDim)
+                }
+
+                if let notice = probe.transportNotice {
+                    transportNoticeCard(notice)
+                }
+
+                Text("Verify this matches your desktop PocketAgent URL. Confirming requests a one-time approval code; the server is saved once approved.")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+
+                HStack(spacing: 10) {
+                    Button {
+                        confirmQRServerAndStartDeviceAuth(payload: payload, probe: probe)
+                    } label: {
+                        Text("Confirm & Get Code")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PocketTheme.accent)
+                    .accessibilityIdentifier("onboarding.qrConfirmButton")
+
+                    Button("Cancel") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("onboarding.qrCancelButton")
+                }
+            }
+            .padding(16)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.ok.opacity(0.4), lineWidth: 1)
+            )
+            .accessibilityIdentifier("onboarding.qrConfirmCard")
+
+        case .probeFailed(let payload, let failure):
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(PocketTheme.danger)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(failure.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.danger)
+                        Text(payload.normalizedURLString)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(PocketTheme.textDim)
+                        Text(failure.message)
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                }
+                if let guidance = failure.guidance, !guidance.isEmpty {
+                    Text(guidance)
+                        .font(.caption)
+                        .foregroundStyle(PocketTheme.textDim)
+                }
+                HStack(spacing: 10) {
+                    Button("Retry Probe") {
+                        beginQRPairing(with: payload)
+                    }
+                    .buttonStyle(.bordered)
+                    Button("Dismiss") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(PocketTheme.textDim)
+                }
+            }
+            .padding(16)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.danger.opacity(0.35), lineWidth: 1)
+            )
+            .accessibilityIdentifier("onboarding.qrProbeFailedCard")
+
+        case .startingAuth(let payload):
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Requesting verification code…")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                        Text(payload.normalizedURLString)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.border, lineWidth: 1)
+            )
+
+        case .waitingForApproval(let payload, let userCode, _, let expiresAtMs, _):
+            let remainingSec = max(0, Int((expiresAtMs - Int64(countdownTick.timeIntervalSince1970 * 1000)) / 1000))
+            let mins = remainingSec / 60
+            let secs = remainingSec % 60
+            VStack(spacing: 14) {
+                HStack {
+                    Label("Approve on Desktop", systemImage: "laptopcomputer.and.iphone")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                    Spacer()
+                    Text(String(format: "%d:%02d", mins, secs))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(PocketTheme.accent.opacity(0.12), in: Capsule())
+                        .foregroundStyle(PocketTheme.accent)
+                }
+
+                Text(userCode)
+                    .font(.system(size: 32, weight: .bold, design: .monospaced))
+                    .tracking(4)
+                    .foregroundStyle(PocketTheme.text)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
+                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("onboarding.deviceAuthCode")
+
+                Text("Enter this code on your signed-in desktop browser under Settings → Approve a device. Waiting for approval on \(payload.origin.host)…")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Waiting for desktop approval…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(PocketTheme.textDim)
+                    Spacer()
+                }
+
+                HStack(spacing: 10) {
+                    Button("Sign in manually") {
+                        commitPendingPairingManually()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("onboarding.deviceAuthManualSignInButton")
+
+                    Button("Cancel") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                    .accessibilityIdentifier("onboarding.deviceAuthCancelButton")
+
+                    Spacer()
+                }
+            }
+            .padding(16)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.accent.opacity(0.4), lineWidth: 1)
+            )
+            .accessibilityIdentifier("onboarding.deviceAuthWaitingCard")
+
+        case .approved:
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(PocketTheme.ok)
+                Text("Device approved! Signing in…")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PocketTheme.text)
+                Spacer()
+            }
+            .padding(16)
+            .background(PocketTheme.ok.opacity(0.1), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .accessibilityIdentifier("onboarding.deviceAuthApprovedCard")
+
+        case .denied(let payload):
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Sign-in request was denied on desktop", systemImage: "xmark.shield.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PocketTheme.danger)
+                Text("No session was granted for \(payload.normalizedURLString).")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                HStack(spacing: 10) {
+                    Button("Request New Code") {
+                        retryDeviceAuthFromTerminalState()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PocketTheme.accent)
+                    Button("Sign in manually") {
+                        commitPendingPairingManually()
+                    }
+                    .buttonStyle(.bordered)
+                    Button("Cancel") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                }
+            }
+            .padding(16)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.danger.opacity(0.35), lineWidth: 1)
+            )
+            .accessibilityIdentifier("onboarding.deviceAuthDeniedCard")
+
+        case .expired(let payload):
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Verification code expired", systemImage: "clock.badge.exclamationmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PocketTheme.warn)
+                Text("Codes expire after 5 minutes and never auto-approve. Request a new code for \(payload.normalizedURLString).")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                HStack(spacing: 10) {
+                    Button("Get New Code") {
+                        retryDeviceAuthFromTerminalState()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PocketTheme.accent)
+                    Button("Sign in manually") {
+                        commitPendingPairingManually()
+                    }
+                    .buttonStyle(.bordered)
+                    Button("Cancel") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                }
+            }
+            .padding(16)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.warn.opacity(0.35), lineWidth: 1)
+            )
+            .accessibilityIdentifier("onboarding.deviceAuthExpiredCard")
+
+        case .failed(_, let message, let canRetry):
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Device sign-in could not complete", systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PocketTheme.danger)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.text)
+                HStack(spacing: 10) {
+                    if canRetry {
+                        Button("Try Again") {
+                            retryDeviceAuthFromTerminalState()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PocketTheme.accent)
+                    }
+                    if pendingPairingTarget != nil {
+                        Button("Open Server Anyway") {
+                            commitPendingPairingManually()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button("Dismiss") {
+                        cancelQRPairingFlow()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                }
+            }
+            .padding(16)
+            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(PocketTheme.danger.opacity(0.35), lineWidth: 1)
+            )
+            .accessibilityIdentifier("onboarding.deviceAuthFailedCard")
+        }
+    }
+
+    private func beginQRPairing(with payload: QRPairingPayload) {
+        pairingTask?.cancel()
+        probeTask?.cancel()
+        validationError = nil
+
+        if urlInput != payload.normalizedURLString {
+            suppressNextURLChangeReset = true
+            urlInput = payload.normalizedURLString
+        }
+        if let label = payload.name, !label.isEmpty {
+            nameInput = label
+        }
+
+        pairingMachine.receiveScannedPayload(payload)
+        probeState = .probing
+
+        pairingTask = Task {
+            let result = await probeClient.probe(rawURLString: payload.normalizedURLString)
+            guard !Task.isCancelled else { return }
+            switch result {
+            case .success(let info):
+                probeState = .succeeded(info)
+                pairingMachine.receiveProbeSuccess(info)
+            case .failure(let failure):
+                probeState = .failed(failure)
+                pairingMachine.receiveProbeFailure(failure)
+            }
+        }
+    }
+
+    private func confirmQRServerAndStartDeviceAuth(
+        payload: QRPairingPayload,
+        probe: HealthProbeSuccess
+    ) {
+        validationError = nil
+        // Keep the confirmed target strictly in local view state until PA-224
+        // approval & cookie injection succeed. Mutating `ServerStore` here would
+        // swap out initial onboarding on fresh installs (cancelling this task)
+        // and leave half-saved profiles on cancel, denial, or expiry.
+        let target = PendingQRPairingTarget(
+            payload: payload,
+            probe: probe,
+            displayName: nameInput
+        )
+        guard pairingMachine.confirmAndStartAuth(explicitUserConfirmation: true) != nil else {
+            return
+        }
+        pendingPairingTarget = target
+        startDeviceAuthPollingLoop(for: target)
+    }
+
+    private func retryDeviceAuthFromTerminalState() {
+        guard let target = pendingPairingTarget,
+              pairingMachine.confirmAndStartAuth(explicitUserConfirmation: true) != nil else {
+            return
+        }
+        startDeviceAuthPollingLoop(for: target)
+    }
+
+    private func commitPendingPairingManually() {
+        guard let target = pendingPairingTarget else {
+            cancelQRPairingFlow()
+            return
+        }
+        validationError = nil
+        do {
+            let saved = try QRPairingProfileCommitter.commit(target: target, into: store)
+            cancelQRPairingFlow()
+            onComplete?(saved)
+        } catch {
+            validationError = error.localizedDescription
+        }
+    }
+
+    private func startDeviceAuthPollingLoop(for target: PendingQRPairingTarget) {
+        pairingTask?.cancel()
+        let baseURLString = target.payload.normalizedURLString
+        let userAgent = "PocketAgent-iOS/\(AppMetadata.shortVersion) (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
+
+        pairingTask = Task {
+            do {
+                let started = try await deviceAuthClient.start(
+                    baseURLString: baseURLString,
+                    userAgent: userAgent
+                )
+                guard !Task.isCancelled else { return }
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                pairingMachine.receiveStartSuccess(started, nowMs: nowMs)
+            } catch {
+                guard !Task.isCancelled else { return }
+                pairingMachine.receiveStartFailure(error)
+                return
+            }
+
+            while !Task.isCancelled {
+                countdownTick = Date()
+                let nowMs = Int64(countdownTick.timeIntervalSince1970 * 1000)
+                pairingMachine.checkLocalExpiry(nowMs: nowMs)
+
+                guard case .waitingForApproval(
+                    _,
+                    _,
+                    let deviceSecret,
+                    _,
+                    let pollIntervalMs
+                ) = pairingMachine.state else {
+                    break
+                }
+
+                let sleepNs = UInt64(max(500, pollIntervalMs)) * 1_000_000
+                try? await Task.sleep(nanoseconds: sleepNs)
+                guard !Task.isCancelled else { break }
+
+                do {
+                    let outcome = try await deviceAuthClient.poll(
+                        baseURLString: baseURLString,
+                        deviceSecret: deviceSecret,
+                        userAgent: userAgent
+                    )
+                    guard !Task.isCancelled else { break }
+                    let pollNowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    countdownTick = Date()
+                    pairingMachine.receivePollOutcome(outcome, nowMs: pollNowMs)
+
+                    if case .approved(_, let cookies, _) = pairingMachine.state {
+                        // 1. Inject HttpOnly session cookies into WKWebsiteDataStore BEFORE
+                        //    saving/selecting the profile so the first web load or reload
+                        //    immediately carries the authenticated session cookie.
+                        await injectCookiesIntoWebKitStore(cookies)
+                        guard !Task.isCancelled else { return }
+
+                        // 2. Commit and select the profile only after approval & cookie injection.
+                        let saved: ServerProfile
+                        do {
+                            saved = try QRPairingProfileCommitter.commit(target: target, into: store)
+                        } catch {
+                            validationError = error.localizedDescription
+                            pairingMachine.reset()
+                            pendingPairingTarget = nil
+                            return
+                        }
+
+                        // 3. Sync cookie into SharedSessionKeychain in an independent task so
+                        //    dismissing onboarding cannot cancel it, then trigger web reload/close.
+                        pendingPairingTarget = nil
+                        Task { @MainActor in
+                            await SharedContainerCoordinator.shared.syncSessionCookie(for: saved)
+                        }
+                        HapticsManager.shared.trigger(.success, isLocked: false)
+                        onComplete?(saved)
+                        return
+                    }
+                    if case .denied = pairingMachine.state {
+                        HapticsManager.shared.trigger(.error, isLocked: false)
+                        return
+                    }
+                    if case .expired = pairingMachine.state {
+                        HapticsManager.shared.trigger(.warning, isLocked: false)
+                        return
+                    }
+                    if case .failed = pairingMachine.state {
+                        HapticsManager.shared.trigger(.error, isLocked: false)
+                        return
+                    }
+                } catch {
+                    guard !Task.isCancelled else { break }
+                    pairingMachine.receivePollFailure(error)
+                }
+            }
+        }
+    }
+
+    private func injectCookiesIntoWebKitStore(_ sessionCookies: [DeviceAuthSessionCookie]) async {
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        for entry in sessionCookies {
+            if let httpCookie = entry.makeHTTPCookie() {
+                await cookieStore.setCookie(httpCookie)
+            }
+        }
+    }
+
+    private func cancelQRPairingFlow() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        pairingMachine.reset()
+        pendingPairingTarget = nil
     }
 
     @ViewBuilder
@@ -571,7 +1192,7 @@ public struct ServerOnboardingView: View {
         do {
             let saved: ServerProfile
             switch mode {
-            case .initial, .add:
+            case .initial, .add, .pair:
                 saved = try store.add(
                     name: nameInput,
                     urlString: urlInput,

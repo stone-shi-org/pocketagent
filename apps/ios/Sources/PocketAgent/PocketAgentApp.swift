@@ -16,6 +16,7 @@ struct PocketAgentApp: App {
         LocalNotificationService.shared.configure()
         NetworkPathObserver.shared.start()
         WatchConnectivityBridge.shared.activate()
+        HomeQuickActionsManager.registerShortcutItems()
     }
 
     var body: some Scene {

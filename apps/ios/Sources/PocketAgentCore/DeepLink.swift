@@ -7,7 +7,10 @@ public enum QuickAction: String, Codable, Equatable, Hashable, Sendable, CaseIte
     case nativeCapture = "native-capture"
     case openInkNotebook = "ink"
     case voiceAssist = "voice"
+    case voiceMode = "voice-mode"
     case openDailyNote = "daily-note"
+    case openInbox = "inbox"
+    case scanDocument = "scan-document"
 }
 
 /// Optional follow-up UI action dispatched alongside a `pocketagent:navigate` event.
@@ -15,7 +18,10 @@ public enum DeepLinkAction: String, Codable, Equatable, Hashable, Sendable {
     case quickCapture = "quick-capture"
     case nativeCapture = "native-capture"
     case voiceAssist = "voice"
+    case voiceMode = "voice-mode"
     case openDailyNote = "daily-note"
+    case openInbox = "inbox"
+    case scanDocument = "scan-document"
     /// Navigates to the pending approval so the operator reviews and acts in the UI.
     /// Never auto-approves or auto-denies without in-app confirmation.
     case approvalOpen = "approval-open"
@@ -26,9 +32,11 @@ public enum DeepLinkAction: String, Codable, Equatable, Hashable, Sendable {
 /// Parsed representation of `pocketagent://` custom URL scheme links.
 ///
 /// Deep links never auto-connect to an untrusted URL without user confirmation;
-/// `.prefillServer` opens onboarding with the normalized URL ready for review.
+/// `.prefillServer` and `.pairServer` open onboarding with the normalized URL
+/// ready for `/health` probe and explicit user review.
 public enum PocketAgentDeepLink: Equatable, Sendable {
     case prefillServer(urlString: String, name: String?)
+    case pairServer(QRPairingPayload)
     case openSwitcher
     case openRoute(rawRoute: String, hostID: String?)
     case quickAction(QuickAction, hostID: String?)
@@ -56,8 +64,19 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .quickAction(.openInkNotebook, hostID: hostParam)
         case "voice", "voice-assist":
             return .quickAction(.voiceAssist, hostID: hostParam)
+        case "voice-mode", "voicemode":
+            return .quickAction(.voiceMode, hostID: hostParam)
         case "daily-note", "daily":
             return .quickAction(.openDailyNote, hostID: hostParam)
+        case "inbox", "attention", "attention-inbox":
+            return .quickAction(.openInbox, hostID: hostParam)
+        case "scan-document", "scandocument", "scan":
+            return .quickAction(.scanDocument, hostID: hostParam)
+        case "pair":
+            guard case .success(let payload) = QRPairingParser.parse(url) else {
+                return nil
+            }
+            return .pairServer(payload)
         case "connect", "add":
             return parsePrefill(queryItems: queryItems)
         case "open":
@@ -97,8 +116,14 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .openInkNotebook
         case "voice", "voice-assist":
             return .voiceAssist
+        case "voice-mode", "voicemode":
+            return .voiceMode
         case "daily-note", "daily":
             return .openDailyNote
+        case "inbox", "attention", "attention-inbox":
+            return .openInbox
+        case "scan-document", "scandocument", "scan":
+            return .scanDocument
         default:
             return nil
         }

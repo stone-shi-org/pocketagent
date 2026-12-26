@@ -55,12 +55,15 @@
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
   const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
+  const NATIVE_LIVE_TEXT_RESULT_EVENT = 'pocketagent:native-live-text-result';
   const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
   const pendingInkRequests = new Map();
   const pendingScanRequests = new Map();
+  const pendingLiveTextRequests = new Map();
   const pendingQuickLookRequests = new Map();
   let inkRequestSeq = 0;
   let scanRequestSeq = 0;
+  let liveTextRequestSeq = 0;
   let quickLookRequestSeq = 0;
 
   function handleNativeInkResult(event) {
@@ -87,6 +90,18 @@
     resolver(detail);
   }
 
+  function handleNativeLiveTextResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingLiveTextRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingLiveTextRequests.delete(detail.requestId);
+    if (pendingLiveTextRequests.size === 0) {
+      window.removeEventListener(NATIVE_LIVE_TEXT_RESULT_EVENT, handleNativeLiveTextResult);
+    }
+    resolver(detail);
+  }
+
   function handleNativeQuickLookResult(event) {
     const detail = event && event.detail;
     if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
@@ -109,6 +124,12 @@
     scanRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
     return 'scan_' + Date.now().toString(36) + '_' + scanRequestSeq + '_' + rand;
+  }
+
+  function nextLiveTextRequestId() {
+    liveTextRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'lt_' + Date.now().toString(36) + '_' + liveTextRequestSeq + '_' + rand;
   }
 
   function nextQuickLookRequestId() {
@@ -142,6 +163,15 @@
   const DOCK_TABS = new Set(['home', 'agents', 'notes', 'hub']);
   const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
   const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
+  const VOICE_PHASES = new Set(['idle', 'connecting', 'listening', 'thinking', 'speaking', 'reconnecting']);
+  const VOICE_TURN_EVENTS = new Set(['speech-start', 'turn-complete', 'pending-approval', 'clear-captions']);
+  const VOICE_CAPTION_ROLES = new Set(['user', 'assistant']);
+  const SPOKEN_CUE_KINDS = new Set(['agent-finished', 'approval-needed', 'build-failed', 'build-passed']);
+  const ATTENTION_INBOX_SECTIONS = new Set(['approvals', 'ci', 'digest']);
+  const LIVE_TEXT_MODES = new Set(['text', 'barcode', 'all']);
+  const PIP_SOURCE_KINDS = new Set(['idle', 'agent', 'ci']);
+  const PIP_PHASES = new Set(['idle', 'running', 'waiting_approval', 'passed', 'failed']);
+  const PIP_CI_PHASES = new Set(['idle', 'running', 'passed', 'failed']);
   const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
   const COMMAND_PALETTE_KINDS = new Set(['server', 'host', 'session', 'note', 'agent', 'action']);
   const COMMAND_PALETTE_MAX_ITEMS = 150;
@@ -295,6 +325,11 @@
     commandPalette: Boolean(rawCaps.commandPalette),
     nativeDrop: Boolean(rawCaps.nativeDrop),
     offlineNotes: Boolean(rawCaps.offlineNotes),
+    voiceMode: Boolean(rawCaps.voiceMode),
+    spokenCues: Boolean(rawCaps.spokenCues),
+    attentionInbox: Boolean(rawCaps.attentionInbox),
+    liveTextScanner: Boolean(rawCaps.liveTextScanner),
+    pipStatusMonitor: Boolean(rawCaps.pipStatusMonitor),
   });
 
   const configuredServerId =
@@ -494,6 +529,96 @@
         }
       });
     },
+    openLiveTextScanner: function openLiveTextScanner(options) {
+      if (!capabilities.liveTextScanner) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) {
+          return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+        }
+      } catch {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const requestId =
+        typeof opts.requestId === 'string' && OPAQUE_ID_RE.test(opts.requestId)
+          ? opts.requestId
+          : nextLiveTextRequestId();
+      const mode =
+        typeof opts.mode === 'string' && LIVE_TEXT_MODES.has(opts.mode) ? opts.mode : 'all';
+      const payload = {
+        type: 'openLiveTextScanner',
+        requestId,
+        mode,
+      };
+
+      return new Promise(function (resolve) {
+        if (pendingLiveTextRequests.size === 0) {
+          window.addEventListener(NATIVE_LIVE_TEXT_RESULT_EVENT, handleNativeLiveTextResult);
+        }
+        pendingLiveTextRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingLiveTextRequests.delete(requestId);
+          if (pendingLiveTextRequests.size === 0) {
+            window.removeEventListener(NATIVE_LIVE_TEXT_RESULT_EVENT, handleNativeLiveTextResult);
+          }
+          resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
+        }
+      });
+    },
+    setPiPMonitor: function setPiPMonitor(active) {
+      if (!capabilities.pipStatusMonitor) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({
+        type: 'setPiPMonitor',
+        active: Boolean(active),
+      });
+    },
+    syncPiPStatus: function syncPiPStatus(input) {
+      if (!capabilities.pipStatusMonitor || !input || typeof input !== 'object') return;
+      if (typeof input.activeKind !== 'string' || !PIP_SOURCE_KINDS.has(input.activeKind)) return;
+      if (typeof input.phase !== 'string' || !PIP_PHASES.has(input.phase)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const pendingApprovals =
+        typeof input.pendingApprovals === 'number' && Number.isFinite(input.pendingApprovals)
+          ? Math.max(0, Math.min(999, Math.trunc(input.pendingApprovals)))
+          : 0;
+      const runningAgents =
+        typeof input.runningAgents === 'number' && Number.isFinite(input.runningAgents)
+          ? Math.max(0, Math.min(999, Math.trunc(input.runningAgents)))
+          : 0;
+      const payload = {
+        type: 'syncPiPStatus',
+        activeKind: input.activeKind,
+        agentKind:
+          typeof input.agentKind === 'string' && APPROVAL_AGENT_KINDS.has(input.agentKind)
+            ? input.agentKind
+            : 'coding',
+        phase: input.phase,
+        pendingApprovals,
+        runningAgents,
+      };
+      if (typeof input.ciPhase === 'string' && PIP_CI_PHASES.has(input.ciPhase)) {
+        payload.ciPhase = input.ciPhase;
+      }
+      if (
+        typeof input.startedAtEpochSec === 'number' &&
+        Number.isFinite(input.startedAtEpochSec) &&
+        input.startedAtEpochSec >= 0
+      ) {
+        payload.startedAtEpochSec = Math.trunc(input.startedAtEpochSec);
+      }
+      post(payload);
+    },
     syncSpotlightItems: function syncSpotlightItems(input) {
       if (!capabilities.spotlight || !input || typeof input !== 'object') return;
       try {
@@ -666,13 +791,99 @@
       const rawLevel =
         typeof input.level === 'number' && Number.isFinite(input.level) ? input.level : 0;
       const level = Math.max(0, Math.min(1, rawLevel));
-      post({
+      const payload = {
         type: 'syncVoiceState',
         active,
         mode: rawMode,
         muted: Boolean(input.muted),
         level,
-      });
+      };
+      if (typeof input.playbackLevel === 'number' && Number.isFinite(input.playbackLevel)) {
+        payload.playbackLevel = Math.max(0, Math.min(1, input.playbackLevel));
+      }
+      if (typeof input.phase === 'string' && VOICE_PHASES.has(input.phase)) {
+        payload.phase = input.phase;
+      }
+      if (typeof input.turnEvent === 'string' && VOICE_TURN_EVENTS.has(input.turnEvent)) {
+        payload.turnEvent = input.turnEvent;
+      }
+      if (input.caption && typeof input.caption === 'object') {
+        const role = input.caption.role;
+        const rawText = input.caption.text;
+        if (typeof role === 'string' && VOICE_CAPTION_ROLES.has(role) && typeof rawText === 'string') {
+          const collapsed = rawText.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+          const text = truncateSafeUnicode(collapsed, 280).trim();
+          const captionObj = { role, text };
+          if (typeof input.caption.isFinal === 'boolean') {
+            captionObj.isFinal = input.caption.isFinal;
+          }
+          if (typeof input.caption.turnId === 'string') {
+            const turnId = input.caption.turnId.trim();
+            if (turnId && turnId.length <= 64 && OPAQUE_ID_RE.test(turnId)) {
+              captionObj.turnId = turnId;
+            }
+          }
+          payload.caption = captionObj;
+        }
+      }
+      post(payload);
+    },
+    openVoiceMode: function openVoiceMode(options) {
+      if (!capabilities.voiceMode) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const payload = { type: 'openVoiceMode' };
+      if (typeof opts.mode === 'string' && VOICE_MODES.has(opts.mode)) {
+        payload.mode = opts.mode;
+      }
+      if (typeof opts.hostLabel === 'string') {
+        const cleanHost = truncateSafeUnicode(
+          opts.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          40
+        ).trim();
+        if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
+          payload.hostLabel = cleanHost;
+        }
+      }
+      post(payload);
+    },
+    announceStatusCue: function announceStatusCue(input) {
+      if (!capabilities.spokenCues || !input || typeof input !== 'object') return;
+      if (typeof input.kind !== 'string' || !SPOKEN_CUE_KINDS.has(input.kind)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const payload = { type: 'announceStatusCue', kind: input.kind };
+      if (typeof input.hostLabel === 'string') {
+        const cleanHost = truncateSafeUnicode(
+          input.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          40
+        ).trim();
+        if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
+          payload.hostLabel = cleanHost;
+        }
+      }
+      post(payload);
+    },
+    openAttentionInbox: function openAttentionInbox(options) {
+      if (!capabilities.attentionInbox) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const payload = { type: 'openAttentionInbox' };
+      if (typeof opts.section === 'string' && ATTENTION_INBOX_SECTIONS.has(opts.section)) {
+        payload.section = opts.section;
+      }
+      post(payload);
     },
     showToast: function showToast(input) {
       if (!input || typeof input !== 'object') return;

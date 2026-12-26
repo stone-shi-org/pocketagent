@@ -114,7 +114,10 @@ export type IconName =
   | 'panel-left'
   | 'bookmark'
   | 'image'
-  | 'scan';
+  | 'scan'
+  | 'live-text'
+  | 'pip'
+  | 'qr-code';
 
 interface Props {
   name: IconName;
@@ -981,6 +984,39 @@ const PATHS: Record<IconName, JSX.Element> = {
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <circle cx="8.5" cy="9.5" r="1.5" />
       <path d="m21 16-5-5L5 20" />
+    </>
+  ),
+  // PA-358: Live Text OCR viewfinder icon (viewfinder corners + text lines).
+  'live-text': (
+    <>
+      <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+      <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+      <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+      <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+      <path d="M7 9h10" />
+      <path d="M7 12h10" />
+      <path d="M7 15h6" />
+    </>
+  ),
+  // PA-358: Picture-in-Picture pop-out monitor icon.
+  pip: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <rect x="12" y="11" width="6.5" height="5.5" rx="1" />
+    </>
+  ),
+  'qr-code': (
+    <>
+      <rect x="3" y="3" width="6" height="6" rx="1" />
+      <rect x="15" y="3" width="6" height="6" rx="1" />
+      <rect x="3" y="15" width="6" height="6" rx="1" />
+      <path d="M15 15h2v2h-2z" />
+      <path d="M19 15h2v2h-2z" />
+      <path d="M15 19h2v2h-2z" />
+      <path d="M19 19h2v2h-2z" />
+      <path d="M11 3v4" />
+      <path d="M11 11h2" />
+      <path d="M3 11h4" />
     </>
   ),
 };

@@ -6,6 +6,7 @@ import WidgetKit
 struct PocketAgentWidgetBundle: WidgetBundle {
     var body: some Widget {
         PocketAgentStatusWidget()
+        PocketAgentStandByWidget()
         #if canImport(ActivityKit) && PAID_RELEASE
         PocketAgentLiveActivityWidget()
         #endif

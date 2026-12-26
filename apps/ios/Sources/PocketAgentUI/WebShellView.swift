@@ -22,11 +22,14 @@ public struct WebShellView: View {
     public let navigationCommand: WebNavigationCommand?
     public let hardwareKeyCommand: WebHardwareKeyCommand?
     public let chromeActionCommand: WebChromeActionCommand?
+    public let inboxEventCommand: WebAttentionInboxEventCommand?
     public let isLocked: Bool
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
     public var onOpenServerSwitcher: (() -> Void)?
     public var onOpenCommandPalette: (() -> Void)?
+    public var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
+    public var onAuthenticatedChanged: ((Bool) -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     public var onRequestNewWindow: (() -> Void)?
 
@@ -41,11 +44,14 @@ public struct WebShellView: View {
         navigationCommand: WebNavigationCommand? = nil,
         hardwareKeyCommand: WebHardwareKeyCommand? = nil,
         chromeActionCommand: WebChromeActionCommand? = nil,
+        inboxEventCommand: WebAttentionInboxEventCommand? = nil,
         isLocked: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenCommandPalette: (() -> Void)? = nil,
+        onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
+        onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
     ) {
@@ -59,11 +65,14 @@ public struct WebShellView: View {
         self.navigationCommand = navigationCommand
         self.hardwareKeyCommand = hardwareKeyCommand
         self.chromeActionCommand = chromeActionCommand
+        self.inboxEventCommand = inboxEventCommand
         self.isLocked = isLocked
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
     }
@@ -85,11 +94,14 @@ public struct WebShellView: View {
                 navigationCommand: navigationCommand,
                 hardwareKeyCommand: hardwareKeyCommand,
                 chromeActionCommand: chromeActionCommand,
+                inboxEventCommand: inboxEventCommand,
                 isLocked: isLocked,
                 isLockedProvider: isLockedProvider,
                 onDidFinishLoad: onDidFinishLoad,
                 onOpenServerSwitcher: onOpenServerSwitcher,
                 onOpenCommandPalette: onOpenCommandPalette,
+                onOpenAttentionInbox: onOpenAttentionInbox,
+                onAuthenticatedChanged: onAuthenticatedChanged,
                 onOpenWindow: onOpenWindow,
                 onRequestNewWindow: onRequestNewWindow
             )
@@ -120,11 +132,14 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let navigationCommand: WebNavigationCommand?
     let hardwareKeyCommand: WebHardwareKeyCommand?
     let chromeActionCommand: WebChromeActionCommand?
+    let inboxEventCommand: WebAttentionInboxEventCommand?
     let isLocked: Bool
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
     let onOpenServerSwitcher: (() -> Void)?
     let onOpenCommandPalette: (() -> Void)?
+    let onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
+    let onAuthenticatedChanged: ((Bool) -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
     let onRequestNewWindow: (() -> Void)?
 
@@ -136,6 +151,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         var lastNavigationCommandID: UUID?
         var lastHardwareKeyCommandID: UUID?
         var lastChromeActionCommandID: UUID?
+        var lastInboxEventCommandID: UUID?
         var lastIsLocked: Bool
 
         init(reloadToken: Int, flushCookiesToken: Int, isLocked: Bool) {
@@ -158,6 +174,8 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenCommandPalette: onOpenCommandPalette,
+            onOpenAttentionInbox: onOpenAttentionInbox,
+            onAuthenticatedChanged: onAuthenticatedChanged,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )
@@ -189,6 +207,8 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenCommandPalette: onOpenCommandPalette,
+            onOpenAttentionInbox: onOpenAttentionInbox,
+            onAuthenticatedChanged: onAuthenticatedChanged,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )
@@ -198,18 +218,23 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             uiViewController.setLocked(isLocked)
         }
 
-        if context.coordinator.lastProfileID != profile.id
-            || context.coordinator.lastURLString != profile.urlString {
+        let profileChanged = context.coordinator.lastProfileID != profile.id
+            || context.coordinator.lastURLString != profile.urlString
+        let reloadRequested = context.coordinator.lastReloadToken != reloadToken
+        if profileChanged {
             context.coordinator.lastProfileID = profile.id
             context.coordinator.lastURLString = profile.urlString
+        }
+        if reloadRequested {
+            context.coordinator.lastReloadToken = reloadToken
+        }
+
+        if profileChanged {
             let updatedProfile = profile
             Task { @MainActor in
                 uiViewController.loadIfNeeded(profile: updatedProfile)
             }
-        }
-
-        if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
+        } else if reloadRequested {
             Task { @MainActor in
                 uiViewController.reload()
             }
@@ -243,6 +268,13 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             context.coordinator.lastChromeActionCommandID = chromeCommand.id
             Task { @MainActor in
                 uiViewController.dispatchChromeAction(chromeCommand.payload)
+            }
+        }
+        if let inboxCommand = inboxEventCommand,
+           context.coordinator.lastInboxEventCommandID != inboxCommand.id {
+            context.coordinator.lastInboxEventCommandID = inboxCommand.id
+            Task { @MainActor in
+                uiViewController.dispatchAttentionInboxAction(inboxCommand.payload)
             }
         }
     }

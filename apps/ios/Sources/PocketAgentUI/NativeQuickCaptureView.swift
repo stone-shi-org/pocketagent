@@ -636,12 +636,16 @@ public struct NativeQuickCaptureView: View {
     @ObservedObject private var appLock: AppLockManager
     @StateObject private var viewModel: NativeQuickCaptureViewModel
     @StateObject private var voiceRecorder = VoiceMemoRecorder()
+    @StateObject private var speechRecognizer = OnDeviceSpeechRecognizer()
 
+    @State private var dictationBaseText: String = ""
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showingCameraPicker = false
     @State private var showingDocumentScanner = false
+    @State private var didAttemptAutoScan = false
     @FocusState private var isBodyFocused: Bool
 
+    public let autoLaunchDocumentScanner: Bool
     public let onCancel: () -> Void
     public let onCompleted: (String) -> Void
 
@@ -649,10 +653,12 @@ public struct NativeQuickCaptureView: View {
         profile: ServerProfile?,
         initialHostID: String? = nil,
         appLock: AppLockManager,
+        autoLaunchDocumentScanner: Bool = false,
         onCancel: @escaping () -> Void,
         onCompleted: @escaping (String) -> Void
     ) {
         self.appLock = appLock
+        self.autoLaunchDocumentScanner = autoLaunchDocumentScanner
         _viewModel = StateObject(
             wrappedValue: NativeQuickCaptureViewModel(
                 profile: profile,
@@ -703,12 +709,13 @@ public struct NativeQuickCaptureView: View {
                             .accessibilityIdentifier("quickCapture.destinationHint")
                     }
                     composerCard
+                    dictationCard
                     voiceMemoCard
                     attachmentToolbar
                     if !viewModel.attachments.isEmpty {
                         attachmentsCard
                     }
-                    if let error = viewModel.errorMessage ?? voiceRecorder.errorMessage {
+                    if let error = viewModel.errorMessage ?? voiceRecorder.errorMessage ?? speechRecognizer.errorMessage {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(PocketTheme.danger)
@@ -728,6 +735,7 @@ public struct NativeQuickCaptureView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        speechRecognizer.cancel()
                         voiceRecorder.discardRecording()
                         viewModel.discardAllStagedContent()
                         onCancel()
@@ -757,12 +765,26 @@ public struct NativeQuickCaptureView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("quickCapture.sheet")
         .task {
+            speechRecognizer.onTranscriptChanged = { recognized, _ in
+                guard !appLock.isLocked else { return }
+                viewModel.noteText = OnDeviceSpeechPolicy.mergeDictatedText(
+                    base: dictationBaseText,
+                    dictated: recognized
+                )
+            }
+            if autoLaunchDocumentScanner && !didAttemptAutoScan && !appLock.isLocked {
+                didAttemptAutoScan = true
+                if DocumentScannerPresenter.isSupportedOnCurrentDevice {
+                    showingDocumentScanner = true
+                }
+            }
             await viewModel.refreshLiveMetadata()
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 showingCameraPicker = false
                 showingDocumentScanner = false
+                speechRecognizer.handleAppLock()
                 voiceRecorder.discardRecording()
                 viewModel.discardAllStagedContent()
                 onCancel()
@@ -778,6 +800,7 @@ public struct NativeQuickCaptureView: View {
         }
         .onDisappear {
             if appLock.isLocked || (!showingCameraPicker && !showingDocumentScanner) {
+                speechRecognizer.cancel()
                 voiceRecorder.discardRecording()
                 viewModel.discardAllStagedContent()
             }
@@ -1005,6 +1028,76 @@ public struct NativeQuickCaptureView: View {
     }
 
     @ViewBuilder
+    private var dictationCard: some View {
+        if speechRecognizer.isListening {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(PocketTheme.danger)
+                    .frame(width: 9, height: 9)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(speechRecognizer.isOnDeviceActive ? "Offline Dictation (On-Device)" : "Apple Cloud Dictation")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                    Text(speechRecognizer.activeDisclosureBanner ?? "Speaking directly into note text…")
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.textDim)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    speechRecognizer.stop()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(PocketTheme.danger, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop dictation")
+                .accessibilityIdentifier("quickCapture.dictateStopButton")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .pocketGlassSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .accessibilityIdentifier("quickCapture.dictationBar")
+        } else if let disclosure = speechRecognizer.cloudDisclosureMessage {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(disclosure, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.warn)
+                HStack(spacing: 12) {
+                    Button("Use Apple Dictation Anyway") {
+                        dictationBaseText = viewModel.noteText
+                        Task {
+                            await speechRecognizer.start(isLocked: appLock.isLocked, allowCloudFallback: true)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.accent)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("quickCapture.dictateCloudConfirmButton")
+
+                    Button("Cancel") {
+                        speechRecognizer.dismissCloudDisclosure()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PocketTheme.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .accessibilityIdentifier("quickCapture.cloudDisclosureBanner")
+        }
+    }
+
+    @ViewBuilder
     private var voiceMemoCard: some View {
         if voiceRecorder.isRecording {
             HStack(spacing: 12) {
@@ -1092,83 +1185,119 @@ public struct NativeQuickCaptureView: View {
     }
 
     private var attachmentToolbar: some View {
-        HStack(spacing: 8) {
-            Button {
-                HapticsManager.shared.trigger(.medium, isLocked: appLock.isLocked)
-                if voiceRecorder.isRecording {
-                    voiceRecorder.stopRecording()
-                } else {
-                    Task { await voiceRecorder.startRecording(isLocked: appLock.isLocked) }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if OnDeviceSpeechRecognizer.isFrameworkSupported {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        if speechRecognizer.isListening {
+                            speechRecognizer.stop()
+                        } else {
+                            if voiceRecorder.isRecording {
+                                voiceRecorder.stopRecording()
+                            }
+                            dictationBaseText = viewModel.noteText
+                            Task {
+                                await speechRecognizer.start(isLocked: appLock.isLocked, allowCloudFallback: false)
+                            }
+                        }
+                    } label: {
+                        Label(
+                            speechRecognizer.isListening ? "Stop" : "Dictate",
+                            systemImage: speechRecognizer.isListening ? "waveform.circle.fill" : "waveform.badge.mic"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(speechRecognizer.isListening ? PocketTheme.danger : PocketTheme.accent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .pocketGlassSurface(in: Capsule(), interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isSubmitting || appLock.isLocked || voiceRecorder.isRecording || speechRecognizer.isRequestingPermission)
+                    .accessibilityLabel(speechRecognizer.isListening ? "Stop offline dictation" : "Dictate text offline")
+                    .accessibilityIdentifier("quickCapture.dictateButton")
                 }
-            } label: {
-                Label(
-                    voiceRecorder.isRecording ? "Stop" : "Voice",
-                    systemImage: voiceRecorder.isRecording ? "stop.circle.fill" : "mic.fill"
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(voiceRecorder.isRecording ? PocketTheme.danger : PocketTheme.accent)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .pocketGlassSurface(in: Capsule(), interactive: true)
-            }
-            .buttonStyle(.plain)
-            .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || viewModel.isSubmitting || appLock.isLocked)
-            .accessibilityIdentifier("quickCapture.voiceButton")
 
-            PhotosPicker(
-                selection: $selectedPhotoItems,
-                maxSelectionCount: max(1, remainingSlotsNow),
-                matching: .images
-            ) {
-                Label("Photo", systemImage: "photo")
+                Button {
+                    HapticsManager.shared.trigger(.medium, isLocked: appLock.isLocked)
+                    if voiceRecorder.isRecording {
+                        voiceRecorder.stopRecording()
+                    } else {
+                        if speechRecognizer.isListening {
+                            speechRecognizer.stop()
+                        }
+                        Task { await voiceRecorder.startRecording(isLocked: appLock.isLocked) }
+                    }
+                } label: {
+                    Label(
+                        voiceRecorder.isRecording ? "Stop" : "Voice",
+                        systemImage: voiceRecorder.isRecording ? "stop.circle.fill" : "mic.fill"
+                    )
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(PocketTheme.text)
+                    .foregroundStyle(voiceRecorder.isRecording ? PocketTheme.danger : PocketTheme.accent)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .stroke(PocketTheme.border, lineWidth: 0.75)
-                    )
-            }
-            .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
-            .accessibilityIdentifier("quickCapture.photoButton")
+                    .pocketGlassSurface(in: Capsule(), interactive: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || viewModel.isSubmitting || appLock.isLocked || speechRecognizer.isListening)
+                .accessibilityIdentifier("quickCapture.voiceButton")
 
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button {
-                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    showingCameraPicker = true
-                } label: {
-                    Label("Camera", systemImage: "camera")
+                PhotosPicker(
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: max(1, remainingSlotsNow),
+                    matching: .images
+                ) {
+                    Label("Photo", systemImage: "photo")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(PocketTheme.text)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 8)
-                        .pocketGlassSurface(in: Capsule(), interactive: true)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(PocketTheme.border, lineWidth: 0.75)
+                        )
                 }
-                .buttonStyle(.plain)
                 .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
-                .accessibilityIdentifier("quickCapture.cameraButton")
-            }
+                .accessibilityIdentifier("quickCapture.photoButton")
 
-            if DocumentScannerPresenter.isSupportedOnCurrentDevice {
-                Button {
-                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    showingDocumentScanner = true
-                } label: {
-                    Label("Scan", systemImage: "doc.viewfinder")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(PocketTheme.text)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .pocketGlassSurface(in: Capsule(), interactive: true)
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        showingCameraPicker = true
+                    } label: {
+                        Label("Camera", systemImage: "camera")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .pocketGlassSurface(in: Capsule(), interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
+                    .accessibilityIdentifier("quickCapture.cameraButton")
                 }
-                .buttonStyle(.plain)
-                .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
-                .accessibilityIdentifier("quickCapture.scanButton")
-            }
 
-            Spacer(minLength: 0)
+                if DocumentScannerPresenter.isSupportedOnCurrentDevice {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        showingDocumentScanner = true
+                    } label: {
+                        Label("Scan", systemImage: "doc.viewfinder")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .pocketGlassSurface(in: Capsule(), interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
+                    .accessibilityIdentifier("quickCapture.scanButton")
+                }
+
+                Spacer(minLength: 0)
+            }
         }
     }
 
@@ -1204,6 +1333,7 @@ public struct NativeQuickCaptureView: View {
     }
 
     private func submitCapture() {
+        speechRecognizer.stop()
         Task { @MainActor in
             if let confirmation = await viewModel.submit(
                 voiceRecorder: voiceRecorder,

@@ -23,7 +23,8 @@ public struct DeepLinkContext: Equatable, Sendable {
 
 /// Resolved in-app hash navigation emitted by `DeepLinkRouter`.
 public struct ResolvedRoute: Equatable, Sendable {
-    /// Canonical PocketAgent hash route starting with `#/` (or `#/h/<id>`).
+    /// Canonical PocketAgent hash route starting with `#/` (or `#/h/<id>`), or
+    /// empty string when an action preserves the current SPA route (e.g. `.voiceMode`).
     public let hashRoute: String
     public let action: DeepLinkAction?
     public let prefersNewWindowOnIPad: Bool
@@ -56,6 +57,24 @@ public struct ResolvedSpotlightActivity: Equatable, Sendable {
         self.resolvedRoute = resolvedRoute
         self.kind = kind
         self.itemID = itemID
+    }
+}
+
+/// Resolved incoming Apple Handoff Continuity target validated against saved
+/// `ServerStore` profiles via `OriginGuard` (`PA-358`).
+public struct ResolvedHandoffActivity: Equatable, Sendable {
+    public let serverProfileID: UUID
+    public let origin: Origin
+    public let resolvedRoute: ResolvedRoute
+
+    public init(
+        serverProfileID: UUID,
+        origin: Origin,
+        resolvedRoute: ResolvedRoute
+    ) {
+        self.serverProfileID = serverProfileID
+        self.origin = origin
+        self.resolvedRoute = resolvedRoute
     }
 }
 
@@ -112,6 +131,11 @@ public enum DeepLinkRouter {
             let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
             return ResolvedRoute(hashRoute: hash, action: .voiceAssist)
 
+        case .voiceMode:
+            // Preserve the current SPA route so an already-open Pocket chat is
+            // not unmounted before `runVoiceAssist` chooses/starts voice (PA-356).
+            return ResolvedRoute(hashRoute: "", action: .voiceMode)
+
         case .openDailyNote:
             if let safeVault = sanitizeHostID(context.defaultVaultID) {
                 let encodedVault = encodePathSegment(safeVault)
@@ -125,6 +149,14 @@ public enum DeepLinkRouter {
             }
             let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
             return ResolvedRoute(hashRoute: hash, action: .openDailyNote)
+
+        case .openInbox:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .openInbox)
+
+        case .scanDocument:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .scanDocument)
         }
     }
 
@@ -147,8 +179,14 @@ public enum DeepLinkRouter {
             return resolve(action: .openInkNotebook, context: context, hostID: hostID)
         case "voice", "voice-assist":
             return resolve(action: .voiceAssist, context: context, hostID: hostID)
+        case "voice-mode", "voicemode":
+            return resolve(action: .voiceMode, context: context, hostID: hostID)
         case "daily-note", "daily":
             return resolve(action: .openDailyNote, context: context, hostID: hostID)
+        case "inbox", "attention", "attention-inbox":
+            return resolve(action: .openInbox, context: context, hostID: hostID)
+        case "scan-document", "scandocument", "scan":
+            return resolve(action: .scanDocument, context: context, hostID: hostID)
         default:
             break
         }
@@ -183,7 +221,7 @@ public enum DeepLinkRouter {
             return resolve(rawRoute: rawRoute, context: context, hostID: hostID)
         case .quickAction(let action, let hostID):
             return resolve(action: action, context: context, hostID: hostID)
-        case .openSwitcher, .prefillServer:
+        case .openSwitcher, .prefillServer, .pairServer:
             return nil
         }
     }
@@ -238,6 +276,53 @@ public enum DeepLinkRouter {
     ) -> ResolvedSpotlightActivity? {
         guard let target = parseSpotlightActivity(userActivity) else { return nil }
         return resolve(spotlightTarget: target, context: context)
+    }
+
+    /// Validates and extracts a `HandoffActivityTarget` from an incoming
+    /// `com.shifamily.pocketagent.view-route` `NSUserActivity` against saved
+    /// `ServerStore` profiles via `OriginGuard` (never accepting unknown origins).
+    public static func parseHandoffActivity(
+        _ userActivity: NSUserActivity,
+        savedProfiles: [ServerProfile]
+    ) -> Result<HandoffActivityTarget, HandoffIncomingValidationError> {
+        HandoffCodec.validateIncoming(userActivity, savedProfiles: savedProfiles)
+    }
+
+    /// Resolves a validated `HandoffActivityTarget` into a canonical in-app route.
+    public static func resolve(
+        handoffTarget: HandoffActivityTarget,
+        context: DeepLinkContext
+    ) -> ResolvedHandoffActivity? {
+        guard let resolved = resolve(rawRoute: handoffTarget.hashRoute, context: context) else {
+            return nil
+        }
+        return ResolvedHandoffActivity(
+            serverProfileID: handoffTarget.serverProfileID,
+            origin: handoffTarget.origin,
+            resolvedRoute: resolved
+        )
+    }
+
+    public static func resolveHandoffActivity(
+        _ userActivity: NSUserActivity,
+        savedProfiles: [ServerProfile],
+        contextForProfile: (ServerProfile) -> DeepLinkContext
+    ) -> Result<ResolvedHandoffActivity, HandoffIncomingValidationError> {
+        switch parseHandoffActivity(userActivity, savedProfiles: savedProfiles) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let target):
+            guard let profile = savedProfiles.first(where: { $0.id == target.serverProfileID }) else {
+                return .failure(.untrustedOrigin)
+            }
+            guard let resolved = resolve(
+                handoffTarget: target,
+                context: contextForProfile(profile)
+            ) else {
+                return .failure(.unsafeRoute)
+            }
+            return .success(resolved)
+        }
     }
 
     /// Normalizes a raw route (`#/agents`, `/#/agents`, `/agents`, `s/123`) into

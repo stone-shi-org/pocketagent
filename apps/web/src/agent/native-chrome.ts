@@ -19,7 +19,10 @@ import {
   type NativeDockTab,
   type NativeNavRouteKind,
   type NativeNavStatePayload,
+  type NativeVoiceCaptionUpdate,
   type NativeVoiceMode,
+  type NativeVoicePhase,
+  type NativeVoiceTurnEvent,
 } from '../native-bridge.js';
 import type { ActiveSessionTransport } from './ios-navigation.js';
 
@@ -502,10 +505,18 @@ export interface NativeVoiceSessionAdapter {
   readonly getMuted: () => boolean;
   readonly setMuted?: (muted: boolean) => void;
   readonly stop: () => void | Promise<void>;
+  /** PA-356: Interrupts assistant speech in full-screen native Voice Mode. */
+  readonly interrupt?: () => void;
+  /** PA-356: Handles the giant tap-anywhere Push-to-Talk / toggle gesture in Voice Mode. */
+  readonly togglePushToTalk?: () => void;
 }
 
 export interface NativeVoiceRegistration {
   reportLevel: (level: number) => void;
+  reportPlaybackLevel: (level: number) => void;
+  reportPhase: (phase: NativeVoicePhase) => void;
+  reportCaption: (caption: NativeVoiceCaptionUpdate) => void;
+  reportTurnEvent: (event: NativeVoiceTurnEvent) => void;
   reportMuted: (muted: boolean) => void;
   unregister: () => void;
 }
@@ -515,6 +526,10 @@ interface ActiveVoiceEntry {
   readonly adapter: NativeVoiceSessionAdapter;
   readonly releaseKeepAwake: () => void;
   lastLevelSentAt: number;
+  lastPlaybackLevelSentAt: number;
+  lastLevel: number;
+  lastPlaybackLevel: number;
+  lastPhase: NativeVoicePhase | undefined;
   lastMuted: boolean;
 }
 
@@ -523,8 +538,8 @@ let activeVoiceEntry: ActiveVoiceEntry | null = null;
 
 /**
  * Registers an active voice session (`gemini-live`, `live-listen`, `dictation`,
- * or `ptt`) with the native Voice HUD and AirPods / Lock Screen remote command
- * router. Strict zero-overhead no-op in regular browsers.
+ * or `ptt`) with the native Voice HUD, full-screen Voice Mode, and AirPods /
+ * Lock Screen remote command router. Strict zero-overhead no-op in regular browsers.
  */
 export function registerNativeVoiceSession(
   adapter: NativeVoiceSessionAdapter,
@@ -532,6 +547,10 @@ export function registerNativeVoiceSession(
   if (!isNativeApp()) {
     return {
       reportLevel: () => {},
+      reportPlaybackLevel: () => {},
+      reportPhase: () => {},
+      reportCaption: () => {},
+      reportTurnEvent: () => {},
       reportMuted: () => {},
       unregister: () => {},
     };
@@ -548,6 +567,10 @@ export function registerNativeVoiceSession(
     adapter,
     releaseKeepAwake,
     lastLevelSentAt: 0,
+    lastPlaybackLevelSentAt: 0,
+    lastLevel: 0,
+    lastPlaybackLevel: 0,
+    lastPhase: undefined,
     lastMuted: initialMuted,
   };
   activeVoiceEntry = entry;
@@ -567,24 +590,89 @@ export function registerNativeVoiceSession(
       const level = muted || !Number.isFinite(rawLevel) ? 0 : Math.max(0, Math.min(1, rawLevel));
       if (muted !== entry.lastMuted || now - entry.lastLevelSentAt >= VOICE_LEVEL_THROTTLE_MS) {
         entry.lastMuted = muted;
+        entry.lastLevel = level;
         entry.lastLevelSentAt = now;
         nativeBridge.syncVoiceState({
           active: true,
           mode: adapter.mode,
           muted,
           level,
+          ...(entry.lastPlaybackLevel > 0 ? { playbackLevel: entry.lastPlaybackLevel } : {}),
+          ...(entry.lastPhase !== undefined ? { phase: entry.lastPhase } : {}),
         });
       }
+    },
+    reportPlaybackLevel: (rawLevel: number) => {
+      if (unregistered || activeVoiceEntry?.id !== id) return;
+      const now = Date.now();
+      const playbackLevel = !Number.isFinite(rawLevel) ? 0 : Math.max(0, Math.min(1, rawLevel));
+      const droppedToZero = playbackLevel === 0 && entry.lastPlaybackLevel > 0;
+      if (droppedToZero || now - entry.lastPlaybackLevelSentAt >= VOICE_LEVEL_THROTTLE_MS) {
+        entry.lastPlaybackLevel = playbackLevel;
+        entry.lastPlaybackLevelSentAt = now;
+        const muted = Boolean(adapter.getMuted());
+        nativeBridge.syncVoiceState({
+          active: true,
+          mode: adapter.mode,
+          muted,
+          level: muted ? 0 : entry.lastLevel,
+          playbackLevel,
+          ...(entry.lastPhase !== undefined ? { phase: entry.lastPhase } : {}),
+        });
+      }
+    },
+    reportPhase: (phase: NativeVoicePhase) => {
+      if (unregistered || activeVoiceEntry?.id !== id) return;
+      if (entry.lastPhase === phase) return;
+      entry.lastPhase = phase;
+      const muted = Boolean(adapter.getMuted());
+      nativeBridge.syncVoiceState({
+        active: true,
+        mode: adapter.mode,
+        muted,
+        level: muted ? 0 : entry.lastLevel,
+        playbackLevel: entry.lastPlaybackLevel,
+        phase,
+      });
+    },
+    reportCaption: (caption: NativeVoiceCaptionUpdate) => {
+      if (unregistered || activeVoiceEntry?.id !== id) return;
+      const muted = Boolean(adapter.getMuted());
+      nativeBridge.syncVoiceState({
+        active: true,
+        mode: adapter.mode,
+        muted,
+        level: muted ? 0 : entry.lastLevel,
+        playbackLevel: entry.lastPlaybackLevel,
+        ...(entry.lastPhase !== undefined ? { phase: entry.lastPhase } : {}),
+        caption,
+      });
+    },
+    reportTurnEvent: (turnEvent: NativeVoiceTurnEvent) => {
+      if (unregistered || activeVoiceEntry?.id !== id) return;
+      const muted = Boolean(adapter.getMuted());
+      nativeBridge.syncVoiceState({
+        active: true,
+        mode: adapter.mode,
+        muted,
+        level: muted ? 0 : entry.lastLevel,
+        playbackLevel: entry.lastPlaybackLevel,
+        ...(entry.lastPhase !== undefined ? { phase: entry.lastPhase } : {}),
+        turnEvent,
+      });
     },
     reportMuted: (muted: boolean) => {
       if (unregistered || activeVoiceEntry?.id !== id) return;
       entry.lastMuted = Boolean(muted);
+      entry.lastLevel = 0;
       entry.lastLevelSentAt = Date.now();
       nativeBridge.syncVoiceState({
         active: true,
         mode: adapter.mode,
         muted: entry.lastMuted,
         level: 0,
+        ...(entry.lastPlaybackLevel > 0 ? { playbackLevel: entry.lastPlaybackLevel } : {}),
+        ...(entry.lastPhase !== undefined ? { phase: entry.lastPhase } : {}),
       });
     },
     unregister: () => {
@@ -605,9 +693,49 @@ export function registerNativeVoiceSession(
 }
 
 /**
- * Routes Voice HUD and AirPods / Lock Screen remote commands
- * (`voice-toggle-mute`, `voice-mute`, `voice-unmute`, `voice-stop`) to the
- * currently active voice session.
+ * PA-356: Forwards assistant TTS playback level to whichever native voice
+ * session is currently registered (no-op in browsers or when no voice session is active).
+ */
+export function reportActiveVoicePlaybackLevel(rawLevel: number): void {
+  const entry = activeVoiceEntry;
+  if (!entry) return;
+  const now = Date.now();
+  const playbackLevel = !Number.isFinite(rawLevel) ? 0 : Math.max(0, Math.min(1, rawLevel));
+  const droppedToZero = playbackLevel === 0 && entry.lastPlaybackLevel > 0;
+  if (droppedToZero || now - entry.lastPlaybackLevelSentAt >= VOICE_LEVEL_THROTTLE_MS) {
+    entry.lastPlaybackLevel = playbackLevel;
+    entry.lastPlaybackLevelSentAt = now;
+    const muted = Boolean(entry.adapter.getMuted());
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: entry.adapter.mode,
+      muted,
+      level: muted ? 0 : entry.lastLevel,
+      playbackLevel,
+      ...(entry.lastPhase !== undefined ? { phase: entry.lastPhase } : {}),
+    });
+  }
+}
+
+export function reportActiveVoicePhase(phase: NativeVoicePhase): void {
+  const entry = activeVoiceEntry;
+  if (!entry || entry.lastPhase === phase) return;
+  entry.lastPhase = phase;
+  const muted = Boolean(entry.adapter.getMuted());
+  nativeBridge.syncVoiceState({
+    active: true,
+    mode: entry.adapter.mode,
+    muted,
+    level: muted ? 0 : entry.lastLevel,
+    playbackLevel: entry.lastPlaybackLevel,
+    phase,
+  });
+}
+
+/**
+ * Routes Voice HUD, full-screen Voice Mode, and AirPods / Lock Screen remote
+ * commands (`voice-toggle-mute`, `voice-mute`, `voice-unmute`, `voice-stop`,
+ * `voice-interrupt`, `voice-ptt-toggle`) to the currently active voice session.
  */
 export function handleNativeVoiceChromeAction(detail: NativeChromeActionDetail): boolean {
   const entry = activeVoiceEntry;
@@ -619,6 +747,7 @@ export function handleNativeVoiceChromeAction(detail: NativeChromeActionDetail):
       const nextMuted = !entry.adapter.getMuted();
       entry.adapter.setMuted(nextMuted);
       entry.lastMuted = nextMuted;
+      entry.lastLevel = 0;
       entry.lastLevelSentAt = Date.now();
       nativeBridge.syncVoiceState({
         active: true,
@@ -632,6 +761,7 @@ export function handleNativeVoiceChromeAction(detail: NativeChromeActionDetail):
       if (!entry.adapter.setMuted) return false;
       entry.adapter.setMuted(true);
       entry.lastMuted = true;
+      entry.lastLevel = 0;
       entry.lastLevelSentAt = Date.now();
       nativeBridge.syncVoiceState({
         active: true,
@@ -645,6 +775,7 @@ export function handleNativeVoiceChromeAction(detail: NativeChromeActionDetail):
       if (!entry.adapter.setMuted) return false;
       entry.adapter.setMuted(false);
       entry.lastMuted = false;
+      entry.lastLevel = 0;
       entry.lastLevelSentAt = Date.now();
       nativeBridge.syncVoiceState({
         active: true,
@@ -653,6 +784,38 @@ export function handleNativeVoiceChromeAction(detail: NativeChromeActionDetail):
         level: 0,
       });
       return true;
+    }
+    case 'voice-interrupt': {
+      if (entry.adapter.interrupt) {
+        entry.adapter.interrupt();
+        return true;
+      }
+      return false;
+    }
+    case 'voice-ptt-toggle': {
+      if (entry.adapter.togglePushToTalk) {
+        entry.adapter.togglePushToTalk();
+        return true;
+      }
+      if (entry.adapter.mode === 'ptt') {
+        void entry.adapter.stop();
+        return true;
+      }
+      if (entry.adapter.setMuted) {
+        const nextMuted = !entry.adapter.getMuted();
+        entry.adapter.setMuted(nextMuted);
+        entry.lastMuted = nextMuted;
+        entry.lastLevel = 0;
+        entry.lastLevelSentAt = Date.now();
+        nativeBridge.syncVoiceState({
+          active: true,
+          mode: entry.adapter.mode,
+          muted: nextMuted,
+          level: 0,
+        });
+        return true;
+      }
+      return false;
     }
     case 'voice-stop': {
       void entry.adapter.stop();

@@ -103,6 +103,8 @@ import {
   buildApprovalBannerUrl,
   clearMountedPendingApproval,
   registerNativeVoiceSession,
+  reportActiveVoicePhase,
+  reportActiveVoicePlaybackLevel,
   reportMountedPendingApproval,
   type NativeVoiceRegistration,
 } from '../agent/native-chrome.js';
@@ -802,6 +804,7 @@ export function PlannerChatPane({
 
   const vadOptionsRef = useRef<VadOptions | undefined>(undefined);
   const ttsQueueRef = useRef<TtsPlaybackQueue | null>(null);
+  const pipelineVoiceHudRef = useRef<NativeVoiceRegistration | null>(null);
   const sendAbortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -812,7 +815,14 @@ export function PlannerChatPane({
   }, []);
 
   useEffect(() => {
-    const queue = new TtsPlaybackQueue((playing) => setIsSpeaking(playing));
+    const queue = new TtsPlaybackQueue(
+      (playing) => {
+        setIsSpeaking(playing);
+        reportActiveVoicePhase(playing ? 'speaking' : 'listening');
+      },
+      undefined,
+      (level) => reportActiveVoicePlaybackLevel(level),
+    );
     ttsQueueRef.current = queue;
     return () => {
       queue.stop();
@@ -1768,8 +1778,25 @@ export function PlannerChatPane({
         setChat((prev) => (prev ? { ...prev, busy: true } : null));
       } else if (event.kind === 'permission_request') {
         nativeBridge.haptic('warning');
+        pipelineVoiceHudRef.current?.reportTurnEvent('pending-approval');
+        nativeBridge.announceStatusCue({
+          kind: 'approval-needed',
+          ...(endpoint.id !== 'local' ? { hostLabel: endpoint.id } : {}),
+        });
       } else if (event.kind === 'turn_complete') {
         nativeBridge.haptic('success');
+        pipelineVoiceHudRef.current?.reportTurnEvent('turn-complete');
+        if (
+          pipelineVoiceHudRef.current &&
+          !ttsQueueRef.current?.isPlaying() &&
+          !ttsQueueRef.current?.isPaused()
+        ) {
+          pipelineVoiceHudRef.current.reportPhase('listening');
+        }
+        nativeBridge.announceStatusCue({
+          kind: 'agent-finished',
+          ...(endpoint.id !== 'local' ? { hostLabel: endpoint.id } : {}),
+        });
         setSending(false);
         setTurnsFinished((n) => n + 1);
         setChat((prev) => (prev ? { ...prev, busy: false } : null));
@@ -2170,6 +2197,13 @@ export function PlannerChatPane({
           sendAbortControllerRef.current = null;
         }
         setSending(false);
+        if (
+          pipelineVoiceHudRef.current &&
+          !ttsQueueRef.current?.isPlaying() &&
+          !ttsQueueRef.current?.isPaused()
+        ) {
+          pipelineVoiceHudRef.current.reportPhase('listening');
+        }
         void refreshSubagents();
         void refreshArtifacts();
         void refreshChatMeta();
@@ -2302,17 +2336,44 @@ export function PlannerChatPane({
     if (!geminiLive || !shouldStream || !voiceOwned) return;
     let cancelled = false;
     let voiceHud: NativeVoiceRegistration | null = null;
+    let liveTurnSeq = 1;
+    let speakingNow = false;
+    const currentTurnId = (): string => `gl_${chatId.slice(0, 12)}_${liveTurnSeq}`;
+
     const controller = new GeminiLiveController({
       chatId,
       api,
       onState: (state) => {
-        if (!cancelled) setGeminiState(state);
+        if (cancelled) return;
+        setGeminiState(state);
+        if (state === 'connecting') voiceHud?.reportPhase('connecting');
+        else if (state === 'reconnecting') voiceHud?.reportPhase('reconnecting');
+        else if (state === 'live') voiceHud?.reportPhase(speakingNow ? 'speaking' : 'listening');
+        else voiceHud?.reportPhase('idle');
       },
       onHeard: (text) => {
-        if (!cancelled) setGeminiHeard(text);
+        if (cancelled) return;
+        setGeminiHeard(text);
+        if (text.trim()) {
+          voiceHud?.reportCaption({
+            role: 'user',
+            text,
+            isFinal: false,
+            turnId: currentTurnId(),
+          });
+        }
       },
       onSaid: (text) => {
-        if (!cancelled) setGeminiSaid(text);
+        if (cancelled) return;
+        setGeminiSaid(text);
+        if (text.trim()) {
+          voiceHud?.reportCaption({
+            role: 'assistant',
+            text,
+            isFinal: false,
+            turnId: currentTurnId(),
+          });
+        }
       },
       onLevel: (level) => {
         if (!cancelled) {
@@ -2320,8 +2381,21 @@ export function PlannerChatPane({
           voiceHud?.reportLevel(level);
         }
       },
+      onPlaybackLevel: (level) => {
+        if (!cancelled) {
+          voiceHud?.reportPlaybackLevel(level);
+        }
+      },
       onSpeaking: (speaking) => {
-        if (!cancelled) setIsSpeaking(speaking);
+        if (cancelled) return;
+        speakingNow = speaking;
+        setIsSpeaking(speaking);
+        voiceHud?.reportPhase(speaking ? 'speaking' : 'listening');
+      },
+      onTurnComplete: () => {
+        if (cancelled) return;
+        voiceHud?.reportTurnEvent('turn-complete');
+        liveTurnSeq += 1;
       },
       onError: (message) => {
         if (cancelled) return;
@@ -2342,6 +2416,7 @@ export function PlannerChatPane({
       getMuted: () => controller.isMuted,
       setMuted: (muted) => controller.setMuted(muted),
       stop: () => setGeminiLiveActive(false),
+      interrupt: () => controller.stopSpeaking(),
     });
     setLiveListenError(null);
     controller.start().catch((err: unknown) => {
@@ -2423,6 +2498,8 @@ export function PlannerChatPane({
               if (ttsQueueRef.current?.isPaused() || ttsQueueRef.current?.isPlaying()) {
                 ttsQueueRef.current?.stop();
               }
+              voiceHud?.reportCaption({ role: 'user', text: trimmed, isFinal: true });
+              voiceHud?.reportPhase('thinking');
               handleSendRef.current(text);
             } catch (err) {
               ttsQueueRef.current?.resume();
@@ -2433,6 +2510,8 @@ export function PlannerChatPane({
           })();
         },
         onSpeechStart: () => {
+          voiceHud?.reportTurnEvent('speech-start');
+          voiceHud?.reportPhase('listening');
           if (!ttsQueueRef.current?.isPlaying()) return;
           ttsQueueRef.current?.pause();
         },
@@ -2445,6 +2524,9 @@ export function PlannerChatPane({
           voiceHud?.reportLevel(level);
         },
         onError: (message) => {
+          if (pipelineVoiceHudRef.current === voiceHud) {
+            pipelineVoiceHudRef.current = null;
+          }
           voiceHud?.unregister();
           voiceHud = null;
           setLiveListenError(message);
@@ -2466,10 +2548,15 @@ export function PlannerChatPane({
           getMuted: () => ctrl.isMuted,
           setMuted: (muted) => ctrl.setMuted(muted),
           stop: () => setPipelineLiveActive(false),
+          interrupt: () => ttsQueueRef.current?.stop(),
         });
+        pipelineVoiceHudRef.current = voiceHud;
         setLiveListenError(null);
       } catch (err) {
         if (!cancelled) {
+          if (pipelineVoiceHudRef.current === voiceHud) {
+            pipelineVoiceHudRef.current = null;
+          }
           voiceHud?.unregister();
           voiceHud = null;
           setLiveListenError(err instanceof Error ? err.message : 'Could not start live listening.');
@@ -2482,6 +2569,9 @@ export function PlannerChatPane({
 
     return () => {
       cancelled = true;
+      if (pipelineVoiceHudRef.current === voiceHud) {
+        pipelineVoiceHudRef.current = null;
+      }
       voiceHud?.unregister();
       voiceHud = null;
       if (controller) {
@@ -2553,6 +2643,13 @@ export function PlannerChatPane({
       } finally {
         activeStreamCountRef.current = Math.max(0, activeStreamCountRef.current - 1);
         setSending(false);
+        if (
+          pipelineVoiceHudRef.current &&
+          !ttsQueueRef.current?.isPlaying() &&
+          !ttsQueueRef.current?.isPaused()
+        ) {
+          pipelineVoiceHudRef.current.reportPhase('listening');
+        }
         void refreshSubagents();
         void refreshArtifacts();
       }

@@ -22,9 +22,12 @@ public final class AudioSessionManager {
 
     private var activeInstances: Set<UUID> = []
     private var leaseOrder: [UUID] = []
+    private var micOwnership = AudioMicOwnershipState()
     private var remoteCommandHandlers: [UUID: @MainActor (NativeRemoteMediaCommand) -> Void] = [:]
     private var nowPlayingByInstance: [UUID: VoiceNowPlayingSnapshot] = [:]
+    private var voiceLeaseStartedCallbacks: [UUID: @MainActor () -> Void] = [:]
     private var wasActiveBeforeInterruption = false
+    private var isPiPPlaybackLeaseActive = false
     private var isConfigured = false
     private var observers: [NSObjectProtocol] = []
 
@@ -38,8 +41,138 @@ public final class AudioSessionManager {
 
     public init() {}
 
-    public var isAudioActive: Bool {
+    public var hasActiveWebVoiceLease: Bool {
         !activeInstances.isEmpty
+    }
+
+    public var leaseSnapshot: AudioSessionLeaseSnapshot {
+        AudioSessionLeaseSnapshot(
+            webVoiceInstanceCount: activeInstances.count,
+            activeMicOwner: micOwnership.activeLease?.kind,
+            isPiPPlaybackLeaseActive: isPiPPlaybackLeaseActive
+        )
+    }
+
+    public var isAudioActive: Bool {
+        leaseSnapshot.isAnyVoiceOrMicActive
+    }
+
+    public var isMicBusy: Bool {
+        micOwnership.isMicBusy
+    }
+
+    public var activeMicOwner: AudioMicOwnerKind? {
+        micOwnership.activeLease?.kind
+    }
+
+    public var currentMicOwnershipState: AudioMicOwnershipState {
+        micOwnership
+    }
+
+    /// Registers a callback invoked whenever any voice or dictation audio lease
+    /// starts so `SpokenCueService` can immediately silence any in-flight cue.
+    @discardableResult
+    public func registerVoiceLeaseStartedObserver(
+        _ callback: @escaping @MainActor () -> Void
+    ) -> UUID {
+        let token = UUID()
+        voiceLeaseStartedCallbacks[token] = callback
+        return token
+    }
+
+    public func unregisterVoiceLeaseStartedObserver(_ token: UUID) {
+        voiceLeaseStartedCallbacks.removeValue(forKey: token)
+    }
+
+    /// Classifies `AVAudioSession.sharedInstance().currentRoute.outputs` into
+    /// Foundation-only `SpokenCueAudioRouteKind` values for headphone-only gating.
+    public func currentOutputRouteKinds() -> [SpokenCueAudioRouteKind] {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        return outputs.map { port in
+            switch port.portType {
+            case .headphones:
+                return .headphones
+            case .bluetoothA2DP:
+                return .bluetoothA2DP
+            case .bluetoothHFP:
+                return .bluetoothHFP
+            case .bluetoothLE:
+                return .bluetoothLE
+            case .builtInSpeaker:
+                return .builtInSpeaker
+            case .builtInReceiver:
+                return .builtInReceiver
+            case .carAudio:
+                return .carAudio
+            case .lineOut:
+                return .lineOut
+            case .airPlay:
+                return .airPlay
+            default:
+                return .other
+            }
+        }
+    }
+
+    /// Acquires exclusive single-mic ownership for a native capture subsystem
+    /// (`.voiceMemo` or `.onDeviceDictation`) or web voice session (`.webVoice`).
+    @discardableResult
+    public func acquireMicLease(
+        for instanceID: UUID,
+        owner: AudioMicOwnerKind
+    ) -> AudioMicLeaseAcquireResult {
+        // If web voice already holds an active lease under another instance ID,
+        // treat the microphone as owned by `.webVoice`.
+        if owner != .webVoice, !activeInstances.isEmpty, !activeInstances.contains(instanceID) {
+            return .busy(currentOwner: .webVoice)
+        }
+        let wasActive = isAudioActive
+        let result = micOwnership.acquire(ownerID: instanceID, kind: owner)
+        guard result.isAcquired else { return result }
+        if !wasActive {
+            notifyVoiceLeaseStarted()
+        }
+        return result
+    }
+
+    /// Releases exclusive single-mic ownership held by `instanceID`.
+    public func releaseMicLease(for instanceID: UUID) {
+        let wasActive = isAudioActive
+        let released = micOwnership.release(ownerID: instanceID)
+        guard released else { return }
+        if wasActive && !isAudioActive {
+            deactivateHardwareAudioSession()
+        }
+    }
+
+    /// Acquires or releases a non-intrusive `.playback` (`.mixWithOthers`) audio session
+    /// lease for `PiPStatusMonitor` (`PA-358`) strictly when no voice/mic lease is held.
+    /// Voice sessions always take priority and never get clobbered by PiP.
+    public func setPiPPlaybackLease(_ active: Bool) {
+        guard isPiPPlaybackLeaseActive != active else { return }
+        isPiPPlaybackLeaseActive = active
+        guard AudioSessionLeasePolicy.shouldAllowPiPPlaybackCategory(for: leaseSnapshot) else { return }
+        let session = AVAudioSession.sharedInstance()
+        if active {
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true, options: [])
+            } catch {
+                // Audio hardware may be unavailable in the simulator; ignore gracefully.
+            }
+        } else {
+            do {
+                try session.setActive(false, options: [.notifyOthersOnDeactivation])
+            } catch {
+                // Ignore if system already reclaimed audio.
+            }
+        }
+    }
+
+    private func notifyVoiceLeaseStarted() {
+        for callback in voiceLeaseStartedCallbacks.values {
+            callback()
+        }
     }
 
     public func registerRemoteCommandHandler(
@@ -55,23 +188,30 @@ public final class AudioSessionManager {
     }
 
     public func setActive(_ active: Bool, for instanceID: UUID) {
-        let wasActive = isAudioActive
+        let wasAnyActive = isAudioActive
+        let wasWebActive = hasActiveWebVoiceLease
         if active {
             activeInstances.insert(instanceID)
             leaseOrder.removeAll { $0 == instanceID }
             leaseOrder.append(instanceID)
+            _ = micOwnership.acquire(ownerID: instanceID, kind: .webVoice)
         } else {
             activeInstances.remove(instanceID)
             leaseOrder.removeAll { $0 == instanceID }
             nowPlayingByInstance.removeValue(forKey: instanceID)
+            micOwnership.release(ownerID: instanceID)
         }
 
-        let nowActive = isAudioActive
-        if !wasActive && nowActive {
-            activateSession()
-        } else if wasActive && !nowActive {
-            deactivateSession()
-        } else if nowActive {
+        let nowAnyActive = isAudioActive
+        let nowWebActive = hasActiveWebVoiceLease
+        if !wasAnyActive && nowAnyActive {
+            notifyVoiceLeaseStarted()
+        }
+        if !wasWebActive && nowWebActive {
+            activateWebVoiceSession()
+        } else if wasWebActive && !nowWebActive {
+            deactivateWebVoiceSession(deactivateHardwareSession: !nowAnyActive)
+        } else if nowWebActive {
             refreshNowPlayingMetadata()
         }
     }
@@ -81,7 +221,7 @@ public final class AudioSessionManager {
     public func updateNowPlaying(_ snapshot: VoiceNowPlayingSnapshot?, for instanceID: UUID) {
         guard activeInstances.contains(instanceID) else {
             nowPlayingByInstance.removeValue(forKey: instanceID)
-            if !isAudioActive {
+            if !AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: leaseSnapshot) {
                 clearNowPlayingMetadata()
             }
             return
@@ -94,7 +234,7 @@ public final class AudioSessionManager {
         refreshNowPlayingMetadata()
     }
 
-    private func activateSession() {
+    private func activateWebVoiceSession() {
         installObserversIfNeeded()
         configureCategoryAndActivate()
         installRemoteCommandTargetsIfNeeded()
@@ -116,11 +256,26 @@ public final class AudioSessionManager {
         }
     }
 
-    private func deactivateSession() {
+    private func deactivateWebVoiceSession(deactivateHardwareSession: Bool) {
         wasActiveBeforeInterruption = false
         removeRemoteCommandTargets()
         clearNowPlayingMetadata()
+        if deactivateHardwareSession {
+            deactivateHardwareAudioSession()
+        }
+    }
+
+    private func deactivateHardwareAudioSession() {
         let session = AVAudioSession.sharedInstance()
+        if isPiPPlaybackLeaseActive {
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true, options: [])
+            } catch {
+                // Ignore errors restoring PiP playback category.
+            }
+            return
+        }
         do {
             try session.setActive(false, options: [.notifyOthersOnDeactivation])
         } catch {
@@ -134,7 +289,7 @@ public final class AudioSessionManager {
 
     private func refreshNowPlayingMetadata() {
         #if canImport(MediaPlayer)
-        guard isAudioActive else {
+        guard AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: leaseSnapshot) else {
             clearNowPlayingMetadata()
             return
         }
@@ -237,7 +392,7 @@ public final class AudioSessionManager {
     }
 
     private func dispatchRemoteCommand(_ command: NativeRemoteMediaCommand) {
-        guard isAudioActive,
+        guard AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: leaseSnapshot),
               let ownerID = activeOwnerInstanceID,
               let handler = remoteCommandHandlers[ownerID] else {
             return
@@ -290,13 +445,19 @@ public final class AudioSessionManager {
         guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
             return
         }
+        let snapshot = leaseSnapshot
         switch type {
         case .began:
-            wasActiveBeforeInterruption = isAudioActive
+            wasActiveBeforeInterruption = AudioSessionLeasePolicy.shouldTrackInterruptionBegan(
+                for: snapshot
+            )
         case .ended:
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-            let shouldResume = options.contains(.shouldResume)
-            if shouldResume && (isAudioActive || wasActiveBeforeInterruption) {
+            if AudioSessionLeasePolicy.shouldResumeAfterInterruption(
+                for: snapshot,
+                shouldResumeOption: options.contains(.shouldResume),
+                wasWebVoiceActiveBeforeInterruption: wasActiveBeforeInterruption
+            ) {
                 configureCategoryAndActivate()
                 refreshNowPlayingMetadata()
             }
@@ -307,7 +468,7 @@ public final class AudioSessionManager {
     }
 
     private func handleRouteChange(reasonRaw: UInt?) {
-        guard isAudioActive,
+        guard AudioSessionLeasePolicy.shouldHandleRouteChange(for: leaseSnapshot),
               let reasonRaw,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
             return
@@ -329,7 +490,7 @@ public final class AudioSessionManager {
     }
 
     private func handleMediaServicesReset() {
-        if isAudioActive {
+        if AudioSessionLeasePolicy.shouldHandleMediaServicesReset(for: leaseSnapshot) {
             configureCategoryAndActivate()
             refreshNowPlayingMetadata()
         }

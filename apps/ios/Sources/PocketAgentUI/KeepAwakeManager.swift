@@ -49,6 +49,11 @@ public final class KeepAwakeManager: ObservableObject {
         applyState()
     }
 
+    public func setNativeLease(_ active: Bool, for ownerID: UUID) {
+        state.setNativeLease(active, for: ownerID)
+        applyState()
+    }
+
     public func releaseWebOwner(_ ownerID: UUID) {
         state.releaseWebOwner(ownerID)
         applyState()

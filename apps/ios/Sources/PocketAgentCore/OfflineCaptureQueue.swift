@@ -465,6 +465,71 @@ public enum CaptureQueueDedup {
     }
 }
 
+/// Scoped counts of queued offline captures split between the active server
+/// profile (which Retry Now / Discard operate on) and any other saved servers.
+public struct ScopedCaptureQueueCounts: Equatable, Hashable, Sendable {
+    public static let zero = ScopedCaptureQueueCounts(
+        activePending: 0,
+        activeFailed: 0,
+        otherServersTotal: 0
+    )
+
+    public let activePending: Int
+    public let activeFailed: Int
+    public let otherServersTotal: Int
+
+    public init(
+        activePending: Int = 0,
+        activeFailed: Int = 0,
+        otherServersTotal: Int = 0
+    ) {
+        self.activePending = max(0, activePending)
+        self.activeFailed = max(0, activeFailed)
+        self.otherServersTotal = max(0, otherServersTotal)
+    }
+
+    /// Total queued + failed items belonging to the active server profile.
+    public var activeTotal: Int {
+        activePending + activeFailed
+    }
+
+    public var allServersTotal: Int {
+        activeTotal + otherServersTotal
+    }
+
+    public static func compute(
+        from items: [QueuedCaptureItem],
+        activeProfileID: UUID?
+    ) -> ScopedCaptureQueueCounts {
+        guard let activeProfileID else {
+            return ScopedCaptureQueueCounts(
+                activePending: 0,
+                activeFailed: 0,
+                otherServersTotal: items.count
+            )
+        }
+        var activePending = 0
+        var activeFailed = 0
+        var otherServersTotal = 0
+        for item in items {
+            if item.profileID == activeProfileID {
+                if item.status == .failedPermanent {
+                    activeFailed += 1
+                } else {
+                    activePending += 1
+                }
+            } else {
+                otherServersTotal += 1
+            }
+        }
+        return ScopedCaptureQueueCounts(
+            activePending: activePending,
+            activeFailed: activeFailed,
+            otherServersTotal: otherServersTotal
+        )
+    }
+}
+
 private struct QueuedCaptureIndex: Codable {
     var version: Int = 1
     var items: [QueuedCaptureItem]
@@ -531,6 +596,12 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
             if let profileID, item.profileID != profileID { return false }
             return item.status != .failedPermanent
         }.count
+    }
+
+    /// Splits queued capture counts between `activeProfileID` and all other saved servers
+    /// so UI counts and active-server Retry/Discard actions always cover the exact same scope.
+    public func scopedCounts(forActiveProfileID activeProfileID: UUID?) -> ScopedCaptureQueueCounts {
+        ScopedCaptureQueueCounts.compute(from: allItems(), activeProfileID: activeProfileID)
     }
 
     public func dueItems(forProfileID profileID: UUID? = nil, at now: Date = Date()) -> [QueuedCaptureItem] {

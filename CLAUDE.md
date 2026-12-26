@@ -214,6 +214,26 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   Allow only, never auto-approving) and wrist dictation (surrogate-safe 2,000-code-point cap → `OfflineCaptureQueueStore`
   Daily Note / Inbox) are proxied by iPhone with fail-closed App Lock refusal, nonce replay/expiry checks, pending-set
   & `serverId`-bound resolution (`SameOriginRedirectDelegate`), and immediate watch wipes on lock/logout/server switch/delete.
+- Full-screen native Voice Mode, AirPods spoken status cues & on-device offline dictation (PA-356, `FreeDev` + `PaidRelease`):
+  `VoiceModeView` (`pocketagent://voice-mode`, `openVoiceMode`, Voice HUD expand, Bottom Dock & App Icon Quick Action)
+  renders a 120 Hz orb, eyes-free Push-to-Talk/Interrupt/Mute/End controls, haptic turn boundaries, automatic Keep Awake
+  lease, and strictly in-memory active-turn captions cleared on dismiss/lock/logout/switch. Opt-in `SpokenCueService`
+  (**Announce Status on Headphones**, default OFF) speaks strictly fixed generic templates + optional sanitized host
+  label on wired/Bluetooth headphones only (ducking with `.duckOthers`, suppressed during active voice leases and App
+  Lock unless explicitly opted in). `OnDeviceSpeechRecognizer` (`#if canImport(Speech)`, `requiresOnDeviceRecognition = true`
+  preferred with explicit cloud disclosure) powers offline dictation in `NativeQuickCaptureView` and `CommandPaletteView`
+  with single-mic `AudioSessionManager` coordination. See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
+- Attention & Triage Inbox, zero-secret QR pairing & Home Screen Quick Actions (PA-357, `FreeDev` + `PaidRelease`):
+  `AttentionInboxView` / `AttentionInboxStore` (`pocketagent://inbox`, Bottom Dock, `openAttentionInbox`, notification
+  taps) renders strictly memory-only pending tool approvals (swipe-right Allow / swipe-left Deny, explicit human action
+  only, never auto-approving, cleared/hidden on App Lock/logout/server switch), failed CI builds (Send failure / Open),
+  and Knowledge Studio due reviews + `inbox/digest-*.md` checkbox toggles. `DeviceAuthSection.tsx` +
+  `QRPairingScannerView` encode strictly zero-secret `pocketagent://pair?url=<origin>&name=<label>` QR codes into
+  `/health` probe → explicit user confirmation → PA-224 `/api/auth/device/start` + `poll` → `WKWebsiteDataStore` cookie
+  injection. `HomeQuickActions` registers all 4 App Icon shortcuts (`native-capture`, `voice-mode`, `inbox`,
+  `scan-document`) routed through `DeepLinkRouter` with App Lock deferral.
+- Handoff, Live Text OCR, iPad polish & FreeDev PiP mini-monitor (PA-358, `FreeDev` + `PaidRelease`): opt-in `HandoffManager` (`com.shifamily.pocketagent.view-route`, generic titles, `OriginGuard`-validated incoming routes, invalidated on lock/logout/disconnect), `#if canImport(VisionKit)` `openLiveTextScanner` → `pocketagent:native-live-text-result` (in-memory, denied while locked), `.pocketPointerEffect` + `ExternalDisplayLayout` scaling, and `#if canImport(AVKit)` `PiPStatusMonitor` (generic status-only canvas, torn down when idle/locked/logged out). See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
+- On-device Diagnostics & StandBy desk widget (PA-359): `DiagnosticsView` / `DiagnosticsSnapshot` (`ServerSwitcherView` → **Diagnostics**, `FreeDev` + `PaidRelease`, denied while locked, origin-only/8-hex APNs prefix/scrubbed summary — zero secrets or user content) and `PaidRelease`-only `PocketAgentStandByWidget` / `StandByWidgetModel` (Night Mode red-tint aware, counts-only `WidgetSummary` + CI counts, `RefreshPocketAgentSummaryIntent`, `pocketagent://inbox` & `pocketagent://agents`). See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
 
 ## Architecture
 

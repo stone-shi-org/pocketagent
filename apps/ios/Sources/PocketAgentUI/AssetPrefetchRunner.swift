@@ -27,8 +27,11 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
 ///   `httpCookieStorage = nil`, redirects refused) and only touch validated same-origin
 ///   `/assets/*` and `/fonts/*` paths.
 @MainActor
-public final class WebCacheManager {
+public final class WebCacheManager: ObservableObject {
     public static let shared = WebCacheManager()
+
+    @Published public private(set) var urlCacheHitCount: Int = 0
+    @Published public private(set) var lastPrefetchStatus: AssetPrefetchRunStatus = .neverRun
 
     private static let indexDefaultsKey = "com.shifamily.pocketagent.prefetchedAssetIndex.v1"
     private static let webKitCacheDataTypes: Set<String> = [
@@ -107,10 +110,13 @@ public final class WebCacheManager {
         let origin = originGuard.allowedOrigin
         let originKey = origin.serialized
         activeTasksByOrigin[originKey]?.cancel()
+        lastPrefetchStatus = .running(targetCount: targets.count)
 
         let session = prefetchSession
         let task = Task { [weak self] in
             var warmedURLs: [URL] = []
+            var hitCount = 0
+            var failedCount = 0
             for target in targets {
                 if Task.isCancelled { return }
                 guard let request = AssetPrefetcher.makePrefetchRequest(
@@ -123,6 +129,7 @@ public final class WebCacheManager {
                 // Skip network I/O when the immutable asset is already warm in URLCache.
                 if URLCache.shared.cachedResponse(for: request) != nil {
                     warmedURLs.append(target.url)
+                    hitCount += 1
                     continue
                 }
 
@@ -136,6 +143,7 @@ public final class WebCacheManager {
                               originGuard: originGuard
                           ) else {
                         URLCache.shared.removeCachedResponse(for: request)
+                        failedCount += 1
                         continue
                     }
 
@@ -148,12 +156,22 @@ public final class WebCacheManager {
                     warmedURLs.append(target.url)
                 } catch {
                     // Best-effort prefetch; ignore transient offline/cancellation failures.
+                    failedCount += 1
                 }
             }
 
-            guard !Task.isCancelled, let self, !warmedURLs.isEmpty else { return }
-            self.index.record(urls: warmedURLs, forOrigin: origin)
-            self.persistIndex()
+            guard !Task.isCancelled, let self else { return }
+            self.urlCacheHitCount += hitCount
+            self.lastPrefetchStatus = .completed(
+                warmedCount: warmedURLs.count,
+                cacheHitCount: hitCount,
+                failedCount: failedCount,
+                finishedAt: Date()
+            )
+            if !warmedURLs.isEmpty {
+                self.index.record(urls: warmedURLs, forOrigin: origin)
+                self.persistIndex()
+            }
         }
 
         activeTasksByOrigin[originKey] = task
@@ -206,6 +224,8 @@ public final class WebCacheManager {
         URLCache.shared.removeAllCachedResponses()
         index.removeAll()
         persistIndex()
+        urlCacheHitCount = 0
+        lastPrefetchStatus = .cleared(at: Date())
 
         await WKWebsiteDataStore.default().removeData(
             ofTypes: Self.webKitCacheDataTypes,

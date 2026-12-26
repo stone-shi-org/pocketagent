@@ -12,6 +12,9 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var spotlightManager = SpotlightIndexManager.shared
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
+    @ObservedObject private var spokenCues = SpokenCueService.shared
+    @ObservedObject private var handoffManager = HandoffManager.shared
+    public let windowProfile: ServerProfile?
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
@@ -19,6 +22,7 @@ public struct ServerSwitcherView: View {
     public let onDismiss: () -> Void
     public let onOpenCommandPalette: (() -> Void)?
     public let onOpenOfflineReader: (() -> Void)?
+    public let onOpenDiagnostics: (() -> Void)?
 
     @State private var copiedURL = false
     @State private var isClearingWebCache = false
@@ -28,16 +32,19 @@ public struct ServerSwitcherView: View {
     public init(
         store: ServerStore,
         appLock: AppLockManager,
+        windowProfile: ServerProfile? = nil,
         currentURL: URL?,
         onReload: @escaping () -> Void,
         onAddServer: @escaping () -> Void,
         onEditServer: @escaping (ServerProfile) -> Void,
         onDismiss: @escaping () -> Void,
         onOpenCommandPalette: (() -> Void)? = nil,
-        onOpenOfflineReader: (() -> Void)? = nil
+        onOpenOfflineReader: (() -> Void)? = nil,
+        onOpenDiagnostics: (() -> Void)? = nil
     ) {
         self.store = store
         self.appLock = appLock
+        self.windowProfile = windowProfile
         self.currentURL = currentURL
         self.onReload = onReload
         self.onAddServer = onAddServer
@@ -45,10 +52,18 @@ public struct ServerSwitcherView: View {
         self.onDismiss = onDismiss
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenOfflineReader = onOpenOfflineReader
+        self.onOpenDiagnostics = onOpenDiagnostics
+    }
+
+    /// Profile currently displayed by the hosting window (pinned iPad window server, or
+    /// the globally active server when unpinned) so Offline Captures counts and actions
+    /// always scope to the exact same profile.
+    private var scopedProfile: ServerProfile? {
+        windowProfile ?? store.activeProfile
     }
 
     private var urlToCopy: String? {
-        currentURL?.absoluteString ?? store.activeProfile?.urlString
+        currentURL?.absoluteString ?? scopedProfile?.urlString
     }
 
     public var body: some View {
@@ -117,6 +132,26 @@ public struct ServerSwitcherView: View {
                         .disabled(appLock.isLocked || isClearingWebCache)
                         .accessibilityIdentifier("switcher.clearWebCacheButton")
 
+                        if let onOpenDiagnostics {
+                            Button {
+                                guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) else {
+                                    return
+                                }
+                                onOpenDiagnostics()
+                            } label: {
+                                HStack {
+                                    Label("Diagnostics", systemImage: "waveform.path.ecg")
+                                        .foregroundStyle(PocketTheme.text)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.diagnosticsButton")
+                        }
+
                         if let urlToCopy {
                             Text(urlToCopy)
                                 .font(.caption.monospaced())
@@ -146,6 +181,11 @@ public struct ServerSwitcherView: View {
                             spotlightManager.handleServerDeleted(removed)
                             CommandPaletteStore.shared.handleServerDeleted(removed)
                             offlineNotesStore.handleServerDeleted(removed)
+                            handoffManager.handleServerDeleted(removed)
+                            DiagnosticsHealthTracker.shared.remove(for: removed.id)
+                            if removed.id == previousActiveID {
+                                PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+                            }
                         }
                         store.delete(atOffsets: offsets)
                         let remaining = store.profiles
@@ -179,52 +219,104 @@ public struct ServerSwitcherView: View {
                     Text("Servers")
                 }
 
-                if sharedCoordinator.pendingCaptureCount > 0 || sharedCoordinator.failedCaptureCount > 0 {
+                let _ = (
+                    sharedCoordinator.pendingCaptureCount,
+                    sharedCoordinator.failedCaptureCount,
+                    sharedCoordinator.otherServersCaptureCount
+                )
+                let captureCounts = sharedCoordinator.captureQueueCounts(for: scopedProfile?.id)
+                if captureCounts.activeTotal > 0 || captureCounts.otherServersTotal > 0 {
                     Section("Offline Captures") {
-                        HStack {
-                            Label(
-                                sharedCoordinator.pendingCaptureCount > 0
-                                    ? "\(sharedCoordinator.pendingCaptureCount) queued capture\(sharedCoordinator.pendingCaptureCount == 1 ? "" : "s")"
-                                    : "\(sharedCoordinator.failedCaptureCount) failed capture\(sharedCoordinator.failedCaptureCount == 1 ? "" : "s")",
-                                systemImage: sharedCoordinator.failedCaptureCount > 0 && sharedCoordinator.pendingCaptureCount == 0
-                                    ? "exclamationmark.triangle"
-                                    : "tray.and.arrow.up"
-                            )
-                            .foregroundStyle(PocketTheme.text)
-                            Spacer()
-                            if sharedCoordinator.isFlushingCaptures {
-                                ProgressView()
-                            } else {
-                                Button("Sync Now") {
-                                    Task {
-                                        await sharedCoordinator.flushCaptureQueue(
-                                            for: store.activeProfile,
-                                            forceRetry: true
-                                        )
+                        if captureCounts.activeTotal > 0 {
+                            HStack {
+                                Label(
+                                    captureCounts.activePending > 0
+                                        ? "\(captureCounts.activePending) queued capture\(captureCounts.activePending == 1 ? "" : "s")"
+                                        : "\(captureCounts.activeFailed) failed capture\(captureCounts.activeFailed == 1 ? "" : "s")",
+                                    systemImage: captureCounts.activeFailed > 0 && captureCounts.activePending == 0
+                                        ? "exclamationmark.triangle"
+                                        : "tray.and.arrow.up"
+                                )
+                                .foregroundStyle(PocketTheme.text)
+                                Spacer()
+                                if sharedCoordinator.isFlushingCaptures {
+                                    ProgressView()
+                                } else {
+                                    Button("Sync Now") {
+                                        let targetProfile = scopedProfile
+                                        Task {
+                                            await sharedCoordinator.flushCaptureQueue(
+                                                for: targetProfile,
+                                                forceRetry: true
+                                            )
+                                        }
                                     }
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(PocketTheme.accent)
+                                    .disabled(scopedProfile == nil)
+                                    .accessibilityIdentifier("switcher.syncCapturesButton")
                                 }
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(PocketTheme.accent)
-                                .disabled(store.activeProfile == nil)
-                                .accessibilityIdentifier("switcher.syncCapturesButton")
+                            }
+
+                            if let status = sharedCoordinator.lastFlushMessage {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+
+                            if captureCounts.activeFailed > 0 {
+                                Button(role: .destructive) {
+                                    sharedCoordinator.discardFailedCaptures(for: scopedProfile?.id)
+                                } label: {
+                                    Label("Discard Failed", systemImage: "trash")
+                                }
+                                .accessibilityIdentifier("switcher.discardFailedCapturesButton")
                             }
                         }
 
-                        if let status = sharedCoordinator.lastFlushMessage {
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(PocketTheme.textDim)
-                        }
-
-                        if sharedCoordinator.failedCaptureCount > 0 {
-                            Button(role: .destructive) {
-                                sharedCoordinator.discardFailedCaptures(for: store.activeProfileID)
-                            } label: {
-                                Label("Discard Failed", systemImage: "trash")
-                            }
-                            .accessibilityIdentifier("switcher.discardFailedCapturesButton")
+                        if captureCounts.otherServersTotal > 0 {
+                            Text(
+                                "\(captureCounts.otherServersTotal) queued capture\(captureCounts.otherServersTotal == 1 ? "" : "s") on other servers (switch server to sync)."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .accessibilityIdentifier("switcher.otherServersCapturesNote")
                         }
                     }
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { spokenCues.isEnabled },
+                        set: { newValue in
+                            spokenCues.setEnabled(newValue)
+                        }
+                    )) {
+                        Label("Announce Status on Headphones", systemImage: "airpodspro")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("switcher.spokenCuesToggle")
+
+                    if spokenCues.isEnabled {
+                        Toggle(isOn: Binding(
+                            get: { spokenCues.allowWhileLocked },
+                            set: { newValue in
+                                spokenCues.setAllowWhileLocked(newValue)
+                            }
+                        )) {
+                            Label("Allow Cues While App Locked", systemImage: "lock.open")
+                                .foregroundStyle(PocketTheme.text)
+                        }
+                        .tint(PocketTheme.accent)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("switcher.spokenCuesLockedToggle")
+                    }
+                } header: {
+                    Text("Voice & Headphones")
+                } footer: {
+                    Text("Off by default. Speaks strictly generic status cues (\"Agent finished\", \"Approval needed\", \"Build failed\", \"Build passed\") with optional host label only when wired or Bluetooth headphones are connected and no voice session is active. Never reads prompts, commands, diffs, file paths, or note text.")
                 }
 
                 Section {
@@ -267,7 +359,6 @@ public struct ServerSwitcherView: View {
                     if offlineNotesStore.isEnabled {
                         if let onOpenOfflineReader {
                             Button {
-                                onDismiss()
                                 onOpenOfflineReader()
                             } label: {
                                 HStack {
@@ -330,6 +421,25 @@ public struct ServerSwitcherView: View {
                     Text("Offline Reader")
                 } footer: {
                     Text("Off by default. Stores up to 50 recently opened Markdown notes and Knowledge Studio lesson metadata (max 10 MB per server) on this device with iOS Data Protection, excluded from iCloud backups — never terminal logs, chat transcripts, or secrets. Turning this off, signing out, or deleting a server wipes cached notes immediately.")
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { handoffManager.isEnabled },
+                        set: { newValue in
+                            handoffManager.setEnabled(newValue)
+                        }
+                    )) {
+                        Label("Share Active Route via Handoff", systemImage: "laptopcomputer.and.iphone")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("switcher.handoffToggle")
+                } header: {
+                    Text("Apple Handoff Continuity")
+                } footer: {
+                    Text("Off by default. Publishes only the active same-origin PocketAgent route URL and a generic title so you can resume on your iPad or Mac Dock — never tokens, cookies, prompts, or terminal content. Invalidates immediately when locked, logged out, or disconnected.")
                 }
 
                 Section {
@@ -483,6 +593,11 @@ public struct ServerSwitcherView: View {
                 spotlightManager.handleServerDeleted(profile)
                 CommandPaletteStore.shared.handleServerDeleted(profile)
                 offlineNotesStore.handleServerDeleted(profile)
+                handoffManager.handleServerDeleted(profile)
+                DiagnosticsHealthTracker.shared.remove(for: profile.id)
+                if wasActive {
+                    PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+                }
                 store.delete(id: profile.id)
                 let remaining = store.profiles
                 keepAwake.handleServerDeleted(

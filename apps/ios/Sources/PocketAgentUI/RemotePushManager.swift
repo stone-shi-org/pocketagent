@@ -6,7 +6,9 @@ import UIKit
 import UserNotifications
 import WebKit
 
-/// Minimal `UIApplicationDelegate` bridging APNs device token callbacks into `RemotePushManager`.
+/// Minimal `UIApplicationDelegate` bridging APNs device token callbacks and
+/// Home Screen Quick Actions (`Quick Capture`, `Voice Mode`, `Attention Inbox`,
+/// `Scan Document`) into the app shell.
 @MainActor
 public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
     public override init() {
@@ -20,7 +22,24 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
         WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
         WatchConnectivityBridge.shared.activate()
+        HomeQuickActionsManager.registerShortcutItems(on: application)
+        if let shortcutItem = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
+            Self.routeShortcutItem(shortcutItem)
+        }
         return true
+    }
+
+    public func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if let shortcutItem = options.shortcutItem {
+            Self.routeShortcutItem(shortcutItem)
+        }
+        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = PocketAgentSceneDelegate.self
+        return configuration
     }
 
     public func application(
@@ -35,6 +54,24 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
         didFailToRegisterForRemoteNotificationsWithError error: Error
     ) {
         RemotePushManager.shared.didFailToRegisterForRemoteNotifications(error: error)
+    }
+
+    @discardableResult
+    static func routeShortcutItem(_ shortcutItem: UIApplicationShortcutItem) -> Bool {
+        HomeQuickActionsManager.handleShortcutItem(shortcutItem)
+    }
+}
+
+/// Scene delegate forwarding Home Screen App Icon Quick Actions into `PendingIntentRouter`
+/// (which obeys `AppLockPolicy` deferral in `RootShellView`).
+@MainActor
+public final class PocketAgentSceneDelegate: NSObject, UIWindowSceneDelegate {
+    public func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(PocketAgentAppDelegate.routeShortcutItem(shortcutItem))
     }
 }
 
@@ -151,6 +188,43 @@ public final class RemotePushManager: ObservableObject {
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Strictly redacted 8-hex-character APNs device token prefix for Diagnostics (`a1b2c3d4…`).
+    /// Never exposes the full APNs device token.
+    public var redactedTokenPrefix: String? {
+        DiagnosticsSanitizer.redactedTokenPrefix(deviceTokenHex)
+    }
+
+    /// Timestamp of the last successful APNs token registration for `profile` (non-secret).
+    /// Returns `nil` when APNs is not registered with that specific server.
+    public func lastSyncedAt(for profile: ServerProfile?) -> Date? {
+        guard let profile else { return nil }
+        let normalized = (try? ServerURLNormalizer.normalize(profile.urlString)) ?? profile.urlString
+        guard state.registeredServerURL == normalized else { return nil }
+        return state.lastRegisteredAt
+    }
+
+    /// Timestamp of the last successful APNs token registration with the currently active server.
+    public var lastSyncedAt: Date? {
+        lastSyncedAt(for: activeProfile)
+    }
+
+    /// Sanitized APNs registration state for the Diagnostics sheet.
+    public var diagnosticsAPNsState: DiagnosticsAPNsState {
+        guard NativePushConfig.isApnsBuildEnabled else {
+            return .unavailableInBuildTier
+        }
+        if let err = lastRegistrationError, !err.isEmpty {
+            return .failed(DiagnosticsSanitizer.sanitizeShortReason(err))
+        }
+        if isRegisteredWithServer {
+            return .registered
+        }
+        if deviceTokenHex != nil {
+            return .tokenPendingSync
+        }
+        return .unregistered
     }
 
     /// Requests user notification permission (once, when undetermined) and asks UIKit

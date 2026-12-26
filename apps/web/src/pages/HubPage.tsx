@@ -25,7 +25,7 @@ import { FleetMaintenanceSection } from '../components/FleetMaintenanceSection.j
 import { HubMcpClientsCard } from '../components/HubMcpClientsCard.js';
 import { HubWebhookRoutingCard } from '../components/HubWebhookRoutingCard.js';
 import { PasskeysSection } from '../components/PasskeysSection.js';
-import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
+import { DeviceAuthSection } from '../components/DeviceAuthSection.js';
 import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
 import { ClientErrorsSection } from '../components/ClientErrorsSection.js';
 import { fleetChatFor } from '../hosts/fleet.js';
@@ -378,7 +378,7 @@ export function HubPage({
       >
         <h2 id="hub-approve-device-heading">Approve a device</h2>
         <div className="hub-passkeys-card">
-          <ApproveDevicePanel
+          <DeviceAuthSection
             onApiError={onApiError}
             scope="hub"
             onApproved={handleDeviceApproved}

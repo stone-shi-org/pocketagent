@@ -16,9 +16,13 @@ public struct RootShellView: View {
     @ObservedObject private var intentRouter = PendingIntentRouter.shared
     @ObservedObject private var commandPaletteStore = CommandPaletteStore.shared
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
+    @ObservedObject private var pipMonitor = PiPStatusMonitor.shared
     @StateObject private var shellState = WebShellState()
     @StateObject private var chromeStore = NativeChromeStore()
     @StateObject private var toastPresenter = ToastPresenter()
+    @StateObject private var attentionInboxStore = AttentionInboxStore(
+        service: AttentionInboxClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -28,16 +32,29 @@ public struct RootShellView: View {
     @State private var navigationCommand: WebNavigationCommand?
     @State private var hardwareKeyCommand: WebHardwareKeyCommand?
     @State private var chromeActionCommand: WebChromeActionCommand?
+    @State private var inboxEventCommand: WebAttentionInboxEventCommand?
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
+    private enum PendingNativeSheet: Equatable {
+        case switcher
+        case offlineReader
+        case diagnostics
+        case onboarding(ServerOnboardingMode)
+        case quickCapture(hostID: String?, autoScan: Bool)
+        case attentionInbox(section: AttentionInboxSection?)
+    }
+
     @State private var showingSwitcher = false
     @State private var showingCommandPalette = false
     @State private var showingOfflineReader = false
-    @State private var pendingOpenOfflineReader = false
+    @State private var showingDiagnostics = false
     @State private var showingNativeQuickCapture = false
     @State private var nativeQuickCaptureHostID: String?
+    @State private var nativeQuickCaptureAutoScan = false
+    @State private var showingAttentionInbox = false
+    @State private var attentionInboxSection: AttentionInboxSection?
     @State private var onboardingSheetMode: ServerOnboardingMode?
-    @State private var pendingOnboardingMode: ServerOnboardingMode?
+    @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
     @State private var hasLockWindow = false
     @State private var deferredUnlock = DeferredUnlockBuffer()
@@ -67,7 +84,10 @@ public struct RootShellView: View {
     }
 
     private var isDarkSurfaceActive: Bool {
-        activeProfile != nil
+        if chromeStore.isVoiceModePresented {
+            return true
+        }
+        return activeProfile != nil
             && !appLock.isLocked
             && shellState.loadError == nil
             && shellState.themeSurface.prefersLightStatusBarContent
@@ -108,6 +128,29 @@ public struct RootShellView: View {
         )
     }
 
+    private var diagnosticsBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingDiagnostics && AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked)
+            },
+            set: {
+                showingDiagnostics = AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) ? $0 : false
+            }
+        )
+    }
+
+    private var attentionInboxBinding: Binding<Bool> {
+        Binding(
+            get: { showingAttentionInbox && !appLock.isLocked },
+            set: { newValue in
+                showingAttentionInbox = appLock.isLocked ? false : newValue
+                if !showingAttentionInbox {
+                    attentionInboxSection = nil
+                }
+            }
+        )
+    }
+
     public var body: some View {
         ZStack {
             activeSurfaceColor
@@ -127,6 +170,7 @@ public struct RootShellView: View {
                         navigationCommand: navigationCommand,
                         hardwareKeyCommand: hardwareKeyCommand,
                         chromeActionCommand: chromeActionCommand,
+                        inboxEventCommand: inboxEventCommand,
                         isLocked: appLock.isLocked,
                         isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
                         onDidFinishLoad: { profileID, date in
@@ -150,6 +194,15 @@ public struct RootShellView: View {
                         },
                         onOpenCommandPalette: {
                             toggleCommandPaletteIfUnlocked()
+                        },
+                        onOpenAttentionInbox: { section in
+                            openAttentionInboxIfUnlocked(section: section)
+                        },
+                        onAuthenticatedChanged: { authenticated in
+                            attentionInboxStore.setAuthenticated(authenticated)
+                            if !authenticated {
+                                showingAttentionInbox = false
+                            }
                         },
                         onOpenWindow: { request in
                             guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
@@ -203,6 +256,7 @@ public struct RootShellView: View {
                             hasOfflineNotes: offlineNotesStore.hasCachedNotes(for: activeProfile),
                             isLocked: appLock.isLocked,
                             isDarkSurface: isDarkSurfaceActive,
+                            containerSize: shellBounds,
                             onSelectItem: { item, openInNewWindow in
                                 handleCommandPaletteSelection(
                                     item,
@@ -217,18 +271,71 @@ public struct RootShellView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                         .zIndex(50)
                     }
+
+                    if chromeStore.isVoiceModePresented {
+                        VoiceModeView(
+                            state: chromeStore.voiceMode,
+                            containerSize: shellBounds,
+                            onPrimaryTap: {
+                                guard let action = chromeStore.voiceMode.actionForPrimaryTap(
+                                    isLocked: appLock.isLocked
+                                ) else { return }
+                                chromeActionCommand = WebChromeActionCommand(payload: action)
+                            },
+                            onToggleMute: {
+                                guard let action = chromeStore.voiceMode.actionForToggleMute(
+                                    isLocked: appLock.isLocked
+                                ) else { return }
+                                chromeActionCommand = WebChromeActionCommand(payload: action)
+                            },
+                            onEnd: {
+                                if let stopAction = chromeStore.endVoiceModeSession() {
+                                    chromeActionCommand = WebChromeActionCommand(payload: stopAction)
+                                }
+                            },
+                            onMinimize: {
+                                chromeStore.dismissVoiceMode()
+                            },
+                            onOpenApprovals: {
+                                chromeStore.dismissVoiceMode()
+                                let context = deepLinkContext(for: activeProfile)
+                                let resolved = DeepLinkRouter.resolve(action: .openAgents, context: context, hostID: nil)
+                                dispatchResolvedRoute(
+                                    resolved,
+                                    profile: activeProfile,
+                                    actionOverride: nil,
+                                    notificationTag: nil
+                                )
+                            }
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .zIndex(60)
+                    }
                 }
                 .animation(
                     reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86),
                     value: showingCommandPalette
                 )
+                .animation(
+                    reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86),
+                    value: chromeStore.isVoiceModePresented
+                )
                 .background(
-                    GeometryReader { proxy in
-                        Color.clear
-                            .onAppear { shellBounds = proxy.size }
-                            .onChange(of: proxy.size) { _, newSize in shellBounds = newSize }
+                    ZStack {
+                        GeometryReader { proxy in
+                            Color.clear
+                                .onAppear { shellBounds = proxy.size }
+                                .onChange(of: proxy.size) { _, newSize in shellBounds = newSize }
+                        }
+                        .ignoresSafeArea(.keyboard)
+
+                        // Anchors `AVSampleBufferDisplayLayer` inside the window hierarchy
+                        // for opt-in `FreeDev` PiP mini-monitor (`PA-358`).
+                        PiPStatusHostView()
+                            .frame(width: 1, height: 1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
-                    .ignoresSafeArea(.keyboard)
                 )
             } else {
                 ServerOnboardingView(
@@ -238,6 +345,8 @@ public struct RootShellView: View {
                         pinnedProfileID = nil
                         initialURL = nil
                         shellState.loadError = nil
+                        reloadToken &+= 1
+                        flushCookiesToken &+= 1
                     }
                 )
                 .preferredColorScheme(.light)
@@ -261,37 +370,21 @@ public struct RootShellView: View {
         )
         .preferredColorScheme(isDarkSurfaceActive ? .dark : .light)
         .sheet(isPresented: switcherPresentedBinding, onDismiss: {
-            if AppLockPolicy.shouldPromotePendingSheet(
-                isLocked: appLock.isLocked,
-                hasPendingSheet: pendingOnboardingMode != nil
-            ), let pending = pendingOnboardingMode {
-                pendingOnboardingMode = nil
-                onboardingSheetMode = pending
-            } else if AppLockPolicy.shouldPromotePendingSheet(
-                isLocked: appLock.isLocked,
-                hasPendingSheet: pendingOpenOfflineReader
-            ) {
-                pendingOpenOfflineReader = false
-                showingOfflineReader = true
-            } else if appLock.isLocked {
-                pendingOnboardingMode = nil
-                pendingOpenOfflineReader = false
-            }
+            promotePendingNextSheetIfAllowed()
         }) {
             ServerSwitcherView(
                 store: store,
                 appLock: appLock,
+                windowProfile: activeProfile,
                 currentURL: shellState.currentURL,
                 onReload: {
                     reloadToken &+= 1
                 },
                 onAddServer: {
-                    pendingOnboardingMode = .add()
-                    showingSwitcher = false
+                    presentNativeSheet(.onboarding(.add()))
                 },
                 onEditServer: { profile in
-                    pendingOnboardingMode = .edit(profile)
-                    showingSwitcher = false
+                    presentNativeSheet(.onboarding(.edit(profile)))
                 },
                 onDismiss: {
                     // When switching servers inside a pinned breakout window,
@@ -306,11 +399,10 @@ public struct RootShellView: View {
                     openCommandPaletteIfUnlocked()
                 },
                 onOpenOfflineReader: {
-                    if AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
-                       activeProfile != nil {
-                        pendingOpenOfflineReader = true
-                        showingSwitcher = false
-                    }
+                    openOfflineReaderIfUnlocked()
+                },
+                onOpenDiagnostics: {
+                    openDiagnosticsIfUnlocked()
                 }
             )
             .presentationDetents([.medium, .large])
@@ -320,9 +412,12 @@ public struct RootShellView: View {
             .onAppear {
                 appLock.refreshAvailability()
                 offlineNotesStore.refresh(for: activeProfile)
+                SharedContainerCoordinator.shared.refreshPendingCounts(forActiveProfileID: activeProfile?.id)
             }
         }
-        .sheet(isPresented: offlineReaderBinding) {
+        .sheet(isPresented: offlineReaderBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
             OfflineReaderView(
                 notesStore: offlineNotesStore,
                 appLock: appLock,
@@ -332,7 +427,24 @@ public struct RootShellView: View {
                 }
             )
         }
-        .sheet(item: onboardingSheetBinding) { mode in
+        .sheet(isPresented: diagnosticsBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
+            DiagnosticsView(
+                store: store,
+                appLock: appLock,
+                onDismiss: {
+                    showingDiagnostics = false
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(PocketTheme.elevated)
+            .preferredColorScheme(.light)
+        }
+        .sheet(item: onboardingSheetBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) { mode in
             ServerOnboardingView(
                 mode: mode,
                 store: store,
@@ -341,6 +453,10 @@ public struct RootShellView: View {
                     initialURL = nil
                     onboardingSheetMode = nil
                     shellState.loadError = nil
+                    if !mode.isEditing {
+                        reloadToken &+= 1
+                        flushCookiesToken &+= 1
+                    }
                 },
                 onCancel: {
                     onboardingSheetMode = nil
@@ -348,22 +464,64 @@ public struct RootShellView: View {
             )
             .preferredColorScheme(.light)
         }
-        .sheet(isPresented: nativeQuickCaptureBinding) {
+        .sheet(isPresented: nativeQuickCaptureBinding, onDismiss: {
+            nativeQuickCaptureAutoScan = false
+            promotePendingNextSheetIfAllowed()
+        }) {
             NativeQuickCaptureView(
                 profile: activeProfile,
                 initialHostID: nativeQuickCaptureHostID,
                 appLock: appLock,
+                autoLaunchDocumentScanner: nativeQuickCaptureAutoScan,
                 onCancel: {
                     showingNativeQuickCapture = false
+                    nativeQuickCaptureAutoScan = false
                 },
                 onCompleted: { confirmationMessage in
                     showingNativeQuickCapture = false
+                    nativeQuickCaptureAutoScan = false
                     toastPresenter.show(
                         NativeToastPayload(kind: .success, message: confirmationMessage),
                         isLocked: appLock.isLocked
                     )
                 }
             )
+        }
+        .sheet(isPresented: attentionInboxBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
+            AttentionInboxView(
+                inboxStore: attentionInboxStore,
+                appLock: appLock,
+                profile: activeProfile,
+                activeHostID: activeProfile.flatMap { lastRouteStore.lastHostID(for: $0.id) },
+                initialSection: attentionInboxSection,
+                onOpenRoute: { rawRoute in
+                    guard let profile = activeProfile else { return }
+                    let context = deepLinkContext(for: profile)
+                    if let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: context) {
+                        dispatchResolvedRoute(
+                            resolved,
+                            profile: profile,
+                            actionOverride: nil,
+                            notificationTag: nil
+                        )
+                    }
+                },
+                onInboxWebEvent: { payload in
+                    inboxEventCommand = WebAttentionInboxEventCommand(payload: payload)
+                    if let approvalID = payload.approvalId, payload.kind == .approvalResolved {
+                        chromeStore.applyDismissApprovalBanner(
+                            DismissApprovalBannerPayload(approvalId: approvalID)
+                        )
+                    }
+                },
+                onDismiss: {
+                    showingAttentionInbox = false
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .onOpenURL { url in
             handleDeepLink(url)
@@ -380,6 +538,9 @@ public struct RootShellView: View {
         .onContinueUserActivity(SpotlightConstants.searchableItemActionType) { activity in
             handleSpotlightActivity(activity)
         }
+        .onContinueUserActivity(HandoffConstants.activityType) { activity in
+            handleHandoffActivity(activity)
+        }
         .focusedSceneValue(
             \.pocketAgentSceneActions,
             appLock.isLocked || activeProfile == nil
@@ -393,9 +554,13 @@ public struct RootShellView: View {
         )
         .onChange(of: appLock.isLocked) { _, newLocked in
             chromeStore.setLocked(newLocked)
+            attentionInboxStore.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
+            SpokenCueService.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
             commandPaletteStore.setLocked(newLocked)
+            HandoffManager.shared.setLocked(newLocked)
+            pipMonitor.setLocked(newLocked)
             WatchConnectivityBridge.shared.handleAppLockChanged(
                 isLocked: newLocked,
                 activeProfile: activeProfile
@@ -444,8 +609,12 @@ public struct RootShellView: View {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
                 SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
                 commandPaletteStore.handleServerSwitched(from: oldID)
-                showingCommandPalette = false
+                dismissAllNativeSheets()
+                attentionInboxStore.handleServerSwitched()
                 chromeStore.resetStateOnLogoutOrServerSwitch()
+                SpokenCueService.shared.handleServerSwitched()
+                HandoffManager.shared.handleServerSwitched()
+                pipMonitor.resetOnServerSwitchOrDelete()
                 toastPresenter.dismiss()
                 KeepAwakeManager.shared.handleServerSwitched(from: oldID)
             }
@@ -467,6 +636,10 @@ public struct RootShellView: View {
             )
             SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
             if newProfiles.isEmpty {
+                dismissAllNativeSheets(clearInboxStore: true)
+                attentionInboxStore.handleServerDeleted()
+                HandoffManager.shared.handleServerSwitched()
+                pipMonitor.resetOnServerSwitchOrDelete()
                 WatchConnectivityBridge.shared.handleServerSwitched(
                     to: nil,
                     isLocked: appLock.isLocked
@@ -508,7 +681,7 @@ public struct RootShellView: View {
                 consumePendingIntentIfReady()
                 consumeDeferredUnlockEventIfReady()
                 RemotePushManager.shared.syncRegistration(for: activeProfile)
-                SharedContainerCoordinator.shared.refreshPendingCounts()
+                SharedContainerCoordinator.shared.refreshPendingCounts(forActiveProfileID: activeProfile?.id)
                 if let profile = activeProfile {
                     offlineNotesStore.refresh(for: profile)
                     Task { @MainActor in
@@ -527,7 +700,9 @@ public struct RootShellView: View {
         }
         .task {
             chromeStore.setLocked(appLock.isLocked)
+            attentionInboxStore.setLocked(appLock.isLocked)
             KeepAwakeManager.shared.setLocked(appLock.isLocked)
+            SpokenCueService.shared.setLocked(appLock.isLocked)
             commandPaletteStore.setLocked(appLock.isLocked)
             offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
@@ -566,6 +741,7 @@ public struct RootShellView: View {
                         additionalQueuedCount: chromeStore.additionalApprovalCount,
                         isLocked: appLock.isLocked,
                         isDarkSurface: isDarkSurfaceActive,
+                        containerSize: shellBounds,
                         onOpen: { dispatchApprovalDecision(.open) },
                         onAllow: { dispatchApprovalDecision(.allow) },
                         onDeny: { dispatchApprovalDecision(.deny) },
@@ -590,6 +766,9 @@ public struct RootShellView: View {
                                 isLocked: appLock.isLocked
                             ) else { return }
                             chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onExpand: {
+                            openVoiceModeOverlay(for: profile, triggerWebStart: false)
                         }
                     )
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -630,6 +809,12 @@ public struct RootShellView: View {
                         },
                         onOpenCommandPalette: {
                             toggleCommandPaletteIfUnlocked()
+                        },
+                        onOpenVoiceMode: {
+                            openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
+                        },
+                        onOpenAttentionInbox: {
+                            openAttentionInboxIfUnlocked(section: nil)
                         }
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -644,6 +829,8 @@ public struct RootShellView: View {
                     state: chromeStore.livePill,
                     containerSize: shellBounds,
                     isDarkSurface: isDarkSurfaceActive,
+                    isPiPSupported: PiPStatusMonitor.isSupportedOnCurrentDevice,
+                    isPiPActive: pipMonitor.isActive,
                     onOpenAgents: {
                         openAgentsFromLiveStatusPill(for: profile)
                     },
@@ -651,6 +838,16 @@ public struct RootShellView: View {
                         withAnimation(springAnim) {
                             chromeStore.setLivePillCollapsed(!chromeStore.livePill.isCollapsed)
                         }
+                    },
+                    onTogglePiP: {
+                        guard !appLock.isLocked else { return }
+                        pipMonitor.setLocked(appLock.isLocked)
+                        pipMonitor.setAuthenticated(true)
+                        pipMonitor.applyNavCounts(
+                            runningAgents: chromeStore.livePill.nav.runningAgents,
+                            pendingApprovals: chromeStore.livePill.nav.pendingApprovals
+                        )
+                        pipMonitor.toggle()
                     }
                 )
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
@@ -711,6 +908,7 @@ public struct RootShellView: View {
     }
 
     private func applyLaunchRequest(_ request: WindowLaunchRequest) {
+        dismissAllNativeSheets(dismissVoiceMode: true)
         if let profileID = request.profileID, store.profile(id: profileID) != nil {
             pinnedProfileID = profileID
         }
@@ -726,17 +924,129 @@ public struct RootShellView: View {
         }
     }
 
-    private func openServerSwitcherIfUnlocked() {
-        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
-              activeProfile != nil else { return }
+    private var hasPresentedModalSheet: Bool {
+        showingSwitcher
+            || showingOfflineReader
+            || showingDiagnostics
+            || onboardingSheetMode != nil
+            || showingNativeQuickCapture
+            || showingAttentionInbox
+    }
+
+    /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
+    /// open sheet (including Diagnostics) can block another native sheet or route.
+    private func dismissAllNativeSheets(
+        preservePendingNextSheet: Bool = false,
+        clearInboxStore: Bool = false,
+        dismissVoiceMode: Bool = false
+    ) {
+        showingSwitcher = false
         showingCommandPalette = false
-        showingSwitcher = true
+        showingOfflineReader = false
+        showingDiagnostics = false
+        showingNativeQuickCapture = false
+        nativeQuickCaptureHostID = nil
+        nativeQuickCaptureAutoScan = false
+        showingAttentionInbox = false
+        attentionInboxSection = nil
+        onboardingSheetMode = nil
+        if !preservePendingNextSheet {
+            pendingNextSheet = nil
+        }
+        if clearInboxStore {
+            attentionInboxStore.clearAll()
+        }
+        if dismissVoiceMode {
+            chromeStore.dismissVoiceMode()
+        }
+    }
+
+    /// Presents `target` cleanly. If another modal `.sheet` (e.g., Diagnostics or
+    /// Server Switcher) is currently open, dismisses it first and promotes `target`
+    /// inside its `onDismiss` callback so UIKit never drops the presentation.
+    private func presentNativeSheet(_ target: PendingNativeSheet) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked) else { return }
+        switch target {
+        case .switcher where showingSwitcher:
+            return
+        case .offlineReader where showingOfflineReader:
+            offlineNotesStore.refresh(for: activeProfile)
+            return
+        case .diagnostics where showingDiagnostics:
+            return
+        case .onboarding(let mode) where onboardingSheetMode == mode:
+            return
+        case .attentionInbox(let section) where showingAttentionInbox:
+            attentionInboxSection = section
+            return
+        case .quickCapture(let hostID, let autoScan) where showingNativeQuickCapture:
+            nativeQuickCaptureHostID = hostID
+            nativeQuickCaptureAutoScan = autoScan
+            return
+        default:
+            break
+        }
+
+        if hasPresentedModalSheet {
+            pendingNextSheet = target
+            dismissAllNativeSheets(preservePendingNextSheet: true, dismissVoiceMode: true)
+        } else {
+            dismissAllNativeSheets(preservePendingNextSheet: false, dismissVoiceMode: true)
+            applySheetPresentation(target)
+        }
+    }
+
+    private func promotePendingNextSheetIfAllowed() {
+        guard AppLockPolicy.shouldPromotePendingSheet(
+            isLocked: appLock.isLocked,
+            hasPendingSheet: pendingNextSheet != nil
+        ) else {
+            if appLock.isLocked {
+                pendingNextSheet = nil
+            }
+            return
+        }
+        guard !hasPresentedModalSheet, let next = pendingNextSheet else { return }
+        pendingNextSheet = nil
+        applySheetPresentation(next)
+    }
+
+    private func applySheetPresentation(_ target: PendingNativeSheet) {
+        switch target {
+        case .switcher:
+            guard activeProfile != nil else { return }
+            showingSwitcher = true
+        case .offlineReader:
+            guard activeProfile != nil else { return }
+            offlineNotesStore.refresh(for: activeProfile)
+            showingOfflineReader = true
+        case .diagnostics:
+            guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) else { return }
+            showingDiagnostics = true
+        case .onboarding(let mode):
+            onboardingSheetMode = mode
+        case .quickCapture(let hostID, let autoScan):
+            guard activeProfile != nil else { return }
+            nativeQuickCaptureHostID = hostID
+            nativeQuickCaptureAutoScan = autoScan
+            showingNativeQuickCapture = true
+        case .attentionInbox(let section):
+            guard AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            attentionInboxSection = section
+            showingAttentionInbox = true
+        }
+    }
+
+    private func openServerSwitcherIfUnlocked() {
+        guard activeProfile != nil else { return }
+        presentNativeSheet(.switcher)
     }
 
     private func openCommandPaletteIfUnlocked() {
         guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
               activeProfile != nil else { return }
-        showingSwitcher = false
+        dismissAllNativeSheets(dismissVoiceMode: true)
         showingCommandPalette = true
     }
 
@@ -746,18 +1056,19 @@ public struct RootShellView: View {
         if showingCommandPalette {
             showingCommandPalette = false
         } else {
-            showingSwitcher = false
+            dismissAllNativeSheets(dismissVoiceMode: true)
             showingCommandPalette = true
         }
     }
 
     private func openOfflineReaderIfUnlocked() {
-        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
-              activeProfile != nil else { return }
-        showingCommandPalette = false
-        showingSwitcher = false
-        offlineNotesStore.refresh(for: activeProfile)
-        showingOfflineReader = true
+        guard activeProfile != nil else { return }
+        presentNativeSheet(.offlineReader)
+    }
+
+    private func openDiagnosticsIfUnlocked() {
+        guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) else { return }
+        presentNativeSheet(.diagnostics)
     }
 
     private func handleCommandPaletteSelection(
@@ -858,26 +1169,46 @@ public struct RootShellView: View {
         )
     }
 
-    private func openNativeQuickCaptureIfUnlocked(hostID: String?) {
-        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+    private func openVoiceModeOverlay(
+        for profile: ServerProfile,
+        hostID: String? = nil,
+        triggerWebStart: Bool
+    ) {
+        guard AppLockPolicy.allowsVoiceModePresentation(isLocked: appLock.isLocked) else {
+            return
+        }
+        dismissAllNativeSheets()
+        let opened = chromeStore.openVoiceMode(
+            mode: chromeStore.voice.voice.mode,
+            hostLabel: SpokenCuePolicy.validateHostLabel(profile.name)
+        )
+        guard opened, triggerWebStart else { return }
+        let context = deepLinkContext(for: profile)
+        let resolved = DeepLinkRouter.resolve(action: .voiceMode, context: context, hostID: hostID)
+        dispatchResolvedRoute(
+            resolved,
+            profile: profile,
+            actionOverride: .voiceMode,
+            notificationTag: nil
+        )
+    }
+
+    private func openNativeQuickCaptureIfUnlocked(
+        hostID: String?,
+        autoLaunchDocumentScanner: Bool = false
+    ) {
+        guard activeProfile != nil else { return }
+        presentNativeSheet(.quickCapture(hostID: hostID, autoScan: autoLaunchDocumentScanner))
+    }
+
+    private func openAttentionInboxIfUnlocked(section: AttentionInboxSection?) {
+        guard AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appLock.isLocked),
               activeProfile != nil else { return }
-        showingSwitcher = false
-        showingCommandPalette = false
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
-        nativeQuickCaptureHostID = hostID
-        showingNativeQuickCapture = true
+        presentNativeSheet(.attentionInbox(section: section))
     }
 
     private func dismissPresentedSwiftUISheets() {
-        showingSwitcher = false
-        showingCommandPalette = false
-        showingOfflineReader = false
-        pendingOpenOfflineReader = false
-        showingNativeQuickCapture = false
-        nativeQuickCaptureHostID = nil
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
+        dismissAllNativeSheets(clearInboxStore: true)
     }
 
     private func consumePendingIntentIfReady() {
@@ -917,7 +1248,53 @@ public struct RootShellView: View {
             applyLaunchRequest(request)
         case .spotlightActivity(let target):
             applySpotlightActivity(target)
+        case .handoffActivity(let target):
+            applyHandoffActivity(target)
         }
+    }
+
+    private func handleHandoffActivity(_ activity: NSUserActivity) {
+        // Validate strictly against saved `ServerStore` profiles via `OriginGuard`;
+        // never auto-connect to unknown URLs.
+        guard case .success(let target) = DeepLinkRouter.parseHandoffActivity(
+            activity,
+            savedProfiles: store.profiles
+        ) else {
+            return
+        }
+        switch deferredUnlock.enqueue(.handoffActivity(target), isLocked: appLock.isLocked) {
+        case .allow:
+            applyHandoffActivity(target)
+        case .deferUntilUnlocked, .deny:
+            break
+        }
+    }
+
+    private func applyHandoffActivity(_ target: HandoffActivityTarget) {
+        // Re-verify saved ServerStore profile & OriginGuard after unlock in case the
+        // server was deleted or edited while App Lock was active.
+        guard let matching = store.profiles.first(where: { profile in
+            profile.id == target.serverProfileID
+                && OriginGuard(allowedURLString: profile.urlString)?
+                    .isSameOriginNavigation(url: target.webpageURL) == true
+        }) else {
+            return
+        }
+        if matching.id != activeProfile?.id {
+            store.select(id: matching.id)
+            pinnedProfileID = nil
+            initialURL = nil
+        }
+        let context = deepLinkContext(for: matching)
+        guard let resolved = DeepLinkRouter.resolve(handoffTarget: target, context: context) else {
+            return
+        }
+        dispatchResolvedRoute(
+            resolved.resolvedRoute,
+            profile: matching,
+            actionOverride: nil,
+            notificationTag: nil
+        )
     }
 
     private func handleSpotlightActivity(_ activity: NSUserActivity) {
@@ -990,23 +1367,21 @@ public struct RootShellView: View {
     ) {
         switch link {
         case .openSwitcher:
-            if activeProfile != nil {
-                showingSwitcher = true
-            }
+            openServerSwitcherIfUnlocked()
 
         case .prefillServer(let urlString, let name):
             if let existing = store.profile(matchingURL: urlString) {
                 store.select(id: existing.id)
                 pinnedProfileID = nil
-                showingSwitcher = false
-                pendingOnboardingMode = nil
-                onboardingSheetMode = nil
-            } else if showingSwitcher {
-                pendingOnboardingMode = .add(prefillURL: urlString, prefillName: name)
-                showingSwitcher = false
+                dismissAllNativeSheets(dismissVoiceMode: true)
             } else {
-                onboardingSheetMode = .add(prefillURL: urlString, prefillName: name)
+                presentNativeSheet(.onboarding(.add(prefillURL: urlString, prefillName: name)))
             }
+
+        case .pairServer(let payload):
+            // Never auto-connect to a QR URL: open onboarding with `/health` probe
+            // and require explicit user confirmation before saving & starting PA-224 auth.
+            presentNativeSheet(.onboarding(.pair(payload)))
 
         case .openRoute(let rawRoute, let hostID):
             guard let profile = activeProfile else { return }
@@ -1026,7 +1401,19 @@ public struct RootShellView: View {
                 openNativeQuickCaptureIfUnlocked(hostID: hostID)
                 return
             }
+            if action == .scanDocument {
+                openNativeQuickCaptureIfUnlocked(hostID: hostID, autoLaunchDocumentScanner: true)
+                return
+            }
+            if action == .openInbox {
+                openAttentionInboxIfUnlocked(section: nil)
+                return
+            }
             guard let profile = activeProfile else { return }
+            if action == .voiceMode {
+                openVoiceModeOverlay(for: profile, hostID: hostID, triggerWebStart: true)
+                return
+            }
             let context = deepLinkContext(for: profile)
             let resolved = DeepLinkRouter.resolve(action: action, context: context, hostID: hostID)
             dispatchResolvedRoute(
@@ -1063,9 +1450,7 @@ public struct RootShellView: View {
         actionOverride: DeepLinkAction?,
         notificationTag: String?
     ) {
-        showingSwitcher = false
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
+        dismissAllNativeSheets(dismissVoiceMode: actionOverride != .voiceMode)
 
         if resolved.prefersNewWindowOnIPad,
            isMultiWindowSupported,
@@ -1139,6 +1524,7 @@ private struct FloatingShellMenuButton: View {
                 .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2)
         }
         .buttonStyle(.plain)
+        .pocketPointerEffect(.lift, in: Circle())
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
                 .updating($dragTranslation) { value, state, _ in

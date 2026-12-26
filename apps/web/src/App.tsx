@@ -7,7 +7,11 @@ import {
   resolveSwipeBackRoute,
   subscribeActiveSessionTransport,
 } from './agent/ios-navigation.js';
-import { resetLiveActivitySyncState, useCiBuildsLiveActivity } from './agent/live-activity.js';
+import {
+  resetLiveActivitySyncState,
+  useCiBuildsLiveActivity,
+  usePiPStatusSync,
+} from './agent/live-activity.js';
 import {
   ApprovalBannerSyncTracker,
   deriveNativeNavState,
@@ -49,6 +53,7 @@ import {
   nativeBridge,
   requestNotesQuickCapture,
   requestPlannerChatVoiceStart,
+  requestVoiceAssist,
   resetNativeKeepAwakeLeases,
   subscribeOpenDailyNote,
   subscribeVoiceAssist,
@@ -718,8 +723,17 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         case 'voice-toggle-mute':
         case 'voice-mute':
         case 'voice-unmute':
-        case 'voice-stop': {
+        case 'voice-stop':
+        case 'voice-interrupt':
+        case 'voice-ptt-toggle':
+        case 'voice-mode-close': {
           handleNativeVoiceChromeAction(detail);
+          break;
+        }
+        case 'voice-start': {
+          if (!handleNativeVoiceChromeAction(detail)) {
+            requestVoiceAssist();
+          }
           break;
         }
       }
@@ -745,6 +759,28 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     enabled: phoneLiveEnabled && phoneHubMode,
     onApiError: handleApiError,
   });
+
+  // PA-357: Keep open SPA counts & CI status immediately fresh after triage
+  // actions submitted directly from the native SwiftUI Attention Inbox.
+  useEffect(() => {
+    if (!nativeChromeEnabled) return;
+    return nativeBridge.onAttentionInboxAction((detail) => {
+      if (detail.kind === 'approval-resolved') {
+        if (detail.approvalId) {
+          bannerTrackerRef.current?.markActed(detail.approvalId);
+        }
+        void phoneSummary.refresh();
+      } else if (detail.kind === 'ci-failure-sent') {
+        void phoneSummary.refresh();
+        if (phoneHubMode) {
+          void phoneHubCiBuilds.refresh();
+        } else {
+          void phoneCiBuilds.refresh();
+        }
+      }
+    });
+  }, [nativeChromeEnabled, phoneHubMode, phoneSummary, phoneCiBuilds, phoneHubCiBuilds]);
+
   const [phoneStatusSheetOpen, setPhoneStatusSheetOpen] = useState(false);
 
   const openPhoneBuildChat = useCallback(
@@ -835,6 +871,16 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const phoneCiItems = phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items;
   const phoneCiDock = useCiDockSummary(phoneCiItems);
   useCiBuildsLiveActivity(phoneCiItems, { enabled: phoneLiveEnabled });
+  usePiPStatusSync({
+    enabled: phoneLiveEnabled,
+    runningAgents: phoneSummary.totals?.running ?? 0,
+    pendingApprovals: phoneSummary.totals?.needYou ?? 0,
+    codingRunning: phoneSummary.totals?.byKind.coding.running,
+    pocketRunning: phoneSummary.totals?.byKind.pocket.running,
+    codingNeedYou: phoneSummary.totals?.byKind.coding.needYou,
+    pocketNeedYou: phoneSummary.totals?.byKind.pocket.needYou,
+    ciItems: phoneCiItems,
+  });
   const phoneLiveStatus = phoneLiveEnabled
     ? {
         totals: phoneSummary.totals,

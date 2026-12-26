@@ -94,6 +94,10 @@ public enum WidgetDeepLinks {
         buildURL(host: "agents", hostID: hostID)
     }
 
+    public static func inboxURL(hostID: String? = nil) -> URL {
+        buildURL(host: "inbox", hostID: hostID)
+    }
+
     public static func dailyNoteURL(hostID: String? = nil) -> URL {
         buildURL(host: "daily-note", hostID: hostID)
     }
@@ -268,13 +272,15 @@ public struct WidgetSummaryRefreshCoordinator: Sendable {
     public let lockChecker: HeadlessAppLockChecker
     public let client: WidgetSummaryClient
     public let minimumRefreshInterval: TimeInterval
+    public let includeCIStatus: Bool
 
     public init(
         paths: AppGroupPaths,
         cookieProvider: SessionCookieProvider,
         transport: HeadlessHTTPTransport = URLSessionHeadlessTransport(),
         lockChecker: HeadlessAppLockChecker? = nil,
-        minimumRefreshInterval: TimeInterval = WidgetRefreshPolicy.defaultMinimumIntervalSeconds
+        minimumRefreshInterval: TimeInterval = WidgetRefreshPolicy.defaultMinimumIntervalSeconds,
+        includeCIStatus: Bool = false
     ) {
         self.serverStore = SharedServerSnapshotStore(paths: paths)
         self.snapshotStore = WidgetSummarySnapshotStore(paths: paths)
@@ -282,6 +288,7 @@ public struct WidgetSummaryRefreshCoordinator: Sendable {
         self.lockChecker = lockChecker ?? SharedAppLockStateChecker(paths: paths)
         self.client = WidgetSummaryClient(transport: transport, cookieProvider: cookieProvider)
         self.minimumRefreshInterval = max(0, minimumRefreshInterval)
+        self.includeCIStatus = includeCIStatus
     }
 
     public func refreshManual(now: Date = Date()) async -> WidgetRefreshOutcome {
@@ -321,7 +328,12 @@ public struct WidgetSummaryRefreshCoordinator: Sendable {
             )
         }
 
-        let fetch = await client.fetchSummaryOutcome(for: profile, previous: previous, now: now)
+        let fetch = await client.fetchSummaryOutcome(
+            for: profile,
+            previous: previous,
+            includeCIStatus: includeCIStatus,
+            now: now
+        )
 
         // Fail-closed re-check after the network await so locking or switching servers
         // mid-refresh never writes an unlocked or stale snapshot to the App Group.
@@ -427,7 +439,12 @@ public struct WidgetSummaryRefreshCoordinator: Sendable {
         }
 
         let previous = snapshotStore.load()
-        let fetch = await client.fetchSummaryOutcome(for: profile, previous: previous, now: now)
+        let fetch = await client.fetchSummaryOutcome(
+            for: profile,
+            previous: previous,
+            includeCIStatus: includeCIStatus,
+            now: now
+        )
 
         // Fail-closed re-check after the network await so locking or switching servers
         // mid-refresh never persists an unlocked or stale snapshot to disk.

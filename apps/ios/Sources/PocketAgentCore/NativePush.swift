@@ -345,6 +345,8 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
 
     public var registeredServerURL: String?
     public var registeredDeviceToken: String?
+    /// Timestamp of the last successful APNs token sync with the server (non-secret).
+    public var lastRegisteredAt: Date?
     /// Maps normalized server URL -> opaque `serverId` from `GET /api/push/status`.
     public var serverIDsByURL: [String: String]
     /// Unregister requests awaiting retry after transient failure (offline / 5xx / 429).
@@ -353,11 +355,13 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
     public init(
         registeredServerURL: String? = nil,
         registeredDeviceToken: String? = nil,
+        lastRegisteredAt: Date? = nil,
         serverIDsByURL: [String: String] = [:],
         pendingUnregisters: [PendingNativePushUnregister] = []
     ) {
         self.registeredServerURL = registeredServerURL
         self.registeredDeviceToken = registeredDeviceToken
+        self.lastRegisteredAt = lastRegisteredAt
         self.serverIDsByURL = serverIDsByURL
         self.pendingUnregisters = pendingUnregisters
     }
@@ -373,12 +377,14 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
     public mutating func recordRegistration(
         serverURL: String,
         deviceToken: String,
-        serverID: String? = nil
+        serverID: String? = nil,
+        at now: Date = Date()
     ) {
         let normalized = Self.normalizeURL(serverURL)
         let lowerToken = deviceToken.lowercased()
         registeredServerURL = normalized
         registeredDeviceToken = lowerToken
+        lastRegisteredAt = now
         if let serverID, let valid = NotificationRoutingPayload.sanitizeOpaqueID(serverID) {
             serverIDsByURL[normalized] = valid
         }
@@ -405,6 +411,7 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
            registeredDeviceToken == nil || registeredDeviceToken == lowerToken {
             registeredServerURL = nil
             registeredDeviceToken = nil
+            lastRegisteredAt = nil
         }
         guard NativePushTokenEncoder.isValidHexToken(lowerToken) else { return }
         let entry = PendingNativePushUnregister(
@@ -629,6 +636,23 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
             sessionID: rawSessionID,
             approvalID: rawApprovalID
         )
+    }
+
+    /// True when a notification specifically targets the native Attention & Triage Inbox
+    /// (e.g., `pocketagent://inbox`, `#/inbox`, or `kind` of `inbox` / `digest`).
+    public var requestsAttentionInbox: Bool {
+        if let rawURL = url?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if rawURL.hasPrefix("pocketagent://inbox")
+                || rawURL.hasPrefix("pocketagent://attention")
+                || rawURL == "#/inbox"
+                || rawURL == "/#/inbox" {
+                return true
+            }
+        }
+        if let kind = kind?.lowercased(), kind == "inbox" || kind == "digest" {
+            return true
+        }
+        return false
     }
 
     /// Resolves the canonical `#/...` hash route for opening the notification or falling back on re-auth.

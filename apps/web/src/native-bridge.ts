@@ -138,6 +138,11 @@ export interface NativeCapabilities {
   readonly commandPalette: boolean;
   readonly nativeDrop: boolean;
   readonly offlineNotes: boolean;
+  readonly voiceMode: boolean;
+  readonly spokenCues: boolean;
+  readonly attentionInbox: boolean;
+  readonly liveTextScanner: boolean;
+  readonly pipStatusMonitor: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -156,6 +161,69 @@ export type NativeDockTab = 'home' | 'agents' | 'notes' | 'hub';
 export type NativeApprovalAgentKind = 'coding' | 'pocket';
 
 export type NativeVoiceMode = 'gemini-live' | 'live-listen' | 'dictation' | 'ptt';
+
+export type NativeVoicePhase =
+  | 'idle'
+  | 'connecting'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'reconnecting';
+
+export type NativeVoiceTurnEvent =
+  | 'speech-start'
+  | 'turn-complete'
+  | 'pending-approval'
+  | 'clear-captions';
+
+export type NativeVoiceCaptionRole = 'user' | 'assistant';
+
+export interface NativeVoiceCaptionUpdate {
+  readonly role: NativeVoiceCaptionRole;
+  readonly text: string;
+  readonly isFinal?: boolean;
+  readonly turnId?: string;
+}
+
+export interface NativeVoiceModeOpenOptions {
+  readonly mode?: NativeVoiceMode;
+  readonly hostLabel?: string;
+}
+
+export type NativeSpokenCueKind =
+  | 'agent-finished'
+  | 'approval-needed'
+  | 'build-failed'
+  | 'build-passed';
+
+export interface NativeSpokenCuePayload {
+  readonly kind: NativeSpokenCueKind;
+  readonly hostLabel?: string;
+}
+
+export type NativeAttentionInboxSection = 'approvals' | 'ci' | 'digest';
+
+export interface NativeAttentionInboxOpenOptions {
+  readonly section?: NativeAttentionInboxSection;
+}
+
+export type NativeAttentionInboxActionKind =
+  | 'approval-resolved'
+  | 'ci-failure-sent'
+  | 'digest-toggled';
+
+export interface NativeAttentionInboxActionDetail {
+  readonly kind: NativeAttentionInboxActionKind;
+  readonly approvalId?: string;
+  readonly watchId?: string;
+  readonly hostId?: string;
+  readonly vaultId?: string;
+  readonly path?: string;
+}
+
+export const MAX_VOICE_CAPTION_LENGTH = 280;
+export const MAX_VOICE_TURN_ID_LENGTH = 64;
+export const MAX_SPOKEN_CUE_HOST_LABEL_LENGTH = 40;
 
 export interface NativeNavStatePayload {
   readonly routeKind: NativeNavRouteKind;
@@ -183,6 +251,10 @@ export interface NativeVoiceStatePayload {
   readonly mode: NativeVoiceMode | null;
   readonly muted: boolean;
   readonly level: number;
+  readonly playbackLevel?: number;
+  readonly phase?: NativeVoicePhase;
+  readonly caption?: NativeVoiceCaptionUpdate;
+  readonly turnEvent?: NativeVoiceTurnEvent;
 }
 
 export type NativeChromeActionKind =
@@ -195,12 +267,17 @@ export type NativeChromeActionKind =
   | 'voice-mute'
   | 'voice-unmute'
   | 'voice-stop'
+  | 'voice-interrupt'
+  | 'voice-ptt-toggle'
+  | 'voice-start'
+  | 'voice-mode-close'
   | 'status-pill-open-agents';
 
 export type NativeChromeActionSource =
   | 'dock'
   | 'approval-banner'
   | 'voice-hud'
+  | 'voice-mode'
   | 'remote-command'
   | 'status-pill';
 
@@ -242,6 +319,64 @@ const VALID_VOICE_MODES: ReadonlySet<string> = new Set<NativeVoiceMode>([
   'dictation',
   'ptt',
 ]);
+const VALID_VOICE_PHASES: ReadonlySet<string> = new Set<NativeVoicePhase>([
+  'idle',
+  'connecting',
+  'listening',
+  'thinking',
+  'speaking',
+  'reconnecting',
+]);
+const VALID_VOICE_TURN_EVENTS: ReadonlySet<string> = new Set<NativeVoiceTurnEvent>([
+  'speech-start',
+  'turn-complete',
+  'pending-approval',
+  'clear-captions',
+]);
+const VALID_VOICE_CAPTION_ROLES: ReadonlySet<string> = new Set<NativeVoiceCaptionRole>([
+  'user',
+  'assistant',
+]);
+const VALID_SPOKEN_CUE_KINDS: ReadonlySet<string> = new Set<NativeSpokenCueKind>([
+  'agent-finished',
+  'approval-needed',
+  'build-failed',
+  'build-passed',
+]);
+const VALID_ATTENTION_INBOX_SECTIONS: ReadonlySet<string> = new Set<NativeAttentionInboxSection>([
+  'approvals',
+  'ci',
+  'digest',
+]);
+const VALID_ATTENTION_INBOX_ACTION_KINDS: ReadonlySet<string> =
+  new Set<NativeAttentionInboxActionKind>([
+    'approval-resolved',
+    'ci-failure-sent',
+    'digest-toggled',
+  ]);
+const VALID_LIVE_TEXT_MODES: ReadonlySet<string> = new Set<NativeLiveTextScanMode>([
+  'text',
+  'barcode',
+  'all',
+]);
+const VALID_PIP_SOURCE_KINDS: ReadonlySet<string> = new Set<NativePiPStatusSourceKind>([
+  'idle',
+  'agent',
+  'ci',
+]);
+const VALID_PIP_PHASES: ReadonlySet<string> = new Set<NativePiPStatusPhase>([
+  'idle',
+  'running',
+  'waiting_approval',
+  'passed',
+  'failed',
+]);
+const VALID_PIP_CI_PHASES: ReadonlySet<string> = new Set<NativePiPStatusCiPhase>([
+  'idle',
+  'running',
+  'passed',
+  'failed',
+]);
 const VALID_CHROME_ACTIONS: ReadonlySet<string> = new Set<NativeChromeActionKind>([
   'dock-tab',
   'quick-capture',
@@ -252,6 +387,10 @@ const VALID_CHROME_ACTIONS: ReadonlySet<string> = new Set<NativeChromeActionKind
   'voice-mute',
   'voice-unmute',
   'voice-stop',
+  'voice-interrupt',
+  'voice-ptt-toggle',
+  'voice-start',
+  'voice-mode-close',
   'status-pill-open-agents',
 ]);
 const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -468,6 +607,58 @@ export type NativeDocumentScanResult =
   | NativeDocumentScanDonePDFResult
   | NativeDocumentScanDoneJPEGResult
   | NativeDocumentScanCancelledResult;
+
+export type NativeLiveTextScanMode = 'text' | 'barcode' | 'all';
+export type NativeLiveTextRecognizedKind = 'text' | 'barcode';
+export type NativeLiveTextCancelReason =
+  | 'user'
+  | 'empty'
+  | 'denied'
+  | 'unavailable'
+  | 'busy'
+  | 'dismissed'
+  | 'locked'
+  | 'failed';
+
+export interface NativeLiveTextScannerOptions {
+  requestId?: string;
+  mode?: NativeLiveTextScanMode;
+}
+
+export interface NativeLiveTextDoneResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly mode: NativeLiveTextScanMode;
+  readonly kind: NativeLiveTextRecognizedKind;
+  readonly text: string;
+  readonly itemCount: number;
+  readonly truncated?: boolean;
+  readonly createdAt: string;
+}
+
+export interface NativeLiveTextCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly reason: NativeLiveTextCancelReason;
+}
+
+export type NativeLiveTextScanResult =
+  | NativeLiveTextDoneResult
+  | NativeLiveTextCancelledResult;
+
+export type NativePiPStatusSourceKind = 'idle' | 'agent' | 'ci';
+export type NativePiPStatusPhase = 'idle' | 'running' | 'waiting_approval' | 'passed' | 'failed';
+export type NativePiPStatusCiPhase = 'idle' | 'running' | 'passed' | 'failed';
+
+export interface NativePiPStatusSyncPayload {
+  readonly activeKind: NativePiPStatusSourceKind;
+  readonly agentKind?: NativeApprovalAgentKind;
+  readonly phase: NativePiPStatusPhase;
+  readonly pendingApprovals: number;
+  readonly runningAgents: number;
+  readonly ciPhase?: NativePiPStatusCiPhase;
+  readonly startedAtEpochSec?: number;
+}
 
 export type NativeQuickLookCancelReason =
   | 'user'
@@ -1180,6 +1371,18 @@ export interface PocketAgentNativeBridge {
   syncCommandPaletteIndex?(payload: NativeCommandPaletteSyncPayload): void;
   /** PA-352: Push a recently opened Markdown note + Knowledge Studio metadata to opt-in offline cache. */
   syncOfflineNote?(payload: NativeOfflineNoteSyncPayload): void;
+  /** PA-356: Present full-screen native SwiftUI Voice Mode overlay. */
+  openVoiceMode?(options?: NativeVoiceModeOpenOptions): void;
+  /** PA-356: Trigger an opt-in headphone-only strictly generic spoken status cue. */
+  announceStatusCue?(payload: NativeSpokenCuePayload): void;
+  /** PA-357: Present the native 120 Hz SwiftUI Attention & Triage Inbox sheet. */
+  openAttentionInbox?(options?: NativeAttentionInboxOpenOptions): void;
+  /** PA-358: VisionKit Live Text camera OCR & barcode/QR scanner (in-memory text). */
+  openLiveTextScanner?(options?: NativeLiveTextScannerOptions): Promise<NativeLiveTextScanResult>;
+  /** PA-358: Opt-in toggle for the FreeDev Picture-in-Picture status mini-monitor. */
+  setPiPMonitor?(active: boolean): void;
+  /** PA-358: Sync strictly privacy-minimal generic status into the PiP mini-monitor. */
+  syncPiPStatus?(payload: NativePiPStatusSyncPayload): void;
 }
 
 declare global {
@@ -1192,6 +1395,7 @@ export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
 export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
+export const NATIVE_LIVE_TEXT_RESULT_EVENT = 'pocketagent:native-live-text-result';
 export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resync';
 export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
 export const NATIVE_NETWORK_CHANGE_EVENT = 'pocketagent:network-change';
@@ -1200,9 +1404,11 @@ export const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-resul
 export const NATIVE_COMMAND_PALETTE_RESYNC_EVENT = 'pocketagent:native-command-palette-resync';
 export const NATIVE_DROP_EVENT = 'pocketagent:native-drop';
 export const NATIVE_OFFLINE_NOTES_RESYNC_EVENT = 'pocketagent:native-offline-notes-resync';
+export const NATIVE_ATTENTION_INBOX_ACTION_EVENT = 'pocketagent:attention-inbox-action';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 export const VOICE_ASSIST_EVENT = 'pocketagent:open-voice-assist';
 export const OPEN_DAILY_NOTE_EVENT = 'pocketagent:open-daily-note';
+export const SCAN_DOCUMENT_EVENT = 'pocketagent:open-scan-document';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   localNotify: false,
@@ -1219,6 +1425,11 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   commandPalette: false,
   nativeDrop: false,
   offlineNotes: false,
+  voiceMode: false,
+  spokenCues: false,
+  attentionInbox: false,
+  liveTextScanner: false,
+  pipStatusMonitor: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -1364,6 +1575,107 @@ export const nativeBridge = {
     } catch {
       return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
     }
+  },
+
+  openLiveTextScanner(
+    options?: NativeLiveTextScannerOptions,
+  ): Promise<NativeLiveTextScanResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.liveTextScanner ||
+      typeof bridge.openLiveTextScanner !== 'function'
+    ) {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const mode: NativeLiveTextScanMode =
+      typeof opts.mode === 'string' && VALID_LIVE_TEXT_MODES.has(opts.mode)
+        ? (opts.mode as NativeLiveTextScanMode)
+        : 'all';
+    const sanitized: NativeLiveTextScannerOptions = {
+      ...(typeof opts.requestId === 'string' && OPAQUE_ID_RE.test(opts.requestId)
+        ? { requestId: opts.requestId }
+        : {}),
+      mode,
+    };
+    try {
+      return Promise.resolve(bridge.openLiveTextScanner(sanitized)).catch(() => ({
+        requestId: sanitized.requestId ?? '',
+        status: 'cancelled' as const,
+        reason: 'failed' as const,
+      }));
+    } catch {
+      return Promise.resolve({
+        requestId: sanitized.requestId ?? '',
+        status: 'cancelled',
+        reason: 'unavailable',
+      });
+    }
+  },
+
+  setPiPMonitor(active: boolean): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.pipStatusMonitor ||
+      typeof bridge.setPiPMonitor !== 'function'
+    ) {
+      return;
+    }
+    safeCall(() => bridge.setPiPMonitor?.(Boolean(active)));
+  },
+
+  syncPiPStatus(payload: NativePiPStatusSyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.pipStatusMonitor ||
+      typeof bridge.syncPiPStatus !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.activeKind !== 'string' || !VALID_PIP_SOURCE_KINDS.has(payload.activeKind)) {
+      return;
+    }
+    if (typeof payload.phase !== 'string' || !VALID_PIP_PHASES.has(payload.phase)) {
+      return;
+    }
+    const agentKind: NativeApprovalAgentKind =
+      typeof payload.agentKind === 'string' && VALID_APPROVAL_AGENT_KINDS.has(payload.agentKind)
+        ? payload.agentKind
+        : 'coding';
+    const pendingApprovals =
+      typeof payload.pendingApprovals === 'number' && Number.isFinite(payload.pendingApprovals)
+        ? Math.max(0, Math.min(999, Math.trunc(payload.pendingApprovals)))
+        : 0;
+    const runningAgents =
+      typeof payload.runningAgents === 'number' && Number.isFinite(payload.runningAgents)
+        ? Math.max(0, Math.min(999, Math.trunc(payload.runningAgents)))
+        : 0;
+    const ciPhase =
+      typeof payload.ciPhase === 'string' && VALID_PIP_CI_PHASES.has(payload.ciPhase)
+        ? payload.ciPhase
+        : undefined;
+    const startedAtEpochSec =
+      typeof payload.startedAtEpochSec === 'number' &&
+      Number.isFinite(payload.startedAtEpochSec) &&
+      payload.startedAtEpochSec >= 0
+        ? Math.trunc(payload.startedAtEpochSec)
+        : undefined;
+    // Strip any extra properties defensively so only closed enums & counts cross the bridge.
+    safeCall(() =>
+      bridge.syncPiPStatus?.({
+        activeKind: payload.activeKind,
+        agentKind,
+        phase: payload.phase,
+        pendingApprovals,
+        runningAgents,
+        ...(ciPhase !== undefined ? { ciPhase } : {}),
+        ...(startedAtEpochSec !== undefined ? { startedAtEpochSec } : {}),
+      }),
+    );
   },
 
   syncSpotlightItems(payload: NativeSpotlightSyncPayload): void {
@@ -1557,12 +1869,139 @@ export const nativeBridge = {
     const rawLevel =
       typeof payload.level === 'number' && Number.isFinite(payload.level) ? payload.level : 0;
     const level = Math.max(0, Math.min(1, rawLevel));
+
+    let playbackLevel: number | undefined;
+    if (typeof payload.playbackLevel === 'number' && Number.isFinite(payload.playbackLevel)) {
+      playbackLevel = Math.max(0, Math.min(1, payload.playbackLevel));
+    }
+    const phase =
+      typeof payload.phase === 'string' && VALID_VOICE_PHASES.has(payload.phase)
+        ? payload.phase
+        : undefined;
+    const turnEvent =
+      typeof payload.turnEvent === 'string' && VALID_VOICE_TURN_EVENTS.has(payload.turnEvent)
+        ? payload.turnEvent
+        : undefined;
+
+    let caption: NativeVoiceCaptionUpdate | undefined;
+    if (payload.caption && typeof payload.caption === 'object') {
+      const role = payload.caption.role;
+      const rawText = payload.caption.text;
+      if (
+        typeof role === 'string' &&
+        VALID_VOICE_CAPTION_ROLES.has(role) &&
+        typeof rawText === 'string'
+      ) {
+        const collapsed = rawText.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+        const text = truncateSafeUnicode(collapsed, MAX_VOICE_CAPTION_LENGTH).trim();
+        const isFinal =
+          typeof payload.caption.isFinal === 'boolean' ? payload.caption.isFinal : undefined;
+        let turnId: string | undefined;
+        if (typeof payload.caption.turnId === 'string') {
+          const trimmedTurn = payload.caption.turnId.trim();
+          if (
+            trimmedTurn.length > 0 &&
+            trimmedTurn.length <= MAX_VOICE_TURN_ID_LENGTH &&
+            OPAQUE_ID_RE.test(trimmedTurn)
+          ) {
+            turnId = trimmedTurn;
+          }
+        }
+        caption = {
+          role,
+          text,
+          ...(isFinal !== undefined ? { isFinal } : {}),
+          ...(turnId !== undefined ? { turnId } : {}),
+        };
+      }
+    }
+
     safeCall(() =>
       bridge.syncVoiceState?.({
         active,
         mode,
         muted: Boolean(payload.muted),
         level,
+        ...(playbackLevel !== undefined ? { playbackLevel } : {}),
+        ...(phase !== undefined ? { phase } : {}),
+        ...(caption !== undefined ? { caption } : {}),
+        ...(turnEvent !== undefined ? { turnEvent } : {}),
+      }),
+    );
+  },
+
+  openVoiceMode(options?: NativeVoiceModeOpenOptions): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.voiceMode ||
+      typeof bridge.openVoiceMode !== 'function'
+    ) {
+      return;
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const mode =
+      typeof opts.mode === 'string' && VALID_VOICE_MODES.has(opts.mode) ? opts.mode : undefined;
+    let hostLabel: string | undefined;
+    if (typeof opts.hostLabel === 'string') {
+      const collapsed = opts.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const safe = truncateSafeUnicode(collapsed, MAX_SPOKEN_CUE_HOST_LABEL_LENGTH).trim();
+      if (safe && !isSecretLikeSpotlightTitle(safe)) {
+        hostLabel = safe;
+      }
+    }
+    safeCall(() =>
+      bridge.openVoiceMode?.({
+        ...(mode !== undefined ? { mode } : {}),
+        ...(hostLabel !== undefined ? { hostLabel } : {}),
+      }),
+    );
+  },
+
+  announceStatusCue(payload: NativeSpokenCuePayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.spokenCues ||
+      typeof bridge.announceStatusCue !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.kind !== 'string' || !VALID_SPOKEN_CUE_KINDS.has(payload.kind)) return;
+    let hostLabel: string | undefined;
+    if (typeof payload.hostLabel === 'string') {
+      const collapsed = payload.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const safe = truncateSafeUnicode(collapsed, MAX_SPOKEN_CUE_HOST_LABEL_LENGTH).trim();
+      if (safe && !isSecretLikeSpotlightTitle(safe)) {
+        hostLabel = safe;
+      }
+    }
+    safeCall(() =>
+      bridge.announceStatusCue?.({
+        kind: payload.kind,
+        ...(hostLabel !== undefined ? { hostLabel } : {}),
+      }),
+    );
+  },
+
+  openAttentionInbox(options?: NativeAttentionInboxOpenOptions): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.attentionInbox ||
+      typeof bridge.openAttentionInbox !== 'function'
+    ) {
+      return;
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const section =
+      typeof opts.section === 'string' && VALID_ATTENTION_INBOX_SECTIONS.has(opts.section)
+        ? opts.section
+        : undefined;
+    safeCall(() =>
+      bridge.openAttentionInbox?.({
+        ...(section !== undefined ? { section } : {}),
       }),
     );
   },
@@ -1856,6 +2295,59 @@ export const nativeBridge = {
     window.addEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
     return () => window.removeEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
   },
+
+  onAttentionInboxAction(
+    listener: (
+      detail: NativeAttentionInboxActionDetail,
+      event: CustomEvent<NativeAttentionInboxActionDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window === 'undefined') return () => {};
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeAttentionInboxActionDetail>;
+      const rawDetail = event.detail;
+      if (!rawDetail || typeof rawDetail !== 'object') return;
+      if (
+        typeof rawDetail.kind !== 'string' ||
+        !VALID_ATTENTION_INBOX_ACTION_KINDS.has(rawDetail.kind)
+      ) {
+        return;
+      }
+      const approvalId =
+        typeof rawDetail.approvalId === 'string' && OPAQUE_ID_RE.test(rawDetail.approvalId.trim())
+          ? rawDetail.approvalId.trim()
+          : undefined;
+      const watchId =
+        typeof rawDetail.watchId === 'string' && OPAQUE_ID_RE.test(rawDetail.watchId.trim())
+          ? rawDetail.watchId.trim()
+          : undefined;
+      const hostId =
+        typeof rawDetail.hostId === 'string' && OPAQUE_ID_RE.test(rawDetail.hostId.trim())
+          ? rawDetail.hostId.trim()
+          : undefined;
+      const vaultId =
+        typeof rawDetail.vaultId === 'string' && OPAQUE_ID_RE.test(rawDetail.vaultId.trim())
+          ? rawDetail.vaultId.trim()
+          : undefined;
+      const path =
+        typeof rawDetail.path === 'string' && rawDetail.path.trim().length > 0 && rawDetail.path.length <= 512
+          ? rawDetail.path.trim()
+          : undefined;
+      listener(
+        {
+          kind: rawDetail.kind,
+          ...(approvalId !== undefined ? { approvalId } : {}),
+          ...(watchId !== undefined ? { watchId } : {}),
+          ...(hostId !== undefined ? { hostId } : {}),
+          ...(vaultId !== undefined ? { vaultId } : {}),
+          ...(path !== undefined ? { path } : {}),
+        },
+        event,
+      );
+    };
+    window.addEventListener(NATIVE_ATTENTION_INBOX_ACTION_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_ATTENTION_INBOX_ACTION_EVENT, handler);
+  },
 };
 
 /**
@@ -1890,6 +2382,8 @@ let pendingPlannerChatVoiceId: string | null = null;
 const plannerChatVoiceListeners = new Set<(chatId: string) => void>();
 let pendingOpenDailyNote = false;
 const openDailyNoteListeners = new Set<() => void>();
+let pendingScanDocument = false;
+const scanDocumentListeners = new Set<() => void>();
 
 type NetworkChangeListener = (
   detail: NativeNetworkChangeDetail,
@@ -2241,6 +2735,34 @@ export function subscribeOpenDailyNote(listener: () => void): () => void {
   };
 }
 
+/**
+ * PA-357: Requests opening document scanning from a native
+ * `pocketagent://scan-document` quick action. Strict no-op in browsers.
+ */
+export function requestScanDocument(): void {
+  pendingScanDocument = true;
+  for (const listener of [...scanDocumentListeners]) {
+    listener();
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    safeCall(() => window.dispatchEvent(new CustomEvent(SCAN_DOCUMENT_EVENT)));
+  }
+}
+
+export function consumePendingScanDocument(): boolean {
+  if (!pendingScanDocument) return false;
+  pendingScanDocument = false;
+  return true;
+}
+
+export function subscribeScanDocument(listener: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  scanDocumentListeners.add(listener);
+  return () => {
+    scanDocumentListeners.delete(listener);
+  };
+}
+
 export function resetNativeBridgePendingState(): void {
   pendingQuickCapture = false;
   quickCaptureListeners.clear();
@@ -2250,6 +2772,8 @@ export function resetNativeBridgePendingState(): void {
   plannerChatVoiceListeners.clear();
   pendingOpenDailyNote = false;
   openDailyNoteListeners.clear();
+  pendingScanDocument = false;
+  scanDocumentListeners.clear();
   networkChangeListeners.clear();
   removeNetworkChangeWindowListener?.();
   removeNetworkChangeWindowListener = null;
@@ -2282,7 +2806,9 @@ export function installNativeBridgeHandlers(): () => void {
   if (!isNativeApp()) return () => {};
 
   const unsubNavigate = nativeBridge.onNavigate((detail) => {
-    if (typeof detail.route === 'string') {
+    // Voice Mode leaves the current route untouched so an already-open Pocket
+    // chat is not unmounted before `runVoiceAssist` starts voice (PA-356).
+    if (detail.action !== 'voice-mode' && typeof detail.route === 'string') {
       const hash = normalizeSafeHashRoute(detail.route);
       if (hash && typeof window !== 'undefined' && window.location && window.location.hash !== hash) {
         window.location.hash = hash;
@@ -2290,10 +2816,14 @@ export function installNativeBridgeHandlers(): () => void {
     }
     if (detail.action === 'quick-capture') {
       requestNotesQuickCapture();
-    } else if (detail.action === 'voice') {
+    } else if (detail.action === 'voice' || detail.action === 'voice-mode') {
       requestVoiceAssist();
     } else if (detail.action === 'daily-note') {
       requestOpenDailyNote();
+    } else if (detail.action === 'inbox') {
+      nativeBridge.openAttentionInbox();
+    } else if (detail.action === 'scan-document') {
+      requestScanDocument();
     }
   });
 

@@ -16,19 +16,22 @@ public struct VoiceHUDView: View {
     public let isDarkSurface: Bool
     public let onToggleMute: () -> Void
     public let onStop: () -> Void
+    public let onExpand: (() -> Void)?
 
     public init(
         voice: VoiceStateSyncPayload,
         isLocked: Bool = false,
         isDarkSurface: Bool = false,
         onToggleMute: @escaping () -> Void,
-        onStop: @escaping () -> Void
+        onStop: @escaping () -> Void,
+        onExpand: (() -> Void)? = nil
     ) {
         self.voice = voice
         self.isLocked = isLocked
         self.isDarkSurface = isDarkSurface
         self.onToggleMute = onToggleMute
         self.onStop = onStop
+        self.onExpand = onExpand
     }
 
     private var barLevels: [Double] {
@@ -73,6 +76,27 @@ public struct VoiceHUDView: View {
                     .lineLimit(1)
             }
 
+            if let onExpand {
+                Button {
+                    guard !isLocked else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: isLocked)
+                    onExpand()
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(primaryText)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            (isDarkSurface ? Color.white : Color.black).opacity(0.08),
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
+                .accessibilityLabel("Expand full-screen Voice Mode")
+                .accessibilityIdentifier("voiceHUD.expandButton")
+            }
+
             if mode.supportsMute {
                 Button {
                     guard !isLocked else { return }
@@ -91,6 +115,7 @@ public struct VoiceHUDView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
                 .accessibilityLabel(voice.muted ? "Unmute microphone" : "Mute microphone")
                 .accessibilityIdentifier("voiceHUD.muteButton")
             }
@@ -107,6 +132,7 @@ public struct VoiceHUDView: View {
                     .background(PocketTheme.danger, in: Circle())
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.lift, in: Circle())
             .accessibilityLabel("Stop \(mode.displayTitle)")
             .accessibilityIdentifier("voiceHUD.stopButton")
         }
