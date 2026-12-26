@@ -477,22 +477,27 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - **Diagnostics & Network Inspector (`DiagnosticsSnapshot.swift`, `DiagnosticsView.swift`, `ServerSwitcherView.swift`):**
     `BuildTier` (`FreeDev` / `FreeRelease` / `PaidRelease`), `DiagnosticsSnapshot`, and `DiagnosticsSanitizer` live
     Foundation-only in `PocketAgentCore`, surfaced from `ServerSwitcherView` → **Diagnostics** via `DiagnosticsView`
-    (strictly gated by `AppLockPolicy.allowsDiagnosticsPresentation`, dismissed on lock). Shows Connectivity & Server
-    (origin-only URL, Hub vs standalone, `/health` latency via `HealthProbeSuccess.latencyMs`, server vs app version,
-    live `NWPathMonitor` state `Wi-Fi`/`Cellular`/`VPN/Tailscale`/`Wired`/`Offline`, and `NetworkPathObserver.reconnectCount`),
-    Cache & Offline (`URLCache.shared` memory/disk + `WebCacheManager.urlCacheHitCount` & `lastPrefetchStatus`,
-    `OfflineCaptureQueueStore` counts with Retry Now & confirmation-gated Discard, `OfflineNotesCache` count & bytes
-    with Clear Cache), Push & Capabilities (`BuildTier`, `UNUserNotificationCenter` auth, APNs state with strictly
-    8-hex-char prefix + `lastRegisteredAt` timestamp — never full token, `LiveActivityManager.activeActivityCount`, and
+    (strictly gated by `AppLockPolicy.allowsDiagnosticsPresentation`, dismissed on lock and via `RootShellView`'s shared
+    native sheet coordinator whenever another native sheet, overlay, deep link, or notification is routed). Shows
+    Connectivity & Server (origin-only URL, Hub vs standalone, `/health` latency via `HealthProbeSuccess.latencyMs`,
+    server vs app version, live `NWPathMonitor` state `Wi-Fi`/`Cellular`/`VPN/Tailscale`/`Wired`/`Offline`, and
+    `NetworkPathObserver.reconnectCount`), Cache & Offline (`URLCache.shared` memory/disk + this-launch prefetch hit
+    count `WebCacheManager.urlCacheHitCount` & `lastPrefetchStatus`, active-server-scoped `OfflineCaptureQueueStore`
+    counts via `ScopedCaptureQueueCounts` with Retry Now & confirmation-gated Discard plus a separate other-servers
+    count, `OfflineNotesCache` count & bytes with Clear Cache), Push & Capabilities (`BuildTier`,
+    `UNUserNotificationCenter` auth, APNs state with strictly 8-hex-char prefix + active-server-scoped
+    `lastRegisteredAt` timestamp — never full token, `LiveActivityManager.activeActivityCount`, and
     `haptics`/`pencilKit`/`documentScanner`/`liveTextScanner`/`quickLook`), plus **Copy Sanitized Summary** passed
-    through `DiagnosticsSanitizer.scrubReportText` so zero tokens, cookies, `Authorization` headers, credentials, or
-    user content can appear.
+    through boundary-anchored `DiagnosticsSanitizer.scrubReportText` so zero tokens, cookies, `Authorization` headers,
+    credentials, or user content can appear without mangling hostnames such as `desk-host`.
   - **iOS StandBy Desk Monitor Widget (`StandByWidgetModel.swift`, `Extensions/WidgetExtension/PocketAgentStandByWidget.swift`, `PaidRelease` only):**
     High-contrast, oversized-typography `systemSmall` / `systemMedium` widget registered in `PocketAgentWidgetBundle`
     (`com.shifamily.pocketagent.standby`; `Package.swift` / `FreeDev` unaffected). `StandByWidgetModel` (Foundation-only)
     maps counts-only `WidgetSummarySnapshot` (extended with backward-compatible counts-only `ciRunningCount`,
-    `ciPassedCount`, `ciFailedCount` from existing `/api/ci/agent-builds` / `/api/hub/ci/agent-builds` endpoints,
-    discarding all private strings) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked`
+    `ciPassedCount`, `ciFailedCount`, `ciStatusKnown`, and `ciFetchedAt` from existing `/api/ci/agent-builds` /
+    `/api/hub/ci/agent-builds` endpoints—counting unseen failures, discarding all private strings, and retaining the
+    same server's previous known CI counts with age or hiding the CI badge on fetch failure rather than showing
+    `"CI OK"`) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked`
     states with distinct SF Symbols + uppercase badges and `StandByRenderPolicy` adapting to
     `@Environment(\.showsWidgetContainerBackground)` and `@Environment(\.widgetRenderingMode)` for StandBy Night Mode
     red tint (transparent card fills, emphasized strokes, `.widgetAccentable` hero cues, zero private strings). Reuses

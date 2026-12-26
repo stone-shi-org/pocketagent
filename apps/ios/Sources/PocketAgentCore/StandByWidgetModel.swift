@@ -237,6 +237,8 @@ public struct StandByWidgetModel: Equatable, Sendable {
     public let pendingApprovalsCount: Int
     public let hasBlockingApprovalAlert: Bool
     public let ciBadge: StandByCIBadgeState
+    /// Timestamp of the last successful CI build-watch fetch, or `nil` when CI status is unknown/restricted.
+    public let ciUpdatedDate: Date?
     /// Counts-only Hub host availability badge (e.g. `"2/2 HOSTS"`), or `nil`.
     public let hostsCountBadge: String?
     /// Last-updated timestamp displayed relatively, or `nil` when restricted.
@@ -312,6 +314,7 @@ public struct StandByWidgetModel: Equatable, Sendable {
                 pendingApprovalsCount: 0,
                 hasBlockingApprovalAlert: false,
                 ciBadge: .hidden,
+                ciUpdatedDate: nil,
                 hostsCountBadge: nil,
                 lastUpdatedDate: nil,
                 primaryDeepLinkURL: agentsURL,
@@ -365,6 +368,7 @@ public struct StandByWidgetModel: Equatable, Sendable {
             pendingApprovalsCount: snapshot.pendingApprovals,
             hasBlockingApprovalAlert: hasBlockingApproval,
             ciBadge: ciBadge,
+            ciUpdatedDate: snapshot.ciStatusKnown ? (snapshot.ciFetchedAt ?? snapshot.fetchedAt) : nil,
             hostsCountBadge: hostsBadge,
             lastUpdatedDate: snapshot.fetchedAt,
             primaryDeepLinkURL: primaryURL,
@@ -388,10 +392,10 @@ public struct StandByWidgetModel: Equatable, Sendable {
             if snapshot.pendingApprovals > 0 {
                 return .approvalNeeded
             }
-            if snapshot.ciFailedCount > 0 {
+            if snapshot.ciStatusKnown && snapshot.ciFailedCount > 0 {
                 return .ciFailed
             }
-            if snapshot.activeAgents > 0 || snapshot.ciRunningCount > 0 {
+            if snapshot.activeAgents > 0 || (snapshot.ciStatusKnown && snapshot.ciRunningCount > 0) {
                 return .running
             }
             return .idle
@@ -403,6 +407,10 @@ public struct StandByWidgetModel: Equatable, Sendable {
         case .locked, .unconfigured, .unauthenticated:
             return .hidden
         case .online, .degraded, .offline:
+            // Never claim "CI OK" when CI build status has not been fetched or failed to load.
+            guard snapshot.ciStatusKnown else {
+                return .hidden
+            }
             if snapshot.ciFailedCount > 0 {
                 return .failed(snapshot.ciFailedCount)
             }

@@ -281,9 +281,9 @@ final class StandByWidgetModelTests: XCTestCase {
         XCTAssertEqual(AppLockPolicy.evaluate(deepLink: agentsLink, isLocked: true), .deferUntilUnlocked)
     }
 
-    // MARK: - 4. Counts-Only CI Fetching & Backward-Compatible Snapshot Decoding
+    // MARK: - 4. Counts-Only CI Fetching, Failure Retention, Unknown State & Backward-Compatible Decoding
 
-    func testWidgetSummaryClientFetchesCountsOnlyCIStatusAndGracefullyFallsBackOn404() async throws {
+    func testWidgetSummaryClientFetchesCountsOnlyCIStatusRetainsPriorOnFailureHidesUnknownAndDecodesLegacy() async throws {
         final class MockTransport: HeadlessHTTPTransport, @unchecked Sendable {
             let handler: @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)
             init(handler: @escaping @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)) {
@@ -323,15 +323,18 @@ final class StandByWidgetModelTests: XCTestCase {
         let ciJSON = """
         {
           "items": [
-            { "id": "w1", "repoName": "secret-repo-alpha", "branch": "feat/private-auth", "chatTitle": "Secret Chat", "state": "failed" },
-            { "id": "w2", "repoName": "secret-repo-beta", "branch": "main", "chatTitle": "Deploy", "state": "passed" },
-            { "id": "w3", "repoName": "secret-repo-gamma", "branch": "dev", "chatTitle": "Build", "state": "running" },
-            { "id": "w4", "repoName": "secret-repo-delta", "branch": "old", "chatTitle": "Cancelled", "state": "cancelled" }
-          ]
+            { "id": "w1", "repoName": "secret-repo-alpha", "branch": "feat/private-auth", "chatTitle": "Secret Chat", "state": "failed", "unseen": true },
+            { "id": "w2", "repoName": "secret-repo-beta", "branch": "main", "chatTitle": "Deploy", "state": "passed", "unseen": false },
+            { "id": "w3", "repoName": "secret-repo-gamma", "branch": "dev", "chatTitle": "Build", "state": "running", "unseen": false },
+            { "id": "w4", "repoName": "secret-repo-delta", "branch": "old", "chatTitle": "Cancelled", "state": "cancelled", "unseen": false }
+          ],
+          "unseenFailedCount": 1,
+          "unseenCount": 1
         }
         """
 
         let profile = try ServerProfile(name: "HomeSrv", urlString: "https://pa.example.com", kind: .standalone)
+        let t0 = sampleDate
         let transport = MockTransport { req in
             let url = req.url!
             let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
@@ -345,13 +348,20 @@ final class StandByWidgetModelTests: XCTestCase {
             return (Data(), HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!)
         }
 
+        // Case A: Successful CI fetch updates counts and marks ciStatusKnown == true.
         let client = WidgetSummaryClient(transport: transport, cookieProvider: StaticCookie(cookie: "pocketagent_sid=ok"))
-        let snap = await client.fetchSummary(for: profile, includeCIStatus: true, now: sampleDate)
+        let snap = await client.fetchSummary(for: profile, includeCIStatus: true, now: t0)
         XCTAssertEqual(snap.reachability, .online)
         XCTAssertEqual(snap.activeAgents, 2)
+        XCTAssertTrue(snap.ciStatusKnown)
+        XCTAssertEqual(snap.ciFetchedAt, t0)
         XCTAssertEqual(snap.ciFailedCount, 1)
         XCTAssertEqual(snap.ciPassedCount, 1)
         XCTAssertEqual(snap.ciRunningCount, 1)
+        let failedModel = StandByWidgetModel.from(snapshot: snap)
+        XCTAssertEqual(failedModel.state, .ciFailed)
+        XCTAssertEqual(failedModel.ciBadge, .failed(1))
+        XCTAssertEqual(failedModel.ciUpdatedDate, t0)
 
         // Verify zero private CI strings survived into encoded snapshot JSON.
         let encodedSnapshot = String(decoding: try JSONEncoder().encode(snap), as: UTF8.self)
@@ -359,7 +369,54 @@ final class StandByWidgetModelTests: XCTestCase {
         XCTAssertFalse(encodedSnapshot.contains("private-auth"))
         XCTAssertFalse(encodedSnapshot.contains("Secret Chat"))
 
-        // Verify 404 on CI endpoint keeps agent summary online with zero CI counts.
+        // Case B: Subsequent CI fetch timeout/failure with previous failed counts for SAME profile
+        // MUST retain the previous failed counts & original ciFetchedAt age — NEVER flip to "CI OK"!
+        let t1 = t0.addingTimeInterval(180)
+        let timeoutTransport = MockTransport { req in
+            let url = req.url!
+            if url.path == "/api/agents/summary" {
+                return (
+                    Data(summaryJSON.utf8),
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                )
+            }
+            throw URLError(.timedOut)
+        }
+        let timeoutClient = WidgetSummaryClient(transport: timeoutTransport, cookieProvider: StaticCookie(cookie: "pocketagent_sid=ok"))
+        let retainedSnap = await timeoutClient.fetchSummary(
+            for: profile,
+            previous: snap,
+            includeCIStatus: true,
+            now: t1
+        )
+        XCTAssertEqual(retainedSnap.reachability, .online)
+        XCTAssertTrue(retainedSnap.ciStatusKnown)
+        XCTAssertEqual(retainedSnap.ciFailedCount, 1)
+        XCTAssertEqual(retainedSnap.ciPassedCount, 1)
+        XCTAssertEqual(retainedSnap.ciRunningCount, 1)
+        XCTAssertEqual(retainedSnap.ciFetchedAt, t0, "Retained CI status must preserve original ciFetchedAt age")
+        XCTAssertEqual(retainedSnap.fetchedAt, t1)
+
+        let retainedModel = StandByWidgetModel.from(snapshot: retainedSnap)
+        XCTAssertEqual(retainedModel.state, .ciFailed)
+        XCTAssertEqual(retainedModel.ciBadge, .failed(1))
+        XCTAssertEqual(retainedModel.ciUpdatedDate, t0)
+        XCTAssertFalse(retainedModel.allRenderedStrings.contains("CI OK"))
+
+        // A different profile must NOT inherit the previous profile's failed CI counts on failure.
+        let otherProfile = try ServerProfile(name: "Other", urlString: "https://other.example.com", kind: .standalone)
+        let otherOnFail = await timeoutClient.fetchSummary(
+            for: otherProfile,
+            previous: snap,
+            includeCIStatus: true,
+            now: t1
+        )
+        XCTAssertFalse(otherOnFail.ciStatusKnown)
+        XCTAssertNil(otherOnFail.ciFetchedAt)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: otherOnFail).ciBadge, .hidden)
+
+        // Case C: CI fetch failure (404 / 500 / timeout) with NO previous CI counts hides the badge
+        // and NEVER renders "CI OK".
         let hubProfile = try ServerProfile(name: "Hub", urlString: "https://hub.example.com", kind: .hub)
         let hubSummaryJSON = """
         {
@@ -395,15 +452,76 @@ final class StandByWidgetModelTests: XCTestCase {
             )
         }
         let hubClient = WidgetSummaryClient(transport: hubTransport, cookieProvider: StaticCookie(cookie: "pocketagent_hub_sid=ok"))
-        let hubSnap = await hubClient.fetchSummary(for: hubProfile, includeCIStatus: true, now: sampleDate)
+        let hubSnap = await hubClient.fetchSummary(for: hubProfile, previous: nil, includeCIStatus: true, now: t0)
         XCTAssertEqual(hubSnap.reachability, .online)
         XCTAssertEqual(hubSnap.activeAgents, 1)
+        XCTAssertFalse(hubSnap.ciStatusKnown)
+        XCTAssertNil(hubSnap.ciFetchedAt)
         XCTAssertEqual(hubSnap.ciFailedCount, 0)
         XCTAssertEqual(hubSnap.ciPassedCount, 0)
         XCTAssertEqual(hubSnap.ciRunningCount, 0)
+        let hubUnknownCIModel = StandByWidgetModel.from(snapshot: hubSnap)
+        XCTAssertEqual(hubUnknownCIModel.state, .running)
+        XCTAssertEqual(hubUnknownCIModel.ciBadge, .hidden)
+        XCTAssertFalse(hubUnknownCIModel.ciBadge.isVisible)
+        XCTAssertNil(hubUnknownCIModel.ciUpdatedDate)
+        XCTAssertFalse(hubUnknownCIModel.allRenderedStrings.contains("CI OK"))
 
-        // Legacy widget-summary.json without CI fields decodes cleanly with zero CI counts.
-        let legacyJSON = """
+        // Case D: Subsequent successful fetch with 0 unseen failures updates counts cleanly
+        // (and excludes already-seen failures so StandBy leaves red CI FAILED once triaged).
+        let t2 = t1.addingTimeInterval(60)
+        let triagedCIJSON = """
+        {
+          "items": [
+            { "id": "w1", "state": "failed", "unseen": false },
+            { "id": "w2", "state": "passed", "unseen": false }
+          ],
+          "unseenFailedCount": 0,
+          "unseenCount": 0
+        }
+        """
+        let recoveryTransport = MockTransport { req in
+            let url = req.url!
+            let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            if url.path == "/api/agents/summary" {
+                return (Data(summaryJSON.utf8), http)
+            }
+            return (Data(triagedCIJSON.utf8), http)
+        }
+        let recoveryClient = WidgetSummaryClient(transport: recoveryTransport, cookieProvider: StaticCookie(cookie: "pocketagent_sid=ok"))
+        let recoveredSnap = await recoveryClient.fetchSummary(
+            for: profile,
+            previous: retainedSnap,
+            includeCIStatus: true,
+            now: t2
+        )
+        XCTAssertTrue(recoveredSnap.ciStatusKnown)
+        XCTAssertEqual(recoveredSnap.ciFetchedAt, t2)
+        XCTAssertEqual(recoveredSnap.ciFailedCount, 0)
+        XCTAssertEqual(recoveredSnap.ciPassedCount, 1)
+        let recoveredModel = StandByWidgetModel.from(snapshot: recoveredSnap)
+        XCTAssertEqual(recoveredModel.state, .running)
+        XCTAssertEqual(recoveredModel.ciBadge, .passed(1))
+        XCTAssertEqual(recoveredModel.ciUpdatedDate, t2)
+
+        // Successful fetch with genuinely empty items marks ciStatusKnown == true -> "CI OK".
+        let emptyCITransport = MockTransport { req in
+            let url = req.url!
+            let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            if url.path == "/api/agents/summary" {
+                return (Data(summaryJSON.utf8), http)
+            }
+            return (Data(#"{"items":[],"unseenFailedCount":0,"unseenCount":0}"#.utf8), http)
+        }
+        let emptyCIClient = WidgetSummaryClient(transport: emptyCITransport, cookieProvider: StaticCookie(cookie: "pocketagent_sid=ok"))
+        let emptyCISnap = await emptyCIClient.fetchSummary(for: profile, previous: nil, includeCIStatus: true, now: t2)
+        XCTAssertTrue(emptyCISnap.ciStatusKnown)
+        XCTAssertEqual(emptyCISnap.ciFetchedAt, t2)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: emptyCISnap).ciBadge, .idle)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: emptyCISnap).ciBadge.shortLabel, "CI OK")
+
+        // Case E: Legacy widget-summary.json without ciStatusKnown / ciFetchedAt decodes cleanly.
+        let legacyZeroJSON = """
         {
           "serverName": "Legacy",
           "serverKind": "standalone",
@@ -421,10 +539,38 @@ final class StandByWidgetModelTests: XCTestCase {
         """
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        let legacySnap = try decoder.decode(WidgetSummarySnapshot.self, from: Data(legacyJSON.utf8))
-        XCTAssertEqual(legacySnap.pendingApprovals, 1)
-        XCTAssertEqual(legacySnap.ciRunningCount, 0)
-        XCTAssertEqual(legacySnap.ciPassedCount, 0)
-        XCTAssertEqual(legacySnap.ciFailedCount, 0)
+        let legacyZeroSnap = try decoder.decode(WidgetSummarySnapshot.self, from: Data(legacyZeroJSON.utf8))
+        XCTAssertEqual(legacyZeroSnap.pendingApprovals, 1)
+        XCTAssertEqual(legacyZeroSnap.ciRunningCount, 0)
+        XCTAssertEqual(legacyZeroSnap.ciPassedCount, 0)
+        XCTAssertEqual(legacyZeroSnap.ciFailedCount, 0)
+        XCTAssertFalse(legacyZeroSnap.ciStatusKnown, "Legacy snapshot without CI fields must decode as unknown")
+        XCTAssertNil(legacyZeroSnap.ciFetchedAt)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: legacyZeroSnap).ciBadge, .hidden)
+
+        // Legacy snapshot that already had non-zero ciFailedCount but no ciStatusKnown field preserves failure.
+        let legacyFailedJSON = """
+        {
+          "serverName": "LegacyFail",
+          "serverKind": "standalone",
+          "reachability": "online",
+          "pendingApprovals": 0,
+          "activeAgents": 1,
+          "activeCodingAgents": 1,
+          "activePocketAgents": 0,
+          "unreadCount": 0,
+          "queuedCount": 0,
+          "onlineHosts": 1,
+          "totalHosts": 1,
+          "ciRunningCount": 0,
+          "ciPassedCount": 0,
+          "ciFailedCount": 2,
+          "fetchedAt": 1766700000
+        }
+        """
+        let legacyFailedSnap = try decoder.decode(WidgetSummarySnapshot.self, from: Data(legacyFailedJSON.utf8))
+        XCTAssertTrue(legacyFailedSnap.ciStatusKnown)
+        XCTAssertEqual(legacyFailedSnap.ciFailedCount, 2)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: legacyFailedSnap).ciBadge, .failed(2))
     }
 }

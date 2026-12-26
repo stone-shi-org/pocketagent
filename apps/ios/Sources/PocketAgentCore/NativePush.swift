@@ -411,6 +411,7 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
            registeredDeviceToken == nil || registeredDeviceToken == lowerToken {
             registeredServerURL = nil
             registeredDeviceToken = nil
+            lastRegisteredAt = nil
         }
         guard NativePushTokenEncoder.isValidHexToken(lowerToken) else { return }
         let entry = PendingNativePushUnregister(

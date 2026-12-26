@@ -35,19 +35,26 @@ public struct RootShellView: View {
     @State private var inboxEventCommand: WebAttentionInboxEventCommand?
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
+    private enum PendingNativeSheet: Equatable {
+        case switcher
+        case offlineReader
+        case diagnostics
+        case onboarding(ServerOnboardingMode)
+        case quickCapture(hostID: String?, autoScan: Bool)
+        case attentionInbox(section: AttentionInboxSection?)
+    }
+
     @State private var showingSwitcher = false
     @State private var showingCommandPalette = false
     @State private var showingOfflineReader = false
-    @State private var pendingOpenOfflineReader = false
     @State private var showingDiagnostics = false
-    @State private var pendingOpenDiagnostics = false
     @State private var showingNativeQuickCapture = false
     @State private var nativeQuickCaptureHostID: String?
     @State private var nativeQuickCaptureAutoScan = false
     @State private var showingAttentionInbox = false
     @State private var attentionInboxSection: AttentionInboxSection?
     @State private var onboardingSheetMode: ServerOnboardingMode?
-    @State private var pendingOnboardingMode: ServerOnboardingMode?
+    @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
     @State private var hasLockWindow = false
     @State private var deferredUnlock = DeferredUnlockBuffer()
@@ -363,29 +370,7 @@ public struct RootShellView: View {
         )
         .preferredColorScheme(isDarkSurfaceActive ? .dark : .light)
         .sheet(isPresented: switcherPresentedBinding, onDismiss: {
-            if AppLockPolicy.shouldPromotePendingSheet(
-                isLocked: appLock.isLocked,
-                hasPendingSheet: pendingOnboardingMode != nil
-            ), let pending = pendingOnboardingMode {
-                pendingOnboardingMode = nil
-                onboardingSheetMode = pending
-            } else if AppLockPolicy.shouldPromotePendingSheet(
-                isLocked: appLock.isLocked,
-                hasPendingSheet: pendingOpenOfflineReader
-            ) {
-                pendingOpenOfflineReader = false
-                showingOfflineReader = true
-            } else if AppLockPolicy.shouldPromotePendingSheet(
-                isLocked: appLock.isLocked,
-                hasPendingSheet: pendingOpenDiagnostics
-            ) {
-                pendingOpenDiagnostics = false
-                showingDiagnostics = true
-            } else if appLock.isLocked {
-                pendingOnboardingMode = nil
-                pendingOpenOfflineReader = false
-                pendingOpenDiagnostics = false
-            }
+            promotePendingNextSheetIfAllowed()
         }) {
             ServerSwitcherView(
                 store: store,
@@ -395,12 +380,10 @@ public struct RootShellView: View {
                     reloadToken &+= 1
                 },
                 onAddServer: {
-                    pendingOnboardingMode = .add()
-                    showingSwitcher = false
+                    presentNativeSheet(.onboarding(.add()))
                 },
                 onEditServer: { profile in
-                    pendingOnboardingMode = .edit(profile)
-                    showingSwitcher = false
+                    presentNativeSheet(.onboarding(.edit(profile)))
                 },
                 onDismiss: {
                     // When switching servers inside a pinned breakout window,
@@ -415,17 +398,10 @@ public struct RootShellView: View {
                     openCommandPaletteIfUnlocked()
                 },
                 onOpenOfflineReader: {
-                    if AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
-                       activeProfile != nil {
-                        pendingOpenOfflineReader = true
-                        showingSwitcher = false
-                    }
+                    openOfflineReaderIfUnlocked()
                 },
                 onOpenDiagnostics: {
-                    if AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) {
-                        pendingOpenDiagnostics = true
-                        showingSwitcher = false
-                    }
+                    openDiagnosticsIfUnlocked()
                 }
             )
             .presentationDetents([.medium, .large])
@@ -435,9 +411,12 @@ public struct RootShellView: View {
             .onAppear {
                 appLock.refreshAvailability()
                 offlineNotesStore.refresh(for: activeProfile)
+                SharedContainerCoordinator.shared.refreshPendingCounts(forActiveProfileID: activeProfile?.id)
             }
         }
-        .sheet(isPresented: offlineReaderBinding) {
+        .sheet(isPresented: offlineReaderBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
             OfflineReaderView(
                 notesStore: offlineNotesStore,
                 appLock: appLock,
@@ -447,7 +426,9 @@ public struct RootShellView: View {
                 }
             )
         }
-        .sheet(isPresented: diagnosticsBinding) {
+        .sheet(isPresented: diagnosticsBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
             DiagnosticsView(
                 store: store,
                 appLock: appLock,
@@ -460,7 +441,9 @@ public struct RootShellView: View {
             .presentationBackground(PocketTheme.elevated)
             .preferredColorScheme(.light)
         }
-        .sheet(item: onboardingSheetBinding) { mode in
+        .sheet(item: onboardingSheetBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) { mode in
             ServerOnboardingView(
                 mode: mode,
                 store: store,
@@ -482,6 +465,7 @@ public struct RootShellView: View {
         }
         .sheet(isPresented: nativeQuickCaptureBinding, onDismiss: {
             nativeQuickCaptureAutoScan = false
+            promotePendingNextSheetIfAllowed()
         }) {
             NativeQuickCaptureView(
                 profile: activeProfile,
@@ -502,7 +486,9 @@ public struct RootShellView: View {
                 }
             )
         }
-        .sheet(isPresented: attentionInboxBinding) {
+        .sheet(isPresented: attentionInboxBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
             AttentionInboxView(
                 inboxStore: attentionInboxStore,
                 appLock: appLock,
@@ -622,8 +608,7 @@ public struct RootShellView: View {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
                 SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
                 commandPaletteStore.handleServerSwitched(from: oldID)
-                showingCommandPalette = false
-                showingAttentionInbox = false
+                dismissAllNativeSheets()
                 attentionInboxStore.handleServerSwitched()
                 chromeStore.resetStateOnLogoutOrServerSwitch()
                 SpokenCueService.shared.handleServerSwitched()
@@ -650,7 +635,7 @@ public struct RootShellView: View {
             )
             SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
             if newProfiles.isEmpty {
-                showingAttentionInbox = false
+                dismissAllNativeSheets(clearInboxStore: true)
                 attentionInboxStore.handleServerDeleted()
                 HandoffManager.shared.handleServerSwitched()
                 pipMonitor.resetOnServerSwitchOrDelete()
@@ -695,7 +680,7 @@ public struct RootShellView: View {
                 consumePendingIntentIfReady()
                 consumeDeferredUnlockEventIfReady()
                 RemotePushManager.shared.syncRegistration(for: activeProfile)
-                SharedContainerCoordinator.shared.refreshPendingCounts()
+                SharedContainerCoordinator.shared.refreshPendingCounts(forActiveProfileID: activeProfile?.id)
                 if let profile = activeProfile {
                     offlineNotesStore.refresh(for: profile)
                     Task { @MainActor in
@@ -922,6 +907,7 @@ public struct RootShellView: View {
     }
 
     private func applyLaunchRequest(_ request: WindowLaunchRequest) {
+        dismissAllNativeSheets(dismissVoiceMode: true)
         if let profileID = request.profileID, store.profile(id: profileID) != nil {
             pinnedProfileID = profileID
         }
@@ -937,17 +923,129 @@ public struct RootShellView: View {
         }
     }
 
-    private func openServerSwitcherIfUnlocked() {
-        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
-              activeProfile != nil else { return }
+    private var hasPresentedModalSheet: Bool {
+        showingSwitcher
+            || showingOfflineReader
+            || showingDiagnostics
+            || onboardingSheetMode != nil
+            || showingNativeQuickCapture
+            || showingAttentionInbox
+    }
+
+    /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
+    /// open sheet (including Diagnostics) can block another native sheet or route.
+    private func dismissAllNativeSheets(
+        preservePendingNextSheet: Bool = false,
+        clearInboxStore: Bool = false,
+        dismissVoiceMode: Bool = false
+    ) {
+        showingSwitcher = false
         showingCommandPalette = false
-        showingSwitcher = true
+        showingOfflineReader = false
+        showingDiagnostics = false
+        showingNativeQuickCapture = false
+        nativeQuickCaptureHostID = nil
+        nativeQuickCaptureAutoScan = false
+        showingAttentionInbox = false
+        attentionInboxSection = nil
+        onboardingSheetMode = nil
+        if !preservePendingNextSheet {
+            pendingNextSheet = nil
+        }
+        if clearInboxStore {
+            attentionInboxStore.clearAll()
+        }
+        if dismissVoiceMode {
+            chromeStore.dismissVoiceMode()
+        }
+    }
+
+    /// Presents `target` cleanly. If another modal `.sheet` (e.g., Diagnostics or
+    /// Server Switcher) is currently open, dismisses it first and promotes `target`
+    /// inside its `onDismiss` callback so UIKit never drops the presentation.
+    private func presentNativeSheet(_ target: PendingNativeSheet) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked) else { return }
+        switch target {
+        case .switcher where showingSwitcher:
+            return
+        case .offlineReader where showingOfflineReader:
+            offlineNotesStore.refresh(for: activeProfile)
+            return
+        case .diagnostics where showingDiagnostics:
+            return
+        case .onboarding(let mode) where onboardingSheetMode == mode:
+            return
+        case .attentionInbox(let section) where showingAttentionInbox:
+            attentionInboxSection = section
+            return
+        case .quickCapture(let hostID, let autoScan) where showingNativeQuickCapture:
+            nativeQuickCaptureHostID = hostID
+            nativeQuickCaptureAutoScan = autoScan
+            return
+        default:
+            break
+        }
+
+        if hasPresentedModalSheet {
+            pendingNextSheet = target
+            dismissAllNativeSheets(preservePendingNextSheet: true, dismissVoiceMode: true)
+        } else {
+            dismissAllNativeSheets(preservePendingNextSheet: false, dismissVoiceMode: true)
+            applySheetPresentation(target)
+        }
+    }
+
+    private func promotePendingNextSheetIfAllowed() {
+        guard AppLockPolicy.shouldPromotePendingSheet(
+            isLocked: appLock.isLocked,
+            hasPendingSheet: pendingNextSheet != nil
+        ) else {
+            if appLock.isLocked {
+                pendingNextSheet = nil
+            }
+            return
+        }
+        guard !hasPresentedModalSheet, let next = pendingNextSheet else { return }
+        pendingNextSheet = nil
+        applySheetPresentation(next)
+    }
+
+    private func applySheetPresentation(_ target: PendingNativeSheet) {
+        switch target {
+        case .switcher:
+            guard activeProfile != nil else { return }
+            showingSwitcher = true
+        case .offlineReader:
+            guard activeProfile != nil else { return }
+            offlineNotesStore.refresh(for: activeProfile)
+            showingOfflineReader = true
+        case .diagnostics:
+            guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) else { return }
+            showingDiagnostics = true
+        case .onboarding(let mode):
+            onboardingSheetMode = mode
+        case .quickCapture(let hostID, let autoScan):
+            guard activeProfile != nil else { return }
+            nativeQuickCaptureHostID = hostID
+            nativeQuickCaptureAutoScan = autoScan
+            showingNativeQuickCapture = true
+        case .attentionInbox(let section):
+            guard AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            attentionInboxSection = section
+            showingAttentionInbox = true
+        }
+    }
+
+    private func openServerSwitcherIfUnlocked() {
+        guard activeProfile != nil else { return }
+        presentNativeSheet(.switcher)
     }
 
     private func openCommandPaletteIfUnlocked() {
         guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
               activeProfile != nil else { return }
-        showingSwitcher = false
+        dismissAllNativeSheets(dismissVoiceMode: true)
         showingCommandPalette = true
     }
 
@@ -957,18 +1055,19 @@ public struct RootShellView: View {
         if showingCommandPalette {
             showingCommandPalette = false
         } else {
-            showingSwitcher = false
+            dismissAllNativeSheets(dismissVoiceMode: true)
             showingCommandPalette = true
         }
     }
 
     private func openOfflineReaderIfUnlocked() {
-        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
-              activeProfile != nil else { return }
-        showingCommandPalette = false
-        showingSwitcher = false
-        offlineNotesStore.refresh(for: activeProfile)
-        showingOfflineReader = true
+        guard activeProfile != nil else { return }
+        presentNativeSheet(.offlineReader)
+    }
+
+    private func openDiagnosticsIfUnlocked() {
+        guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) else { return }
+        presentNativeSheet(.diagnostics)
     }
 
     private func handleCommandPaletteSelection(
@@ -1077,16 +1176,7 @@ public struct RootShellView: View {
         guard AppLockPolicy.allowsVoiceModePresentation(isLocked: appLock.isLocked) else {
             return
         }
-        showingSwitcher = false
-        showingCommandPalette = false
-        showingOfflineReader = false
-        pendingOpenOfflineReader = false
-        showingDiagnostics = false
-        pendingOpenDiagnostics = false
-        showingNativeQuickCapture = false
-        showingAttentionInbox = false
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
+        dismissAllNativeSheets()
         let opened = chromeStore.openVoiceMode(
             mode: chromeStore.voice.voice.mode,
             hostLabel: SpokenCuePolicy.validateHostLabel(profile.name)
@@ -1106,46 +1196,18 @@ public struct RootShellView: View {
         hostID: String?,
         autoLaunchDocumentScanner: Bool = false
     ) {
-        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
-              activeProfile != nil else { return }
-        showingSwitcher = false
-        showingCommandPalette = false
-        showingAttentionInbox = false
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
-        nativeQuickCaptureHostID = hostID
-        nativeQuickCaptureAutoScan = autoLaunchDocumentScanner
-        showingNativeQuickCapture = true
+        guard activeProfile != nil else { return }
+        presentNativeSheet(.quickCapture(hostID: hostID, autoScan: autoLaunchDocumentScanner))
     }
 
     private func openAttentionInboxIfUnlocked(section: AttentionInboxSection?) {
         guard AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appLock.isLocked),
               activeProfile != nil else { return }
-        showingSwitcher = false
-        showingCommandPalette = false
-        showingOfflineReader = false
-        showingNativeQuickCapture = false
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
-        attentionInboxSection = section
-        showingAttentionInbox = true
+        presentNativeSheet(.attentionInbox(section: section))
     }
 
     private func dismissPresentedSwiftUISheets() {
-        showingSwitcher = false
-        showingCommandPalette = false
-        showingOfflineReader = false
-        pendingOpenOfflineReader = false
-        showingDiagnostics = false
-        pendingOpenDiagnostics = false
-        showingNativeQuickCapture = false
-        nativeQuickCaptureHostID = nil
-        nativeQuickCaptureAutoScan = false
-        showingAttentionInbox = false
-        attentionInboxSection = nil
-        attentionInboxStore.clearAll()
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
+        dismissAllNativeSheets(clearInboxStore: true)
     }
 
     private func consumePendingIntentIfReady() {
@@ -1304,35 +1366,21 @@ public struct RootShellView: View {
     ) {
         switch link {
         case .openSwitcher:
-            if activeProfile != nil {
-                showingSwitcher = true
-            }
+            openServerSwitcherIfUnlocked()
 
         case .prefillServer(let urlString, let name):
             if let existing = store.profile(matchingURL: urlString) {
                 store.select(id: existing.id)
                 pinnedProfileID = nil
-                showingSwitcher = false
-                pendingOnboardingMode = nil
-                onboardingSheetMode = nil
-            } else if showingSwitcher {
-                pendingOnboardingMode = .add(prefillURL: urlString, prefillName: name)
-                showingSwitcher = false
+                dismissAllNativeSheets(dismissVoiceMode: true)
             } else {
-                onboardingSheetMode = .add(prefillURL: urlString, prefillName: name)
+                presentNativeSheet(.onboarding(.add(prefillURL: urlString, prefillName: name)))
             }
 
         case .pairServer(let payload):
             // Never auto-connect to a QR URL: open onboarding with `/health` probe
             // and require explicit user confirmation before saving & starting PA-224 auth.
-            if showingSwitcher {
-                pendingOnboardingMode = .pair(payload)
-                showingSwitcher = false
-            } else {
-                showingCommandPalette = false
-                showingAttentionInbox = false
-                onboardingSheetMode = .pair(payload)
-            }
+            presentNativeSheet(.onboarding(.pair(payload)))
 
         case .openRoute(let rawRoute, let hostID):
             guard let profile = activeProfile else { return }
@@ -1401,9 +1449,7 @@ public struct RootShellView: View {
         actionOverride: DeepLinkAction?,
         notificationTag: String?
     ) {
-        showingSwitcher = false
-        onboardingSheetMode = nil
-        pendingOnboardingMode = nil
+        dismissAllNativeSheets(dismissVoiceMode: actionOverride != .voiceMode)
 
         if resolved.prefersNewWindowOnIPad,
            isMultiWindowSupported,

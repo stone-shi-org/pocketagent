@@ -439,7 +439,19 @@ private struct PocketAgentStandByWidgetView: View {
                             Spacer(minLength: 0)
 
                             if model.ciBadge.isVisible {
-                                ciBadgePill(model.ciBadge, compact: false)
+                                HStack(spacing: 4) {
+                                    ciBadgePill(model.ciBadge, compact: false)
+                                    if let ciDate = model.ciUpdatedDate,
+                                       let lastUpdated = model.lastUpdatedDate,
+                                       lastUpdated.timeIntervalSince(ciDate) >= 60 {
+                                        Text(ciDate, style: .relative)
+                                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                            .monospacedDigit()
+                                            .foregroundStyle(secondaryForeground)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.7)
+                                    }
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)

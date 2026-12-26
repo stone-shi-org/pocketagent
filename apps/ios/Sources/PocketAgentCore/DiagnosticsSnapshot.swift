@@ -222,6 +222,8 @@ public struct DiagnosticsCacheSnapshot: Equatable, Sendable {
     public let assetPrefetchStatus: AssetPrefetchRunStatus
     public let pendingCaptureCount: Int
     public let failedCaptureCount: Int
+    /// Queued/failed captures belonging to non-active saved servers (not affected by active-server Retry/Discard).
+    public let otherServersCaptureCount: Int
     public let offlineNotesEnabled: Bool
     public let offlineNotesCount: Int
     public let offlineNotesBytes: Int
@@ -235,6 +237,7 @@ public struct DiagnosticsCacheSnapshot: Equatable, Sendable {
         assetPrefetchStatus: AssetPrefetchRunStatus = .neverRun,
         pendingCaptureCount: Int = 0,
         failedCaptureCount: Int = 0,
+        otherServersCaptureCount: Int = 0,
         offlineNotesEnabled: Bool = false,
         offlineNotesCount: Int = 0,
         offlineNotesBytes: Int = 0
@@ -247,6 +250,7 @@ public struct DiagnosticsCacheSnapshot: Equatable, Sendable {
         self.assetPrefetchStatus = assetPrefetchStatus
         self.pendingCaptureCount = max(0, pendingCaptureCount)
         self.failedCaptureCount = max(0, failedCaptureCount)
+        self.otherServersCaptureCount = max(0, otherServersCaptureCount)
         self.offlineNotesEnabled = offlineNotesEnabled
         self.offlineNotesCount = max(0, offlineNotesCount)
         self.offlineNotesBytes = max(0, offlineNotesBytes)
@@ -387,9 +391,11 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
             "[Cache & Offline]",
             "URLCache Memory: \(memUsed) / \(memCap)",
             "URLCache Disk: \(diskUsed) / \(diskCap)",
-            "URLCache Hits: \(cache.urlCacheHitCount)",
+            "Prefetch Cache Hits (This Launch): \(cache.urlCacheHitCount)",
             "Asset Prefetcher: \(cache.assetPrefetchStatus.reportLabel())",
-            "Offline Capture Queue: \(cache.pendingCaptureCount) pending, \(cache.failedCaptureCount) failed",
+            cache.otherServersCaptureCount > 0
+                ? "Offline Capture Queue (Active Server): \(cache.pendingCaptureCount) pending, \(cache.failedCaptureCount) failed (\(cache.otherServersCaptureCount) on other servers)"
+                : "Offline Capture Queue (Active Server): \(cache.pendingCaptureCount) pending, \(cache.failedCaptureCount) failed",
             "Offline Notes Cache: \(offlineNotesModeText) (\(cache.offlineNotesCount) notes, \(offlineNotesBytesText))",
             "",
             "[Push & Capabilities]",
@@ -397,7 +403,7 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
             "Notifications: \(push.notificationAuthorization.rawValue)",
             "APNs Registration: \(push.apnsState.displayLabel)",
             "APNs Token Prefix: \(tokenPrefixText)",
-            "APNs Last Synced: \(lastSyncedText)",
+            "APNs Last Registered (Active Server): \(lastSyncedText)",
             "Active Live Activities: \(push.activeLiveActivityCount)",
             "Capabilities: \(capabilitiesText)",
         ]
@@ -425,19 +431,6 @@ public enum DiagnosticsSanitizer {
         "set-cookie:",
         "pocketagent_sid",
         "pocketagent_hub_sid",
-        "pah_",
-        "pam_",
-        "pan_",
-        "phm_",
-        "pax_",
-        "pab_",
-        "pad_",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
         "-----begin",
         "password=",
         "passwd=",
@@ -447,6 +440,24 @@ public enum DiagnosticsSanitizer {
         "api_key=",
         "access_token=",
         "refresh_token=",
+    ]
+
+    /// Credential prefixes that must appear at a token boundary (start of string or
+    /// preceded by a non-alphanumeric character) so hostnames like `desk-host` never
+    /// false-positive while real tokens (`sk-...`, `pah_...`, `ghp_...`) are redacted.
+    private static let boundarySecretPrefixesLower: [String] = [
+        "pah_",
+        "pam_",
+        "pan_",
+        "phm_",
+        "pax_",
+        "pab_",
+        "pad_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
     ]
 
     /// Extracts strictly `scheme://host[:port]` from an arbitrary URL string,
@@ -558,6 +569,12 @@ public enum DiagnosticsSanitizer {
         for needle in forbiddenSubstringsLower where lower.contains(needle) {
             return true
         }
+        if containsBoundarySecretPrefix(in: lower) {
+            return true
+        }
+        if containsSKSecretToken(in: lower) {
+            return true
+        }
         if containsJWT(in: text) {
             return true
         }
@@ -624,6 +641,72 @@ public enum DiagnosticsSanitizer {
         (s.value >= 0x30 && s.value <= 0x39)
             || (s.value >= 0x41 && s.value <= 0x46)
             || (s.value >= 0x61 && s.value <= 0x66)
+    }
+
+    private static func isASCIIAlphaNum(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39)
+            || (byte >= 0x41 && byte <= 0x5a)
+            || (byte >= 0x61 && byte <= 0x7a)
+    }
+
+    private static func isSecretTokenBodyByte(_ byte: UInt8) -> Bool {
+        isASCIIAlphaNum(byte) || byte == 0x2d || byte == 0x5f // `-`, `_`
+    }
+
+    private static func containsBoundarySecretPrefix(in lower: String) -> Bool {
+        let bytes = Array(lower.utf8)
+        for prefix in boundarySecretPrefixesLower {
+            let needle = Array(prefix.utf8)
+            guard bytes.count >= needle.count else { continue }
+            var idx = 0
+            while idx <= bytes.count - needle.count {
+                if bytes[idx] == needle[0] {
+                    var matched = true
+                    for offset in 1..<needle.count where bytes[idx + offset] != needle[offset] {
+                        matched = false
+                        break
+                    }
+                    if matched {
+                        let boundaryBefore = (idx == 0) || !isASCIIAlphaNum(bytes[idx - 1])
+                        if boundaryBefore {
+                            return true
+                        }
+                    }
+                }
+                idx += 1
+            }
+        }
+        return false
+    }
+
+    /// Detects `sk-...` API keys (OpenAI / Anthropic / Stripe) strictly at token
+    /// boundaries with a realistic key suffix (`>= 8` token chars) so hostnames like
+    /// `desk-host.local` or `sk-box.local` are never falsely redacted.
+    private static func containsSKSecretToken(in lower: String) -> Bool {
+        let bytes = Array(lower.utf8)
+        let needle: [UInt8] = [0x73, 0x6b, 0x2d] // "sk-"
+        guard bytes.count >= needle.count + 8 else { return false }
+        var idx = 0
+        while idx <= bytes.count - needle.count {
+            if bytes[idx] == needle[0]
+                && bytes[idx + 1] == needle[1]
+                && bytes[idx + 2] == needle[2] {
+                let boundaryBefore = (idx == 0) || !isASCIIAlphaNum(bytes[idx - 1])
+                if boundaryBefore {
+                    var suffixLen = 0
+                    var cursor = idx + needle.count
+                    while cursor < bytes.count && isSecretTokenBodyByte(bytes[cursor]) {
+                        suffixLen += 1
+                        cursor += 1
+                    }
+                    if suffixLen >= 8 {
+                        return true
+                    }
+                }
+            }
+            idx += 1
+        }
+        return false
     }
 
     private static func containsLongHexRun(in text: String, minLength: Int) -> Bool {

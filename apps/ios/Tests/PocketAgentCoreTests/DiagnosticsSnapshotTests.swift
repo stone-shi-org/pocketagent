@@ -38,6 +38,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
                 ),
                 pendingCaptureCount: 2,
                 failedCaptureCount: 1,
+                otherServersCaptureCount: 3,
                 offlineNotesEnabled: true,
                 offlineNotesCount: 7,
                 offlineNotesBytes: 98_304
@@ -77,9 +78,9 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         XCTAssertTrue(report.contains("[Cache & Offline]"))
         XCTAssertTrue(report.contains("URLCache Memory: 1.5 MB / 16.0 MB"))
         XCTAssertTrue(report.contains("URLCache Disk: 12.0 MB / 100.0 MB"))
-        XCTAssertTrue(report.contains("URLCache Hits: 19"))
+        XCTAssertTrue(report.contains("Prefetch Cache Hits (This Launch): 19"))
         XCTAssertTrue(report.contains("Asset Prefetcher: Warmed 14 (9 cached, 0 failed)"))
-        XCTAssertTrue(report.contains("Offline Capture Queue: 2 pending, 1 failed"))
+        XCTAssertTrue(report.contains("Offline Capture Queue (Active Server): 2 pending, 1 failed (3 on other servers)"))
         XCTAssertTrue(report.contains("Offline Notes Cache: Enabled (7 notes, 96.0 KB)"))
 
         XCTAssertTrue(report.contains("[Push & Capabilities]"))
@@ -87,6 +88,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         XCTAssertTrue(report.contains("Notifications: Authorized"))
         XCTAssertTrue(report.contains("APNs Registration: Registered"))
         XCTAssertTrue(report.contains("APNs Token Prefix: 00112233…"))
+        XCTAssertTrue(report.contains("APNs Last Registered (Active Server):"))
         XCTAssertTrue(report.contains("Active Live Activities: 2"))
         XCTAssertTrue(report.contains("Capabilities: haptics=on, pencilKit=on, documentScanner=on, liveTextScanner=on, quickLook=on"))
 
@@ -300,7 +302,8 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         XCTAssertNotNil(probe.latencyMs)
         XCTAssertGreaterThanOrEqual(probe.latencyMs ?? -1, 0)
 
-        // NativePushRegistrationState records lastRegisteredAt and decodes legacy JSON without it.
+        // NativePushRegistrationState records lastRegisteredAt, clears it on unregister,
+        // and decodes legacy JSON without it.
         var pushState = NativePushRegistrationState()
         let syncTime = Date(timeIntervalSince1970: 1_766_700_000)
         pushState.recordRegistration(
@@ -310,11 +313,144 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         )
         XCTAssertEqual(pushState.lastRegisteredAt, syncTime)
 
+        pushState.enqueueUnregister(serverURL: "https://pa.example.com", deviceToken: fullApnsToken)
+        XCTAssertNil(pushState.lastRegisteredAt)
+
         let legacyJSON = """
         {"registeredServerURL":"https://pa.example.com","registeredDeviceToken":"\(fullApnsToken)","serverIDsByURL":{},"pendingUnregisters":[]}
         """
         let decodedLegacy = try JSONDecoder().decode(NativePushRegistrationState.self, from: Data(legacyJSON.utf8))
         XCTAssertNil(decodedLegacy.lastRegisteredAt)
         XCTAssertEqual(decodedLegacy.registeredServerURL, "https://pa.example.com")
+    }
+
+    func testScopedCaptureQueueCountsMatchActiveServerActionsAndIsolateOtherServers() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiagnosticsScopedQueueTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = OfflineCaptureQueueStore(paths: AppGroupPaths(rootURL: dir))
+        let serverA = UUID()
+        let serverB = UUID()
+
+        // Scenario: 2 captures queued for server B while server A is active.
+        guard case .enqueued = store.enqueue(CaptureDraft(
+            profileID: serverB,
+            vaultID: "v1",
+            destination: .dailyNote,
+            text: "Note 1 for B"
+        )), case .enqueued = store.enqueue(CaptureDraft(
+            profileID: serverB,
+            vaultID: "v1",
+            destination: .inboxNote,
+            text: "Note 2 for B"
+        )) else {
+            return XCTFail("Expected both server B captures to enqueue")
+        }
+
+        // Active server A must report 0 active captures (so Retry Now & Discard are disabled)
+        // and 2 captures on other servers.
+        let countsForA = store.scopedCounts(forActiveProfileID: serverA)
+        XCTAssertEqual(countsForA.activePending, 0)
+        XCTAssertEqual(countsForA.activeFailed, 0)
+        XCTAssertEqual(countsForA.activeTotal, 0)
+        XCTAssertEqual(countsForA.otherServersTotal, 2)
+        XCTAssertEqual(countsForA.allServersTotal, 2)
+
+        // Discarding active server A leaves server B's captures completely untouched.
+        store.removeAll(forProfileID: serverA)
+        XCTAssertEqual(store.scopedCounts(forActiveProfileID: serverB).activeTotal, 2)
+
+        // Add 1 pending + 1 permanently failed item on server A.
+        guard case .enqueued = store.enqueue(CaptureDraft(
+            profileID: serverA,
+            vaultID: "v1",
+            destination: .dailyNote,
+            text: "Pending for A"
+        )), case .enqueued(let failItem) = store.enqueue(CaptureDraft(
+            profileID: serverA,
+            vaultID: "v1",
+            destination: .inboxNote,
+            text: "Permanent failure for A"
+        )) else {
+            return XCTFail("Expected server A captures to enqueue")
+        }
+        _ = store.markFailed(id: failItem.id, error: "400 bad request", retryable: false)
+
+        let mixedForA = store.scopedCounts(forActiveProfileID: serverA)
+        XCTAssertEqual(mixedForA.activePending, 1)
+        XCTAssertEqual(mixedForA.activeFailed, 1)
+        XCTAssertEqual(mixedForA.activeTotal, 2)
+        XCTAssertEqual(mixedForA.otherServersTotal, 2)
+
+        // Switching active server to B flips active vs other-servers counts cleanly.
+        let mixedForB = store.scopedCounts(forActiveProfileID: serverB)
+        XCTAssertEqual(mixedForB.activePending, 2)
+        XCTAssertEqual(mixedForB.activeFailed, 0)
+        XCTAssertEqual(mixedForB.activeTotal, 2)
+        XCTAssertEqual(mixedForB.otherServersTotal, 2)
+
+        // No active server (nil) puts all items under otherServersTotal with activeTotal == 0.
+        let countsForNil = store.scopedCounts(forActiveProfileID: nil)
+        XCTAssertEqual(countsForNil.activeTotal, 0)
+        XCTAssertEqual(countsForNil.otherServersTotal, 4)
+
+        // Discarding server A deletes ONLY server A's 2 items; server B keeps its 2 items.
+        store.removeAll(forProfileID: serverA)
+        XCTAssertEqual(store.scopedCounts(forActiveProfileID: serverA), ScopedCaptureQueueCounts(activePending: 0, activeFailed: 0, otherServersTotal: 2))
+        XCTAssertEqual(store.scopedCounts(forActiveProfileID: serverB), ScopedCaptureQueueCounts(activePending: 2, activeFailed: 0, otherServersTotal: 0))
+    }
+
+    func testBoundaryAnchoredSecretDetectionPreservesHostnamesLikeDeskHostWhileRedactingSKTokens() {
+        let safeHostOrigins = [
+            "https://desk-host.local:8787",
+            "https://task-runner.tailnet.ts.net",
+            "http://disk-01.local:8788",
+            "https://mask-box.example.com",
+            "https://sk-box.local:8787",
+        ]
+
+        for origin in safeHostOrigins {
+            XCTAssertFalse(
+                DiagnosticsSanitizer.containsSensitivePattern(origin),
+                "Hostname origin '\(origin)' should not trigger secret redaction"
+            )
+            let snap = DiagnosticsSnapshot(
+                connectivity: DiagnosticsConnectivitySnapshot(
+                    serverOrigin: origin,
+                    serverMode: .standalone,
+                    serverVersion: "0.1.0",
+                    appVersion: "0.1.0",
+                    networkState: .wifi
+                ),
+                cache: DiagnosticsCacheSnapshot(),
+                push: DiagnosticsPushSnapshot(),
+                capabilities: DiagnosticsCapabilitiesSnapshot()
+            )
+            let report = snap.formattedSanitizedReport()
+            XCTAssertTrue(
+                report.contains("Server Origin: \(origin)"),
+                "Expected '\(origin)' preserved intact in report:\n\(report)"
+            )
+        }
+
+        // Real `sk-...` API keys at token boundaries MUST still be detected and redacted.
+        let secretSamples = [
+            "sk-1234567890abcdef",
+            "sk-proj-abc123456789xyz",
+            "sk-ant-api03-abcdef123456",
+            "Error using key sk-live-9876543210abcd",
+            "value=sk-test_1234567890",
+        ]
+        for sample in secretSamples {
+            XCTAssertTrue(
+                DiagnosticsSanitizer.containsSensitivePattern(sample),
+                "Expected real sk- token '\(sample)' to be flagged as sensitive"
+            )
+            let scrubbed = DiagnosticsSanitizer.scrubReportText("Detail: \(sample)")
+            XCTAssertEqual(scrubbed, "Detail: [redacted]")
+            XCTAssertFalse(scrubbed.contains("sk-"))
+        }
     }
 }

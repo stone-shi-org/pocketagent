@@ -196,9 +196,18 @@ public final class RemotePushManager: ObservableObject {
         DiagnosticsSanitizer.redactedTokenPrefix(deviceTokenHex)
     }
 
-    /// Timestamp of the last successful APNs token sync with the active server (non-secret).
+    /// Timestamp of the last successful APNs token registration for `profile` (non-secret).
+    /// Returns `nil` when APNs is not registered with that specific server.
+    public func lastSyncedAt(for profile: ServerProfile?) -> Date? {
+        guard let profile else { return nil }
+        let normalized = (try? ServerURLNormalizer.normalize(profile.urlString)) ?? profile.urlString
+        guard state.registeredServerURL == normalized else { return nil }
+        return state.lastRegisteredAt
+    }
+
+    /// Timestamp of the last successful APNs token registration with the currently active server.
     public var lastSyncedAt: Date? {
-        state.lastRegisteredAt
+        lastSyncedAt(for: activeProfile)
     }
 
     /// Sanitized APNs registration state for the Diagnostics sheet.

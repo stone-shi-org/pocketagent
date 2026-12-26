@@ -209,50 +209,63 @@ public struct ServerSwitcherView: View {
                     Text("Servers")
                 }
 
-                if sharedCoordinator.pendingCaptureCount > 0 || sharedCoordinator.failedCaptureCount > 0 {
+                if sharedCoordinator.pendingCaptureCount > 0
+                    || sharedCoordinator.failedCaptureCount > 0
+                    || sharedCoordinator.otherServersCaptureCount > 0 {
                     Section("Offline Captures") {
-                        HStack {
-                            Label(
-                                sharedCoordinator.pendingCaptureCount > 0
-                                    ? "\(sharedCoordinator.pendingCaptureCount) queued capture\(sharedCoordinator.pendingCaptureCount == 1 ? "" : "s")"
-                                    : "\(sharedCoordinator.failedCaptureCount) failed capture\(sharedCoordinator.failedCaptureCount == 1 ? "" : "s")",
-                                systemImage: sharedCoordinator.failedCaptureCount > 0 && sharedCoordinator.pendingCaptureCount == 0
-                                    ? "exclamationmark.triangle"
-                                    : "tray.and.arrow.up"
-                            )
-                            .foregroundStyle(PocketTheme.text)
-                            Spacer()
-                            if sharedCoordinator.isFlushingCaptures {
-                                ProgressView()
-                            } else {
-                                Button("Sync Now") {
-                                    Task {
-                                        await sharedCoordinator.flushCaptureQueue(
-                                            for: store.activeProfile,
-                                            forceRetry: true
-                                        )
+                        if sharedCoordinator.pendingCaptureCount > 0 || sharedCoordinator.failedCaptureCount > 0 {
+                            HStack {
+                                Label(
+                                    sharedCoordinator.pendingCaptureCount > 0
+                                        ? "\(sharedCoordinator.pendingCaptureCount) queued capture\(sharedCoordinator.pendingCaptureCount == 1 ? "" : "s")"
+                                        : "\(sharedCoordinator.failedCaptureCount) failed capture\(sharedCoordinator.failedCaptureCount == 1 ? "" : "s")",
+                                    systemImage: sharedCoordinator.failedCaptureCount > 0 && sharedCoordinator.pendingCaptureCount == 0
+                                        ? "exclamationmark.triangle"
+                                        : "tray.and.arrow.up"
+                                )
+                                .foregroundStyle(PocketTheme.text)
+                                Spacer()
+                                if sharedCoordinator.isFlushingCaptures {
+                                    ProgressView()
+                                } else {
+                                    Button("Sync Now") {
+                                        Task {
+                                            await sharedCoordinator.flushCaptureQueue(
+                                                for: store.activeProfile,
+                                                forceRetry: true
+                                            )
+                                        }
                                     }
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(PocketTheme.accent)
+                                    .disabled(store.activeProfile == nil)
+                                    .accessibilityIdentifier("switcher.syncCapturesButton")
                                 }
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(PocketTheme.accent)
-                                .disabled(store.activeProfile == nil)
-                                .accessibilityIdentifier("switcher.syncCapturesButton")
+                            }
+
+                            if let status = sharedCoordinator.lastFlushMessage {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+
+                            if sharedCoordinator.failedCaptureCount > 0 {
+                                Button(role: .destructive) {
+                                    sharedCoordinator.discardFailedCaptures(for: store.activeProfileID)
+                                } label: {
+                                    Label("Discard Failed", systemImage: "trash")
+                                }
+                                .accessibilityIdentifier("switcher.discardFailedCapturesButton")
                             }
                         }
 
-                        if let status = sharedCoordinator.lastFlushMessage {
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(PocketTheme.textDim)
-                        }
-
-                        if sharedCoordinator.failedCaptureCount > 0 {
-                            Button(role: .destructive) {
-                                sharedCoordinator.discardFailedCaptures(for: store.activeProfileID)
-                            } label: {
-                                Label("Discard Failed", systemImage: "trash")
-                            }
-                            .accessibilityIdentifier("switcher.discardFailedCapturesButton")
+                        if sharedCoordinator.otherServersCaptureCount > 0 {
+                            Text(
+                                "\(sharedCoordinator.otherServersCaptureCount) queued capture\(sharedCoordinator.otherServersCaptureCount == 1 ? "" : "s") on other servers (switch server to sync)."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .accessibilityIdentifier("switcher.otherServersCapturesNote")
                         }
                     }
                 }
@@ -331,7 +344,6 @@ public struct ServerSwitcherView: View {
                     if offlineNotesStore.isEnabled {
                         if let onOpenOfflineReader {
                             Button {
-                                onDismiss()
                                 onOpenOfflineReader()
                             } label: {
                                 HStack {

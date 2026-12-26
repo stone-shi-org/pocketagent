@@ -41,8 +41,12 @@ public final class SharedContainerCoordinator: ObservableObject {
     public let pendingLaunchStore: SharedPendingLaunchStore
     public let hintsStore: SharedCaptureHintsStore
 
+    /// Pending (non-permanently-failed) offline captures scoped to the active server profile.
     @Published public private(set) var pendingCaptureCount: Int = 0
+    /// Permanently failed offline captures scoped to the active server profile.
     @Published public private(set) var failedCaptureCount: Int = 0
+    /// Queued/failed offline captures belonging to other (non-active) saved servers.
+    @Published public private(set) var otherServersCaptureCount: Int = 0
     @Published public private(set) var isFlushingCaptures = false
     @Published public private(set) var lastFlushMessage: String?
 
@@ -51,6 +55,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     private let sharedKeychain: SharedSessionKeychain
     private var lastHintsRefresh: [UUID: Date] = [:]
     private var widgetSummaryGeneration: UInt64 = 0
+    private var activeProfileID: UUID?
 
     public init(
         container: ResolvedAppGroupContainer = AppGroupContainerResolver.resolve(),
@@ -71,12 +76,14 @@ public final class SharedContainerCoordinator: ObservableObject {
         _ = queueStore.pruneOrphanedAttachmentFiles()
         _ = VoiceMemoStagingStore(paths: container.paths).pruneStaleFiles()
         QuickLookPresenter.pruneStalePreviews()
+        self.activeProfileID = serverSnapshotStore.load()?.activeProfileID
         refreshPendingCounts()
     }
 
     public func syncServers(profiles: [ServerProfile], activeProfileID: UUID?) {
         let previousActive = serverSnapshotStore.load()?.activeProfileID
         let snapshot = SharedServerSnapshot(profiles: profiles, activeProfileID: activeProfileID)
+        self.activeProfileID = snapshot.activeProfileID
         if previousActive != snapshot.activeProfileID || profiles.isEmpty {
             widgetSummaryGeneration &+= 1
         }
@@ -85,6 +92,7 @@ public final class SharedContainerCoordinator: ObservableObject {
             widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
             sharedKeychain.deleteAll()
         }
+        refreshPendingCounts(forActiveProfileID: snapshot.activeProfileID)
         reloadWidgets()
     }
 
@@ -148,10 +156,21 @@ public final class SharedContainerCoordinator: ObservableObject {
         )
     }
 
-    public func refreshPendingCounts() {
-        let items = queueStore.allItems()
-        pendingCaptureCount = items.filter { $0.status != .failedPermanent }.count
-        failedCaptureCount = items.filter { $0.status == .failedPermanent }.count
+    /// Computes live active-server vs other-servers capture counts for `profileID`.
+    public func captureQueueCounts(for profileID: UUID?) -> ScopedCaptureQueueCounts {
+        queueStore.scopedCounts(forActiveProfileID: profileID)
+    }
+
+    public func refreshPendingCounts(forActiveProfileID overrideProfileID: UUID? = nil) {
+        if let overrideProfileID {
+            activeProfileID = overrideProfileID
+        } else if activeProfileID == nil {
+            activeProfileID = serverSnapshotStore.load()?.activeProfileID
+        }
+        let scoped = queueStore.scopedCounts(forActiveProfileID: activeProfileID)
+        pendingCaptureCount = scoped.activePending
+        failedCaptureCount = scoped.activeFailed
+        otherServersCaptureCount = scoped.otherServersTotal
         if let indexErr = queueStore.lastIndexError {
             lastFlushMessage = indexErr
         }
@@ -159,22 +178,23 @@ public final class SharedContainerCoordinator: ObservableObject {
 
     public func flushCaptureQueue(for profile: ServerProfile?, forceRetry: Bool = false) async {
         guard let profile, !isFlushingCaptures else {
-            refreshPendingCounts()
+            refreshPendingCounts(forActiveProfileID: profile?.id)
             return
         }
+        activeProfileID = profile.id
         if forceRetry {
             for item in queueStore.items(forProfileID: profile.id) where item.status != .uploading {
                 _ = queueStore.resetForImmediateRetry(id: item.id)
             }
         }
         guard !queueStore.dueItems(forProfileID: profile.id).isEmpty else {
-            refreshPendingCounts()
+            refreshPendingCounts(forActiveProfileID: profile.id)
             return
         }
         isFlushingCaptures = true
         defer {
             isFlushingCaptures = false
-            refreshPendingCounts()
+            refreshPendingCounts(forActiveProfileID: profile.id)
         }
 
         let transport = URLSessionCaptureTransport(session: session, cookieProvider: webKitCookies)
@@ -198,25 +218,19 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func discardFailedCaptures(for profileID: UUID?) {
-        for item in queueStore.allItems() where item.status == .failedPermanent {
-            if let profileID, item.profileID != profileID { continue }
+        guard let profileID else { return }
+        for item in queueStore.items(forProfileID: profileID) where item.status == .failedPermanent {
             queueStore.remove(id: item.id)
         }
-        refreshPendingCounts()
+        refreshPendingCounts(forActiveProfileID: profileID)
     }
 
-    /// Discards all pending and failed queued offline captures (for the given profile, or all
-    /// profiles when `profileID == nil`) after explicit user confirmation in Diagnostics.
-    public func discardAllCaptures(for profileID: UUID?) {
-        if let profileID {
-            queueStore.removeAll(forProfileID: profileID)
-        } else {
-            for item in queueStore.allItems() {
-                queueStore.remove(id: item.id)
-            }
-        }
+    /// Discards all pending and failed queued offline captures belonging strictly to `profileID`
+    /// after explicit user confirmation in Diagnostics. Never deletes items for other servers.
+    public func discardAllCaptures(for profileID: UUID) {
+        queueStore.removeAll(forProfileID: profileID)
         lastFlushMessage = nil
-        refreshPendingCounts()
+        refreshPendingCounts(forActiveProfileID: profileID)
     }
 
     public func markWidgetLocked(for profile: ServerProfile?) {

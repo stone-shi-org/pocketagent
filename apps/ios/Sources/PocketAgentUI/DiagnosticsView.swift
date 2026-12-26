@@ -167,6 +167,15 @@ public struct DiagnosticsView: View {
             reconnectCount: networkObserver.reconnectCount
         )
 
+        // Touch published counts so SwiftUI re-renders immediately when the queue updates,
+        // then compute counts scoped strictly to the active profile matching Retry/Discard.
+        _ = (
+            sharedCoordinator.pendingCaptureCount,
+            sharedCoordinator.failedCaptureCount,
+            sharedCoordinator.otherServersCaptureCount
+        )
+        let scopedCaptures = sharedCoordinator.captureQueueCounts(for: profile?.id)
+
         let cache = DiagnosticsCacheSnapshot(
             urlCacheMemoryUsageBytes: urlCacheMemoryUsed,
             urlCacheMemoryCapacityBytes: urlCacheMemoryCapacity,
@@ -174,8 +183,9 @@ public struct DiagnosticsView: View {
             urlCacheDiskCapacityBytes: urlCacheDiskCapacity,
             urlCacheHitCount: webCache.urlCacheHitCount,
             assetPrefetchStatus: webCache.lastPrefetchStatus,
-            pendingCaptureCount: sharedCoordinator.pendingCaptureCount,
-            failedCaptureCount: sharedCoordinator.failedCaptureCount,
+            pendingCaptureCount: scopedCaptures.activePending,
+            failedCaptureCount: scopedCaptures.activeFailed,
+            otherServersCaptureCount: scopedCaptures.otherServersTotal,
             offlineNotesEnabled: offlineNotesStore.isEnabled,
             offlineNotesCount: offlineNotesStore.stats.noteCount,
             offlineNotesBytes: offlineNotesStore.stats.totalBytes
@@ -186,7 +196,7 @@ public struct DiagnosticsView: View {
             notificationAuthorization: notificationAuth,
             apnsState: pushManager.diagnosticsAPNsState,
             apnsRawOrPrefixedToken: pushManager.redactedTokenPrefix,
-            apnsLastSyncedAt: pushManager.lastSyncedAt,
+            apnsLastSyncedAt: pushManager.lastSyncedAt(for: profile),
             activeLiveActivityCount: activeLiveActivities
         )
 
@@ -248,13 +258,13 @@ public struct DiagnosticsView: View {
                                 "Discard \(currentSnapshot.cache.totalQueuedCaptureCount) Capture\(currentSnapshot.cache.totalQueuedCaptureCount == 1 ? "" : "s")",
                                 role: .destructive
                             ) {
-                                guard isAllowed else { return }
-                                sharedCoordinator.discardAllCaptures(for: activeProfile?.id)
+                                guard isAllowed, let profileID = activeProfile?.id else { return }
+                                sharedCoordinator.discardAllCaptures(for: profileID)
                                 HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                             }
                             Button("Cancel", role: .cancel) {}
                         } message: {
-                            Text("Queued offline captures that have not been uploaded yet will be permanently deleted from this device.")
+                            Text("Queued offline captures for the active server that have not been uploaded yet will be permanently deleted from this device.")
                         }
                 }
             } else {
@@ -384,8 +394,8 @@ public struct DiagnosticsView: View {
                 identifier: "diagnostics.urlCacheDisk"
             )
             metricRow(
-                label: "URLCache Hits",
-                value: "\(cache.urlCacheHitCount)",
+                label: "Prefetch Cache Hits",
+                value: "\(cache.urlCacheHitCount) (this launch)",
                 monospaced: true,
                 identifier: "diagnostics.urlCacheHits"
             )
@@ -409,6 +419,15 @@ public struct DiagnosticsView: View {
                     .foregroundStyle(cache.totalQueuedCaptureCount > 0 ? PocketTheme.warn : PocketTheme.textDim)
                 }
                 .accessibilityIdentifier("diagnostics.pendingCaptures")
+
+                if cache.otherServersCaptureCount > 0 {
+                    Text(
+                        "Other servers: \(cache.otherServersCaptureCount) queued (switch server to retry or discard)"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .accessibilityIdentifier("diagnostics.otherServersCaptures")
+                }
 
                 HStack(spacing: 10) {
                     Button {
@@ -441,7 +460,7 @@ public struct DiagnosticsView: View {
                     .accessibilityIdentifier("diagnostics.retryCapturesButton")
 
                     Button(role: .destructive) {
-                        guard isAllowed, cache.totalQueuedCaptureCount > 0 else { return }
+                        guard isAllowed, activeProfile != nil, cache.totalQueuedCaptureCount > 0 else { return }
                         showingDiscardConfirmation = true
                     } label: {
                         HStack(spacing: 4) {
@@ -452,7 +471,7 @@ public struct DiagnosticsView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(PocketTheme.danger)
-                    .disabled(!isAllowed || cache.totalQueuedCaptureCount == 0)
+                    .disabled(!isAllowed || activeProfile == nil || cache.totalQueuedCaptureCount == 0)
                     .accessibilityIdentifier("diagnostics.discardCapturesButton")
 
                     Spacer(minLength: 0)
@@ -539,7 +558,7 @@ public struct DiagnosticsView: View {
                 identifier: "diagnostics.apnsTokenPrefix"
             )
             metricRow(
-                label: "APNs Last Synced",
+                label: "APNs Last Registered",
                 value: push.apnsLastSyncedAt.map(DiagnosticsSanitizer.formatISO8601) ?? "Never",
                 monospaced: true,
                 identifier: "diagnostics.apnsLastSynced"
@@ -660,7 +679,7 @@ public struct DiagnosticsView: View {
         urlCacheDiskUsed = sharedCache.currentDiskUsage
         urlCacheDiskCapacity = sharedCache.diskCapacity
         activeLiveActivities = LiveActivityManager.shared.activeActivityCount
-        sharedCoordinator.refreshPendingCounts()
+        sharedCoordinator.refreshPendingCounts(forActiveProfileID: activeProfile?.id)
         offlineNotesStore.refresh(for: activeProfile)
 
         Task { @MainActor in
