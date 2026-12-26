@@ -2697,6 +2697,7 @@ export function AgentPane({
                 sessionId,
                 ...(hubHostId ? { hostId: hubHostId } : {}),
                 kind: 'session',
+                transport: 'structured',
               });
             }}
             aria-label="Open native Git Diff and artifact reviewer"

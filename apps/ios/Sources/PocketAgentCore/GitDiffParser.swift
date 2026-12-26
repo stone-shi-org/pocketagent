@@ -972,7 +972,22 @@ public enum GitDiffParser {
 
 // MARK: - Line-Level "Ask Agent" Formatter (Prefill Only — Never Auto-Sends)
 
+/// Sanitized single-line reference and xterm bracketed-paste payload for
+/// inserting a diff reference into a PTY terminal WITHOUT ever executing it.
+public struct TerminalDiffPromptPaste: Equatable, Hashable, Sendable {
+    public let plainText: String
+    public let bracketedPaste: String
+
+    public init(plainText: String, bracketedPaste: String) {
+        self.plainText = plainText
+        self.bracketedPaste = bracketedPaste
+    }
+}
+
 public enum GitDiffPromptFormatter {
+    public static let bracketedPasteStart = "\u{001B}[200~"
+    public static let bracketedPasteEnd = "\u{001B}[201~"
+
     /// Builds a bounded `<file>:<line>` + code snippet draft for pre-filling the
     /// session composer (`PromptBox`). Never auto-sends.
     public static func askAgentPrompt(
@@ -991,6 +1006,110 @@ public enum GitDiffPromptFormatter {
             draft = "Regarding `\(location)`:\n```\n\(cleanSnippet)\n```\n"
         }
         return truncateScalars(draft, maxScalars: limits.maxAskAgentPromptChars)
+    }
+
+    /// Formats a diff prompt for safe insertion into a PTY terminal input buffer
+    /// using bracketed paste (`\x1b[200~ ... \x1b[201~`). Strips all ANSI escape
+    /// sequences, ESC bytes, newlines/CR, and C0/DEL/C1 control characters so the
+    /// payload can NEVER break out of bracketed paste or execute a command.
+    public static func terminalBracketedPaste(
+        from promptText: String,
+        limits: GitDiffLimits = .default
+    ) -> TerminalDiffPromptPaste? {
+        let stripped = stripANSIEscapes(promptText)
+        var cleaned = String.UnicodeScalarView()
+        var lastWasSpace = true
+        var count = 0
+        for scalar in stripped.unicodeScalars {
+            let v = scalar.value
+            // Neutralize newlines, CR, tabs, and Unicode line/paragraph separators into spaces.
+            if v == 0x0A || v == 0x0D || v == 0x09 || v == 0x2028 || v == 0x2029 || v == 0x20 {
+                if !lastWasSpace && count < limits.maxAskAgentPromptChars {
+                    cleaned.append(" ")
+                    lastWasSpace = true
+                    count += 1
+                }
+                continue
+            }
+            // Strip ESC, NUL, C0 (0x00..0x1F), DEL (0x7F), and C1 (0x80..0x9F) controls.
+            if v <= 0x1F || (v >= 0x7F && v <= 0x9F) {
+                continue
+            }
+            if count >= limits.maxAskAgentPromptChars { break }
+            cleaned.append(scalar)
+            lastWasSpace = false
+            count += 1
+        }
+        let plainText = String(cleaned).trimmingCharacters(in: .whitespaces)
+        guard !plainText.isEmpty else { return nil }
+        return TerminalDiffPromptPaste(
+            plainText: plainText,
+            bracketedPaste: "\(bracketedPasteStart)\(plainText)\(bracketedPasteEnd)"
+        )
+    }
+
+    /// Convenience helper combining `askAgentPrompt` + `terminalBracketedPaste`.
+    public static func terminalAskAgentPaste(
+        filePath: String,
+        lineNumber: Int?,
+        snippet: String,
+        limits: GitDiffLimits = .default
+    ) -> TerminalDiffPromptPaste? {
+        let prompt = askAgentPrompt(
+            filePath: filePath,
+            lineNumber: lineNumber,
+            snippet: snippet,
+            limits: limits
+        )
+        return terminalBracketedPaste(from: prompt, limits: limits)
+    }
+
+    private static func stripANSIEscapes(_ raw: String) -> String {
+        let scalars = Array(raw.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s.value == 0x1B {
+                // Skip CSI (`ESC [` ... final byte 0x40..0x7E)
+                if i + 1 < scalars.count && scalars[i + 1].value == 0x5B {
+                    i += 2
+                    while i < scalars.count {
+                        let c = scalars[i].value
+                        i += 1
+                        if c >= 0x40 && c <= 0x7E { break }
+                    }
+                    continue
+                }
+                // Skip OSC (`ESC ]` ... BEL 0x07 or ST `ESC \`)
+                if i + 1 < scalars.count && scalars[i + 1].value == 0x5D {
+                    i += 2
+                    while i < scalars.count {
+                        let c = scalars[i].value
+                        if c == 0x07 {
+                            i += 1
+                            break
+                        }
+                        if c == 0x1B && i + 1 < scalars.count && scalars[i + 1].value == 0x5C {
+                            i += 2
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                // Skip 2-byte ESC sequence or lone ESC.
+                if i + 1 < scalars.count && scalars[i + 1].value >= 0x40 && scalars[i + 1].value <= 0x5F {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            out.append(s)
+            i += 1
+        }
+        return String(out)
     }
 
     private static func sanitizeSingleLine(_ raw: String, maxScalars: Int) -> String {

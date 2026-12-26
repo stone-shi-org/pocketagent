@@ -137,7 +137,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
                 sessionId: sessionID,
                 hostId: safeHost,
                 kind: .session,
-                initialTab: .diff
+                initialTab: .diff,
+                transport: .structured
             )
         case .plannerChat(let chatID, let hostID, _, _, _):
             guard NativeChromeValidator.isValidOpaqueID(chatID) else { return nil }

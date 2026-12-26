@@ -357,9 +357,9 @@ export async function readSessionGitDiff(
     status.startsWith('## No commits yet on ') || status.startsWith('## Initial commit on ');
   let rawDiff: string;
   if (isUnbornHead) {
-    rawDiff = await runGit(['diff', '--cached', '--no-color', '--no-ext-diff']);
+    rawDiff = await runGit(['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv']);
   } else {
-    rawDiff = await runGit(['diff', 'HEAD', '--no-color', '--no-ext-diff']);
+    rawDiff = await runGit(['diff', 'HEAD', '--no-color', '--no-ext-diff', '--no-textconv']);
   }
 
   const maxChars = clampSessionDiffMaxChars(opts.maxChars);

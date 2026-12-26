@@ -180,6 +180,7 @@
   const ATTENTION_INBOX_SECTIONS = new Set(['approvals', 'ci', 'digest']);
   const DIFF_VIEWER_KINDS = new Set(['session', 'planner']);
   const DIFF_VIEWER_TABS = new Set(['diff', 'artifacts']);
+  const DIFF_VIEWER_TRANSPORTS = new Set(['structured', 'terminal']);
   const TERMINAL_TRACKPAD_MODES = new Set(['arrows', 'tmux-scroll']);
   const LIVE_TEXT_MODES = new Set(['text', 'barcode', 'all']);
   const PIP_SOURCE_KINDS = new Set(['idle', 'agent', 'ci']);
@@ -938,6 +939,12 @@
       }
       if (typeof options.initialTab === 'string' && DIFF_VIEWER_TABS.has(options.initialTab)) {
         payload.initialTab = options.initialTab;
+      }
+      if (
+        typeof options.transport === 'string' &&
+        DIFF_VIEWER_TRANSPORTS.has(options.transport)
+      ) {
+        payload.transport = options.transport;
       }
       post(payload);
     },

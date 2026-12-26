@@ -258,7 +258,8 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
             sessionId: sessionID,
             hostId: safeHost,
             kind: .session,
-            initialTab: .diff
+            initialTab: .diff,
+            transport: isTerminal ? .terminal : .structured
         )
     }
 }

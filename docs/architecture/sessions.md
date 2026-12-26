@@ -495,7 +495,7 @@ truncated full replay rather than splicing a corrupt ANSI stream.
   `40_000`; `packages/protocol/src/session.ts` defines `SessionDiffResponse` and `SessionDiffFile`).
   Every call re-validates `info.cwd` against `workspaces.resolveWorkspacePath` (refusing removed or
   escaped workspaces with `403`, missing sessions with `404`, and non-git directories with `422`),
-  invokes `execSafeGit` for `status --porcelain=v1 --branch` and `diff HEAD --no-color --no-ext-diff`
+  invokes `execSafeGit` for `status --porcelain=v1 --branch` and `diff HEAD --no-color --no-ext-diff --no-textconv`
   (falling back to `git diff --cached` on unborn `HEAD`), returns `Cache-Control: no-store`, and
   enforces browser cookie or bound Hub `pah_` session auth only via `refuseDisallowedPrincipal`
   (refusing external bearer tokens and in-process MCP principals on the REST route; transparently

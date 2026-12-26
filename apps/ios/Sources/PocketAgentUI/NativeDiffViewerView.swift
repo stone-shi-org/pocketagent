@@ -178,13 +178,18 @@ public final class NativeDiffViewerStore: ObservableObject {
 /// - Artifacts tab: lists session/planner artifacts and opens them in native `QuickLookPresenter`.
 /// - Strictly memory-only; clears on dismiss, App Lock, logout, server switch, or server delete.
 public struct NativeDiffViewerView: View {
+    private enum AskAgentFeedback: Equatable {
+        case copied(String)
+        case unavailable(String)
+    }
+
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @ObservedObject public var diffStore: NativeDiffViewerStore
     @ObservedObject public var appLock: AppLockManager
     public let profile: ServerProfile?
     public let request: DiffViewerOpenRequest
-    public let onAskAgent: (DiffViewerAskAgentPayload) -> Void
+    public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
     public let onDismiss: () -> Void
 
     @State private var activeTab: DiffViewerTab
@@ -193,6 +198,7 @@ public struct NativeDiffViewerView: View {
     @State private var currentHunkIndex = 0
     @State private var scrollTargetID: String?
     @State private var quickLookError: String?
+    @State private var askAgentFeedback: AskAgentFeedback?
     @State private var activeQuickLookHandle: QuickLookPresentationHandle?
     @State private var presenterViewController: UIViewController?
 
@@ -201,7 +207,7 @@ public struct NativeDiffViewerView: View {
         appLock: AppLockManager,
         profile: ServerProfile?,
         request: DiffViewerOpenRequest,
-        onAskAgent: @escaping (DiffViewerAskAgentPayload) -> Void,
+        onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
         onDismiss: @escaping () -> Void
     ) {
         self.diffStore = diffStore
@@ -345,6 +351,10 @@ public struct NativeDiffViewerView: View {
         VStack(spacing: 0) {
             if !diffStore.document.files.isEmpty {
                 diffNavigationControlsBar
+            }
+
+            if let feedback = askAgentFeedback {
+                askAgentFeedbackBanner(feedback)
             }
 
             ScrollViewReader { proxy in
@@ -673,7 +683,17 @@ public struct NativeDiffViewerView: View {
                     Button {
                         triggerAskAgent(file: file, line: line)
                     } label: {
-                        Label("Ask Agent about this line", systemImage: "sparkles")
+                        Label(
+                            request.transport == .terminal
+                                ? "Insert reference in terminal"
+                                : "Ask Agent about this line",
+                            systemImage: request.transport == .terminal ? "terminal" : "sparkles"
+                        )
+                    }
+                    Button {
+                        copyAskAgentReference(file: file, line: line)
+                    } label: {
+                        Label("Copy reference for Agent", systemImage: "doc.on.clipboard")
                     }
                 }
                 Button {
@@ -738,6 +758,30 @@ public struct NativeDiffViewerView: View {
                     HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
                     selectedLineID = isSelected ? nil : cellKey
                 }
+                .contextMenu {
+                    if line.kind != .noNewline {
+                        Button {
+                            triggerAskAgent(file: file, line: line)
+                        } label: {
+                            Label(
+                                request.transport == .terminal
+                                    ? "Insert reference in terminal"
+                                    : "Ask Agent about this line",
+                                systemImage: request.transport == .terminal ? "terminal" : "sparkles"
+                            )
+                        }
+                        Button {
+                            copyAskAgentReference(file: file, line: line)
+                        } label: {
+                            Label("Copy reference for Agent", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                    Button {
+                        UIPasteboard.general.string = line.text
+                    } label: {
+                        Label("Copy line", systemImage: "doc.on.doc")
+                    }
+                }
 
                 if isSelected && line.kind != .noNewline {
                     askAgentInlineBar(file: file, line: line)
@@ -751,27 +795,83 @@ public struct NativeDiffViewerView: View {
 
     private func askAgentInlineBar(file: GitDiffFile, line: GitDiffLine) -> some View {
         let location = line.anchorLineNumber.map { "\(file.newPath):\($0)" } ?? file.newPath
+        let isTerminal = request.transport == .terminal
         return HStack(spacing: 8) {
             Button {
                 triggerAskAgent(file: file, line: line)
             } label: {
-                Label("Ask Agent about \(location)", systemImage: "sparkles")
-                    .font(.caption.weight(.semibold))
+                Label(
+                    isTerminal ? "Insert \(location)" : "Ask Agent about \(location)",
+                    systemImage: isTerminal ? "terminal" : "sparkles"
+                )
+                .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .tint(PocketTheme.accent)
             .accessibilityIdentifier("diffViewer.askAgentLineButton")
 
-            Text("Pre-fills composer (never auto-sends)")
+            Button {
+                copyAskAgentReference(file: file, line: line)
+            } label: {
+                Label("Copy", systemImage: "doc.on.clipboard")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityLabel("Copy reference for \(location)")
+            .accessibilityIdentifier("diffViewer.copyReferenceLineButton")
+
+            Text(isTerminal ? "Inserts in terminal (never runs)" : "Pre-fills composer (never auto-sends)")
                 .font(.caption2)
                 .foregroundStyle(PocketTheme.textDim)
+                .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(PocketTheme.accent.opacity(0.08))
+    }
+
+    private func askAgentFeedbackBanner(_ feedback: AskAgentFeedback) -> some View {
+        let icon: String
+        let tint: Color
+        let message: String
+        switch feedback {
+        case .copied(let text):
+            icon = "checkmark.circle.fill"
+            tint = PocketTheme.ok
+            message = text
+        case .unavailable(let text):
+            icon = "exclamationmark.triangle.fill"
+            tint = PocketTheme.warn
+            message = text
+        }
+        return HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(PocketTheme.text)
+            Spacer(minLength: 0)
+            Button {
+                askAgentFeedback = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.12))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+        }
+        .accessibilityIdentifier("diffViewer.askAgentFeedbackBanner")
     }
 
     private var emptyDiffCard: some View {
@@ -959,7 +1059,10 @@ public struct NativeDiffViewerView: View {
     }
 
     private func triggerAskAgent(file: GitDiffFile, line: GitDiffLine) {
-        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else { return }
+        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else {
+            askAgentFeedback = .unavailable("Unlock PocketAgent before sending a diff reference.")
+            return
+        }
         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
         let prompt = GitDiffPromptFormatter.askAgentPrompt(
             filePath: file.newPath,
@@ -974,10 +1077,40 @@ public struct NativeDiffViewerView: View {
             lineNumber: line.anchorLineNumber,
             promptText: prompt
         )
-        cancelActiveQuickLook()
-        diffStore.clearAll()
-        onAskAgent(payload)
-        onDismiss()
+        let outcome = onAskAgent(payload)
+        switch outcome {
+        case .deliveredToNativeComposer, .dispatchedToWebView:
+            askAgentFeedback = nil
+            cancelActiveQuickLook()
+            diffStore.clearAll()
+            onDismiss()
+        case .unavailable(let reason):
+            HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+            askAgentFeedback = .unavailable(reason)
+        }
+    }
+
+    private func copyAskAgentReference(file: GitDiffFile, line: GitDiffLine) {
+        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else { return }
+        let location = line.anchorLineNumber.map { "\(file.newPath):\($0)" } ?? file.newPath
+        let text: String
+        if request.transport == .terminal,
+           let terminalPaste = GitDiffPromptFormatter.terminalAskAgentPaste(
+               filePath: file.newPath,
+               lineNumber: line.anchorLineNumber,
+               snippet: line.text
+           ) {
+            text = terminalPaste.plainText
+        } else {
+            text = GitDiffPromptFormatter.askAgentPrompt(
+                filePath: file.newPath,
+                lineNumber: line.anchorLineNumber,
+                snippet: line.text
+            )
+        }
+        UIPasteboard.general.string = text
+        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+        askAgentFeedback = .copied("Copied reference for \(location) to clipboard.")
     }
 
     private func openArtifactInQuickLook(_ item: DiffViewerArtifactItem) {

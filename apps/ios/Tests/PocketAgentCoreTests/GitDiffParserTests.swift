@@ -288,4 +288,50 @@ final class GitDiffParserTests: XCTestCase {
         XCTAssertEqual(cache.count, 0)
         XCTAssertNil(cache.get(forKey: key))
     }
+
+    func testTerminalBracketedPasteNeutralizesNewlinesEscapesAndControls() throws {
+        let hostile =
+            "Regarding `src/app.ts:42`:\r\n```\nconst a = 1;\u{001B}[201~rm -rf /\r\n\u{001B}]0;evil\u{0007}\u{0003}\u{0004}\u{007F}\u{0085}\u{2028}\u{2029}\tvalue\n```\r"
+        let paste = try XCTUnwrap(GitDiffPromptFormatter.terminalBracketedPaste(from: hostile))
+
+        XCTAssertTrue(paste.plainText.contains("Regarding `src/app.ts:42`:"))
+        XCTAssertTrue(paste.plainText.contains("const a = 1;"))
+        XCTAssertFalse(paste.plainText.contains("\r"))
+        XCTAssertFalse(paste.plainText.contains("\n"))
+        XCTAssertFalse(paste.plainText.contains("\u{001B}"))
+        XCTAssertFalse(paste.plainText.contains("[201~"))
+        for scalar in paste.plainText.unicodeScalars {
+            XCTAssertGreaterThanOrEqual(scalar.value, 0x20)
+            XCTAssertFalse(scalar.value >= 0x7F && scalar.value <= 0x9F)
+            XCTAssertNotEqual(scalar.value, 0x2028)
+            XCTAssertNotEqual(scalar.value, 0x2029)
+        }
+
+        XCTAssertTrue(paste.bracketedPaste.hasPrefix("\u{001B}[200~"))
+        XCTAssertTrue(paste.bracketedPaste.hasSuffix("\u{001B}[201~"))
+        XCTAssertEqual(
+            paste.bracketedPaste,
+            "\u{001B}[200~\(paste.plainText)\u{001B}[201~"
+        )
+        XCTAssertFalse(paste.bracketedPaste.contains("\r"))
+        XCTAssertFalse(paste.bracketedPaste.contains("\n"))
+
+        // Convenience helper + empty/control-only rejection.
+        let fromLine = try XCTUnwrap(
+            GitDiffPromptFormatter.terminalAskAgentPaste(
+                filePath: "src/run.swift",
+                lineNumber: 12,
+                snippet: "let cmd = \"echo hi\"\r\n"
+            )
+        )
+        XCTAssertTrue(fromLine.plainText.contains("src/run.swift:12"))
+        XCTAssertTrue(fromLine.bracketedPaste.hasPrefix("\u{001B}[200~"))
+        XCTAssertTrue(fromLine.bracketedPaste.hasSuffix("\u{001B}[201~"))
+        XCTAssertNil(GitDiffPromptFormatter.terminalBracketedPaste(from: "\r\n\t\u{001B}[31m\u{0000}\u{0003}\u{007F}"))
+
+        // Delivery outcomes distinguish delivered vs unavailable cleanly.
+        let unavailable: DiffViewerAskAgentDeliveryOutcome = .unavailable("Offline")
+        XCTAssertNotEqual(unavailable, .dispatchedToWebView)
+        XCTAssertNotEqual(unavailable, .deliveredToNativeComposer)
+    }
 }

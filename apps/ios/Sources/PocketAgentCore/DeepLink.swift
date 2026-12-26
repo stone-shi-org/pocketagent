@@ -147,12 +147,20 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
         } else {
             initialTab = kind == .plannerChat ? .artifacts : .diff
         }
+        var transport: DiffViewerSessionTransport?
+        if let rawTransport = trimmedQueryValue("transport", in: queryItems) {
+            guard let parsed = DiffViewerSessionTransport(rawValue: rawTransport.lowercased()) else {
+                return nil
+            }
+            transport = parsed
+        }
         return .openDiffViewer(DiffViewerOpenRequest(
             sessionId: sessionID,
             hostId: safeHost,
             initialPath: safePath,
             kind: kind,
-            initialTab: initialTab
+            initialTab: initialTab,
+            transport: transport
         ))
     }
 

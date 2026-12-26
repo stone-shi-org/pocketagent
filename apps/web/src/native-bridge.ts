@@ -216,6 +216,7 @@ export type NativeAttentionInboxActionKind =
 
 export type NativeDiffViewerTargetKind = 'session' | 'planner';
 export type NativeDiffViewerTab = 'diff' | 'artifacts';
+export type NativeDiffViewerSessionTransport = 'structured' | 'terminal';
 
 export interface NativeDiffViewerOpenOptions {
   readonly sessionId: string;
@@ -223,7 +224,17 @@ export interface NativeDiffViewerOpenOptions {
   readonly initialPath?: string;
   readonly kind?: NativeDiffViewerTargetKind;
   readonly initialTab?: NativeDiffViewerTab;
+  readonly transport?: NativeDiffViewerSessionTransport;
 }
+
+export interface TerminalDiffPromptPaste {
+  readonly plainText: string;
+  readonly bracketedPaste: string;
+}
+
+export const TERMINAL_BRACKETED_PASTE_START = '\x1b[200~';
+export const TERMINAL_BRACKETED_PASTE_END = '\x1b[201~';
+export const MAX_TERMINAL_DIFF_PASTE_CODE_POINTS = 600;
 
 export interface NativeDiffAskAgentDetail {
   readonly sessionId: string;
@@ -393,6 +404,10 @@ const VALID_DIFF_VIEWER_KINDS: ReadonlySet<string> = new Set<NativeDiffViewerTar
 const VALID_DIFF_VIEWER_TABS: ReadonlySet<string> = new Set<NativeDiffViewerTab>([
   'diff',
   'artifacts',
+]);
+const VALID_DIFF_VIEWER_TRANSPORTS: ReadonlySet<string> = new Set<NativeDiffViewerSessionTransport>([
+  'structured',
+  'terminal',
 ]);
 const VALID_TERMINAL_TRACKPAD_MODES: ReadonlySet<string> = new Set<NativeTerminalTrackpadMode>([
   'arrows',
@@ -2105,6 +2120,10 @@ export const nativeBridge = {
       typeof options.initialTab === 'string' && VALID_DIFF_VIEWER_TABS.has(options.initialTab)
         ? options.initialTab
         : undefined;
+    const transport =
+      typeof options.transport === 'string' && VALID_DIFF_VIEWER_TRANSPORTS.has(options.transport)
+        ? options.transport
+        : undefined;
 
     safeCall(() =>
       bridge.openDiffViewer?.({
@@ -2113,6 +2132,7 @@ export const nativeBridge = {
         ...(initialPath !== undefined ? { initialPath } : {}),
         ...(kind !== undefined ? { kind } : {}),
         ...(initialTab !== undefined ? { initialTab } : {}),
+        ...(transport !== undefined ? { transport } : {}),
       }),
     );
   },
@@ -2957,10 +2977,65 @@ export function subscribeScanDocument(listener: () => void): () => void {
   };
 }
 
+function stripTerminalEscapeSequences(raw: string): string {
+  // Strip CSI (`ESC [` ... final byte), OSC (`ESC ]` ... BEL or ST), 2-byte ESC,
+  // and any remaining lone ESC (`\x1b`) so injected sequences like `\x1b[201~`
+  // can never terminate bracketed paste or execute terminal controls.
+  return raw
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '')
+    .replace(/\x1b/g, '');
+}
+
+/**
+ * Formats a diff ask-agent prompt for safe insertion into a PTY terminal input
+ * buffer using bracketed paste (`\x1b[200~ ... \x1b[201~`). Neutralizes all
+ * newlines, carriage returns, escape sequences, and C0/DEL/C1 control
+ * characters so the inserted text can NEVER auto-execute or escape paste mode.
+ */
+export function formatTerminalDiffPromptPaste(
+  promptText: string,
+  maxCodePoints = MAX_TERMINAL_DIFF_PASTE_CODE_POINTS,
+): TerminalDiffPromptPaste | null {
+  if (typeof promptText !== 'string' || !promptText) return null;
+  const noEscapes = stripTerminalEscapeSequences(promptText);
+  const singleLine = noEscapes
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .replace(/ {2,}/g, ' ')
+    .trim();
+  const plainText = truncateSafeUnicode(singleLine, maxCodePoints).trim();
+  if (!plainText) return null;
+  return {
+    plainText,
+    bracketedPaste: `${TERMINAL_BRACKETED_PASTE_START}${plainText}${TERMINAL_BRACKETED_PASTE_END}`,
+  };
+}
+
+function matchesPendingDiffTarget(
+  detail: NativeDiffAskAgentDetail,
+  targetSessionId: string,
+  targetHostId?: string | null,
+): boolean {
+  const expectedKey =
+    detail.kind === 'planner' ? `planner_${detail.sessionId}` : detail.sessionId;
+  if (targetSessionId !== detail.sessionId && targetSessionId !== expectedKey) {
+    return false;
+  }
+  const detailHost = detail.hostId?.trim() || null;
+  const targetHost = targetHostId?.trim() || null;
+  if (detailHost && targetHost && detailHost !== targetHost) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * PA-362: Delivers a line-level "Ask Agent about this line" draft prefill from
- * `NativeDiffViewerView` into the matching session composer (`PromptBox`).
- * Strictly pre-fills the draft — NEVER auto-sends. Strict no-op in browsers.
+ * `NativeDiffViewerView` into the matching session composer (`PromptBox`) or
+ * PTY terminal (`TerminalPage`, bracketed paste without submitting).
+ * Strictly pre-fills — NEVER auto-sends. Strict no-op in browsers.
  */
 export function requestDiffAskAgent(detail: NativeDiffAskAgentDetail): void {
   pendingDiffAskAgent = detail;
@@ -2969,13 +3044,23 @@ export function requestDiffAskAgent(detail: NativeDiffAskAgentDetail): void {
   }
 }
 
-export function consumePendingDiffAskAgent(targetSessionId: string): NativeDiffAskAgentDetail | null {
+export function peekPendingDiffAskAgent(
+  targetSessionId: string,
+  targetHostId?: string | null,
+): NativeDiffAskAgentDetail | null {
   if (!pendingDiffAskAgent) return null;
-  const expectedKey =
-    pendingDiffAskAgent.kind === 'planner'
-      ? `planner_${pendingDiffAskAgent.sessionId}`
-      : pendingDiffAskAgent.sessionId;
-  if (targetSessionId !== pendingDiffAskAgent.sessionId && targetSessionId !== expectedKey) {
+  if (!matchesPendingDiffTarget(pendingDiffAskAgent, targetSessionId, targetHostId)) {
+    return null;
+  }
+  return pendingDiffAskAgent;
+}
+
+export function consumePendingDiffAskAgent(
+  targetSessionId: string,
+  targetHostId?: string | null,
+): NativeDiffAskAgentDetail | null {
+  if (!pendingDiffAskAgent) return null;
+  if (!matchesPendingDiffTarget(pendingDiffAskAgent, targetSessionId, targetHostId)) {
     return null;
   }
   const value = pendingDiffAskAgent;

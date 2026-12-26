@@ -1887,8 +1887,8 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertTrue(macroScript.contains("window.location.origin !== \(encodedOrigin)"))
         XCTAssertTrue(macroScript.contains("dataset.nativeMacroBar = 'visible'"))
 
-        // 4. Deep link `pocketagent://diff?...` parsing & validation.
-        let diffURL = try XCTUnwrap(URL(string: "pocketagent://diff?session=sess_42&host=dev01&path=src/index.ts&tab=diff"))
+        // 4. Deep link `pocketagent://diff?...` parsing & validation (including optional transport).
+        let diffURL = try XCTUnwrap(URL(string: "pocketagent://diff?session=sess_42&host=dev01&path=src/index.ts&tab=diff&transport=terminal"))
         XCTAssertEqual(
             PocketAgentDeepLink.parse(diffURL),
             .openDiffViewer(DiffViewerOpenRequest(
@@ -1896,10 +1896,64 @@ final class BridgeMessageTests: XCTestCase {
                 hostId: "dev01",
                 initialPath: "src/index.ts",
                 kind: .session,
-                initialTab: .diff
+                initialTab: .diff,
+                transport: .terminal
             ))
         )
         let badDiffURL = try XCTUnwrap(URL(string: "pocketagent://diff?session=sess_42&path=../secret"))
         XCTAssertNil(PocketAgentDeepLink.parse(badDiffURL))
+        let badTransportURL = try XCTUnwrap(URL(string: "pocketagent://diff?session=sess_42&transport=bogus"))
+        XCTAssertNil(PocketAgentDeepLink.parse(badTransportURL))
+
+        // 5. Bridge `openDiffViewer` transport validation & FleetSessionItem propagation.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDiffViewer","sessionId":"sess_42","transport":"terminal"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDiffViewer(DiffViewerOpenRequest(
+                sessionId: "sess_42",
+                kind: .session,
+                initialTab: .diff,
+                transport: .terminal
+            ))
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDiffViewer","sessionId":"sess_42","transport":"invalid"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .invalidField("transport"))
+        }
+
+        let terminalFleetItem = FleetSessionItem(
+            sessionID: "term-9",
+            title: "Shell",
+            agent: "shell",
+            agentDisplayName: "Shell",
+            cwd: "/tmp/repo",
+            workspaceLabel: "/tmp/repo",
+            transport: .terminal,
+            status: "running",
+            isLive: true,
+            isBusy: false
+        )
+        XCTAssertEqual(terminalFleetItem.diffViewerRequest?.transport, .terminal)
+        let structuredFleetItem = FleetSessionItem(
+            sessionID: "claude-9",
+            title: "Claude",
+            agent: "claude",
+            agentDisplayName: "Claude",
+            cwd: "/tmp/repo",
+            workspaceLabel: "/tmp/repo",
+            transport: .structured,
+            status: "running",
+            isLive: true,
+            isBusy: false
+        )
+        XCTAssertEqual(structuredFleetItem.diffViewerRequest?.transport, .structured)
     }
 }

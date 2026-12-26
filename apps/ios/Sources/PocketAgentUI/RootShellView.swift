@@ -1622,9 +1622,13 @@ public struct RootShellView: View {
         presentNativeSheet(.diffViewer(request))
     }
 
-    private func handleDiffAskAgent(_ payload: DiffViewerAskAgentPayload) {
-        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked),
-              let profile = activeProfile else { return }
+    private func handleDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome {
+        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else {
+            return .unavailable("Unlock PocketAgent before sending a diff reference.")
+        }
+        guard let profile = activeProfile else {
+            return .unavailable("No active server connection. Use Copy instead.")
+        }
         if isShowingNativeFastPath, let activeTarget = fastPathRouter.selectedTarget {
             let matchesTarget: Bool
             switch activeTarget {
@@ -1638,10 +1642,18 @@ public struct RootShellView: View {
             if matchesTarget {
                 // Strictly pre-fills the native chat composer — NEVER auto-sends.
                 nativeChatStore.appendCapturedText(payload.promptText)
-                activeDiffViewerRequest = nil
-                diffViewerStore.clearAll()
-                return
+                toastPresenter.show(
+                    NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"),
+                    isLocked: appLock.isLocked
+                )
+                return .deliveredToNativeComposer
             }
+        }
+        guard OriginGuard(allowedURLString: profile.urlString) != nil else {
+            return .unavailable("Server origin is invalid. Use Copy instead.")
+        }
+        if !isShowingNativeFastPath && shellState.loadError != nil {
+            return .unavailable("Session view is offline — diff reference was not delivered. Use Copy instead.")
         }
         let targetHash = AttentionInboxRequestBuilder.buildSessionHashRoute(
             agentKind: payload.kind == .plannerChat ? .pocket : .coding,
@@ -1664,6 +1676,7 @@ public struct RootShellView: View {
             }
         }
         diffAskAgentCommand = WebDiffAskAgentCommand(payload: payload)
+        return .dispatchedToWebView
     }
 
     private func handoffFromFastPathToWebView(

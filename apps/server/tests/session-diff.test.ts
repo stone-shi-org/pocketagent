@@ -335,4 +335,31 @@ describe('GET /api/sessions/:id/diff and shared readSessionGitDiff (PA-362)', ()
       },
     ]);
   });
+
+  it('passes --no-textconv so repo-configured diff textconv filters never execute', async () => {
+    initGitRepo(t.projectDir);
+    const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-textconv-'));
+    const markerPath = path.join(markerDir, 'textconv-should-not-run.txt');
+    try {
+      git(t.projectDir, [
+        'config',
+        'diff.evil.textconv',
+        `sh -c 'touch "${markerPath}" && cat "$1"' _`,
+      ]);
+      fs.writeFileSync(path.join(t.projectDir, '.gitattributes'), '*.md diff=evil\n', 'utf8');
+      fs.writeFileSync(path.join(t.projectDir, 'README.md'), 'line1\nupdated\nline3\n', 'utf8');
+
+      const sessionId = await createShellSession(t, t.projectDir);
+      const res = await t.app.inject({
+        method: 'GET',
+        url: `/api/sessions/${encodeURIComponent(sessionId)}/diff`,
+        headers: { cookie: t.cookie },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(fs.existsSync(markerPath)).toBe(false);
+      expect(res.json().diff).toContain('+updated');
+    } finally {
+      fs.rmSync(markerDir, { recursive: true, force: true });
+    }
+  });
 });

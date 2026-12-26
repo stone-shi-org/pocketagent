@@ -46,10 +46,18 @@ import {
 } from '../agent/window-title.js';
 import {
   acquireNativeKeepAwake,
+  consumePendingDiffAskAgent,
   isNativeApp,
   nativeBridge,
+  peekPendingDiffAskAgent,
   resolveNativeTerminalSequence,
+  subscribeDiffAskAgent,
 } from '../native-bridge.js';
+import {
+  deliverTerminalDiffPrompt,
+  type TerminalDiffPromptNotice,
+} from '../agent/terminal-diff-prompt.js';
+import { copyText } from '../agent/clipboard.js';
 
 interface Props {
   sessionId: string;
@@ -175,6 +183,8 @@ export function TerminalPage({
   const [reattaching, setReattaching] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
   const [trackpadEnabled, setTrackpadEnabled] = useState(false);
+  const [undeliveredDiffPrompt, setUndeliveredDiffPrompt] =
+    useState<TerminalDiffPromptNotice | null>(null);
   const [recreatePrompt, setRecreatePrompt] = useState<{
     sessionName: string;
     cwd: string;
@@ -251,6 +261,7 @@ export function TerminalPage({
     fitRef.current = bundle.fit;
 
     setNotice(null);
+    setUndeliveredDiffPrompt(null);
     truncatedFromSeqRef.current = null;
 
     // Plain closure variable, not a ref: every handler below is recreated
@@ -629,6 +640,62 @@ export function TerminalPage({
     };
   }, [applyFit]);
 
+  // PA-362: Deliver "Ask Agent about this line" diff references into this PTY
+  // terminal via safe bracketed paste (`\x1b[200~ ... \x1b[201~`, zero newlines
+  // or control characters — NEVER auto-submits). If the session is exited, never
+  // send input or claim success; surface an explicit Copy fallback notice.
+  const deliverPendingDiffPrompt = useCallback(
+    (incoming?: ReturnType<typeof peekPendingDiffAskAgent>) => {
+      if (!nativeBridge.capabilities.diffViewer) return;
+      const candidate = incoming ?? peekPendingDiffAskAgent(sessionId, hubHostId);
+      const aliveNow = !isTerminalStatus(status);
+      deliverTerminalDiffPrompt({
+        sessionId,
+        hubHostId,
+        active,
+        alive: aliveNow,
+        connection,
+        canSendInput: connRef.current !== null,
+        candidate,
+        consumePending: () => consumePendingDiffAskAgent(sessionId, hubHostId),
+        sendInput: (bracketedPaste) => {
+          const term = termRef.current;
+          const wasFocused = Boolean(
+            term?.textarea &&
+              typeof document !== 'undefined' &&
+              document.activeElement === term.textarea,
+          );
+          connRef.current?.sendInput(bracketedPaste);
+          if (wasFocused) {
+            term?.focus();
+          }
+        },
+        onInserted: ({ location }) => {
+          setUndeliveredDiffPrompt(null);
+          setNotice(`Inserted diff reference (${location}) into terminal input (not sent).`);
+          nativeBridge.haptic('success');
+          nativeBridge.showToast({
+            kind: 'success',
+            message: 'Inserted into terminal (not sent)',
+          });
+        },
+        onUnavailable: (info) => {
+          setUndeliveredDiffPrompt(info);
+          nativeBridge.haptic('warning');
+        },
+      });
+    },
+    [sessionId, hubHostId, active, status, connection],
+  );
+
+  useEffect(() => {
+    if (!nativeBridge.capabilities.diffViewer) return;
+    deliverPendingDiffPrompt();
+    return subscribeDiffAskAgent((detail) => {
+      deliverPendingDiffPrompt(detail);
+    });
+  }, [deliverPendingDiffPrompt]);
+
   // PA-350: Native iOS/iPadOS terminal pinch-to-zoom (`pocketagent:terminal-zoom`).
   // Steps xterm.js font size in discrete 1 pt increments, persists via
   // `terminal-font-pref.ts`, and re-fits the grid. Strict no-op in browsers.
@@ -882,6 +949,7 @@ export function TerminalPage({
                 sessionId,
                 ...(hubHostId ? { hostId: hubHostId } : {}),
                 kind: 'session',
+                transport: 'terminal',
               });
             }}
           >
@@ -927,6 +995,40 @@ export function TerminalPage({
       />
 
       {fatal && <div className="notice">{fatal}</div>}
+
+      {!fatal && undeliveredDiffPrompt && (
+        <div className="notice exited" role="status">
+          <span>{undeliveredDiffPrompt.reason}</span>{' '}
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() => {
+              void copyText(undeliveredDiffPrompt.text).then((copied) => {
+                if (copied) {
+                  setUndeliveredDiffPrompt(null);
+                  setNotice(`Copied diff reference (${undeliveredDiffPrompt.location}) to clipboard.`);
+                  nativeBridge.haptic('success');
+                  nativeBridge.showToast({
+                    kind: 'clipboard',
+                    message: 'Copied diff reference',
+                  });
+                } else {
+                  setNotice('Could not access clipboard.');
+                }
+              });
+            }}
+          >
+            Copy reference
+          </button>{' '}
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() => setUndeliveredDiffPrompt(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {!fatal && notice && (
         <div

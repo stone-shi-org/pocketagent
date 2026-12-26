@@ -588,7 +588,7 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
 - **Native terminal touch trackpad, custom command macro strip & SwiftUI Git Diff / artifact reviewer (PA-362, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Shared read-only Git Diff endpoint (`packages/protocol/src/session.ts`, `apps/server/src/sessions/diff.ts`, `apps/server/src/routes/sessions.ts`):**
     Extracts `readSessionGitDiff` from MCP `get_session_diff` (re-validating `info.cwd` via `workspaces.resolveWorkspacePath`
-    on every call, running `execSafeGit` for `status --porcelain=v1 --branch` and `diff HEAD --no-color --no-ext-diff`
+    on every call, running `execSafeGit` for `status --porcelain=v1 --branch` and `diff HEAD --no-color --no-ext-diff --no-textconv`
     with unborn-`HEAD` `--cached` fallback, clamping `maxChars` to `500...200_000`) and exposes
     `GET /api/sessions/:id/diff` (`Cache-Control: no-store`, browser cookie or bound Hub `pah_` auth only via
     `refuseDisallowedPrincipal`, transparently proxied by the Hub under `/h/<hostId>/api/sessions/:id/diff`).
@@ -610,8 +610,11 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     origin only), `pocketagent://diff?...`, `AttentionInboxView` (approval & CI rows), `AgentPane`, and `TerminalPage`.
     Renders unified diff with colored gutter line numbers, a file jumper, and prev/next hunk controls on iPhone, plus a
     toggleable side-by-side split view on iPad regular width. Tapping or context-menuing any diff line triggers **Ask Agent
-    about this line**, routing to the session and pre-filling `PromptBox` with `<file>:<line>` + bounded snippet via
-    `OriginGuard`-checked `pocketagent:native-diff-ask-agent` — **never auto-sending**. The **Artifacts** tab fetches
+    about this line** (or **Insert** for terminal-transport sessions, plus an explicit **Copy** action with inline confirmation),
+    routing to the session and pre-filling `PromptBox` / `NativeChatView` — or inserting into a live connected PTY `TerminalPage`
+    via sanitized bracketed paste (`\x1b[200~ ... \x1b[201~`, neutralizing newlines/escapes/controls so it never executes, and
+    surfacing an explicit Copy fallback notice on exited terminals) via `OriginGuard`-checked `pocketagent:native-diff-ask-agent`
+    — **never auto-sending** and never silently dismissing on delivery failure. The **Artifacts** tab fetches
     `GET [/h/<hostId>]/api/sessions/:id/artifacts` (or `/api/planner/chats/:id/artifacts`) and opens entries in the
     existing `QuickLookPresenter` (`allowMarkup: false`). `DiffViewerMemoryCache` and `NativeDiffViewerStore` are strictly
     in-memory (zero disk/UserDefaults/App Group/iCloud/Spotlight/log persistence) and cleared immediately on dismiss, App

@@ -12,10 +12,24 @@ public enum DiffViewerTab: String, Codable, Equatable, Hashable, Sendable, CaseI
     case artifacts
 }
 
+public enum DiffViewerSessionTransport: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case structured
+    case terminal
+}
+
+/// Outcome returned by the host shell when `NativeDiffViewerView` attempts to
+/// deliver a line-level "Ask Agent" reference. Ensures the viewer never claims
+/// delivery succeeded or silently dismisses when nothing could be delivered.
+public enum DiffViewerAskAgentDeliveryOutcome: Equatable, Sendable {
+    case deliveredToNativeComposer
+    case dispatchedToWebView
+    case unavailable(String)
+}
+
 /// Validated `openDiffViewer` JS -> Swift bridge / deep-link request.
 public struct DiffViewerOpenRequest: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var id: String {
-        "\(kind.rawValue):\(hostId ?? "local"):\(sessionId):\(initialPath ?? ""):\(initialTab.rawValue)"
+        "\(kind.rawValue):\(transport?.rawValue ?? "any"):\(hostId ?? "local"):\(sessionId):\(initialPath ?? ""):\(initialTab.rawValue)"
     }
 
     public let sessionId: String
@@ -23,19 +37,22 @@ public struct DiffViewerOpenRequest: Identifiable, Codable, Equatable, Hashable,
     public let initialPath: String?
     public let kind: DiffViewerTargetKind
     public let initialTab: DiffViewerTab
+    public let transport: DiffViewerSessionTransport?
 
     public init(
         sessionId: String,
         hostId: String? = nil,
         initialPath: String? = nil,
         kind: DiffViewerTargetKind = .session,
-        initialTab: DiffViewerTab = .diff
+        initialTab: DiffViewerTab = .diff,
+        transport: DiffViewerSessionTransport? = nil
     ) {
         self.sessionId = sessionId
         self.hostId = hostId
         self.initialPath = initialPath
         self.kind = kind
         self.initialTab = initialTab
+        self.transport = transport
     }
 }
 
@@ -47,6 +64,7 @@ public enum DiffViewerRequestValidator {
         "initialPath",
         "kind",
         "initialTab",
+        "transport",
     ]
     public static let maxInitialPathLength = 512
 
@@ -107,12 +125,22 @@ public enum DiffViewerRequestValidator {
             initialTab = kind == .plannerChat ? .artifacts : .diff
         }
 
+        var transport: DiffViewerSessionTransport?
+        if let rawTransport = rawDict["transport"], !(rawTransport is NSNull) {
+            guard let transportString = rawTransport as? String,
+                  let parsed = DiffViewerSessionTransport(rawValue: transportString) else {
+                throw BridgeMessageError.invalidField("transport")
+            }
+            transport = parsed
+        }
+
         return DiffViewerOpenRequest(
             sessionId: sessionId,
             hostId: hostId,
             initialPath: initialPath,
             kind: kind,
-            initialTab: initialTab
+            initialTab: initialTab,
+            transport: transport
         )
     }
 

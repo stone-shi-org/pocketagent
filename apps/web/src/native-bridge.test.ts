@@ -35,11 +35,13 @@ import {
   consumePendingPlannerChatVoiceStart,
   consumePendingScanDocument,
   consumePendingVoiceAssist,
+  formatTerminalDiffPromptPaste,
   getNativeBridge,
   hasUnpairedSurrogate,
   installNativeBridgeHandlers,
   isNativeApp,
   nativeBridge,
+  peekPendingDiffAskAgent,
   requestPlannerChatVoiceStart,
   resetNativeBridgePendingState,
   resetNativeKeepAwakeLeases,
@@ -3076,6 +3078,7 @@ describe('native-bridge (PA-335)', () => {
       initialPath: 'src/index.ts',
       kind: 'session',
       initialTab: 'diff',
+      transport: 'terminal',
     });
     expect(openDiffViewer).toHaveBeenCalledWith({
       sessionId: 'sess-42',
@@ -3083,7 +3086,16 @@ describe('native-bridge (PA-335)', () => {
       initialPath: 'src/index.ts',
       kind: 'session',
       initialTab: 'diff',
+      transport: 'terminal',
     });
+
+    // Invalid transport value is stripped rather than forwarded.
+    openDiffViewer.mockClear();
+    nativeBridge.openDiffViewer({
+      sessionId: 'sess-42',
+      transport: 'bogus' as 'terminal',
+    });
+    expect(openDiffViewer).toHaveBeenCalledWith({ sessionId: 'sess-42' });
 
     // Rejects invalid sessionId and path traversal initialPath.
     openDiffViewer.mockClear();
@@ -3118,10 +3130,23 @@ describe('native-bridge (PA-335)', () => {
       }),
     );
     expect(received).toHaveLength(1);
-    const pending = consumePendingDiffAskAgent('sess-42');
+    // Wrong hostId does not peek or consume.
+    expect(peekPendingDiffAskAgent('sess-42', 'other-host')).toBeNull();
+    expect(consumePendingDiffAskAgent('sess-42', 'other-host')).toBeNull();
+    expect(peekPendingDiffAskAgent('sess-42', 'dev01')?.filePath).toBe('src/index.ts');
+    const pending = consumePendingDiffAskAgent('sess-42', 'dev01');
     expect(pending?.filePath).toBe('src/index.ts');
     expect(pending?.lineNumber).toBe(17);
     expect(consumePendingDiffAskAgent('sess-42')).toBeNull();
+
+    // Terminal bracketed-paste formatting never emits CR/LF or unescaped ESC.
+    const paste = formatTerminalDiffPromptPaste(
+      'Regarding `src/index.ts:17`:\r\n\x1b[201~echo pwned\r',
+    );
+    expect(paste?.bracketedPaste.startsWith('\x1b[200~')).toBe(true);
+    expect(paste?.bracketedPaste.endsWith('\x1b[201~')).toBe(true);
+    expect(paste?.plainText).not.toMatch(/[\r\n\x1b]/);
+
     clearPendingDiffAskAgent();
     unsubSub();
     cleanup();
@@ -3183,6 +3208,7 @@ describe('native-bridge (PA-335)', () => {
       sessionId: 's-123',
       hostId: 'dev01',
       initialPath: 'src/app.ts',
+      transport: 'terminal',
     });
     // Disallowed traversal path is dropped silently.
     installed.openDiffViewer!({
@@ -3198,6 +3224,7 @@ describe('native-bridge (PA-335)', () => {
         sessionId: 's-123',
         hostId: 'dev01',
         initialPath: 'src/app.ts',
+        transport: 'terminal',
       },
       { type: 'setTerminalTrackpadMode', enabled: true, mode: 'arrows' },
       { type: 'setTerminalTrackpadMode', enabled: false },
