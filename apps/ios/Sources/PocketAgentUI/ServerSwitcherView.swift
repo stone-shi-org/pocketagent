@@ -14,6 +14,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
     @ObservedObject private var spokenCues = SpokenCueService.shared
     @ObservedObject private var handoffManager = HandoffManager.shared
+    public let windowProfile: ServerProfile?
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
@@ -31,6 +32,7 @@ public struct ServerSwitcherView: View {
     public init(
         store: ServerStore,
         appLock: AppLockManager,
+        windowProfile: ServerProfile? = nil,
         currentURL: URL?,
         onReload: @escaping () -> Void,
         onAddServer: @escaping () -> Void,
@@ -42,6 +44,7 @@ public struct ServerSwitcherView: View {
     ) {
         self.store = store
         self.appLock = appLock
+        self.windowProfile = windowProfile
         self.currentURL = currentURL
         self.onReload = onReload
         self.onAddServer = onAddServer
@@ -52,8 +55,15 @@ public struct ServerSwitcherView: View {
         self.onOpenDiagnostics = onOpenDiagnostics
     }
 
+    /// Profile currently displayed by the hosting window (pinned iPad window server, or
+    /// the globally active server when unpinned) so Offline Captures counts and actions
+    /// always scope to the exact same profile.
+    private var scopedProfile: ServerProfile? {
+        windowProfile ?? store.activeProfile
+    }
+
     private var urlToCopy: String? {
-        currentURL?.absoluteString ?? store.activeProfile?.urlString
+        currentURL?.absoluteString ?? scopedProfile?.urlString
     }
 
     public var body: some View {
@@ -209,17 +219,21 @@ public struct ServerSwitcherView: View {
                     Text("Servers")
                 }
 
-                if sharedCoordinator.pendingCaptureCount > 0
-                    || sharedCoordinator.failedCaptureCount > 0
-                    || sharedCoordinator.otherServersCaptureCount > 0 {
+                let _ = (
+                    sharedCoordinator.pendingCaptureCount,
+                    sharedCoordinator.failedCaptureCount,
+                    sharedCoordinator.otherServersCaptureCount
+                )
+                let captureCounts = sharedCoordinator.captureQueueCounts(for: scopedProfile?.id)
+                if captureCounts.activeTotal > 0 || captureCounts.otherServersTotal > 0 {
                     Section("Offline Captures") {
-                        if sharedCoordinator.pendingCaptureCount > 0 || sharedCoordinator.failedCaptureCount > 0 {
+                        if captureCounts.activeTotal > 0 {
                             HStack {
                                 Label(
-                                    sharedCoordinator.pendingCaptureCount > 0
-                                        ? "\(sharedCoordinator.pendingCaptureCount) queued capture\(sharedCoordinator.pendingCaptureCount == 1 ? "" : "s")"
-                                        : "\(sharedCoordinator.failedCaptureCount) failed capture\(sharedCoordinator.failedCaptureCount == 1 ? "" : "s")",
-                                    systemImage: sharedCoordinator.failedCaptureCount > 0 && sharedCoordinator.pendingCaptureCount == 0
+                                    captureCounts.activePending > 0
+                                        ? "\(captureCounts.activePending) queued capture\(captureCounts.activePending == 1 ? "" : "s")"
+                                        : "\(captureCounts.activeFailed) failed capture\(captureCounts.activeFailed == 1 ? "" : "s")",
+                                    systemImage: captureCounts.activeFailed > 0 && captureCounts.activePending == 0
                                         ? "exclamationmark.triangle"
                                         : "tray.and.arrow.up"
                                 )
@@ -229,16 +243,17 @@ public struct ServerSwitcherView: View {
                                     ProgressView()
                                 } else {
                                     Button("Sync Now") {
+                                        let targetProfile = scopedProfile
                                         Task {
                                             await sharedCoordinator.flushCaptureQueue(
-                                                for: store.activeProfile,
+                                                for: targetProfile,
                                                 forceRetry: true
                                             )
                                         }
                                     }
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(PocketTheme.accent)
-                                    .disabled(store.activeProfile == nil)
+                                    .disabled(scopedProfile == nil)
                                     .accessibilityIdentifier("switcher.syncCapturesButton")
                                 }
                             }
@@ -249,9 +264,9 @@ public struct ServerSwitcherView: View {
                                     .foregroundStyle(PocketTheme.textDim)
                             }
 
-                            if sharedCoordinator.failedCaptureCount > 0 {
+                            if captureCounts.activeFailed > 0 {
                                 Button(role: .destructive) {
-                                    sharedCoordinator.discardFailedCaptures(for: store.activeProfileID)
+                                    sharedCoordinator.discardFailedCaptures(for: scopedProfile?.id)
                                 } label: {
                                     Label("Discard Failed", systemImage: "trash")
                                 }
@@ -259,9 +274,9 @@ public struct ServerSwitcherView: View {
                             }
                         }
 
-                        if sharedCoordinator.otherServersCaptureCount > 0 {
+                        if captureCounts.otherServersTotal > 0 {
                             Text(
-                                "\(sharedCoordinator.otherServersCaptureCount) queued capture\(sharedCoordinator.otherServersCaptureCount == 1 ? "" : "s") on other servers (switch server to sync)."
+                                "\(captureCounts.otherServersTotal) queued capture\(captureCounts.otherServersTotal == 1 ? "" : "s") on other servers (switch server to sync)."
                             )
                             .font(.caption)
                             .foregroundStyle(PocketTheme.textDim)

@@ -375,6 +375,7 @@ public struct RootShellView: View {
             ServerSwitcherView(
                 store: store,
                 appLock: appLock,
+                windowProfile: activeProfile,
                 currentURL: shellState.currentURL,
                 onReload: {
                     reloadToken &+= 1

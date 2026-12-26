@@ -495,9 +495,10 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     (`com.shifamily.pocketagent.standby`; `Package.swift` / `FreeDev` unaffected). `StandByWidgetModel` (Foundation-only)
     maps counts-only `WidgetSummarySnapshot` (extended with backward-compatible counts-only `ciRunningCount`,
     `ciPassedCount`, `ciFailedCount`, `ciStatusKnown`, and `ciFetchedAt` from existing `/api/ci/agent-builds` /
-    `/api/hub/ci/agent-builds` endpoints—counting unseen failures, discarding all private strings, and retaining the
-    same server's previous known CI counts with age or hiding the CI badge on fetch failure rather than showing
-    `"CI OK"`) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked`
+    `/api/hub/ci/agent-builds` endpoints—counting unseen failures, inspecting Hub `hosts[].status` so unreachable or
+    unavailable hosts with zero reported failures never show `"CI OK"` while failures from `ok` hosts are still
+    reported, discarding all private strings, and retaining the same server's previous known CI counts with age or
+    hiding the CI badge on fetch failure/degradation) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked`
     states with distinct SF Symbols + uppercase badges and `StandByRenderPolicy` adapting to
     `@Environment(\.showsWidgetContainerBackground)` and `@Environment(\.widgetRenderingMode)` for StandBy Night Mode
     red tint (transparent card fills, emphasized strokes, `.widgetAccentable` hero cues, zero private strings). Reuses

@@ -573,4 +573,445 @@ final class StandByWidgetModelTests: XCTestCase {
         XCTAssertEqual(legacyFailedSnap.ciFailedCount, 2)
         XCTAssertEqual(StandByWidgetModel.from(snapshot: legacyFailedSnap).ciBadge, .failed(2))
     }
+
+    // MARK: - 5. Hub Per-Host CI Probe Status Handling (All-Unreachable, Partly-Unreachable, All-OK)
+
+    func testHubCIBuildStatusRespectsHostProbeStatusesAndNeverFlipsUnreachableHostToCIOK() async throws {
+        final class HubMockTransport: HeadlessHTTPTransport, @unchecked Sendable {
+            let handler: @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)
+            init(handler: @escaping @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)) {
+                self.handler = handler
+            }
+            func data(for request: URLRequest, originGuard: OriginGuard) async throws -> (Data, HTTPURLResponse) {
+                try handler(request)
+            }
+            func streamSSE(
+                for request: URLRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: @Sendable (String) -> Bool
+            ) async throws -> HTTPURLResponse {
+                fatalError("Unexpected SSE call")
+            }
+        }
+        struct StaticCookie: SessionCookieProvider, Sendable {
+            let cookie: String
+            func cookieHeader(for url: URL) async -> String? { cookie }
+        }
+
+        let hubProfile = try ServerProfile(name: "Fleet Hub", urlString: "https://hub.example.com", kind: .hub)
+        let t0 = sampleDate
+        let t1 = t0.addingTimeInterval(180)
+        let t2 = t1.addingTimeInterval(180)
+        let t3 = t2.addingTimeInterval(180)
+
+        let hubSummaryJSON = """
+        {
+          "totals": {
+            "needYou": 0,
+            "running": 0,
+            "unread": 0,
+            "idle": 1,
+            "queued": 0,
+            "byKind": {
+              "coding": { "needYou": 0, "running": 0, "unread": 0, "idle": 1 },
+              "pocket": { "needYou": 0, "running": 0, "unread": 0 }
+            }
+          },
+          "hosts": [
+            { "hostId": "dev01", "label": "Dev Box", "online": true, "platform": "linux", "status": "ok", "fetchedAt": 1766700000000 },
+            { "hostId": "mac01", "label": "Mac Mini", "online": true, "platform": "darwin", "status": "ok", "fetchedAt": 1766700000000 }
+          ],
+          "computedAt": 1766700000000
+        }
+        """
+
+        func makeHubClient(ciResponseJSON: String) -> WidgetSummaryClient {
+            let transport = HubMockTransport { req in
+                let url = req.url!
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if url.path == "/api/hub/agents/summary" {
+                    return (Data(hubSummaryJSON.utf8), http)
+                }
+                XCTAssertEqual(url.path, "/api/hub/ci/agent-builds")
+                return (Data(ciResponseJSON.utf8), http)
+            }
+            return WidgetSummaryClient(
+                transport: transport,
+                cookieProvider: StaticCookie(cookie: "pocketagent_hub_sid=ok")
+            )
+        }
+
+        // Real HubAgentBuildsResponse fixture: all hosts ok, dev01 reports 1 unseen failure.
+        let allOKWithFailureJSON = """
+        {
+          "items": [
+            {
+              "id": "ciw-dev-dup",
+              "hostId": "dev01",
+              "label": "Dev Box",
+              "hostLabel": "Dev Box",
+              "chatUrl": "/#/h/dev01/s/sess-dev-1",
+              "repoPath": "/src/secret-app",
+              "repoName": "secret-hub-repo",
+              "remote": "origin",
+              "remoteUrl": null,
+              "branch": "feat/hub-secret",
+              "sha": "0123456789abcdef0123456789abcdef01234567",
+              "pushedAt": 1766700000000,
+              "chatKind": "session",
+              "sessionId": "sess-dev-1",
+              "conversationId": null,
+              "chatId": null,
+              "chatTitle": "Secret Hub Session",
+              "state": "failed",
+              "builds": [],
+              "primaryBuildKey": "PA-PD-242",
+              "primaryCiUrl": null,
+              "startedAt": 1766700000000,
+              "finishedAt": 1766700050000,
+              "seenAt": null,
+              "unseen": true
+            }
+          ],
+          "unseenFailedCount": 1,
+          "unseenCount": 1,
+          "hosts": [
+            {
+              "hostId": "dev01",
+              "label": "Dev Box",
+              "online": true,
+              "status": "ok",
+              "itemCount": 1,
+              "unseenFailedCount": 1,
+              "unseenCount": 1,
+              "fetchedAt": 1766700050000
+            },
+            {
+              "hostId": "mac01",
+              "label": "Mac Mini",
+              "online": true,
+              "status": "ok",
+              "itemCount": 0,
+              "unseenFailedCount": 0,
+              "unseenCount": 0,
+              "fetchedAt": 1766700050000
+            }
+          ],
+          "computedAt": 1766700060000
+        }
+        """
+
+        // 1. All-ok Hub response with a failure sets ciStatusKnown == true and strips private fields.
+        let initialFailSnap = await makeHubClient(ciResponseJSON: allOKWithFailureJSON)
+            .fetchSummary(for: hubProfile, previous: nil, includeCIStatus: true, now: t0)
+        XCTAssertTrue(initialFailSnap.ciStatusKnown)
+        XCTAssertEqual(initialFailSnap.ciFailedCount, 1)
+        XCTAssertEqual(initialFailSnap.ciFetchedAt, t0)
+        let initialModel = StandByWidgetModel.from(snapshot: initialFailSnap)
+        XCTAssertEqual(initialModel.state, .ciFailed)
+        XCTAssertEqual(initialModel.ciBadge, .failed(1))
+        let encodedHubSnap = String(decoding: try JSONEncoder().encode(initialFailSnap), as: UTF8.self)
+        XCTAssertFalse(encodedHubSnap.contains("secret-hub-repo"))
+        XCTAssertFalse(encodedHubSnap.contains("Secret Hub Session"))
+        XCTAssertFalse(encodedHubSnap.contains("Dev Box"))
+
+        // 2. Partly-unreachable Hub response (HTTP 200!): dev01 (which had the failure) goes
+        // unreachable so Hub omits its builds and returns items: [] / unseenFailedCount: 0 while
+        // mac01 is ok. StandBy MUST retain previous CI FAILED with original t0 age — NEVER "CI OK"!
+        let partlyUnreachableZeroFailuresJSON = """
+        {
+          "items": [],
+          "unseenFailedCount": 0,
+          "unseenCount": 0,
+          "hosts": [
+            {
+              "hostId": "dev01",
+              "label": "Dev Box",
+              "online": false,
+              "status": "unreachable",
+              "fetchedAt": 1766700050000
+            },
+            {
+              "hostId": "mac01",
+              "label": "Mac Mini",
+              "online": true,
+              "status": "ok",
+              "itemCount": 0,
+              "unseenFailedCount": 0,
+              "unseenCount": 0,
+              "fetchedAt": 1766700240000
+            }
+          ],
+          "computedAt": 1766700240000
+        }
+        """
+        let retainedOnPartialSnap = await makeHubClient(ciResponseJSON: partlyUnreachableZeroFailuresJSON)
+            .fetchSummary(for: hubProfile, previous: initialFailSnap, includeCIStatus: true, now: t1)
+        XCTAssertTrue(retainedOnPartialSnap.ciStatusKnown)
+        XCTAssertEqual(retainedOnPartialSnap.ciFailedCount, 1)
+        XCTAssertEqual(retainedOnPartialSnap.ciFetchedAt, t0, "Original CI failure age must be preserved")
+        XCTAssertEqual(retainedOnPartialSnap.fetchedAt, t1)
+        let retainedPartialModel = StandByWidgetModel.from(snapshot: retainedOnPartialSnap)
+        XCTAssertEqual(retainedPartialModel.state, .ciFailed)
+        XCTAssertEqual(retainedPartialModel.ciBadge, .failed(1))
+        XCTAssertEqual(retainedPartialModel.ciUpdatedDate, t0)
+        XCTAssertFalse(retainedPartialModel.allRenderedStrings.contains("CI OK"))
+
+        // Same partly-unreachable (no failures + 1 unreachable) with NO prior snapshot MUST hide badge.
+        let freshPartialUnknownSnap = await makeHubClient(ciResponseJSON: partlyUnreachableZeroFailuresJSON)
+            .fetchSummary(for: hubProfile, previous: nil, includeCIStatus: true, now: t1)
+        XCTAssertFalse(freshPartialUnknownSnap.ciStatusKnown)
+        XCTAssertNil(freshPartialUnknownSnap.ciFetchedAt)
+        let freshPartialModel = StandByWidgetModel.from(snapshot: freshPartialUnknownSnap)
+        XCTAssertEqual(freshPartialModel.ciBadge, .hidden)
+        XCTAssertFalse(freshPartialModel.allRenderedStrings.contains("CI OK"))
+
+        // Partly-unavailable (e.g. legacy host 404 -> status: "unavailable", fetchedAt: null) with
+        // no failures also returns unknown (never "CI OK").
+        let partlyUnavailableJSON = """
+        {
+          "items": [
+            {
+              "id": "ciw-mac-pass",
+              "hostId": "mac01",
+              "label": "Mac Mini",
+              "hostLabel": "Mac Mini",
+              "chatUrl": "/#/h/mac01/s/sess-mac-1",
+              "repoPath": "/src/app",
+              "repoName": "app",
+              "remote": "origin",
+              "remoteUrl": null,
+              "branch": "main",
+              "sha": "0123456789abcdef0123456789abcdef01234567",
+              "pushedAt": 1766700000000,
+              "chatKind": "session",
+              "sessionId": "sess-mac-1",
+              "conversationId": null,
+              "chatId": null,
+              "chatTitle": "Build",
+              "state": "passed",
+              "builds": [],
+              "primaryBuildKey": "PA-PD-243",
+              "primaryCiUrl": null,
+              "startedAt": 1766700000000,
+              "finishedAt": 1766700050000,
+              "seenAt": 1766700060000,
+              "unseen": false
+            }
+          ],
+          "unseenFailedCount": 0,
+          "unseenCount": 0,
+          "hosts": [
+            {
+              "hostId": "mac01",
+              "label": "Mac Mini",
+              "online": true,
+              "status": "ok",
+              "itemCount": 1,
+              "unseenFailedCount": 0,
+              "unseenCount": 0,
+              "fetchedAt": 1766700240000
+            },
+            {
+              "hostId": "old01",
+              "label": "Legacy Box",
+              "online": true,
+              "status": "unavailable",
+              "fetchedAt": null
+            }
+          ],
+          "computedAt": 1766700240000
+        }
+        """
+        let partialUnavailableSnap = await makeHubClient(ciResponseJSON: partlyUnavailableJSON)
+            .fetchSummary(for: hubProfile, previous: nil, includeCIStatus: true, now: t1)
+        XCTAssertFalse(partialUnavailableSnap.ciStatusKnown)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: partialUnavailableSnap).ciBadge, .hidden)
+
+        // 3. Partly-unreachable Hub response where an `ok` host STILL reports a real unseen failure:
+        // failures from ok hosts MUST still be reported!
+        let partlyUnreachableWithOKFailureJSON = """
+        {
+          "items": [
+            {
+              "id": "ciw-mac-fail",
+              "hostId": "mac01",
+              "label": "Mac Mini",
+              "hostLabel": "Mac Mini",
+              "chatUrl": "/#/h/mac01/s/sess-mac-2",
+              "repoPath": "/src/app",
+              "repoName": "app",
+              "remote": "origin",
+              "remoteUrl": null,
+              "branch": "main",
+              "sha": "0123456789abcdef0123456789abcdef01234567",
+              "pushedAt": 1766700200000,
+              "chatKind": "session",
+              "sessionId": "sess-mac-2",
+              "conversationId": null,
+              "chatId": null,
+              "chatTitle": "Build",
+              "state": "failed",
+              "builds": [],
+              "primaryBuildKey": "PA-PD-244",
+              "primaryCiUrl": null,
+              "startedAt": 1766700200000,
+              "finishedAt": 1766700230000,
+              "seenAt": null,
+              "unseen": true
+            }
+          ],
+          "unseenFailedCount": 1,
+          "unseenCount": 1,
+          "hosts": [
+            {
+              "hostId": "dev01",
+              "label": "Dev Box",
+              "online": false,
+              "status": "unreachable",
+              "fetchedAt": 1766700050000
+            },
+            {
+              "hostId": "old01",
+              "label": "Legacy Box",
+              "online": true,
+              "status": "unavailable",
+              "fetchedAt": null
+            },
+            {
+              "hostId": "mac01",
+              "label": "Mac Mini",
+              "online": true,
+              "status": "ok",
+              "itemCount": 1,
+              "unseenFailedCount": 1,
+              "unseenCount": 1,
+              "fetchedAt": 1766700240000
+            }
+          ],
+          "computedAt": 1766700240000
+        }
+        """
+        let partialFailureSnap = await makeHubClient(ciResponseJSON: partlyUnreachableWithOKFailureJSON)
+            .fetchSummary(for: hubProfile, previous: nil, includeCIStatus: true, now: t2)
+        XCTAssertTrue(partialFailureSnap.ciStatusKnown)
+        XCTAssertEqual(partialFailureSnap.ciFailedCount, 1)
+        XCTAssertEqual(partialFailureSnap.ciFetchedAt, t2)
+        let partialFailureModel = StandByWidgetModel.from(snapshot: partialFailureSnap)
+        XCTAssertEqual(partialFailureModel.state, .ciFailed)
+        XCTAssertEqual(partialFailureModel.ciBadge, .failed(1))
+
+        // 4. All-unreachable / all-unavailable Hub response (HTTP 200, items: []):
+        // - With previous failure -> retains failure + age (never "CI OK").
+        // - Without previous -> hides CI badge (never "CI OK").
+        let allUnreachableJSON = """
+        {
+          "items": [],
+          "unseenFailedCount": 0,
+          "unseenCount": 0,
+          "hosts": [
+            {
+              "hostId": "dev01",
+              "label": "Dev Box",
+              "online": false,
+              "status": "unreachable",
+              "fetchedAt": 1766700050000
+            },
+            {
+              "hostId": "old01",
+              "label": "Legacy Box",
+              "online": true,
+              "status": "unavailable",
+              "fetchedAt": null
+            }
+          ],
+          "computedAt": 1766700400000
+        }
+        """
+        let retainedAllUnreachable = await makeHubClient(ciResponseJSON: allUnreachableJSON)
+            .fetchSummary(for: hubProfile, previous: partialFailureSnap, includeCIStatus: true, now: t3)
+        XCTAssertTrue(retainedAllUnreachable.ciStatusKnown)
+        XCTAssertEqual(retainedAllUnreachable.ciFailedCount, 1)
+        XCTAssertEqual(retainedAllUnreachable.ciFetchedAt, t2)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: retainedAllUnreachable).ciBadge, .failed(1))
+
+        let freshAllUnreachable = await makeHubClient(ciResponseJSON: allUnreachableJSON)
+            .fetchSummary(for: hubProfile, previous: nil, includeCIStatus: true, now: t3)
+        XCTAssertFalse(freshAllUnreachable.ciStatusKnown)
+        XCTAssertNil(freshAllUnreachable.ciFetchedAt)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: freshAllUnreachable).ciBadge, .hidden)
+
+        // Zero enabled hosts (no host can report CI at all) -> unknown, hides CI badge.
+        let zeroHostsJSON = """
+        {
+          "items": [],
+          "unseenFailedCount": 0,
+          "unseenCount": 0,
+          "hosts": [],
+          "computedAt": 1766700400000
+        }
+        """
+        let zeroHostsSnap = await makeHubClient(ciResponseJSON: zeroHostsJSON)
+            .fetchSummary(for: hubProfile, previous: nil, includeCIStatus: true, now: t3)
+        XCTAssertFalse(zeroHostsSnap.ciStatusKnown)
+        XCTAssertEqual(StandByWidgetModel.from(snapshot: zeroHostsSnap).ciBadge, .hidden)
+
+        // 5. All-ok Hub response with 0 failures and empty items -> ciStatusKnown == true ("CI OK").
+        let allOKCleanJSON = """
+        {
+          "items": [],
+          "unseenFailedCount": 0,
+          "unseenCount": 0,
+          "hosts": [
+            {
+              "hostId": "dev01",
+              "label": "Dev Box",
+              "online": true,
+              "status": "ok",
+              "itemCount": 0,
+              "unseenFailedCount": 0,
+              "unseenCount": 0,
+              "fetchedAt": 1766700420000
+            },
+            {
+              "hostId": "mac01",
+              "label": "Mac Mini",
+              "online": true,
+              "status": "ok",
+              "itemCount": 0,
+              "unseenFailedCount": 0,
+              "unseenCount": 0,
+              "fetchedAt": 1766700420000
+            }
+          ],
+          "computedAt": 1766700420000
+        }
+        """
+        let allOKCleanSnap = await makeHubClient(ciResponseJSON: allOKCleanJSON)
+            .fetchSummary(for: hubProfile, previous: retainedAllUnreachable, includeCIStatus: true, now: t3)
+        XCTAssertTrue(allOKCleanSnap.ciStatusKnown)
+        XCTAssertEqual(allOKCleanSnap.ciFailedCount, 0)
+        XCTAssertEqual(allOKCleanSnap.ciPassedCount, 0)
+        XCTAssertEqual(allOKCleanSnap.ciRunningCount, 0)
+        XCTAssertEqual(allOKCleanSnap.ciFetchedAt, t3)
+        let allOKCleanModel = StandByWidgetModel.from(snapshot: allOKCleanSnap)
+        XCTAssertEqual(allOKCleanModel.state, .idle)
+        XCTAssertEqual(allOKCleanModel.ciBadge, .idle)
+        XCTAssertEqual(allOKCleanModel.ciBadge.shortLabel, "CI OK")
+
+        // Direct unit assertions on WidgetCIBuildCounts.fromHubEnvelope edge cases.
+        XCTAssertNil(WidgetCIBuildCounts.fromHubEnvelope(items: [], unseenFailedCount: 0, hostStatuses: nil))
+        XCTAssertNil(WidgetCIBuildCounts.fromHubEnvelope(items: [], unseenFailedCount: 0, hostStatuses: []))
+        XCTAssertNil(WidgetCIBuildCounts.fromHubEnvelope(items: [], unseenFailedCount: 0, hostStatuses: ["unreachable", "unavailable"]))
+        XCTAssertNil(WidgetCIBuildCounts.fromHubEnvelope(items: [(state: "passed", unseen: false)], unseenFailedCount: 0, hostStatuses: ["ok", "unreachable"]))
+        XCTAssertEqual(
+            WidgetCIBuildCounts.fromHubEnvelope(items: [(state: "failed", unseen: true)], unseenFailedCount: 1, hostStatuses: ["ok", "unreachable"]),
+            WidgetCIBuildCounts(running: 0, passed: 0, failed: 1)
+        )
+        XCTAssertEqual(
+            WidgetCIBuildCounts.fromHubEnvelope(items: [], unseenFailedCount: 0, hostStatuses: ["ok", "ok"]),
+            .zero
+        )
+    }
 }

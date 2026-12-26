@@ -209,6 +209,39 @@ public struct WidgetCIBuildCounts: Codable, Equatable, Hashable, Sendable {
         let effectiveFailed = unseenFailedCount.map { max(0, $0) } ?? failedFromItems
         return WidgetCIBuildCounts(running: running, passed: passed, failed: effectiveFailed)
     }
+
+    /// Aggregates counts-only CI build totals from a Hub `GET /api/hub/ci/agent-builds`
+    /// response (`HubAgentBuildsResponse`), validating per-host probe statuses in `hosts[]`.
+    ///
+    /// Hub returns HTTP 200 even when hosts are `unreachable` or `unavailable` and omits
+    /// their builds from `items`. Unseen failures reported by `ok` hosts are always surfaced;
+    /// if there are none and any host is non-`ok` (or no host is `ok`), returns `nil` (unknown)
+    /// so `WidgetSummaryMapper.resolveCIStatus` retains previous known counts (with age) or
+    /// hides the CI badge instead of turning an unreachable host into "CI OK".
+    public static func fromHubEnvelope(
+        items: [(state: String, unseen: Bool?)],
+        unseenFailedCount: Int?,
+        hostStatuses: [String]?
+    ) -> WidgetCIBuildCounts? {
+        guard let hostStatuses, !hostStatuses.isEmpty else {
+            return nil
+        }
+        let normalizedStatuses = hostStatuses.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        let okHostCount = normalizedStatuses.filter { $0 == "ok" }.count
+        guard okHostCount > 0 else {
+            return nil
+        }
+        let counts = fromEnvelope(items: items, unseenFailedCount: unseenFailedCount)
+        if counts.failed > 0 {
+            return counts
+        }
+        if okHostCount < normalizedStatuses.count {
+            return nil
+        }
+        return counts
+    }
 }
 
 /// Counts-only snapshot rendered by Home Screen, Lock Screen, and StandBy widgets
@@ -869,8 +902,9 @@ public struct WidgetSummaryClient: Sendable {
     }
 
     /// Fetches counts-only CI build totals. Returns `nil` (unknown) on any HTTP error,
-    /// timeout, network failure, redirect block, or decode failure so callers never
-    /// conflate a failed CI check with "CI OK".
+    /// timeout, network failure, redirect block, decode failure, or Hub host-probe
+    /// degradation (`unreachable`/`unavailable` with no failures reported by `ok` hosts,
+    /// or zero `ok` hosts) so callers never conflate an unreachable host with "CI OK".
     private func fetchCIBuildCounts(
         for profile: ServerProfile,
         originGuard: OriginGuard,
@@ -880,9 +914,13 @@ public struct WidgetSummaryClient: Sendable {
             let state: String
             let unseen: Bool?
         }
+        struct HubCIBuildHostStatusOnlyDTO: Decodable {
+            let status: String
+        }
         struct CIBuildsEnvelopeDTO: Decodable {
             let items: [CIBuildItemStateOnlyDTO]
             let unseenFailedCount: Int?
+            let hosts: [HubCIBuildHostStatusOnlyDTO]?
         }
 
         guard let request = Self.makeCIRequest(for: profile, cookieHeader: cookieHeader) else {
@@ -894,8 +932,16 @@ public struct WidgetSummaryClient: Sendable {
                   let decoded = try? JSONDecoder().decode(CIBuildsEnvelopeDTO.self, from: data) else {
                 return nil
             }
+            let items = decoded.items.map { (state: $0.state, unseen: $0.unseen) }
+            if profile.kind == .hub {
+                return WidgetCIBuildCounts.fromHubEnvelope(
+                    items: items,
+                    unseenFailedCount: decoded.unseenFailedCount,
+                    hostStatuses: decoded.hosts?.map(\.status)
+                )
+            }
             return WidgetCIBuildCounts.fromEnvelope(
-                items: decoded.items.map { (state: $0.state, unseen: $0.unseen) },
+                items: items,
                 unseenFailedCount: decoded.unseenFailedCount
             )
         } catch {
