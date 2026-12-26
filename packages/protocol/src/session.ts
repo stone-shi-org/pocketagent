@@ -1250,3 +1250,56 @@ export const SessionArtifactsResponse = z.object({
   artifacts: z.array(SessionArtifact),
 });
 export type SessionArtifactsResponse = z.infer<typeof SessionArtifactsResponse>;
+
+/** PA-362: Bounds for `GET /api/sessions/:id/diff?maxChars=`. */
+export const SESSION_DIFF_MIN_MAX_CHARS = 500;
+export const SESSION_DIFF_MAX_MAX_CHARS = 200_000;
+export const SESSION_DIFF_DEFAULT_MAX_CHARS = 40_000;
+
+export function clampSessionDiffMaxChars(value?: number): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return SESSION_DIFF_DEFAULT_MAX_CHARS;
+  }
+  const truncated = Math.trunc(value);
+  return Math.max(SESSION_DIFF_MIN_MAX_CHARS, Math.min(SESSION_DIFF_MAX_MAX_CHARS, truncated));
+}
+
+export const SessionDiffFileStatus = z.enum([
+  'modified',
+  'added',
+  'deleted',
+  'renamed',
+  'copied',
+  'untracked',
+  'unmerged',
+  'typechanged',
+  'unknown',
+]);
+export type SessionDiffFileStatus = z.infer<typeof SessionDiffFileStatus>;
+
+export const SessionDiffFile = z.object({
+  path: z.string(),
+  oldPath: z.string().nullable().optional(),
+  /** Two-character `git status --porcelain=v1` XY status code (e.g. `" M"`, `"A "`, `"??"`). */
+  code: z.string(),
+  status: SessionDiffFileStatus,
+  staged: z.boolean(),
+  unstaged: z.boolean(),
+  additions: z.number().int().nonnegative().nullable().optional(),
+  deletions: z.number().int().nonnegative().nullable().optional(),
+  binary: z.boolean().optional(),
+});
+export type SessionDiffFile = z.infer<typeof SessionDiffFile>;
+
+/**
+ * PA-362: Read-only git status & unified diff snapshot for a coding session's
+ * workspace-contained working directory (`GET /api/sessions/:id/diff`).
+ */
+export const SessionDiffResponse = z.object({
+  cwd: z.string(),
+  status: z.string(),
+  files: z.array(SessionDiffFile),
+  diff: z.string(),
+  truncated: z.boolean(),
+});
+export type SessionDiffResponse = z.infer<typeof SessionDiffResponse>;

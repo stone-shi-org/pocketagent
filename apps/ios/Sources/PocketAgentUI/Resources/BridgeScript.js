@@ -178,6 +178,9 @@
   const VOICE_CAPTION_ROLES = new Set(['user', 'assistant']);
   const SPOKEN_CUE_KINDS = new Set(['agent-finished', 'approval-needed', 'build-failed', 'build-passed']);
   const ATTENTION_INBOX_SECTIONS = new Set(['approvals', 'ci', 'digest']);
+  const DIFF_VIEWER_KINDS = new Set(['session', 'planner']);
+  const DIFF_VIEWER_TABS = new Set(['diff', 'artifacts']);
+  const TERMINAL_TRACKPAD_MODES = new Set(['arrows', 'tmux-scroll']);
   const LIVE_TEXT_MODES = new Set(['text', 'barcode', 'all']);
   const PIP_SOURCE_KINDS = new Set(['idle', 'agent', 'ci']);
   const PIP_PHASES = new Set(['idle', 'running', 'waiting_approval', 'passed', 'failed']);
@@ -340,6 +343,8 @@
     attentionInbox: Boolean(rawCaps.attentionInbox),
     liveTextScanner: Boolean(rawCaps.liveTextScanner),
     pipStatusMonitor: Boolean(rawCaps.pipStatusMonitor),
+    diffViewer: Boolean(rawCaps.diffViewer),
+    terminalControls: Boolean(rawCaps.terminalControls),
   });
 
   const configuredServerId =
@@ -895,6 +900,63 @@
       }
       post(payload);
     },
+    openDiffViewer: function openDiffViewer(options) {
+      if (!capabilities.diffViewer || !options || typeof options !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const sessionId = typeof options.sessionId === 'string' ? options.sessionId.trim() : '';
+      if (!OPAQUE_ID_RE.test(sessionId)) return;
+      const payload = { type: 'openDiffViewer', sessionId };
+      if (typeof options.hostId === 'string') {
+        const hostId = options.hostId.trim();
+        if (hostId) {
+          if (!OPAQUE_ID_RE.test(hostId)) return;
+          payload.hostId = hostId;
+        }
+      }
+      if (typeof options.initialPath === 'string') {
+        const cleanPath = options.initialPath.trim().replace(/\\/g, '/');
+        if (cleanPath) {
+          if (
+            cleanPath.startsWith('/') ||
+            /[\x00-\x1f\x7f]/.test(cleanPath) ||
+            utf8ByteLength(cleanPath) > 512 ||
+            cleanPath.split('/').some(function (seg) {
+              return seg === '..';
+            })
+          ) {
+            return;
+          }
+          payload.initialPath = cleanPath;
+        }
+      }
+      if (typeof options.kind === 'string' && DIFF_VIEWER_KINDS.has(options.kind)) {
+        payload.kind = options.kind;
+      }
+      if (typeof options.initialTab === 'string' && DIFF_VIEWER_TABS.has(options.initialTab)) {
+        payload.initialTab = options.initialTab;
+      }
+      post(payload);
+    },
+    setTerminalTrackpadMode: function setTerminalTrackpadMode(options) {
+      if (!capabilities.terminalControls || !options || typeof options !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const payload = {
+        type: 'setTerminalTrackpadMode',
+        enabled: Boolean(options.enabled),
+      };
+      if (typeof options.mode === 'string' && TERMINAL_TRACKPAD_MODES.has(options.mode)) {
+        payload.mode = options.mode;
+      }
+      post(payload);
+    },
     showToast: function showToast(input) {
       if (!input || typeof input !== 'object') return;
       if (typeof input.kind !== 'string' || !TOAST_KINDS.has(input.kind)) return;
@@ -1257,5 +1319,15 @@
     });
   } catch {
     window.__pocketAgentNative = bridge;
+  }
+  try {
+    Object.defineProperty(window, 'pocketAgentNative', {
+      value: bridge,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {
+    window.pocketAgentNative = bridge;
   }
 })(typeof __PA_BRIDGE_CONFIG__ === 'object' ? __PA_BRIDGE_CONFIG__ : null);

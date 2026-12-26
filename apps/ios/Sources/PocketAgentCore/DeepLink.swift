@@ -42,6 +42,7 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
     case openSwitcher
     case openRoute(rawRoute: String, hostID: String?)
     case quickAction(QuickAction, hostID: String?)
+    case openDiffViewer(DiffViewerOpenRequest)
 
     public static func parse(_ url: URL) -> PocketAgentDeepLink? {
         guard url.scheme?.lowercased() == "pocketagent" else { return nil }
@@ -76,6 +77,8 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .quickAction(.scanDocument, hostID: hostParam)
         case "meeting-recorder", "meetingrecorder", "record-meeting", "meeting":
             return .quickAction(.meetingRecorder, hostID: hostParam)
+        case "diff", "diff-viewer":
+            return parseDiffViewer(queryItems: queryItems, hostID: hostParam)
         case "pair":
             guard case .success(let payload) = QRPairingParser.parse(url) else {
                 return nil
@@ -106,6 +109,51 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
         }
         let name = trimmedQueryValue("name", in: queryItems)
         return .prefillServer(urlString: normalized, name: name)
+    }
+
+    private static func parseDiffViewer(
+        queryItems: [URLQueryItem],
+        hostID: String?
+    ) -> PocketAgentDeepLink? {
+        let rawSession = trimmedQueryValue("session", in: queryItems)
+            ?? trimmedQueryValue("sessionId", in: queryItems)
+        guard let sessionID = rawSession,
+              NativeChromeValidator.isValidOpaqueID(sessionID) else {
+            return nil
+        }
+        var safeHost: String?
+        if let hostID {
+            guard NativeChromeValidator.isValidOpaqueID(hostID) else { return nil }
+            safeHost = hostID
+        }
+        var safePath: String?
+        if let rawPath = trimmedQueryValue("path", in: queryItems) {
+            guard let validated = try? DiffViewerRequestValidator.validateOptionalRelativePath(rawPath) else {
+                return nil
+            }
+            safePath = validated
+        }
+        let kind: DiffViewerTargetKind
+        if let rawKind = trimmedQueryValue("kind", in: queryItems) {
+            guard let parsed = DiffViewerTargetKind(rawValue: rawKind.lowercased()) else { return nil }
+            kind = parsed
+        } else {
+            kind = .session
+        }
+        let initialTab: DiffViewerTab
+        if let rawTab = trimmedQueryValue("tab", in: queryItems) {
+            guard let parsed = DiffViewerTab(rawValue: rawTab.lowercased()) else { return nil }
+            initialTab = parsed
+        } else {
+            initialTab = kind == .plannerChat ? .artifacts : .diff
+        }
+        return .openDiffViewer(DiffViewerOpenRequest(
+            sessionId: sessionID,
+            hostId: safeHost,
+            initialPath: safePath,
+            kind: kind,
+            initialTab: initialTab
+        ))
     }
 
     private static func parseQuickActionShorthand(_ raw: String) -> QuickAction? {

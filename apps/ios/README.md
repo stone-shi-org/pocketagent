@@ -59,7 +59,8 @@ apps/ios/
 │   │                             #   OnDeviceSpeechPolicy, AttentionInbox, QRPairing, HomeQuickActions,
 │   │                             #   HandoffManager, PiPStatusPolicy, ExternalDisplayLayout,
 │   │                             #   DiagnosticsSnapshot, StandByWidgetModel, MacCompanion,
-│   │                             #   MeetingRecorderStore, PocketAgentEntityCache
+│   │                             #   MacCompanion, MeetingRecorderStore, PocketAgentEntityCache,
+│   │                             #   GitDiffParser, DiffViewerModels, TerminalMacroStore
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -73,6 +74,7 @@ apps/ios/
 │   │   │                         #   MeetingRecorderView, PocketAgentEntities, HeadlessPocketAgentIntents,
 │   │   │                         #   QuickLookPresenter, CommandPaletteStore, CommandPaletteView,
 │   │   │                         #   DropTargetController, OfflineNotesStore, OfflineReaderView,
+│   │   │                         #   TerminalMacroBarView, NativeDiffViewerView,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
@@ -92,14 +94,15 @@ apps/ios/
                                   #   HomeQuickActionsTests, HandoffManagerTests,
                                   #   DiagnosticsSnapshotTests, StandByWidgetModelTests,
                                   #   MacCompanionTests, MeetingRecorderStoreTests,
-                                  #   PocketAgentEntitiesTests, ...)
+                                  #   PocketAgentEntitiesTests, GitDiffParserTests,
+                                  #   TerminalMacroStoreTests, ...)
 ```
 
 ### Key shell behaviors
 
 - **Top-level document & persistent cookies:** Loads the configured Hub/server URL as a top-level document (preserving `X-Frame-Options: DENY` and `APP_CSP`) using `WKWebsiteDataStore.default()`, so `HttpOnly` session cookies (`pocketagent_sid` / `pocketagent_hub_sid`) and sliding expiry survive force-quit and relaunch.
 - **Keyboard & gesture compatibility:** Applies `.ignoresSafeArea(.keyboard)` on `WebShellView` so WebKit shrinks `window.visualViewport` cleanly for `useVisualViewportBox` and `MobileKeyBar` without double-shrinking, and disables `allowsBackForwardNavigationGestures` so Notes sidebar swipes and Ink canvas gestures are unaffected.
-- **Origin-scoped JS↔Swift bridge:** `BridgeScript.js` is injected via `WKUserContentController` at `.atDocumentStart` (main frame only, outside page CSP `script-src`) tagging `document.documentElement` with `ios-native` (plus `ios-native-ipad` on iPad) on the allowed origin only and exposing `window.__pocketAgentNative` (`platform`, `appVersion`, `serverId`, `capabilities`, `setAudioActive`, `notify`, `openWindow`, `setTerminalFocused`, `openServerSwitcher`, `setAuthenticated`, `openNativeInkSheet`, `syncLiveActivity`, `endLiveActivity`, `openDocumentScanner`, `syncSpotlightItems`, `haptic`, `setSwipeBackEnabled`, `setThemeSurface`, `syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`, `syncVoiceState`, `showToast`, `setWindowTitle`, `setKeepAwake`, `openQuickLook`, `syncCommandPaletteIndex`, `syncOfflineNote`, `openVoiceMode`, `announceStatusCue`, `openAttentionInbox`, `openLiveTextScanner`, `setPiPMonitor`, `syncPiPStatus`). `NativeBridgeHandler` validates every message against `frameInfo.isMainFrame == true` and `OriginGuard` (exact active server/Hub origin, rejecting subframes, cross-origin frames, and unsafe/cross-origin URLs). Native → Web events (`pocketagent:native-key`, `pocketagent:navigate`, `pocketagent:native-ink-result`, `pocketagent:native-scan-result`, `pocketagent:native-live-text-result`, `pocketagent:native-quicklook-result`, `pocketagent:native-spotlight-resync`, `pocketagent:native-command-palette-resync`, `pocketagent:native-drop`, `pocketagent:native-offline-notes-resync`, `pocketagent:native-chrome-action`, `pocketagent:attention-inbox-action`, `pocketagent:network-change`, `pocketagent:terminal-zoom`) are only dispatched when the committed main-frame URL matches `OriginGuard`. `apps/web/src/native-bridge.ts` is a strict no-op with zero listeners in regular browsers.
+- **Origin-scoped JS↔Swift bridge:** `BridgeScript.js` is injected via `WKUserContentController` at `.atDocumentStart` (main frame only, outside page CSP `script-src`) tagging `document.documentElement` with `ios-native` (plus `ios-native-ipad` on iPad) on the allowed origin only and exposing `window.__pocketAgentNative` (`platform`, `appVersion`, `serverId`, `capabilities`, `setAudioActive`, `notify`, `openWindow`, `setTerminalFocused`, `openServerSwitcher`, `setAuthenticated`, `openNativeInkSheet`, `syncLiveActivity`, `endLiveActivity`, `openDocumentScanner`, `syncSpotlightItems`, `haptic`, `setSwipeBackEnabled`, `setThemeSurface`, `syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`, `syncVoiceState`, `showToast`, `setWindowTitle`, `setKeepAwake`, `openQuickLook`, `syncCommandPaletteIndex`, `syncOfflineNote`, `openVoiceMode`, `announceStatusCue`, `openAttentionInbox`, `openLiveTextScanner`, `setPiPMonitor`, `syncPiPStatus`, `openDiffViewer`, `setTerminalTrackpadMode`; also aliased as `window.pocketAgentNative` on the allowed main-frame origin). `NativeBridgeHandler` validates every message against `frameInfo.isMainFrame == true` and `OriginGuard` (exact active server/Hub origin, rejecting subframes, cross-origin frames, and unsafe/cross-origin URLs). Native → Web events (`pocketagent:native-key`, `pocketagent:navigate`, `pocketagent:native-ink-result`, `pocketagent:native-scan-result`, `pocketagent:native-live-text-result`, `pocketagent:native-quicklook-result`, `pocketagent:native-spotlight-resync`, `pocketagent:native-command-palette-resync`, `pocketagent:native-drop`, `pocketagent:native-offline-notes-resync`, `pocketagent:native-chrome-action`, `pocketagent:attention-inbox-action`, `pocketagent:native-diff-ask-agent`, `pocketagent:network-change`, `pocketagent:terminal-zoom`) are only dispatched when the committed main-frame URL matches `OriginGuard`. `apps/web/src/native-bridge.ts` is a strict no-op with zero listeners in regular browsers.
 - **iPadOS multi-window & breakout routing:** `WindowGroup(id:for: WindowLaunchRequest.self)` opens independent `UIWindowScene`s on iPadOS Split View / Stage Manager sharing `WKWebsiteDataStore.default()` cookies. `window.open` / `target="_blank"` is intercepted in `PocketWebUIDelegate`: same-origin URLs (including `#/breakout/notes/...`, `#/breakout/ink/...`, `#/h/<id>/...`, `/code/`) open a new window on iPad, or an in-app sheet (with *Open in Main* / *Done*) or in-place navigation on iPhone; external `http(s)` links open in `SFSafariViewController`.
 - **Hardware keyboard capture, iPad hold-`⌘` Shortcut HUD & native menu bar (PA-335 / PA-349):** `HardwareKeyCatalog` (Foundation-only) and `HardwareKeyRouter` register `UIKeyCommand`s with non-empty `discoverabilityTitle` and `wantsPriorityOverSystemBehavior = true` alongside SwiftUI `PocketAgentMenuCommands` (`.commands` in `PocketAgentApp.swift`) and UIKit `UIMenuBuilder` menus grouped into **PocketAgent**, **Navigation** (`⌘K` Quick Search / Command, `⌘R` Reload, `⌘⇧S` Server Switcher, `⌘[` Back), **Session** (`Esc` Escape, `Ctrl+C` Interrupt, `Ctrl+D` EOF, `Ctrl+Z` Suspend, `Ctrl+L` Clear, `Ctrl+R` History Search), and **Window** (`⌘N` New Window on iPad). Holding **`⌘`** on an iPad Magic Keyboard displays Apple's native shortcut HUD overlay; all menu items and key commands obey `AppLockPolicy` (blocked while locked). While `TerminalPage` holds focus (`setTerminalFocused(true)`), `PocketWKWebView` hides iOS's Undo/Redo/Paste `inputAssistantItem` shortcut bar so `MobileKeyBar` stays unobstructed.
 - **VisionKit document & whiteboard scanner (PA-349, `FreeDev` + `PaidRelease`):** `DocumentScannerView.swift` (`#if canImport(VisionKit)`, zero paid entitlements, reuses `NSCameraUsageDescription`) advertises `capabilities.documentScanner` (`VNDocumentCameraViewController.isSupported`) and handles `openDocumentScanner({ requestId, outputFormat: 'pdf' | 'jpeg', maxPages?: number })` (capped at 1..20 pages and 12 MiB total in-memory payload). Scanned pages are normalized and rendered strictly in memory into a multi-page PDF or JPEG page array, returned over `pocketagent:native-scan-result` after re-checking `OriginGuard`, and never written to disk; Cancel leaves UI untouched and App Lock denies opening (or dismisses active scans cleanly). `NotesQuickCaptureSheet` and `PromptBox`'s `AttachButton` picker expose **Scan Document** only when `capabilities.documentScanner === true` (strict no-op in regular browsers).
@@ -533,6 +536,35 @@ If distributing publicly on the App Store as a bring-your-own-server client:
               report *"Approval needed — open PocketAgent to review."* (never auto-approving), engaging App Lock causes
               pickers and intents to refuse with *"Unlock PocketAgent to continue."*, and logging out or switching
               servers clears cached entities immediately.
+      - [ ] Native terminal touch trackpad, custom command macro strip & SwiftUI Git Diff / artifact reviewer (PA-362,
+            physical iPhone & iPad via `mbp` using `FreeDev` / `FreeRelease` / `PaidRelease`):
+            - Regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), install onto physical iPhone and iPad via
+              `./scripts/install-device.sh --all`, and connect to a live PocketAgent server or Hub (`FreeDev`/
+              `FreeRelease` require zero paid entitlements).
+            - **Touch Trackpad Mode (`TerminalPage`):** Open a live PTY terminal session, toggle **Trackpad** ON (via
+              the `Pad` header pill or the native macro bar), slide one finger horizontally/vertically in **Arrows**
+              mode (`\x1b[A/B/C/D`) to confirm discrete cursor moves with crisp `.selection` haptic detents, then switch
+              to **Scroll** mode inside `tmux` copy-mode (`Ctrl+B [`) to verify smooth scroll steps. Navigate to Notes,
+              Ink, and Structured Chat to confirm Trackpad Mode automatically disables and never hijacks normal
+              scrolling or drawing.
+            - **Custom Command Macro Strip & Editor:** Verify the compact native pill bar renders above `MobileKeyBar`
+              without occluding terminal rows (both with soft keyboard hidden and visible). Tap default macros
+              (`git status`, `git diff`, `tmux ls`, `Ctrl+B [`, `Ctrl+C`) and verify execution in `xterm.js`. Open
+              **Edit**, add a custom command macro, reorder and delete macros, close and relaunch the app to verify
+              local persistence, and confirm secret-like inputs (e.g. `Authorization: Bearer ...` / `sk-...`) are
+              rejected.
+            - **Native SwiftUI Git Diff & Artifact Reviewer:** On a session with staged, unstaged, renamed, new,
+              deleted, and binary changes, tap **Diff** in `TerminalPage`, `AgentPane`, or `AttentionInboxView` (or open
+              `pocketagent://diff?session=<id>[&host=<hostId>]`). Verify unified diff rendering with colored gutter line
+              numbers, file jumper, and Prev/Next hunk controls on iPhone; on iPad (portrait & landscape), toggle
+              **Side-by-Side** split view and verify aligned old/new gutters. Tap any diff line and choose **Ask Agent
+              about this line** — verify PocketAgent routes to the session and pre-fills `PromptBox` with
+              `<file>:<line>` + snippet **without auto-sending**. Switch to the **Artifacts** tab and open a session or
+              planner artifact in native Quick Look.
+            - **App Lock & Zero Persistence:** Enable Face ID / passcode App Lock while `NativeDiffViewerView` is open
+              and while `Trackpad` is active; verify the diff viewer dismisses immediately, memory caches clear,
+              trackpad turns off, `pocketagent://diff` defers until unlock, and neither terminal output nor diff content
+              is written to disk, `UserDefaults`, App Group, Spotlight, or iCloud.
 
 ---
 

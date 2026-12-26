@@ -80,6 +80,13 @@ struct PocketAgentMacApp: App {
             NotificationCenter.default.post(name: .pocketAgentMacShowServerSwitcher, object: nil)
         case .prefillServer, .pairServer:
             appState.openMainWindow()
+        case .openDiffViewer(let req):
+            let route = AttentionInboxRequestBuilder.buildSessionHashRoute(
+                agentKind: req.kind == .plannerChat ? .pocket : .coding,
+                sessionID: req.sessionId,
+                hostID: req.hostId
+            )
+            appState.openRouteInWindow(route, preferNewWindow: false)
         }
     }
 }

@@ -32,7 +32,7 @@ import {
   isMissingAdoptTargetError,
   RecreateShellDialog,
 } from '../components/RecreateShellDialog.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { useVisualViewportBox } from '../hooks/useVisualViewportBox.js';
 import { computeCursorScrollTop } from '../terminal/viewport.js';
 import {
@@ -95,6 +95,7 @@ export function TerminalPage({
 }: Props): JSX.Element {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   const [coarse] = useState(
     () =>
       typeof window !== 'undefined' &&
@@ -173,6 +174,7 @@ export function TerminalPage({
   const [stopping, setStopping] = useState(false);
   const [reattaching, setReattaching] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
+  const [trackpadEnabled, setTrackpadEnabled] = useState(false);
   const [recreatePrompt, setRecreatePrompt] = useState<{
     sessionName: string;
     cwd: string;
@@ -221,8 +223,15 @@ export function TerminalPage({
       }
       const seq = resolveNativeTerminalSequence(detail);
       if (seq && connRef.current) {
+        const isTouchSource = detail.source === 'macro' || detail.source === 'trackpad';
+        const wasFocused = Boolean(
+          term?.textarea && typeof document !== 'undefined' && document.activeElement === term.textarea,
+        );
         connRef.current.sendInput(seq);
-        term?.focus();
+        // Touch macros and trackpad slides should not raise the soft keyboard if dismissed.
+        if (!isTouchSource || wasFocused) {
+          term?.focus();
+        }
         event.preventDefault();
       }
     });
@@ -544,6 +553,17 @@ export function TerminalPage({
     return acquireNativeKeepAwake();
   }, [keepAwake, active, keepAwakeAlive, connection]);
 
+  // PA-362: Opt-in native Touch Trackpad Mode — enabled strictly while this
+  // PTY terminal is active & connected, always reset on unmount/disconnect.
+  useEffect(() => {
+    if (!nativeBridge.capabilities.terminalControls) return;
+    const shouldEnable = trackpadEnabled && active && keepAwakeAlive && connection === 'connected';
+    nativeBridge.setTerminalTrackpadMode({ enabled: shouldEnable });
+    return () => {
+      nativeBridge.setTerminalTrackpadMode({ enabled: false });
+    };
+  }, [trackpadEnabled, active, keepAwakeAlive, connection]);
+
   // ---- Responsive sizing ---------------------------------------------------
   const applyFit = useCallback((force = false) => {
     const fit = fitRef.current;
@@ -831,6 +851,43 @@ export function TerminalPage({
           <ConnectionBadge state={connection} />
           <StatusBadge status={status} />
         </div>
+        {isNativeApp() && nativeBridge.capabilities.terminalControls && alive && (
+          <button
+            type="button"
+            className={`icon-btn${trackpadEnabled ? ' active' : ''}`}
+            aria-pressed={trackpadEnabled}
+            aria-label={trackpadEnabled ? 'Disable touch trackpad mode' : 'Enable touch trackpad mode'}
+            title={
+              trackpadEnabled
+                ? 'Touch Trackpad active: slide to send cursor/scroll keys'
+                : 'Enable one-finger Touch Trackpad cursor & scroll mode'
+            }
+            onClick={() => {
+              nativeBridge.haptic('selection');
+              setTrackpadEnabled((v) => !v);
+            }}
+          >
+            {trackpadEnabled ? 'Pad ON' : 'Pad'}
+          </button>
+        )}
+        {isNativeApp() && nativeBridge.capabilities.diffViewer && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Open native Git Diff viewer"
+            title="Review working-tree Git Diff"
+            onClick={() => {
+              nativeBridge.haptic('light');
+              nativeBridge.openDiffViewer({
+                sessionId,
+                ...(hubHostId ? { hostId: hubHostId } : {}),
+                kind: 'session',
+              });
+            }}
+          >
+            Diff
+          </button>
+        )}
         {isNativeApp() && alive && (
           <button
             type="button"

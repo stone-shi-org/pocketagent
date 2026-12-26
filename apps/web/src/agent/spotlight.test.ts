@@ -46,6 +46,8 @@ function installBridge(spotlight: boolean, serverId = 'srv-uuid-1') {
       attentionInbox: false,
       liveTextScanner: false,
       pipStatusMonitor: false,
+      diffViewer: false,
+      terminalControls: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

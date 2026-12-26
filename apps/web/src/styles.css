@@ -1591,6 +1591,11 @@ input[type='number']::-webkit-outer-spin-button {
   flex: 0 0 auto;
 }
 
+/* PA-362: Reserve 38px above MobileKeyBar strictly while native iOS TerminalMacroBarView is shown. */
+html.ios-native[data-native-macro-bar='visible'] .terminal-page--pty .keybar {
+  margin-top: 38px;
+}
+
 .keybar::-webkit-scrollbar {
   display: none;
 }

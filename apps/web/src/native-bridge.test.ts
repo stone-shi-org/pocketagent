@@ -13,6 +13,7 @@ import {
   NATIVE_ATTENTION_INBOX_ACTION_EVENT,
   NATIVE_CHROME_ACTION_EVENT,
   NATIVE_COMMAND_PALETTE_RESYNC_EVENT,
+  NATIVE_DIFF_ASK_AGENT_EVENT,
   NATIVE_DROP_EVENT,
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
@@ -25,8 +26,10 @@ import {
   NATIVE_SPOTLIGHT_RESYNC_EVENT,
   NATIVE_TERMINAL_ZOOM_EVENT,
   acquireNativeKeepAwake,
+  clearPendingDiffAskAgent,
   clearPendingOpenDailyNote,
   clearPendingVoiceAssist,
+  consumePendingDiffAskAgent,
   consumePendingNotesQuickCapture,
   consumePendingOpenDailyNote,
   consumePendingPlannerChatVoiceStart,
@@ -41,6 +44,7 @@ import {
   resetNativeBridgePendingState,
   resetNativeKeepAwakeLeases,
   resolveNativeTerminalSequence,
+  subscribeDiffAskAgent,
   subscribeNotesQuickCapture,
   subscribeOpenDailyNote,
   subscribePlannerChatVoiceStart,
@@ -72,7 +76,14 @@ function createFakeWindow(bridge?: PocketAgentNativeBridge) {
   const target = new EventTarget();
   const addSpy = vi.spyOn(target, 'addEventListener');
   const removeSpy = vi.spyOn(target, 'removeEventListener');
-  const win = {
+  const win: {
+    __pocketAgentNative: PocketAgentNativeBridge | undefined;
+    pocketAgentNative?: PocketAgentNativeBridge;
+    location: { hash: string; origin: string; pathname: string };
+    addEventListener: typeof target.addEventListener;
+    removeEventListener: typeof target.removeEventListener;
+    dispatchEvent: typeof target.dispatchEvent;
+  } = {
     __pocketAgentNative: bridge,
     location: { hash: '#/', origin: 'https://hub.example.com', pathname: '/' },
     addEventListener: target.addEventListener.bind(target),
@@ -118,6 +129,8 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       attentionInbox: false,
       liveTextScanner: false,
       pipStatusMonitor: false,
+      diffViewer: false,
+      terminalControls: false,
       ...caps,
     },
     setAudioActive,
@@ -174,6 +187,8 @@ describe('native-bridge (PA-335)', () => {
       attentionInbox: false,
       liveTextScanner: false,
       pipStatusMonitor: false,
+      diffViewer: false,
+      terminalControls: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -2565,6 +2580,8 @@ describe('native-bridge (PA-335)', () => {
         attentionInbox: true,
         liveTextScanner: false,
         pipStatusMonitor: false,
+        diffViewer: false,
+        terminalControls: false,
       },
       setAudioActive: vi.fn(),
       notify: vi.fn(),
@@ -3023,5 +3040,167 @@ describe('native-bridge (PA-335)', () => {
     });
     expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
     expect(subframe.classes.size).toBe(0);
+  });
+
+  it('keeps PA-362 openDiffViewer, setTerminalTrackpadMode, and diff ask-agent events strict no-ops in regular browsers and validates in native shell', () => {
+    // 1. Regular browser (no __pocketAgentNative): strict no-op, zero listeners attached.
+    const { win: browserWin, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = browserWin;
+    expect(nativeBridge.capabilities.diffViewer).toBe(false);
+    expect(nativeBridge.capabilities.terminalControls).toBe(false);
+    expect(() =>
+      nativeBridge.openDiffViewer({ sessionId: 'sess-1', hostId: 'dev01', initialPath: 'src/a.ts' }),
+    ).not.toThrow();
+    expect(() =>
+      nativeBridge.setTerminalTrackpadMode({ enabled: true, mode: 'arrows' }),
+    ).not.toThrow();
+    const browserAskListener = vi.fn();
+    const unsubAskBrowser = nativeBridge.onDiffAskAgent(browserAskListener);
+    const unsubSubBrowser = subscribeDiffAskAgent(browserAskListener);
+    expect(addSpy).not.toHaveBeenCalled();
+    unsubAskBrowser();
+    unsubSubBrowser();
+
+    // 2. Native shell with capabilities enabled.
+    const openDiffViewer = vi.fn();
+    const setTerminalTrackpadMode = vi.fn();
+    const { bridge } = makeMockBridge({ diffViewer: true, terminalControls: true });
+    bridge.openDiffViewer = openDiffViewer;
+    bridge.setTerminalTrackpadMode = setTerminalTrackpadMode;
+    const { win: nativeWin, target } = createFakeWindow(bridge);
+    (globalThis as unknown as { window: unknown }).window = nativeWin;
+
+    nativeBridge.openDiffViewer({
+      sessionId: 'sess-42',
+      hostId: 'dev01',
+      initialPath: 'src/index.ts',
+      kind: 'session',
+      initialTab: 'diff',
+    });
+    expect(openDiffViewer).toHaveBeenCalledWith({
+      sessionId: 'sess-42',
+      hostId: 'dev01',
+      initialPath: 'src/index.ts',
+      kind: 'session',
+      initialTab: 'diff',
+    });
+
+    // Rejects invalid sessionId and path traversal initialPath.
+    openDiffViewer.mockClear();
+    nativeBridge.openDiffViewer({ sessionId: '../escape' });
+    nativeBridge.openDiffViewer({ sessionId: 'sess-42', initialPath: '../secret.txt' });
+    nativeBridge.openDiffViewer({ sessionId: 'sess-42', initialPath: '/etc/passwd' });
+    expect(openDiffViewer).not.toHaveBeenCalled();
+
+    // Trackpad mode forwarding & closed-enum validation.
+    nativeBridge.setTerminalTrackpadMode({ enabled: true, mode: 'tmux-scroll' });
+    nativeBridge.setTerminalTrackpadMode({ enabled: false, mode: 'bogus' as 'arrows' });
+    expect(setTerminalTrackpadMode).toHaveBeenNthCalledWith(1, {
+      enabled: true,
+      mode: 'tmux-scroll',
+    });
+    expect(setTerminalTrackpadMode).toHaveBeenNthCalledWith(2, { enabled: false });
+
+    // Native -> Web pocketagent:native-diff-ask-agent prefill handoff (never auto-sends).
+    const received: unknown[] = [];
+    const cleanup = installNativeBridgeHandlers();
+    const unsubSub = subscribeDiffAskAgent((detail) => received.push(detail));
+    target.dispatchEvent(
+      new CustomEvent(NATIVE_DIFF_ASK_AGENT_EVENT, {
+        detail: {
+          sessionId: 'sess-42',
+          hostId: 'dev01',
+          kind: 'session',
+          filePath: 'src/index.ts',
+          lineNumber: 17,
+          promptText: 'Regarding `src/index.ts:17`:\n```\nconst x = 1;\n```',
+        },
+      }),
+    );
+    expect(received).toHaveLength(1);
+    const pending = consumePendingDiffAskAgent('sess-42');
+    expect(pending?.filePath).toBe('src/index.ts');
+    expect(pending?.lineNumber).toBe(17);
+    expect(consumePendingDiffAskAgent('sess-42')).toBeNull();
+    clearPendingDiffAskAgent();
+    unsubSub();
+    cleanup();
+  });
+
+  it('resolves PA-362 macro and touch-trackpad sequences cleanly in resolveNativeTerminalSequence', () => {
+    expect(
+      resolveNativeTerminalSequence({
+        key: 'Macro',
+        code: 'Macro',
+        sequence: 'git status\r',
+        source: 'macro',
+      }),
+    ).toBe('git status\r');
+    expect(resolveNativeTerminalSequence({ key: 'ArrowUp', source: 'trackpad' })).toBe('\x1b[A');
+    expect(resolveNativeTerminalSequence({ key: 'ArrowDown', source: 'trackpad' })).toBe('\x1b[B');
+    expect(resolveNativeTerminalSequence({ key: 'ArrowRight', source: 'trackpad' })).toBe('\x1b[C');
+    expect(resolveNativeTerminalSequence({ key: 'ArrowLeft', source: 'trackpad' })).toBe('\x1b[D');
+    expect(resolveNativeTerminalSequence({ key: 'PageUp', source: 'trackpad' })).toBe('\x1b[5~');
+    expect(resolveNativeTerminalSequence({ key: 'PageDown', source: 'trackpad' })).toBe('\x1b[6~');
+  });
+
+  it('installs BridgeScript.js PA-362 openDiffViewer and setTerminalTrackpadMode on both __pocketAgentNative and pocketAgentNative', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: Array<Record<string, unknown>> = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        diffViewer: true,
+        terminalControls: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(sandboxWin.pocketAgentNative).toBe(installed);
+    expect(installed.capabilities.diffViewer).toBe(true);
+    expect(installed.capabilities.terminalControls).toBe(true);
+
+    installed.openDiffViewer!({
+      sessionId: 's-123',
+      hostId: 'dev01',
+      initialPath: 'src/app.ts',
+    });
+    // Disallowed traversal path is dropped silently.
+    installed.openDiffViewer!({
+      sessionId: 's-123',
+      initialPath: '../secret',
+    });
+    installed.setTerminalTrackpadMode!({ enabled: true, mode: 'arrows' });
+    installed.setTerminalTrackpadMode!({ enabled: false, mode: 'invalid' as 'arrows' });
+
+    expect(posted).toEqual([
+      {
+        type: 'openDiffViewer',
+        sessionId: 's-123',
+        hostId: 'dev01',
+        initialPath: 'src/app.ts',
+      },
+      { type: 'setTerminalTrackpadMode', enabled: true, mode: 'arrows' },
+      { type: 'setTerminalTrackpadMode', enabled: false },
+    ]);
   });
 });

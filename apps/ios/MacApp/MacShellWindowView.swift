@@ -404,7 +404,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                  .openAttentionInbox,
                  .openLiveTextScanner,
                  .setPiPMonitor,
-                 .syncPiPStatus:
+                 .syncPiPStatus,
+                 .openDiffViewer,
+                 .setTerminalTrackpadMode:
                 // iOS-specific or not advertised on macOS capabilities; safely ignored.
                 break
             }

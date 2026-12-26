@@ -24,6 +24,7 @@ public struct AttentionInboxView: View {
     public let activeHostID: String?
     public let initialSection: AttentionInboxSection?
     public let onOpenRoute: (String) -> Void
+    public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
 
@@ -37,6 +38,7 @@ public struct AttentionInboxView: View {
         activeHostID: String? = nil,
         initialSection: AttentionInboxSection? = nil,
         onOpenRoute: @escaping (String) -> Void,
+        onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
     ) {
@@ -46,6 +48,7 @@ public struct AttentionInboxView: View {
         self.activeHostID = activeHostID
         self.initialSection = initialSection
         self.onOpenRoute = onOpenRoute
+        self.onOpenDiffViewer = onOpenDiffViewer
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
     }
@@ -343,6 +346,29 @@ public struct AttentionInboxView: View {
 
                 Spacer(minLength: 4)
 
+                if item.agentKind == .coding, let onOpenDiffViewer {
+                    Button {
+                        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenDiffViewer(DiffViewerOpenRequest(
+                            sessionId: item.sessionID,
+                            hostId: item.hostID,
+                            kind: .session,
+                            initialTab: .diff
+                        ))
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(6)
+                            .background(PocketTheme.accent.opacity(0.12), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || appLock.isLocked)
+                    .accessibilityLabel("Review git diff for \(item.title)")
+                    .accessibilityIdentifier("inbox.approvalDiff.\(item.sessionID)")
+                }
+
                 if isBusy {
                     ProgressView()
                         .controlSize(.small)
@@ -478,6 +504,28 @@ public struct AttentionInboxView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if let sessionID = item.sessionID, !sessionID.isEmpty, let onOpenDiffViewer {
+                    Button {
+                        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenDiffViewer(DiffViewerOpenRequest(
+                            sessionId: sessionID,
+                            hostId: item.hostID,
+                            kind: .session,
+                            initialTab: .diff
+                        ))
+                    } label: {
+                        Label("Diff", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(PocketTheme.accent)
+                    .pocketPointerEffect(.highlight, in: Capsule())
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("inbox.ci.reviewDiff.\(item.watchID)")
+                }
 
                 Button {
                     guard !appLock.isLocked else { return }

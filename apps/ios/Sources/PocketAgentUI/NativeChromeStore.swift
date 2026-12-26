@@ -19,8 +19,11 @@ public final class NativeChromeStore: ObservableObject {
     @Published public private(set) var voiceMode = VoiceModeState()
     @Published public private(set) var livePill: NativeLiveStatusPillStateMachine
     @Published public private(set) var isLocked: Bool
+    @Published public private(set) var terminalTrackpadEnabled = false
+    @Published public private(set) var terminalTrackpadMode: TerminalTrackpadScrollMode = .arrows
 
     public var onDockVisibilityChanged: ((Bool) -> Void)?
+    public var onTerminalMacroBarVisibilityChanged: ((Bool) -> Void)?
     public var onVoiceNowPlayingChanged: ((VoiceNowPlayingSnapshot?) -> Void)?
 
     private let voiceModeKeepAwakeID = UUID()
@@ -74,6 +77,26 @@ public final class NativeChromeStore: ObservableObject {
         voiceMode.isPresented && !isLocked
     }
 
+    /// True strictly on PTY terminal routes while authenticated, loaded, and unlocked (PA-362).
+    public var isTerminalMacroBarVisible: Bool {
+        dock.nav.routeKind == .terminal
+            && dock.isAuthenticated
+            && !isLocked
+            && !dock.hasLoadError
+            && !dock.isPresentedAsSheet
+    }
+
+    public func setTerminalTrackpad(enabled: Bool, mode: TerminalTrackpadScrollMode? = nil) {
+        if let mode {
+            terminalTrackpadMode = mode
+        }
+        if enabled && isTerminalMacroBarVisible && AppLockPolicy.allowsTerminalTrackpad(isLocked: isLocked) {
+            terminalTrackpadEnabled = true
+        } else {
+            terminalTrackpadEnabled = false
+        }
+    }
+
     @discardableResult
     public func openVoiceMode(
         mode: NativeVoiceMode? = nil,
@@ -106,11 +129,15 @@ public final class NativeChromeStore: ObservableObject {
         let wasLocked = isLocked
         guard wasLocked != locked else { return }
         let oldDockVisible = dock.isVisible
+        let oldMacroVisible = isTerminalMacroBarVisible
 
         isLocked = locked
         dock.isLocked = locked
         livePill.isLocked = locked
         voiceMode.setLocked(locked)
+        if locked {
+            terminalTrackpadEnabled = false
+        }
         syncVoiceModeKeepAwakeLease()
 
         if wasLocked && !locked {
@@ -120,17 +147,24 @@ public final class NativeChromeStore: ObservableObject {
         }
 
         notifyDockVisibilityIfChanged(previous: oldDockVisible)
+        notifyMacroBarVisibilityIfChanged(previous: oldMacroVisible)
     }
 
     public func setHasLoadError(_ hasError: Bool) {
         let oldDockVisible = dock.isVisible
+        let oldMacroVisible = isTerminalMacroBarVisible
         dock.hasLoadError = hasError
         livePill.hasLoadError = hasError
+        if hasError {
+            terminalTrackpadEnabled = false
+        }
         notifyDockVisibilityIfChanged(previous: oldDockVisible)
+        notifyMacroBarVisibilityIfChanged(previous: oldMacroVisible)
     }
 
     public func setAuthenticated(_ authenticated: Bool) {
         let oldDockVisible = dock.isVisible
+        let oldMacroVisible = isTerminalMacroBarVisible
         if authenticated {
             dock.isAuthenticated = true
             livePill.isAuthenticated = true
@@ -138,18 +172,24 @@ public final class NativeChromeStore: ObservableObject {
             resetStateOnLogoutOrServerSwitch()
         }
         notifyDockVisibilityIfChanged(previous: oldDockVisible)
+        notifyMacroBarVisibilityIfChanged(previous: oldMacroVisible)
     }
 
     public func applyNavState(_ payload: NavStateSyncPayload) {
         let oldDockVisible = dock.isVisible
+        let oldMacroVisible = isTerminalMacroBarVisible
         if payload.showDock || payload.routeKind != .other || payload.pendingApprovals > 0 || payload.runningAgents > 0 {
             dock.isAuthenticated = true
             livePill.isAuthenticated = true
         }
         dock.nav = payload
         livePill.nav = payload
+        if payload.routeKind != .terminal {
+            terminalTrackpadEnabled = false
+        }
         voiceMode.syncPendingApprovalsCount(payload.pendingApprovals, isLocked: isLocked)
         notifyDockVisibilityIfChanged(previous: oldDockVisible)
+        notifyMacroBarVisibilityIfChanged(previous: oldMacroVisible)
     }
 
     public func applyShowApprovalBanner(_ payload: ApprovalBannerPayload) {
@@ -198,20 +238,30 @@ public final class NativeChromeStore: ObservableObject {
 
     public func resetStateOnLogoutOrServerSwitch() {
         let oldDockVisible = dock.isVisible
+        let oldMacroVisible = isTerminalMacroBarVisible
         dock.clearOnLogoutOrServerSwitch()
         approvals.clearAll()
         voice.clearAll()
         voiceMode.handleServerSwitched()
+        terminalTrackpadEnabled = false
         syncVoiceModeKeepAwakeLease()
         livePill.clearOnLogoutOrServerSwitch()
         onVoiceNowPlayingChanged?(nil)
         notifyDockVisibilityIfChanged(previous: oldDockVisible)
+        notifyMacroBarVisibilityIfChanged(previous: oldMacroVisible)
     }
 
     private func notifyDockVisibilityIfChanged(previous: Bool) {
         let current = dock.isVisible
         if current != previous {
             onDockVisibilityChanged?(current)
+        }
+    }
+
+    private func notifyMacroBarVisibilityIfChanged(previous: Bool) {
+        let current = isTerminalMacroBarVisible
+        if current != previous {
+            onTerminalMacroBarVisibilityChanged?(current)
         }
     }
 

@@ -44,6 +44,7 @@ import {
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import {
   NATIVE_SURFACE_LIGHT,
+  clearPendingDiffAskAgent,
   clearPendingOpenDailyNote,
   clearPendingVoiceAssist,
   consumePendingOpenDailyNote,
@@ -184,6 +185,7 @@ export function App(): JSX.Element {
       resetActiveWindowContextTitle();
       clearPendingVoiceAssist();
       clearPendingOpenDailyNote();
+      clearPendingDiffAskAgent();
       nativeBridge.syncVoiceState({ active: false, mode: null, muted: false, level: 0 });
       nativeBridge.syncNavState({
         routeKind: 'other',
@@ -315,6 +317,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     resetNativeChromeState();
     resetNativeKeepAwakeLeases();
     resetActiveWindowContextTitle();
+    clearPendingDiffAskAgent();
     nativeBridge.syncVoiceState({ active: false, mode: null, muted: false, level: 0 });
     nativeBridge.syncNavState({
       routeKind: 'other',

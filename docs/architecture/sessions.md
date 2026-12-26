@@ -489,5 +489,16 @@ truncated full replay rather than splicing a corrupt ANSI stream.
   to its most recent client, so a phone would shrink someone's desktop.
 - **Terminal I/O is never logged or persisted.** SQLite holds session metadata only; buffers
   are in-memory.
+- **Read-only session Git Diff (`GET /api/sessions/:id/diff`, PA-362).** `apps/server/src/sessions/diff.ts`
+  exposes the shared `readSessionGitDiff` helper used by both the MCP `get_session_diff` tool and
+  `GET /api/sessions/:id/diff` (optional `?maxChars=` integer clamped to `500..200_000`, default
+  `40_000`; `packages/protocol/src/session.ts` defines `SessionDiffResponse` and `SessionDiffFile`).
+  Every call re-validates `info.cwd` against `workspaces.resolveWorkspacePath` (refusing removed or
+  escaped workspaces with `403`, missing sessions with `404`, and non-git directories with `422`),
+  invokes `execSafeGit` for `status --porcelain=v1 --branch` and `diff HEAD --no-color --no-ext-diff`
+  (falling back to `git diff --cached` on unborn `HEAD`), returns `Cache-Control: no-store`, and
+  enforces browser cookie or bound Hub `pah_` session auth only via `refuseDisallowedPrincipal`
+  (refusing external bearer tokens and in-process MCP principals on the REST route; transparently
+  proxied by the Hub under `/h/<hostId>/api/sessions/:id/diff`).
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.

@@ -574,6 +574,37 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     switch, or server deletion. Upgrades `CheckPocketAgentStatusIntent`, `CaptureToPocketAgentIntent`, and
     `AskPocketAgentIntent` to accept typed `AppEntity` pickers and return structured `String` values for Shortcuts
     chaining while preserving never-auto-approve and `AppLockPolicy` refusal when locked or signed out.
+- **Native terminal touch trackpad, custom command macro strip & SwiftUI Git Diff / artifact reviewer (PA-362, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Shared read-only Git Diff endpoint (`packages/protocol/src/session.ts`, `apps/server/src/sessions/diff.ts`, `apps/server/src/routes/sessions.ts`):**
+    Extracts `readSessionGitDiff` from MCP `get_session_diff` (re-validating `info.cwd` via `workspaces.resolveWorkspacePath`
+    on every call, running `execSafeGit` for `status --porcelain=v1 --branch` and `diff HEAD --no-color --no-ext-diff`
+    with unborn-`HEAD` `--cached` fallback, clamping `maxChars` to `500...200_000`) and exposes
+    `GET /api/sessions/:id/diff` (`Cache-Control: no-store`, browser cookie or bound Hub `pah_` auth only via
+    `refuseDisallowedPrincipal`, transparently proxied by the Hub under `/h/<hostId>/api/sessions/:id/diff`).
+  - **Touch Trackpad Mode & Custom Command Macro Strip (`TerminalMacroStore.swift`, `TerminalMacroBarView.swift`, `PocketWebViewController.swift`, `TerminalPage.tsx`):**
+    Opt-in 1-finger `UIPanGestureRecognizer` active strictly on PTY terminal routes (`routeKind == .terminal`, disabled on
+    Notes/Ink/Chat/`/code/` and while locked) quantizes horizontal/vertical movement via `TerminalTrackpadQuantizer` into
+    discrete arrow-key (`\x1b[A/B/C/D`) or tmux scroll steps with `.selection` haptics and dispatches origin-scoped
+    `pocketagent:native-key` (`source: 'trackpad'`). `TerminalMacroBarView` docks a compact 38 pt scrollable pill strip
+    above `MobileKeyBar` (signaling `html.ios-native[data-native-macro-bar='visible']` so terminal rows are never occluded)
+    with default macros (`git status`, `git diff`, `tmux ls`, `Ctrl+B [`, `Ctrl+C`) and a SwiftUI `TerminalMacroEditorSheet`
+    (add/edit/reorder/delete/reset). `TerminalMacroStore` persists non-secret commands locally (`UserDefaults`, schema v1,
+    deterministic IDs, sync-friendly for PA-365 without iCloud sync yet) and rejects secret/token-like sequences. Terminal
+    output is never persisted.
+  - **Pure-Swift Git Diff parser & `NativeDiffViewerView` (`GitDiffParser.swift`, `DiffViewerModels.swift`, `NativeDiffViewerView.swift`, `native-bridge.ts`):**
+    `GitDiffParser` (Foundation-only in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible) parses multi-file unified diffs
+    (renames, new/deleted/untracked files, binary markers, `@@ -a,b +c,d @@` hunk line numbers, side-by-side alignment
+    rows, bounded file/line/hunk caps, truncation indicators). `NativeDiffViewerView` opens from
+    `window.__pocketAgentNative.openDiffViewer` (also aliased on `window.pocketAgentNative` on the allowed main-frame
+    origin only), `pocketagent://diff?...`, `AttentionInboxView` (approval & CI rows), `AgentPane`, and `TerminalPage`.
+    Renders unified diff with colored gutter line numbers, a file jumper, and prev/next hunk controls on iPhone, plus a
+    toggleable side-by-side split view on iPad regular width. Tapping or context-menuing any diff line triggers **Ask Agent
+    about this line**, routing to the session and pre-filling `PromptBox` with `<file>:<line>` + bounded snippet via
+    `OriginGuard`-checked `pocketagent:native-diff-ask-agent` — **never auto-sending**. The **Artifacts** tab fetches
+    `GET [/h/<hostId>]/api/sessions/:id/artifacts` (or `/api/planner/chats/:id/artifacts`) and opens entries in the
+    existing `QuickLookPresenter` (`allowMarkup: false`). `DiffViewerMemoryCache` and `NativeDiffViewerStore` are strictly
+    in-memory (zero disk/UserDefaults/App Group/iCloud/Spotlight/log persistence) and cleared immediately on dismiss, App
+    Lock, logout, server switch, or server delete.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -591,11 +622,12 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   buffer cleared on background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge
   messages are gated per type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`,
   `openDocumentScanner`, `openLiveTextScanner`, `openQuickLook`, `openVoiceMode`, `openAttentionInbox`,
-  `setPiPMonitor(true)`, `syncOfflineNote`, `haptic`,
+  `openDiffViewer`, `setTerminalTrackpadMode(enabled: true)`, `setPiPMonitor(true)`, `syncOfflineNote`, `haptic`,
   `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are denied;
-  `pocketagent://native-capture` and `pocketagent://inbox` are deferred in `DeferredUnlockBuffer` until unlock while any
-  open `NativeQuickCaptureView` or `AttentionInboxView` sheet is dismissed and staged voice/media files and in-memory
-  inbox items are wiped on lock; any published Handoff activity is immediately resigned/invalidated and any active PiP
+  `pocketagent://native-capture`, `pocketagent://inbox`, and `pocketagent://diff` are deferred in `DeferredUnlockBuffer`
+  until unlock while any open `NativeQuickCaptureView`, `AttentionInboxView`, or `NativeDiffViewerView` sheet is
+  dismissed and staged voice/media files and in-memory inbox/diff caches are wiped on lock (and terminal macro/trackpad
+  dispatch is strictly denied via `AppLockPolicy.allowsTerminalMacroDispatch` / `allowsTerminalTrackpad`); any published Handoff activity is immediately resigned/invalidated and any active PiP
   mini-monitor is torn down on lock, logout, disconnect, or server switch; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
   refuse with `"Unlock PocketAgent to continue"` whenever App Lock is active or signed out;
   `showApprovalBanner` (in `NativeApprovalBannerQueue`), `syncSpotlightItems` (in bounded in-memory
@@ -613,7 +645,8 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
   unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `syncPiPStatus`, `setPiPMonitor(false)`,
-  `setAudioActive(false)`, `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass
+  `setAudioActive(false)`, `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`,
+  `setTerminalTrackpadMode(enabled: false)`, `setKeepAwake(false)`) pass
   through (notification tap
   routing remains deferred until unlock via `PendingIntentRouter`, `pocketagent:network-change` defers latest-wins while
   locked, all native chrome/toast overlays stay hidden and `isIdleTimerDisabled` stays `false` while locked, and

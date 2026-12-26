@@ -137,6 +137,8 @@ describe('quick-look helpers & SentFileChips wiring (PA-351)', () => {
           attentionInbox: false,
           liveTextScanner: false,
           pipStatusMonitor: false,
+          diffViewer: false,
+          terminalControls: false,
         },
         setAudioActive: () => {},
         notify: () => {},

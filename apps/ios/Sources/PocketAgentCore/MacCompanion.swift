@@ -917,7 +917,9 @@ public extension BridgeCapabilities {
             spokenCues: false,
             attentionInbox: false,
             liveTextScanner: false,
-            pipStatusMonitor: false
+            pipStatusMonitor: false,
+            diffViewer: false,
+            terminalControls: false
         )
     }
 }

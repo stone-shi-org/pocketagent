@@ -27,7 +27,7 @@ import type { PocketContext } from '../types.js';
 import type { McpClientIdentity } from '../auth/mcp-tokens.js';
 import { readMcpOwnedWork } from '../db/index.js';
 import { wrapUntrustedFileFence } from '../doc-workspaces/index.js';
-import { execSafeGit } from '../git/safe-git.js';
+import { readSessionGitDiff } from '../sessions/diff.js';
 import type { StructuredLikeSession } from '../sessions/manager.js';
 import { summarizeEvents, truncate, truncateTail } from '../planner/tools.js';
 import {
@@ -911,26 +911,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     readOnly: true,
     async handler(deps, _ctx, args) {
       const id = String(args.sessionId);
-      const info = deps.pocket.sessions.find(id);
-      if (!info) throw new Error(`No session ${id}.`);
-      // Re-validated, never trusted from the row: a folder can leave the
-      // workspace list long after the session ran in it.
-      const cwd = await deps.pocket.workspaces.resolveWorkspacePath(info.cwd);
-      const git = async (gitArgs: string[]): Promise<string> => {
-        try {
-          const { stdout } = await execSafeGit(['-C', cwd, ...gitArgs], {
-            timeout: 20_000,
-            maxBuffer: 16 * 1024 * 1024,
-          });
-          return stdout;
-        } catch (err) {
-          throw new Error(`git ${gitArgs[0]} failed: ${(err as Error).message.split('\n')[0]}`);
-        }
-      };
-      const status = await git(['status', '--porcelain=v1', '--branch']);
-      const diff = await git(['diff', 'HEAD', '--no-color', '--no-ext-diff']);
-      const max = (args.maxChars as number | undefined) ?? 40_000;
-      return { cwd, status, diff: truncate(diff, max) };
+      return readSessionGitDiff(
+        { sessions: deps.pocket.sessions, workspaces: deps.pocket.workspaces },
+        id,
+        { maxChars: args.maxChars as number | undefined },
+      );
     },
   },
   {

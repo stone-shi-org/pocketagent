@@ -25,6 +25,7 @@ import { SessionError, type StructuredLikeSession } from '../sessions/manager.js
 import { PiSession } from '../sessions/pi-session.js';
 import { CronServiceError } from '../cron/index.js';
 import { readSessionHistory } from '../sessions/history.js';
+import { readSessionGitDiff, SessionDiffError } from '../sessions/diff.js';
 import type { HistoryWindowOptions } from '../transcript-search/chunker.js';
 import {
   listSessionArtifacts,
@@ -858,6 +859,50 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     if (!conversationId) return { found: true, dir: null };
     return { found: true, dir: agyTranscripts.artifactDirFor(conversationId) };
   }
+
+  app.get<{ Params: { id: string }; Querystring: { maxChars?: string } }>(
+    '/api/sessions/:id/diff',
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply, 'Session git diff')) return;
+
+      let maxChars: number | undefined;
+      if (request.query.maxChars !== undefined) {
+        const raw = request.query.maxChars.trim();
+        if (raw.length > 0) {
+          if (!/^-?\d+$/.test(raw)) {
+            return reply.code(400).send({
+              error: { code: 'bad_request', message: 'maxChars must be an integer.' },
+            });
+          }
+          maxChars = Number.parseInt(raw, 10);
+        }
+      }
+
+      try {
+        const result = await readSessionGitDiff(
+          { sessions, workspaces },
+          request.params.id,
+          { maxChars },
+        );
+        return reply.header('Cache-Control', 'no-store').send(result);
+      } catch (err) {
+        if (err instanceof SessionDiffError) {
+          return reply
+            .code(err.statusCode)
+            .header('Cache-Control', 'no-store')
+            .send({ error: { code: err.code, message: err.message } });
+        }
+        if (err instanceof WorkspaceError) {
+          const status = err.code === 'forbidden' ? 403 : err.code === 'not_found' ? 404 : 400;
+          return reply
+            .code(status)
+            .header('Cache-Control', 'no-store')
+            .send({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+    },
+  );
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id/artifacts', async (request, reply) => {
     const { found, dir } = sessionArtifactDirFor(request.params.id);

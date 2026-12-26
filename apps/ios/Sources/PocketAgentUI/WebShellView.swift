@@ -23,12 +23,16 @@ public struct WebShellView: View {
     public let hardwareKeyCommand: WebHardwareKeyCommand?
     public let chromeActionCommand: WebChromeActionCommand?
     public let inboxEventCommand: WebAttentionInboxEventCommand?
+    public let macroKeyCommand: WebNativeKeyDispatchCommand?
+    public let diffAskAgentCommand: WebDiffAskAgentCommand?
+    public let trackpadSyncToken: Int
     public let isLocked: Bool
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
     public var onOpenServerSwitcher: (() -> Void)?
     public var onOpenCommandPalette: (() -> Void)?
     public var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
+    public var onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public var onAuthenticatedChanged: ((Bool) -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     public var onRequestNewWindow: (() -> Void)?
@@ -45,12 +49,16 @@ public struct WebShellView: View {
         hardwareKeyCommand: WebHardwareKeyCommand? = nil,
         chromeActionCommand: WebChromeActionCommand? = nil,
         inboxEventCommand: WebAttentionInboxEventCommand? = nil,
+        macroKeyCommand: WebNativeKeyDispatchCommand? = nil,
+        diffAskAgentCommand: WebDiffAskAgentCommand? = nil,
+        trackpadSyncToken: Int = 0,
         isLocked: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenCommandPalette: (() -> Void)? = nil,
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
+        onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
@@ -66,12 +74,16 @@ public struct WebShellView: View {
         self.hardwareKeyCommand = hardwareKeyCommand
         self.chromeActionCommand = chromeActionCommand
         self.inboxEventCommand = inboxEventCommand
+        self.macroKeyCommand = macroKeyCommand
+        self.diffAskAgentCommand = diffAskAgentCommand
+        self.trackpadSyncToken = trackpadSyncToken
         self.isLocked = isLocked
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onOpenDiffViewer = onOpenDiffViewer
         self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
@@ -95,12 +107,16 @@ public struct WebShellView: View {
                 hardwareKeyCommand: hardwareKeyCommand,
                 chromeActionCommand: chromeActionCommand,
                 inboxEventCommand: inboxEventCommand,
+                macroKeyCommand: macroKeyCommand,
+                diffAskAgentCommand: diffAskAgentCommand,
+                trackpadSyncToken: trackpadSyncToken,
                 isLocked: isLocked,
                 isLockedProvider: isLockedProvider,
                 onDidFinishLoad: onDidFinishLoad,
                 onOpenServerSwitcher: onOpenServerSwitcher,
                 onOpenCommandPalette: onOpenCommandPalette,
                 onOpenAttentionInbox: onOpenAttentionInbox,
+                onOpenDiffViewer: onOpenDiffViewer,
                 onAuthenticatedChanged: onAuthenticatedChanged,
                 onOpenWindow: onOpenWindow,
                 onRequestNewWindow: onRequestNewWindow
@@ -133,12 +149,16 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let hardwareKeyCommand: WebHardwareKeyCommand?
     let chromeActionCommand: WebChromeActionCommand?
     let inboxEventCommand: WebAttentionInboxEventCommand?
+    let macroKeyCommand: WebNativeKeyDispatchCommand?
+    let diffAskAgentCommand: WebDiffAskAgentCommand?
+    let trackpadSyncToken: Int
     let isLocked: Bool
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
     let onOpenServerSwitcher: (() -> Void)?
     let onOpenCommandPalette: (() -> Void)?
     let onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
+    let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     let onAuthenticatedChanged: ((Bool) -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
     let onRequestNewWindow: (() -> Void)?
@@ -152,17 +172,26 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         var lastHardwareKeyCommandID: UUID?
         var lastChromeActionCommandID: UUID?
         var lastInboxEventCommandID: UUID?
+        var lastMacroKeyCommandID: UUID?
+        var lastDiffAskAgentCommandID: UUID?
+        var lastTrackpadSyncToken: Int
         var lastIsLocked: Bool
 
-        init(reloadToken: Int, flushCookiesToken: Int, isLocked: Bool) {
+        init(reloadToken: Int, flushCookiesToken: Int, trackpadSyncToken: Int, isLocked: Bool) {
             self.lastReloadToken = reloadToken
             self.lastFlushCookiesToken = flushCookiesToken
+            self.lastTrackpadSyncToken = trackpadSyncToken
             self.lastIsLocked = isLocked
         }
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(reloadToken: reloadToken, flushCookiesToken: flushCookiesToken, isLocked: isLocked)
+        Coordinator(
+            reloadToken: reloadToken,
+            flushCookiesToken: flushCookiesToken,
+            trackpadSyncToken: trackpadSyncToken,
+            isLocked: isLocked
+        )
     }
 
     func makeUIViewController(context: Context) -> PocketWebViewController {
@@ -175,6 +204,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenCommandPalette: onOpenCommandPalette,
             onOpenAttentionInbox: onOpenAttentionInbox,
+            onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
@@ -208,6 +238,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenCommandPalette: onOpenCommandPalette,
             onOpenAttentionInbox: onOpenAttentionInbox,
+            onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
@@ -275,6 +306,26 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             context.coordinator.lastInboxEventCommandID = inboxCommand.id
             Task { @MainActor in
                 uiViewController.dispatchAttentionInboxAction(inboxCommand.payload)
+            }
+        }
+        if let macroCommand = macroKeyCommand,
+           context.coordinator.lastMacroKeyCommandID != macroCommand.id {
+            context.coordinator.lastMacroKeyCommandID = macroCommand.id
+            Task { @MainActor in
+                uiViewController.dispatchMacroKey(macroCommand.payload)
+            }
+        }
+        if let askCommand = diffAskAgentCommand,
+           context.coordinator.lastDiffAskAgentCommandID != askCommand.id {
+            context.coordinator.lastDiffAskAgentCommandID = askCommand.id
+            Task { @MainActor in
+                uiViewController.dispatchDiffAskAgent(askCommand.payload)
+            }
+        }
+        if context.coordinator.lastTrackpadSyncToken != trackpadSyncToken {
+            context.coordinator.lastTrackpadSyncToken = trackpadSyncToken
+            Task { @MainActor in
+                uiViewController.syncTerminalTrackpadState()
             }
         }
     }

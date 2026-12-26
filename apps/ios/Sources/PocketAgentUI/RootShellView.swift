@@ -24,6 +24,10 @@ public struct RootShellView: View {
     @StateObject private var attentionInboxStore = AttentionInboxStore(
         service: AttentionInboxClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var terminalMacroStore = TerminalMacroStore()
+    @StateObject private var diffViewerStore = NativeDiffViewerStore(
+        service: SessionDiffAPIClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -34,6 +38,9 @@ public struct RootShellView: View {
     @State private var hardwareKeyCommand: WebHardwareKeyCommand?
     @State private var chromeActionCommand: WebChromeActionCommand?
     @State private var inboxEventCommand: WebAttentionInboxEventCommand?
+    @State private var macroKeyCommand: WebNativeKeyDispatchCommand?
+    @State private var diffAskAgentCommand: WebDiffAskAgentCommand?
+    @State private var trackpadSyncToken = 0
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     private enum PendingNativeSheet: Equatable {
@@ -44,6 +51,8 @@ public struct RootShellView: View {
         case quickCapture(hostID: String?, autoScan: Bool)
         case attentionInbox(section: AttentionInboxSection?)
         case meetingRecorder(hostID: String?)
+        case macroEditor
+        case diffViewer(DiffViewerOpenRequest)
     }
 
     @State private var showingSwitcher = false
@@ -57,6 +66,8 @@ public struct RootShellView: View {
     @State private var attentionInboxSection: AttentionInboxSection?
     @State private var showingMeetingRecorder = false
     @State private var meetingRecorderHostID: String?
+    @State private var showingMacroEditor = false
+    @State private var activeDiffViewerRequest: DiffViewerOpenRequest?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -171,6 +182,31 @@ public struct RootShellView: View {
         )
     }
 
+    private var macroEditorBinding: Binding<Bool> {
+        Binding(
+            get: { showingMacroEditor && AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked) },
+            set: { showingMacroEditor = appLock.isLocked ? false : $0 }
+        )
+    }
+
+    private var diffViewerBinding: Binding<DiffViewerOpenRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked)
+                    ? activeDiffViewerRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeDiffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                } else {
+                    activeDiffViewerRequest = newValue
+                }
+            }
+        )
+    }
+
     public var body: some View {
         ZStack {
             activeSurfaceColor
@@ -191,6 +227,9 @@ public struct RootShellView: View {
                         hardwareKeyCommand: hardwareKeyCommand,
                         chromeActionCommand: chromeActionCommand,
                         inboxEventCommand: inboxEventCommand,
+                        macroKeyCommand: macroKeyCommand,
+                        diffAskAgentCommand: diffAskAgentCommand,
+                        trackpadSyncToken: trackpadSyncToken,
                         isLocked: appLock.isLocked,
                         isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
                         onDidFinishLoad: { profileID, date in
@@ -220,11 +259,17 @@ public struct RootShellView: View {
                         onOpenAttentionInbox: { section in
                             openAttentionInboxIfUnlocked(section: section)
                         },
+                        onOpenDiffViewer: { request in
+                            openDiffViewerIfUnlocked(request)
+                        },
                         onAuthenticatedChanged: { authenticated in
                             attentionInboxStore.setAuthenticated(authenticated)
                             if !authenticated {
                                 showingAttentionInbox = false
                                 showingMeetingRecorder = false
+                                showingMacroEditor = false
+                                activeDiffViewerRequest = nil
+                                diffViewerStore.clearAll()
                             }
                         },
                         onOpenWindow: { request in
@@ -268,6 +313,41 @@ public struct RootShellView: View {
                         .preferredColorScheme(.light)
                     } else if !appLock.isLocked {
                         nativeChromeOverlays(for: activeProfile)
+
+                        if chromeStore.isTerminalMacroBarVisible
+                            && !showingCommandPalette
+                            && !chromeStore.isVoiceModePresented
+                            && !hasPresentedModalSheet {
+                            VStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                TerminalMacroBarView(
+                                    macroStore: terminalMacroStore,
+                                    isTrackpadEnabled: chromeStore.terminalTrackpadEnabled,
+                                    trackpadMode: chromeStore.terminalTrackpadMode,
+                                    isLocked: appLock.isLocked,
+                                    onToggleTrackpad: {
+                                        chromeStore.setTerminalTrackpad(enabled: !chromeStore.terminalTrackpadEnabled)
+                                        trackpadSyncToken &+= 1
+                                    },
+                                    onToggleTrackpadMode: {
+                                        let next: TerminalTrackpadScrollMode =
+                                            chromeStore.terminalTrackpadMode == .arrows ? .tmuxScroll : .arrows
+                                        chromeStore.setTerminalTrackpad(enabled: chromeStore.terminalTrackpadEnabled, mode: next)
+                                        trackpadSyncToken &+= 1
+                                    },
+                                    onTriggerMacro: { macro in
+                                        guard AppLockPolicy.allowsTerminalMacroDispatch(isLocked: appLock.isLocked) else { return }
+                                        macroKeyCommand = WebNativeKeyDispatchCommand(payload: macro.nativeKeyPayload)
+                                    },
+                                    onOpenEditor: {
+                                        openMacroEditorIfUnlocked()
+                                    }
+                                )
+                                .padding(.bottom, 57)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                            .transition(.opacity)
+                        }
                     }
 
                     if showingCommandPalette && !appLock.isLocked {
@@ -554,6 +634,9 @@ public struct RootShellView: View {
                         )
                     }
                 },
+                onOpenDiffViewer: { diffReq in
+                    openDiffViewerIfUnlocked(diffReq)
+                },
                 onInboxWebEvent: { payload in
                     inboxEventCommand = WebAttentionInboxEventCommand(payload: payload)
                     if let approvalID = payload.approvalId, payload.kind == .approvalResolved {
@@ -567,6 +650,39 @@ public struct RootShellView: View {
                 }
             )
             .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: macroEditorBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
+            TerminalMacroEditorSheet(
+                macroStore: terminalMacroStore,
+                appLock: appLock,
+                onDismiss: {
+                    showingMacroEditor = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: diffViewerBinding, onDismiss: {
+            diffViewerStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { diffRequest in
+            NativeDiffViewerView(
+                diffStore: diffViewerStore,
+                appLock: appLock,
+                profile: activeProfile,
+                request: diffRequest,
+                onAskAgent: { payload in
+                    handleDiffAskAgent(payload)
+                },
+                onDismiss: {
+                    activeDiffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
             .presentationDragIndicator(.visible)
         }
         .onOpenURL { url in
@@ -613,6 +729,7 @@ public struct RootShellView: View {
             )
             if newLocked {
                 toastPresenter.dismiss()
+                diffViewerStore.clearAll()
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
                 SharedContainerCoordinator.shared.markWidgetLocked(for: activeProfile)
@@ -659,6 +776,7 @@ public struct RootShellView: View {
                 commandPaletteStore.handleServerSwitched(from: oldID)
                 dismissAllNativeSheets()
                 attentionInboxStore.handleServerSwitched()
+                diffViewerStore.clearAll()
                 chromeStore.resetStateOnLogoutOrServerSwitch()
                 SpokenCueService.shared.handleServerSwitched()
                 HandoffManager.shared.handleServerSwitched()
@@ -687,6 +805,7 @@ public struct RootShellView: View {
             if newProfiles.isEmpty {
                 dismissAllNativeSheets(clearInboxStore: true)
                 attentionInboxStore.handleServerDeleted()
+                diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
                 pipMonitor.resetOnServerSwitchOrDelete()
                 WatchConnectivityBridge.shared.handleServerSwitched(
@@ -1010,6 +1129,8 @@ public struct RootShellView: View {
             || showingNativeQuickCapture
             || showingAttentionInbox
             || showingMeetingRecorder
+            || showingMacroEditor
+            || activeDiffViewerRequest != nil
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -1030,6 +1151,9 @@ public struct RootShellView: View {
         attentionInboxSection = nil
         showingMeetingRecorder = false
         meetingRecorderHostID = nil
+        showingMacroEditor = false
+        activeDiffViewerRequest = nil
+        diffViewerStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -1066,6 +1190,10 @@ public struct RootShellView: View {
             return
         case .meetingRecorder(let hostID) where showingMeetingRecorder:
             meetingRecorderHostID = hostID
+            return
+        case .macroEditor where showingMacroEditor:
+            return
+        case .diffViewer(let request) where activeDiffViewerRequest == request:
             return
         default:
             break
@@ -1124,6 +1252,14 @@ public struct RootShellView: View {
                   activeProfile != nil else { return }
             meetingRecorderHostID = hostID
             showingMeetingRecorder = true
+        case .macroEditor:
+            guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            showingMacroEditor = true
+        case .diffViewer(let request):
+            guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeDiffViewerRequest = request
         }
     }
 
@@ -1302,6 +1438,41 @@ public struct RootShellView: View {
         presentNativeSheet(.meetingRecorder(hostID: hostID))
     }
 
+    private func openMacroEditorIfUnlocked() {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.macroEditor)
+    }
+
+    public func openDiffViewerIfUnlocked(_ request: DiffViewerOpenRequest) {
+        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.diffViewer(request))
+    }
+
+    private func handleDiffAskAgent(_ payload: DiffViewerAskAgentPayload) {
+        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked),
+              let profile = activeProfile else { return }
+        let targetHash = AttentionInboxRequestBuilder.buildSessionHashRoute(
+            agentKind: payload.kind == .plannerChat ? .pocket : .coding,
+            sessionID: payload.sessionId,
+            hostID: payload.hostId
+        )
+        let currentHash = shellState.currentURL?.fragment.map { "#\($0)" }
+        if currentHash != targetHash {
+            let context = deepLinkContext(for: profile)
+            if let resolved = DeepLinkRouter.resolve(rawRoute: targetHash, context: context) {
+                dispatchResolvedRoute(
+                    resolved,
+                    profile: profile,
+                    actionOverride: nil,
+                    notificationTag: nil
+                )
+            }
+        }
+        diffAskAgentCommand = WebDiffAskAgentCommand(payload: payload)
+    }
+
     private func dismissPresentedSwiftUISheets() {
         dismissAllNativeSheets(clearInboxStore: true)
     }
@@ -1477,6 +1648,9 @@ public struct RootShellView: View {
             // Never auto-connect to a QR URL: open onboarding with `/health` probe
             // and require explicit user confirmation before saving & starting PA-224 auth.
             presentNativeSheet(.onboarding(.pair(payload)))
+
+        case .openDiffViewer(let request):
+            openDiffViewerIfUnlocked(request)
 
         case .openRoute(let rawRoute, let hostID):
             guard let profile = activeProfile else { return }

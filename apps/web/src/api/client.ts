@@ -101,6 +101,7 @@ import type {
   ContinueQueuedPromptRequest,
   ContinueQueuedPromptResponse,
   SessionArtifactsResponse,
+  SessionDiffResponse,
   SessionInfo,
   SettingsResponse,
   ShellSessionSummary,
@@ -1177,6 +1178,15 @@ export function createApiClient(endpoint: HostEndpoint) {
     /** List agent-owned artifacts for a coding session (e.g. `agy` brain directory). */
     listSessionArtifacts: (id: string) =>
       request<SessionArtifactsResponse>(`/api/sessions/${encodeURIComponent(id)}/artifacts`),
+
+    /** Read-only workspace-contained git status & diff for a coding session (PA-362). */
+    getSessionDiff: (id: string, maxChars?: number) => {
+      const qs =
+        typeof maxChars === 'number' && Number.isFinite(maxChars)
+          ? `?maxChars=${encodeURIComponent(String(Math.trunc(maxChars)))}`
+          : '';
+      return request<SessionDiffResponse>(`/api/sessions/${encodeURIComponent(id)}/diff${qs}`);
+    },
 
     /** Host-scoped URL for an artifact file inside a coding session's artifact directory. */
     sessionArtifactFileUrl: (id: string, name: string, download = false) =>

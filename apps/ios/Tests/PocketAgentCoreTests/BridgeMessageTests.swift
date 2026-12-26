@@ -1779,4 +1779,127 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertFalse(state.markDidStart())
         XCTAssertFalse(state.isEffectivelyActive)
     }
+
+    func testPA362OpenDiffViewerAndTerminalTrackpadBridgeMessagesAndDeepLinks() throws {
+        // 1. Valid openDiffViewer payload.
+        let decodedDiff = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openDiffViewer","sessionId":"sess_42","hostId":"dev01","initialPath":"src/app.ts","kind":"session","initialTab":"diff"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decodedDiff,
+            .openDiffViewer(DiffViewerOpenRequest(
+                sessionId: "sess_42",
+                hostId: "dev01",
+                initialPath: "src/app.ts",
+                kind: .session,
+                initialTab: .diff
+            ))
+        )
+
+        // Planner chat defaults to artifacts tab when initialTab omitted.
+        let decodedPlanner = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openDiffViewer","sessionId":"chat-9","kind":"planner"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decodedPlanner,
+            .openDiffViewer(DiffViewerOpenRequest(
+                sessionId: "chat-9",
+                hostId: nil,
+                initialPath: nil,
+                kind: .plannerChat,
+                initialTab: .artifacts
+            ))
+        )
+
+        // Rejects disallowed fields, traversal paths, and invalid sessionId.
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDiffViewer","sessionId":"sess_42","autoSend":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .disallowedField("autoSend"))
+        }
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDiffViewer","sessionId":"sess_42","initialPath":"../etc/passwd"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .invalidField("initialPath"))
+        }
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDiffViewer","sessionId":"../bad"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .invalidField("sessionId"))
+        }
+
+        // 2. Valid setTerminalTrackpadMode payloads.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setTerminalTrackpadMode","enabled":true,"mode":"tmux-scroll"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setTerminalTrackpadMode(TerminalTrackpadModeRequest(enabled: true, mode: .tmuxScroll))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setTerminalTrackpadMode","enabled":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setTerminalTrackpadMode(TerminalTrackpadModeRequest(enabled: false, mode: .arrows))
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setTerminalTrackpadMode","enabled":"yes"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .invalidField("enabled"))
+        }
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setTerminalTrackpadMode","enabled":true,"mode":"invalid"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .invalidField("mode"))
+        }
+
+        // 3. Origin-checked terminal macro bar visibility script.
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let macroScript = try XCTUnwrap(BridgeJSON.makeTerminalMacroBarVisibilityScript(visible: true, allowedOrigin: origin))
+        let encodedOrigin = try XCTUnwrap(BridgeJSON.encodeForJavaScript(origin.serialized))
+        XCTAssertTrue(macroScript.contains("window.location.origin !== \(encodedOrigin)"))
+        XCTAssertTrue(macroScript.contains("dataset.nativeMacroBar = 'visible'"))
+
+        // 4. Deep link `pocketagent://diff?...` parsing & validation.
+        let diffURL = try XCTUnwrap(URL(string: "pocketagent://diff?session=sess_42&host=dev01&path=src/index.ts&tab=diff"))
+        XCTAssertEqual(
+            PocketAgentDeepLink.parse(diffURL),
+            .openDiffViewer(DiffViewerOpenRequest(
+                sessionId: "sess_42",
+                hostId: "dev01",
+                initialPath: "src/index.ts",
+                kind: .session,
+                initialTab: .diff
+            ))
+        )
+        let badDiffURL = try XCTUnwrap(URL(string: "pocketagent://diff?session=sess_42&path=../secret"))
+        XCTAssertNil(PocketAgentDeepLink.parse(badDiffURL))
+    }
 }

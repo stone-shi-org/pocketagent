@@ -135,7 +135,7 @@ public enum AppLockPolicy {
     ) -> AppLockAction {
         guard isLocked else { return .allow }
         switch deepLink {
-        case .openRoute, .quickAction, .prefillServer, .pairServer:
+        case .openRoute, .quickAction, .prefillServer, .pairServer, .openDiffViewer:
             return .deferUntilUnlocked
         case .openSwitcher:
             return .deny
@@ -175,6 +175,8 @@ public enum AppLockPolicy {
             return active ? .deferUntilUnlocked : .allow
         case .setPiPMonitor(let active):
             return active ? .deny : .allow
+        case .setTerminalTrackpadMode(let request):
+            return request.enabled ? .deny : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
@@ -200,10 +202,29 @@ public enum AppLockPolicy {
              .syncOfflineNote,
              .openVoiceMode,
              .openAttentionInbox,
+             .openDiffViewer,
              .haptic,
              .showToast:
             return .deny
         }
+    }
+
+    /// Native SwiftUI Git Diff & Artifact Viewer may never open or retain cached diff
+    /// content while App Lock is active (PA-362).
+    public static func allowsDiffViewerPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
+    /// denied while App Lock is active (PA-362).
+    public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
+    /// Touch Trackpad Mode gesture capture & key dispatch is strictly denied while
+    /// App Lock is active (PA-362).
+    public static func allowsTerminalTrackpad(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
     }
 
     /// VisionKit Live Text camera OCR may never open while App Lock is active.
@@ -436,7 +457,7 @@ public enum AppLockPolicy {
     ) -> Bool {
         guard !isLocked else { return false }
         switch deepLink {
-        case .openRoute, .quickAction:
+        case .openRoute, .quickAction, .openDiffViewer:
             return true
         case .openSwitcher, .prefillServer, .pairServer:
             return false
