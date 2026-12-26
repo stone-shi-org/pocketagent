@@ -5,13 +5,16 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
+import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,7 +22,9 @@ import kotlinx.coroutines.launch
 
 /**
  * Application container owning the encrypted [ServerStore], process-scoped [AppLockManager],
- * ref-counted [AudioFocusManager], [LocalNotificationManager], and [LastRouteStore].
+ * ref-counted [AudioFocusManager], [LocalNotificationManager], [LiveUpdateNotificationManager],
+ * [NativePushCoordinator], [CaptureQueueCoordinator], [PocketAgentWidgetCoordinator],
+ * and [LastRouteStore].
  *
  * Uses [ProcessLifecycleOwner] so App Lock engages when the whole app backgrounds,
  * without falsely locking on configuration changes, fold/unfold transitions, Split-Screen
@@ -41,7 +46,16 @@ class PocketAgentApplication : Application() {
     lateinit var localNotificationManager: LocalNotificationManager
         private set
 
+    lateinit var liveUpdateNotificationManager: LiveUpdateNotificationManager
+        private set
+
     lateinit var nativePushCoordinator: NativePushCoordinator
+        private set
+
+    lateinit var captureQueueCoordinator: CaptureQueueCoordinator
+        private set
+
+    lateinit var widgetCoordinator: PocketAgentWidgetCoordinator
         private set
 
     lateinit var lastRouteStore: LastRouteStore
@@ -54,22 +68,41 @@ class PocketAgentApplication : Application() {
         appLockManager = AppLockManager(this)
         audioFocusManager = AudioFocusManager(this)
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
+        liveUpdateNotificationManager = LiveUpdateNotificationManager(
+            context = this,
+            appLockManager = appLockManager,
+            localNotificationManager = localNotificationManager,
+        )
+        widgetCoordinator = PocketAgentWidgetCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+        )
+        captureQueueCoordinator = CaptureQueueCoordinator(
+            context = this,
+            serverStore = serverStore,
+        )
         nativePushCoordinator = NativePushCoordinator(
             context = this,
             serverStore = serverStore,
             appLockManager = appLockManager,
             localNotificationManager = localNotificationManager,
+            liveUpdateNotificationManager = liveUpdateNotificationManager,
             persistence = EncryptedPushStatePersistence(this),
+            onLiveActivitySignal = { widgetCoordinator.onLiveActivitySignal() },
         )
         lastRouteStore = LastRouteStore()
 
-        // Immediately abandon AudioFocus and pause/redact live SSE notifications whenever App Lock engages.
+        // Immediately abandon AudioFocus, clear Live Updates, redact Glance widgets, and
+        // pause/redact live SSE notifications whenever App Lock engages.
         appScope.launch {
             appLockManager.uiState.collect { state ->
                 if (state.isLocked) {
                     audioFocusManager.releaseAll()
+                    liveUpdateNotificationManager.clearAll()
                 }
                 nativePushCoordinator.onAppLockChanged(state.isLocked)
+                widgetCoordinator.onAppLockChanged(state.isLocked)
             }
         }
 
@@ -81,6 +114,12 @@ class PocketAgentApplication : Application() {
 
                 override fun onStart(owner: LifecycleOwner) {
                     appLockManager.refreshAvailability()
+                    captureQueueCoordinator.onAppForeground()
+                    if (!appLockManager.isLocked) {
+                        appScope.launch {
+                            widgetCoordinator.refreshNow(force = false)
+                        }
+                    }
                 }
             },
         )

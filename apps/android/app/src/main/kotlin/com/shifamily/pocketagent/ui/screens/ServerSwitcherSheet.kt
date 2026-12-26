@@ -55,8 +55,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.os.Build
 import com.shifamily.pocketagent.core.LiveConnectionStatus
 import com.shifamily.pocketagent.core.LiveConnectionUiState
+import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -73,6 +75,8 @@ fun ServerSwitcherSheet(
     currentUrl: String?,
     appLockState: AppLockUiState,
     liveConnectionState: LiveConnectionUiState = LiveConnectionUiState(),
+    captureQueueCounts: ScopedCaptureQueueCounts = ScopedCaptureQueueCounts.ZERO,
+    canPostPromotedLiveUpdates: Boolean = false,
     supportsMultiWindow: Boolean = false,
     layoutPostureLabel: String? = null,
     onOpenNewWindow: (() -> Unit)? = null,
@@ -82,6 +86,9 @@ fun ServerSwitcherSheet(
     onDeleteServer: (ServerProfile) -> Unit,
     onReload: () -> Unit,
     onClearWebCache: () -> Unit,
+    onRetryCapturesNow: () -> Unit = {},
+    onDiscardDetachedCaptures: () -> Unit = {},
+    onOpenLiveUpdateSettings: () -> Unit = {},
     onToggleLiveConnection: (Boolean) -> Unit = {},
     onToggleAppLock: (Boolean) -> Unit,
     onLockNow: () -> Unit,
@@ -361,6 +368,108 @@ fun ServerSwitcherSheet(
                         },
                         modifier = Modifier.testTag("switcher.liveConnectionStatus"),
                     )
+                    if (Build.VERSION.SDK_INT >= 36) {
+                        HorizontalDivider(color = PocketColors.Border)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Live Updates (Android 16+)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = PocketColors.Text,
+                                )
+                                Text(
+                                    text = if (canPostPromotedLiveUpdates) {
+                                        "Promoted progress notifications are enabled."
+                                    } else {
+                                        "Enable promoted Live Updates in Android Settings for lock-screen & status chip progress."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PocketColors.TextDim,
+                                )
+                            }
+                            if (!canPostPromotedLiveUpdates) {
+                                OutlinedButton(
+                                    onClick = onOpenLiveUpdateSettings,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier.testTag("switcher.liveUpdateSettingsButton"),
+                                ) {
+                                    Text("Settings", color = PocketColors.Text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (captureQueueCounts.allServersTotal > 0) {
+                SectionHeader("Offline Capture Queue")
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PocketColors.Elevated,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                    modifier = Modifier.testTag("switcher.captureQueueCard"),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("${captureQueueCounts.activePending} pending")
+                                if (captureQueueCounts.activeFailed > 0) {
+                                    append(" · ${captureQueueCounts.activeFailed} failed")
+                                }
+                                if (captureQueueCounts.detachedCount > 0) {
+                                    append(" · ${captureQueueCounts.detachedCount} detached")
+                                }
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = PocketColors.Text,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (captureQueueCounts.activeTotal > 0) {
+                                OutlinedButton(
+                                    onClick = onRetryCapturesNow,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.retryCapturesButton"),
+                                ) {
+                                    Text("Retry Now", color = PocketColors.Text)
+                                }
+                            }
+                            if (captureQueueCounts.detachedCount > 0) {
+                                OutlinedButton(
+                                    onClick = onDiscardDetachedCaptures,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.Danger),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.discardDetachedButton"),
+                                ) {
+                                    Text("Discard Detached", color = PocketColors.Danger)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

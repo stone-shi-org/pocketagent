@@ -8,19 +8,49 @@ android {
   namespace = "com.shifamily.pocketagent"
   compileSdk = 37
 
+  val envVersionCode = providers.environmentVariable("POCKETAGENT_VERSION_CODE").orNull?.trim()?.toIntOrNull()
+    ?: (findProperty("pocketagent.versionCode") as? String)?.trim()?.toIntOrNull()
+  val envVersionName = providers.environmentVariable("POCKETAGENT_VERSION_NAME").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    ?: (findProperty("pocketagent.versionName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
   defaultConfig {
     applicationId = "com.shifamily.pocketagent"
     minSdk = 31
     targetSdk = 37
-    versionCode = 1
-    versionName = "0.1.0"
+    versionCode = envVersionCode ?: 1
+    versionName = envVersionName ?: "0.1.0"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  val keystorePath = providers.environmentVariable("POCKETAGENT_KEYSTORE_PATH").orNull?.trim()?.takeIf { it.isNotEmpty() }
+  val keystorePassword = providers.environmentVariable("POCKETAGENT_KEYSTORE_PASSWORD").orNull?.takeIf { it.isNotEmpty() }
+  val keyAlias = providers.environmentVariable("POCKETAGENT_KEY_ALIAS").orNull?.trim()?.takeIf { it.isNotEmpty() }
+  val keyPassword = providers.environmentVariable("POCKETAGENT_KEY_PASSWORD").orNull?.takeIf { it.isNotEmpty() } ?: keystorePassword
+  val hasReleaseSigning = keystorePath != null && keystorePassword != null && keyAlias != null && keyPassword != null
+
+  signingConfigs {
+    if (hasReleaseSigning) {
+      create("release") {
+        storeFile = file(keystorePath)
+        storePassword = keystorePassword
+        this.keyAlias = keyAlias
+        this.keyPassword = keyPassword
+        enableV1Signing = false
+        enableV2Signing = true
+        enableV3Signing = true
+        enableV4Signing = true
+      }
+    }
   }
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = providers.environmentVariable("POCKETAGENT_RELEASE_MINIFY").orNull
+        ?.equals("true", ignoreCase = true) == true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      if (hasReleaseSigning) {
+        signingConfig = signingConfigs.getByName("release")
+      }
     }
   }
 
@@ -65,11 +95,15 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.serialization.json)
 
-  // Security, WebView, Custom Tabs, Foldable/Tablet Window Metrics, Jetpack Ink (PA-370)
+  // Security, WebView, Custom Tabs, Foldable/Tablet Window Metrics, Jetpack Ink (PA-370),
+  // WorkManager & Jetpack Glance AppWidgets (PA-372)
   implementation(libs.androidx.biometric)
   implementation(libs.androidx.browser)
+  implementation(libs.androidx.glance.appwidget)
+  implementation(libs.androidx.glance.material3)
   implementation(libs.androidx.webkit)
   implementation(libs.androidx.window)
+  implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.androidx.ink.authoring)
   implementation(libs.androidx.ink.brush)
   implementation(libs.androidx.ink.geometry)

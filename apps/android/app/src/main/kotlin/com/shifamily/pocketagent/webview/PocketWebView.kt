@@ -514,9 +514,10 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase1(
+            capabilities = BridgeCapabilities.forAndroidPhase2B(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
+                supportsLiveActivities = true,
             ),
         )
 

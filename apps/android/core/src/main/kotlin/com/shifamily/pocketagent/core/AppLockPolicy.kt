@@ -11,6 +11,7 @@ enum class AppLockGatedEvent {
     WINDOW_CREATION,
     DOWNLOAD,
     BACKGROUND_APPROVAL_ACTION,
+    SHARE_CAPTURE,
 }
 
 /** Disposition for an incoming event evaluated against App Lock state. */
@@ -101,6 +102,7 @@ object AppLockPolicy {
             AppLockGatedEvent.WINDOW_CREATION,
             AppLockGatedEvent.DOWNLOAD,
             AppLockGatedEvent.BACKGROUND_APPROVAL_ACTION,
+            AppLockGatedEvent.SHARE_CAPTURE,
             -> AppLockAction.DENY
         }
     }
@@ -146,11 +148,13 @@ object AppLockPolicy {
             is BridgeMessage.SetAuthenticated,
             is BridgeMessage.SetThemeSurface,
             is BridgeMessage.SetWindowTitle,
+            is BridgeMessage.EndLiveActivity,
             -> AppLockAction.ALLOW
 
             is BridgeMessage.OpenWindow,
             BridgeMessage.OpenServerSwitcher,
             is BridgeMessage.OpenNativeInkSheet,
+            is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
             is BridgeMessage.ShowToast,
             -> AppLockAction.DENY
@@ -218,6 +222,25 @@ object AppLockPolicy {
      * App Lock is active so live session/approval indicators never leak while locked.
      */
     fun shouldPauseLiveConnection(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = isAppLockEnabled && isAppLocked
+
+    /**
+     * Fail-closed App Lock gate for Jetpack Glance Home Screen widgets:
+     * whenever App Lock is active (or locked), widgets must display a neutral locked
+     * placeholder with zero counts and make zero network requests.
+     */
+    fun shouldRedactWidgetSummary(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = isAppLockEnabled && isAppLocked
+
+    /**
+     * Suspends and clears ongoing Android 16/17 Live Updates while App Lock is active so
+     * live agent/CI progress never leaks onto the lock screen or status chip.
+     */
+    fun shouldSuspendLiveUpdates(
         isAppLockEnabled: Boolean,
         isAppLocked: Boolean,
     ): Boolean = isAppLockEnabled && isAppLocked

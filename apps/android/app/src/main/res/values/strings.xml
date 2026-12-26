@@ -1,3 +1,8 @@
 <resources>
     <string name="app_name">PocketAgent</string>
+    <string name="share_capture_label">Save to PocketAgent</string>
+    <string name="widget_small_label">PocketAgent Status (Small)</string>
+    <string name="widget_small_description">Shows pending approvals and running agents at a glance.</string>
+    <string name="widget_medium_label">PocketAgent Status (Medium)</string>
+    <string name="widget_medium_description">Shows agent counts, host status, and quick links to Agents and Capture.</string>
 </resources>

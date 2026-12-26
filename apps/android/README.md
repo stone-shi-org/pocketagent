@@ -11,7 +11,10 @@ This directory intentionally contains **zero `package.json` files** so `pnpm` wo
   - `ServerProfile`, `ServerKind`, `ServerURLNormalizer`, `LocalNetworkClassifier` — URL validation/normalization and local/remote network classification.
   - `ServerStore`, `ServerStorePersistence`, `ServerLifecycleCleanupPolicy` — Saved server profiles CRUD and cleanup classification.
   - `HealthProbeClient`, `HealthPayload`, `TransportNotice`, `SameOriginRedirectPolicy`, `UrlConnectionHttpTransport` — Live `GET /health` probing, Hub vs standalone detection (`GET /api/auth/hub-bind`), and cross-origin redirect refusal.
-  - `BridgeMessage`, `BridgeBootstrapConfig`, `BridgeCapabilities`, `BridgeMessageDecoder` — Strict origin-verified, allowlisted JS ↔ Kotlin bridge codec (Phase 1 / 1.5 enables `localNotify`, `audioSession`, live `multiWindow`, and live `pencilKit` on tablets/foldables/stylus-capable devices).
+  - `BridgeMessage`, `BridgeBootstrapConfig`, `BridgeCapabilities`, `BridgeMessageDecoder` — Strict origin-verified, allowlisted JS ↔ Kotlin bridge codec (Phase 2B enables `localNotify`, `audioSession`, live `multiWindow`, live `pencilKit`, and `liveActivities`).
+  - `SharePayload` (`CaptureDestination`, `SharePayloadExtractor`, `CaptureDestinationPolicy`) & `OfflineCaptureQueue` (`OfflineCaptureQueueStore`, `CaptureRetryPolicy`, `CaptureQueueFlusher`, `HttpCaptureTransport`) — File-locked atomic offline capture queue with corrupt-index quarantine, exponential backoff, idempotent `captureId`/`uploadedAttachmentId` retries, and origin-change detaching (PA-372).
+  - `WidgetSummary` (`WidgetSummarySnapshot`, `WidgetSummaryMapper`, `WidgetSummaryRedactor`, `WidgetSummarySnapshotStore`, `WidgetSummaryClient`) — Counts-only Home Screen widget model with fail-closed App Lock redaction (PA-372).
+  - `LiveUpdatePolicy` (`LiveUpdateLabel`, `LiveUpdateCoalescer`, `LiveUpdateNotificationModel`) — Fixed-generic-label Live Update state machine, 4-CI cap, coalescing, and clear-on-completion (PA-372).
   - `NativeInkPolicy` (`NativeInkRequestValidator`, `NativeInkExportGeometry`, `NativeInkNormalizer`, `NativeInkDeviceSupportPolicy`, `NativeInkPalmRejectionPolicy`, `NativeInkHistoryStack`) — Pure-JVM validation, padded/pixel-capped export geometry, W3C `tiltX`/`tiltY` + pressure normalization, stylus palm rejection, and bounded in-memory undo/redo history (PA-370).
   - `DeviceLayoutPolicy`, `WindowLaunchRequest`, `URLRoutingPolicy` — Jetpack WindowManager `FoldingFeature` posture classification (`phone`, `fold-closed`, `fold-open`, `fold-tabletop`, `fold-book`, `tablet`) and Split-Screen / in-app sheet routing.
   - `HardwareKeyCatalog` — Closed hardware keyboard shortcut catalog (`Esc`, `Ctrl+C/D/Z/L/R`, `Ctrl+K`, `Ctrl+R`, `Ctrl+Shift+S`, `Ctrl+[`, `Ctrl+N`) with App Lock blocking.
@@ -25,7 +28,9 @@ This directory intentionally contains **zero `package.json` files** so `pnpm` wo
   - `audio/AudioFocusManager.kt` — Process-scoped `AudioFocusRequest` (`USAGE_VOICE_COMMUNICATION`, BLE Audio / Bluetooth SCO routing via API 31+ `setCommunicationDevice`) with clean release on teardown/lock.
   - `ink/` (`NativeInkSheet.kt`, `NativeInkCanvasView.kt`, `NativeInkExporter.kt`, `StylusCapabilityDetector.kt`) — Optional Phase 1.5 Jetpack Ink (`androidx.ink`) low-latency stylus benchmark sheet (`InProgressStrokesView` front-buffered rendering + `MotionEventPredictor`, stylus palm rejection, pen/highlighter/eraser, undo/redo, strictly in-memory 8-bit sRGB PNG + normalized vector JSON export, denied under App Lock).
   - `download/AuthenticatedDownloadManager.kt` — `OkHttp` authenticated downloads (same-origin cookies, `SameOriginRedirectPolicy`, `FilenameSanitizer`) into scoped `MediaStore.Downloads` with 1-tap Android SAF `ACTION_CREATE_DOCUMENT` ("Save As…").
-  - `notifications/` (`LocalNotificationManager.kt`, `PushEventsForegroundService.kt`, `ApprovalActionReceiver.kt`, `NativePushCoordinator.kt`) — Notification Channels (`pocketagent_approvals`, `pocketagent_sessions`, `pocketagent_ci_builds`, `pocketagent_live_connection`), zero-cloud opt-in **Background Live Connection** SSE `ForegroundService` over LAN/Tailscale (`/api/push/events`, pausing/clearing on logout, server delete, or App Lock), and non-exported `ApprovalActionReceiver` handling `setAuthenticationRequired(true)` Allow/Deny actions with `serverId`/origin verification and `404`/`409`/`401`/`403` fallback (never auto-approving, zero timeouts).
+  - `notifications/` (`LocalNotificationManager.kt`, `LiveUpdateNotificationManager.kt`, `PushEventsForegroundService.kt`, `ApprovalActionReceiver.kt`, `NativePushCoordinator.kt`) — Notification Channels (`pocketagent_approvals`, `pocketagent_sessions`, `pocketagent_ci_builds`, `pocketagent_live_connection`, `pocketagent_live_updates`), zero-cloud opt-in **Background Live Connection** SSE `ForegroundService` over LAN/Tailscale (`/api/push/events`, pausing/clearing on logout, server delete, or App Lock), Android 16/17 promoted Live Updates (`Notification.ProgressStyle` on API 36+, standard progress fallback on API 31–35), and non-exported `ApprovalActionReceiver` handling `setAuthenticationRequired(true)` Allow/Deny actions with `serverId`/origin verification and `404`/`409`/`401`/`403` fallback (never auto-approving, zero timeouts).
+  - `capture/` (`ShareCaptureActivity.kt`, `ShareIntentParser.kt`, `CaptureQueueCoordinator.kt`, `CaptureUploadWorker.kt`, `CaptureTargetMetadataCache.kt`) — System-wide `ACTION_SEND` / `ACTION_SEND_MULTIPLE` Share Sheet capture (text, URLs, images, PDFs) targeting Notes Clip, Daily Note, Inbox, or Pocket Agent with atomic `OfflineCaptureQueueStore` and WorkManager (`NetworkType.CONNECTED`) background upload (PA-372).
+  - `widget/` (`PocketAgentGlanceWidget.kt`, `PocketAgentWidgetCoordinator.kt`, `WidgetRefreshWorker.kt`) — Small (2×2) & Medium (4×2) Jetpack Glance Home Screen widgets backed by `GET /api/agents/summary` or `GET /api/hub/agents/summary`, fail-closed under App Lock (PA-372).
   - `security/EncryptedServerStorePersistence.kt` & `security/EncryptedPushStatePersistence.kt` — Android Keystore + Google Tink AEAD (`AES256_GCM`) encrypted `ServerStore` and native push state storage in `noBackupFilesDir`, excluded from Auto Backup via `backup_rules.xml` and `data_extraction_rules.xml`.
   - `security/AppLockManager.kt` — Opt-in `BiometricPrompt` (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL`), process-lifecycle background locking, and `WindowManager.LayoutParams.FLAG_SECURE` when locked.
   - `webview/PocketWebView.kt` + `assets/BridgeScript.js` — Persistent Chromium `WebView` with flushed `CookieManager` (`HttpOnly` cookies), origin-scoped `WebViewCompat` document-start script & `WebMessageListener`, `WebViewTransport` `onCreateWindow`, `setDownloadListener`, Chrome Custom Tabs external link handoff, and strict TLS verification (`network_security_config.xml` trusting system + user CAs).
@@ -49,6 +54,25 @@ android-gradle :core:test
 cd apps/android
 android-gradle :app:assembleDebug
 # Output: apps/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Signed Release APK / AAB & Device Install (`scripts/`)
+
+```bash
+# Signed Release APK + AAB (run on Android SDK host / CI; never commit .jks/.keystore files)
+POCKETAGENT_KEYSTORE_PATH=/secure/pocketagent-release.jks \
+POCKETAGENT_KEYSTORE_PASSWORD='...' \
+POCKETAGENT_KEY_ALIAS=pocketagent \
+POCKETAGENT_KEY_PASSWORD='...' \
+  ./apps/android/scripts/build-release.sh
+
+# Unsigned release smoke build (CI / container check)
+./apps/android/scripts/build-release.sh --unsigned
+
+# Install onto USB or Wi-Fi Wireless Debugging device(s)
+./apps/android/scripts/install-device.sh --list
+./apps/android/scripts/install-device.sh --connect 192.168.1.50:42123
+./apps/android/scripts/install-device.sh --device <serial>
 ```
 
 ### Headless Emulators (`pixel`, `fold`, `tablet`)

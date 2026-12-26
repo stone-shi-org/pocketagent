@@ -64,6 +64,11 @@ class LocalNotificationManager(context: Context) {
                 if (spec == NotificationChannelSpec.LIVE_CONNECTION) {
                     setShowBadge(false)
                 }
+                if (spec == NotificationChannelSpec.LIVE_UPDATES) {
+                    setShowBadge(false)
+                    setSound(null, null)
+                    enableVibration(false)
+                }
             }
             nm.createNotificationChannel(channel)
         }

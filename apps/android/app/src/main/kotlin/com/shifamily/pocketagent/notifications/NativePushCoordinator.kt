@@ -36,6 +36,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ServerURLNormalizer
 import com.shifamily.pocketagent.core.ServerURLValidationError
+import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.security.AppLockManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,14 +49,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 
@@ -81,7 +77,9 @@ class NativePushCoordinator(
     private val serverStore: ServerStore,
     private val appLockManager: AppLockManager,
     private val localNotificationManager: LocalNotificationManager,
+    private val liveUpdateNotificationManager: LiveUpdateNotificationManager? = null,
     private val persistence: NativePushStatePersistence,
+    private val onLiveActivitySignal: () -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -354,7 +352,12 @@ class NativePushCoordinator(
         for (id in dismissedIds) {
             localNotificationManager.cancel(id)
         }
+        liveUpdateNotificationManager?.onSseLiveActivity(
+            event = update,
+            serverOrigin = (activeProfile ?: serverStore.activeProfile)?.origin,
+        )
         refreshLiveCounts()
+        onLiveActivitySignal()
     }
 
     /**
@@ -524,6 +527,7 @@ class NativePushCoordinator(
         }
         synchronized(liveTracker) { liveTracker.clear() }
         if (clearAlerts) {
+            liveUpdateNotificationManager?.clearAll()
             localNotificationManager.cancelAlertNotifications()
         }
         _liveConnectionState.value = LiveConnectionUiState(
@@ -672,107 +676,5 @@ class NativePushCoordinator(
         ServerURLNormalizer.normalize(raw)
     } catch (_: ServerURLValidationError) {
         raw
-    }
-}
-
-/**
- * `OkHttpClient`-backed [HttpTransport] enforcing [SameOriginRedirectPolicy] and returning
- * immediately on 2xx streaming SSE endpoints (e.g. planner approval resume) without hanging.
- */
-private class OkHttpSameOriginTransport(
-    private val client: OkHttpClient,
-    private val maxRedirects: Int = 5,
-) : HttpTransport {
-
-    override suspend fun execute(request: HttpRequest): HttpResponse = withContext(Dispatchers.IO) {
-        val originGuard = OriginGuard.fromUrlString(request.url)
-            ?: throw IOException("Invalid request URL origin")
-        val expectsStream = request.headers["Accept"]?.contains("text/event-stream") == true
-        var currentUrl = request.url
-        var currentMethod = request.method
-        var currentBody = request.body
-        var redirects = 0
-
-        while (true) {
-            if (!originGuard.isSameOriginNavigation(currentUrl)) {
-                throw SameOriginRedirectException(currentUrl)
-            }
-            val builder = Request.Builder().url(currentUrl)
-            for ((k, v) in request.headers) {
-                builder.header(k, v)
-            }
-            val contentType = request.headers["Content-Type"]?.toMediaType()
-                ?: "application/json; charset=utf-8".toMediaType()
-            val reqBody = if (currentBody != null && currentMethod != "GET" && currentMethod != "HEAD") {
-                currentBody.toRequestBody(contentType)
-            } else if (currentMethod == "POST" || currentMethod == "PUT" || currentMethod == "PATCH") {
-                ByteArray(0).toRequestBody(contentType)
-            } else {
-                null
-            }
-            builder.method(currentMethod, reqBody)
-
-            client.newCall(builder.build()).execute().use { response ->
-                val status = response.code
-                val responseHeaders = buildMap {
-                    for (name in response.headers.names()) {
-                        response.header(name)?.let { put(name, it) }
-                    }
-                }
-                if (SameOriginRedirectPolicy.isRedirectStatus(status)) {
-                    if (redirects >= maxRedirects) {
-                        throw IOException("Too many redirects")
-                    }
-                    when (val decision = SameOriginRedirectPolicy.evaluateRedirect(currentUrl, response.header("Location"), originGuard)) {
-                        is RedirectDecision.AllowSameOrigin -> {
-                            currentUrl = decision.resolvedUrl
-                            if (status == 303) {
-                                currentMethod = "GET"
-                                currentBody = null
-                            }
-                            redirects += 1
-                            continue
-                        }
-
-                        is RedirectDecision.RefuseCrossOrigin -> throw SameOriginRedirectException(decision.resolvedUrl)
-                        RedirectDecision.InvalidLocation -> throw IOException("Invalid redirect Location")
-                    }
-                }
-
-                // Planner approval endpoints stream SSE events as the turn resumes; once HTTP 2xx
-                // headers arrive, the approval is accepted and we must NOT wait for the full turn.
-                val respContentType = response.header("Content-Type").orEmpty()
-                val bodyBytes = if (status in 200..299 && (expectsStream || respContentType.contains("text/event-stream"))) {
-                    ByteArray(0)
-                } else {
-                    val stream = response.body?.byteStream()
-                    if (stream != null) readBoundedBytes(stream, MAX_RESPONSE_BYTES) else ByteArray(0)
-                }
-                return@withContext HttpResponse(
-                    statusCode = status,
-                    body = bodyBytes,
-                    headers = responseHeaders,
-                )
-            }
-        }
-        @Suppress("UNREACHABLE_CODE")
-        error("Unreachable")
-    }
-
-    private fun readBoundedBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(4096)
-        var total = 0
-        while (total < maxBytes) {
-            val read = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
-            if (read <= 0) break
-            out.write(buf, 0, read)
-            total += read
-        }
-        return out.toByteArray()
-    }
-
-    companion object {
-        private const val MAX_RESPONSE_BYTES = 64 * 1024
     }
 }

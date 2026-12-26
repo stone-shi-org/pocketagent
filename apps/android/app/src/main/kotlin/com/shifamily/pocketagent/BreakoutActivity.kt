@@ -381,6 +381,19 @@ private fun BreakoutShellScreen(
                         app.audioFocusManager.setWebVoiceActive(windowInstanceId, message.active)
                     }
 
+                    is BridgeMessage.SyncLiveActivity -> {
+                        app.liveUpdateNotificationManager.onBridgeSync(
+                            request = message.request,
+                            serverOrigin = profile.origin,
+                        )
+                        app.widgetCoordinator.onLiveActivitySignal()
+                    }
+
+                    is BridgeMessage.EndLiveActivity -> {
+                        app.liveUpdateNotificationManager.onBridgeEnd(message.request)
+                        app.widgetCoordinator.onLiveActivitySignal()
+                    }
+
                     is BridgeMessage.OpenNativeInkSheet -> {
                         val req = message.request
                         when {

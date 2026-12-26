@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.BridgeMessage
@@ -86,6 +87,7 @@ import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
+import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.security.AppLockManager
@@ -94,6 +96,7 @@ import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
+import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import java.util.UUID
 
 /** Callbacks exposing live key-handling & layout state to the hosting [FragmentActivity]. */
@@ -117,7 +120,10 @@ fun RootShellScreen(
     appLockManager: AppLockManager,
     audioFocusManager: AudioFocusManager,
     localNotificationManager: LocalNotificationManager,
+    liveUpdateNotificationManager: LiveUpdateNotificationManager,
     nativePushCoordinator: NativePushCoordinator,
+    captureQueueCoordinator: CaptureQueueCoordinator,
+    widgetCoordinator: PocketAgentWidgetCoordinator,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -129,6 +135,7 @@ fun RootShellScreen(
     val storeSnapshot by store.state.collectAsState()
     val appLockState by appLockManager.uiState.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
+    val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
     val hasStylusHardware = rememberHasStylusHardware()
     val supportsNativeInk = remember(layoutProfile, hasStylusHardware) {
@@ -467,6 +474,30 @@ fun RootShellScreen(
                             authenticated = message.authenticated,
                             profile = latestActiveProfile,
                         )
+                        captureQueueCoordinator.onAuthenticated(
+                            authenticated = message.authenticated,
+                            profile = latestActiveProfile,
+                        )
+                        widgetCoordinator.onAuthenticated(
+                            authenticated = message.authenticated,
+                            profile = latestActiveProfile,
+                        )
+                        if (!message.authenticated) {
+                            liveUpdateNotificationManager.clearAll()
+                        }
+                    }
+
+                    is BridgeMessage.SyncLiveActivity -> {
+                        liveUpdateNotificationManager.onBridgeSync(
+                            request = message.request,
+                            serverOrigin = latestActiveProfile?.origin,
+                        )
+                        widgetCoordinator.onLiveActivitySignal()
+                    }
+
+                    is BridgeMessage.EndLiveActivity -> {
+                        liveUpdateNotificationManager.onBridgeEnd(message.request)
+                        widgetCoordinator.onLiveActivitySignal()
                     }
 
                     BridgeMessage.OpenServerSwitcher -> {
@@ -604,12 +635,16 @@ fun RootShellScreen(
         }
     }
 
-    // Dismiss active ink sheet and sync Background Live Connection when active server changes.
+    // Dismiss active ink sheet and sync Background Live Connection, Live Updates, widgets,
+    // and capture queue counts when active server changes.
     LaunchedEffect(activeProfile?.id, activeProfile?.urlString) {
         if (activeInkRequest != null) {
             activeInkRequest = null
         }
+        liveUpdateNotificationManager.clearAll()
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
+        captureQueueCoordinator.onActiveProfileChanged(activeProfile)
+        widgetCoordinator.onServerSwitchedOrCleared()
     }
 
     // Keep live WebView state cleanly refreshed when a lock-screen/notification Allow/Deny resolves.
@@ -890,6 +925,9 @@ fun RootShellScreen(
                         val mutation = ServerLifecycleCleanupPolicy.classifyEdit(activeOnboarding.profile, saved)
                         if (ServerLifecycleCleanupPolicy.plan(mutation).clearSessionState) {
                             nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
+                            captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
+                            liveUpdateNotificationManager.clearAll()
+                            widgetCoordinator.onServerSwitchedOrCleared()
                             controller.clearSessionCookiesAndState()
                             lastRouteStore.clear(saved.id)
                             localNotificationManager.cancelAll()
@@ -908,6 +946,8 @@ fun RootShellScreen(
                 currentUrl = shellState.currentUrl,
                 appLockState = appLockState,
                 liveConnectionState = liveConnectionState,
+                captureQueueCounts = captureQueueCounts,
+                canPostPromotedLiveUpdates = liveUpdateNotificationManager.canPostPromotedNotifications(),
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 layoutPostureLabel = postureLabel,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
@@ -925,9 +965,12 @@ fun RootShellScreen(
                 onDeleteServer = { target ->
                     val wasActive = target.id == store.activeProfileId
                     nativePushCoordinator.onServerDetaching(target)
+                    captureQueueCoordinator.onServerDeleted(target)
                     store.delete(target.id)
                     lastRouteStore.clear(target.id)
                     if (wasActive) {
+                        liveUpdateNotificationManager.clearAll()
+                        widgetCoordinator.onServerSwitchedOrCleared()
                         controller.clearWebCachePreservingCookies()
                         localNotificationManager.cancelAll()
                     }
@@ -940,6 +983,20 @@ fun RootShellScreen(
                 },
                 onClearWebCache = {
                     controller.clearWebCachePreservingCookies()
+                },
+                onRetryCapturesNow = {
+                    captureQueueCoordinator.retryActiveServerNow()
+                },
+                onDiscardDetachedCaptures = {
+                    captureQueueCoordinator.discardDetachedItems()
+                },
+                onOpenLiveUpdateSettings = {
+                    liveUpdateNotificationManager.buildPromotionSettingsIntent()?.let { intent ->
+                        try {
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                        }
+                    }
                 },
                 onToggleLiveConnection = { requested ->
                     if (!requested) {

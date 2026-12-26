@@ -37,6 +37,12 @@ enum class NotificationChannelSpec(
         displayName = "Background Live Connection",
         description = "Low-priority status while connected to your PocketAgent server over LAN or Tailscale",
         importance = NotificationChannelImportance.LOW,
+    ),
+    LIVE_UPDATES(
+        channelId = "pocketagent_live_updates",
+        displayName = "Live Updates",
+        description = "Ongoing progress notifications for running agents and watched CI builds",
+        importance = NotificationChannelImportance.DEFAULT,
     );
 
     val highImportance: Boolean

@@ -56,11 +56,24 @@ data class BridgeCapabilities(
         fun forAndroidPhase1(
             supportsMultiWindow: Boolean,
             supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = false,
         ): BridgeCapabilities = BridgeCapabilities(
             localNotify = true,
             multiWindow = supportsMultiWindow,
             audioSession = true,
             pencilKit = supportsNativeInk,
+            liveActivities = supportsLiveActivities,
+        )
+
+        /** Capabilities active in Android Phase 2B (PA-372): adds Live Updates (`liveActivities = true`). */
+        fun forAndroidPhase2B(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase1(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
         )
     }
 }
@@ -170,6 +183,8 @@ enum class BridgeMessageKind(val wireType: String) {
     OPEN_SERVER_SWITCHER("openServerSwitcher"),
     SET_AUTHENTICATED("setAuthenticated"),
     OPEN_NATIVE_INK_SHEET("openNativeInkSheet"),
+    SYNC_LIVE_ACTIVITY("syncLiveActivity"),
+    END_LIVE_ACTIVITY("endLiveActivity"),
     HAPTIC("haptic"),
     SET_SWIPE_BACK_ENABLED("setSwipeBackEnabled"),
     SET_THEME_SURFACE("setThemeSurface"),
@@ -208,6 +223,14 @@ sealed class BridgeMessage {
 
     data class OpenNativeInkSheet(val request: NativeInkRequest) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_NATIVE_INK_SHEET
+    }
+
+    data class SyncLiveActivity(val request: LiveActivitySyncRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_LIVE_ACTIVITY
+    }
+
+    data class EndLiveActivity(val request: LiveActivityEndRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.END_LIVE_ACTIVITY
     }
 
     data class Haptic(val style: NativeHapticStyle) : BridgeMessage() {
@@ -430,6 +453,132 @@ object BridgeMessageDecoder {
                 )
             }
 
+            BridgeMessageKind.SYNC_LIVE_ACTIVITY.wireType -> {
+                rejectExtraKeys(
+                    obj,
+                    setOf(
+                        "type",
+                        "activityKind",
+                        "targetId",
+                        "hostId",
+                        "displayTitle",
+                        "deepLinkHash",
+                        "phase",
+                        "pendingApprovals",
+                        "progressPct",
+                        "startedAtEpochSec",
+                    ),
+                )?.let { return BridgeDecodeResult.Failure(it) }
+
+                val activityKind = LiveActivityKind.fromWire(obj.stringField("activityKind"))
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("activityKind"))
+                val targetId = NativePushRoutingPayload.sanitizeOpaqueId(obj.stringField("targetId"))
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("targetId"))
+                val hostId = if ("hostId" in obj) {
+                    val rawHost = obj.stringField("hostId")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("hostId"))
+                    NativePushRoutingPayload.sanitizeOpaqueId(rawHost)
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("hostId"))
+                } else {
+                    null
+                }
+                val rawDisplayTitle = obj.stringField("displayTitle")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("displayTitle"))
+                val rawDeepLink = obj.stringField("deepLinkHash")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("deepLinkHash"))
+                val deepLinkHash = DeepLinkRouter.normalizeHashRoute(rawDeepLink)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.UnsafeUrl(rawDeepLink))
+                val phase = LiveActivityPhase.fromWire(obj.stringField("phase"))
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("phase"))
+                val pendingApprovals = if ("pendingApprovals" in obj) {
+                    val rawPending = obj.intField("pendingApprovals")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("pendingApprovals"))
+                    rawPending.coerceIn(0, 999)
+                } else {
+                    0
+                }
+                val progressPct = if ("progressPct" in obj && obj["progressPct"] !is kotlinx.serialization.json.JsonNull) {
+                    val rawPct = obj.intField("progressPct")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("progressPct"))
+                    rawPct.coerceIn(0, 100)
+                } else {
+                    null
+                }
+                val startedAtEpochSec = if ("startedAtEpochSec" in obj && obj["startedAtEpochSec"] !is kotlinx.serialization.json.JsonNull) {
+                    val rawStarted = obj.longField("startedAtEpochSec")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("startedAtEpochSec"))
+                    rawStarted.takeIf { it >= 0L }
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("startedAtEpochSec"))
+                } else {
+                    null
+                }
+                val fixedLabel = LiveUpdateLabel.resolve(
+                    activityKind = activityKind,
+                    rawDisplayTitle = rawDisplayTitle,
+                    deepLinkHash = deepLinkHash,
+                )
+                BridgeDecodeResult.Success(
+                    BridgeMessage.SyncLiveActivity(
+                        LiveActivitySyncRequest(
+                            activityKind = activityKind,
+                            targetId = targetId,
+                            hostId = hostId,
+                            label = fixedLabel,
+                            deepLinkHash = deepLinkHash,
+                            phase = phase,
+                            pendingApprovals = pendingApprovals,
+                            progressPct = progressPct,
+                            startedAtEpochSec = startedAtEpochSec,
+                        ),
+                    ),
+                )
+            }
+
+            BridgeMessageKind.END_LIVE_ACTIVITY.wireType -> {
+                rejectExtraKeys(
+                    obj,
+                    setOf("type", "activityKind", "targetId", "hostId", "phase", "immediate"),
+                )?.let { return BridgeDecodeResult.Failure(it) }
+
+                val activityKind = LiveActivityKind.fromWire(obj.stringField("activityKind"))
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("activityKind"))
+                val targetId = NativePushRoutingPayload.sanitizeOpaqueId(obj.stringField("targetId"))
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("targetId"))
+                val hostId = if ("hostId" in obj) {
+                    val rawHost = obj.stringField("hostId")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("hostId"))
+                    NativePushRoutingPayload.sanitizeOpaqueId(rawHost)
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("hostId"))
+                } else {
+                    null
+                }
+                val phase = if ("phase" in obj) {
+                    val rawPhase = obj.stringField("phase")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("phase"))
+                    LiveActivityPhase.fromWire(rawPhase)
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("phase"))
+                } else {
+                    null
+                }
+                val immediate = if ("immediate" in obj) {
+                    obj.boolField("immediate")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("immediate"))
+                } else {
+                    false
+                }
+                BridgeDecodeResult.Success(
+                    BridgeMessage.EndLiveActivity(
+                        LiveActivityEndRequest(
+                            activityKind = activityKind,
+                            targetId = targetId,
+                            hostId = hostId,
+                            phase = phase,
+                            immediate = immediate,
+                        ),
+                    ),
+                )
+            }
+
             BridgeMessageKind.SET_SWIPE_BACK_ENABLED.wireType -> {
                 rejectExtraKeys(obj, setOf("type", "enabled"))?.let { return BridgeDecodeResult.Failure(it) }
                 val enabled = obj.boolField("enabled")
@@ -565,6 +714,22 @@ object BridgeMessageDecoder {
         val el = this[key] as? JsonPrimitive ?: return null
         if (el.isString) return null
         return el.doubleOrNull
+    }
+
+    private fun JsonObject.intField(key: String): Int? {
+        val el = this[key] as? JsonPrimitive ?: return null
+        if (el.isString) return null
+        val d = el.doubleOrNull ?: return null
+        if (!d.isFinite() || d != d.toInt().toDouble()) return null
+        return d.toInt()
+    }
+
+    private fun JsonObject.longField(key: String): Long? {
+        val el = this[key] as? JsonPrimitive ?: return null
+        if (el.isString) return null
+        val d = el.doubleOrNull ?: return null
+        if (!d.isFinite() || d != d.toLong().toDouble()) return null
+        return d.toLong()
     }
 
     private fun sanitizeSingleLine(raw: String, maxCodePoints: Int): String? {

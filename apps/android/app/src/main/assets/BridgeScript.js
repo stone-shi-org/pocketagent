@@ -233,6 +233,69 @@
       if (!isOnAllowedMainFrame()) return;
       post({ type: 'setAuthenticated', authenticated: Boolean(authenticated) });
     },
+    syncLiveActivity: function syncLiveActivity(input) {
+      if (!capabilities.liveActivities || !input || typeof input !== 'object') return;
+      if (!isOnAllowedMainFrame()) return;
+      const activityKind = input.activityKind === 'ci' ? 'ci' : input.activityKind === 'agent' ? 'agent' : null;
+      if (!activityKind) return;
+      if (typeof input.targetId !== 'string' || !input.targetId.trim()) return;
+      if (typeof input.phase !== 'string' || !input.phase.trim()) return;
+      const payload = {
+        type: 'syncLiveActivity',
+        activityKind,
+        targetId: input.targetId.trim(),
+        displayTitle:
+          typeof input.displayTitle === 'string' && input.displayTitle.trim()
+            ? input.displayTitle.trim()
+            : activityKind === 'ci'
+              ? 'CI Build'
+              : 'Coding Agent',
+        deepLinkHash:
+          typeof input.deepLinkHash === 'string' && input.deepLinkHash.trim()
+            ? input.deepLinkHash.trim()
+            : '#/agents',
+        phase: input.phase.trim(),
+      };
+      if (typeof input.hostId === 'string' && input.hostId.trim()) {
+        payload.hostId = input.hostId.trim();
+      }
+      if (typeof input.pendingApprovals === 'number' && Number.isFinite(input.pendingApprovals)) {
+        payload.pendingApprovals = Math.max(0, Math.min(999, Math.trunc(input.pendingApprovals)));
+      }
+      if (typeof input.progressPct === 'number' && Number.isFinite(input.progressPct)) {
+        payload.progressPct = Math.max(0, Math.min(100, Math.round(input.progressPct)));
+      }
+      if (
+        typeof input.startedAtEpochSec === 'number' &&
+        Number.isFinite(input.startedAtEpochSec) &&
+        input.startedAtEpochSec >= 0
+      ) {
+        payload.startedAtEpochSec = Math.trunc(input.startedAtEpochSec);
+      }
+      post(payload);
+    },
+    endLiveActivity: function endLiveActivity(input) {
+      if (!capabilities.liveActivities || !input || typeof input !== 'object') return;
+      if (!isOnAllowedMainFrame()) return;
+      const activityKind = input.activityKind === 'ci' ? 'ci' : input.activityKind === 'agent' ? 'agent' : null;
+      if (!activityKind) return;
+      if (typeof input.targetId !== 'string' || !input.targetId.trim()) return;
+      const payload = {
+        type: 'endLiveActivity',
+        activityKind,
+        targetId: input.targetId.trim(),
+      };
+      if (typeof input.hostId === 'string' && input.hostId.trim()) {
+        payload.hostId = input.hostId.trim();
+      }
+      if (typeof input.phase === 'string' && input.phase.trim()) {
+        payload.phase = input.phase.trim();
+      }
+      if (typeof input.immediate === 'boolean') {
+        payload.immediate = input.immediate;
+      }
+      post(payload);
+    },
     openNativeInkSheet: function openNativeInkSheet(options) {
       if (!capabilities.pencilKit) {
         return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });

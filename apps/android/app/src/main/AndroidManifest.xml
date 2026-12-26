@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -52,6 +53,48 @@
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- PA-372: System-wide Share Sheet capture (plain text, URLs, images, PDFs) directly in :app. -->
+        <activity
+            android:name=".capture.ShareCaptureActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/share_capture_label"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.PocketAgent.ShareSheet"
+            android:windowSoftInputMode="adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+        </activity>
+
         <!-- PA-371: Zero-cloud opt-in Background Live Connection SSE service over LAN / Tailscale. -->
         <service
             android:name=".notifications.PushEventsForegroundService"
@@ -62,6 +105,37 @@
         <receiver
             android:name=".notifications.ApprovalActionReceiver"
             android:exported="false" />
+
+        <!-- PA-372: Non-exported receiver tracking user swipe-dismissal of Live Update notifications. -->
+        <receiver
+            android:name=".notifications.LiveUpdateDismissReceiver"
+            android:exported="false" />
+
+        <!-- PA-372: Small (2x2) Jetpack Glance Home Screen widget. -->
+        <receiver
+            android:name=".widget.PocketAgentSmallWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_small_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/pocketagent_widget_small_info" />
+        </receiver>
+
+        <!-- PA-372: Medium (4x2) Jetpack Glance Home Screen widget. -->
+        <receiver
+            android:name=".widget.PocketAgentMediumWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_medium_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/pocketagent_widget_medium_info" />
+        </receiver>
     </application>
 
 </manifest>
