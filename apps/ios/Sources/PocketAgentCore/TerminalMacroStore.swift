@@ -380,8 +380,13 @@ public final class TerminalMacroStore: ObservableObject {
         ),
     ]
 
+    public static let shared = TerminalMacroStore()
+
     @Published public private(set) var macros: [TerminalMacro]
     @Published public private(set) var lastUpdatedAtEpochMs: Int64
+    /// Optional hook invoked when a user deletes one or more macros (used by
+    /// `PaidRelease` iCloud KVS sync to record deterministic deletion tombstones).
+    public var onMacroDeleted: ((String, Int64) -> Void)?
 
     private let persistence: TerminalMacroPersistence
     private let nowProvider: () -> Int64
@@ -468,11 +473,16 @@ public final class TerminalMacroStore: ObservableObject {
     public func delete(atOffsets offsets: IndexSet) {
         let sorted = offsets.filter { macros.indices.contains($0) }.sorted()
         guard !sorted.isEmpty else { return }
+        let removedIDs = sorted.map { macros[$0].id }
         for index in sorted.reversed() {
             macros.remove(at: index)
         }
-        lastUpdatedAtEpochMs = nowProvider()
+        let deletedAt = nowProvider()
+        lastUpdatedAtEpochMs = deletedAt
         persist()
+        for removedID in removedIDs {
+            onMacroDeleted?(removedID, deletedAt)
+        }
     }
 
     /// Reorders macros using SwiftUI `List.onMove` semantics.

@@ -185,13 +185,25 @@ public struct HealthProbeFailure: Error, Equatable, Sendable {
                     message: "iOS requires HTTPS for this host.",
                     guidance: guidance
                 )
+            case .clientCertificateRequired:
+                return HealthProbeFailure(
+                    kind: .tlsError,
+                    title: "Client certificate required",
+                    message: nsError.localizedDescription,
+                    guidance: "This server requires an mTLS client certificate. Import a .p12 or .pfx certificate below and test again."
+                )
+            case .clientCertificateRejected:
+                return HealthProbeFailure(
+                    kind: .tlsError,
+                    title: "Client certificate rejected",
+                    message: nsError.localizedDescription,
+                    guidance: "The server rejected the configured mTLS client certificate. Verify it matches this host and is not expired, or replace it below."
+                )
             case .serverCertificateUntrusted,
                  .serverCertificateHasUnknownRoot,
                  .serverCertificateHasBadDate,
                  .serverCertificateNotYetValid,
-                 .secureConnectionFailed,
-                 .clientCertificateRejected,
-                 .clientCertificateRequired:
+                 .secureConnectionFailed:
                 return HealthProbeFailure(
                     kind: .tlsError,
                     title: "TLS certificate could not be verified",
@@ -234,19 +246,32 @@ public protocol HTTPTransport: Sendable {
 }
 
 public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
-    private let session: URLSession
+    private let configuration: URLSessionConfiguration
+    private let mtlsProvider: (any MTLSClientCredentialProvider)?
 
-    public init(timeoutInterval: TimeInterval = 8) {
+    public init(
+        timeoutInterval: TimeInterval = 8,
+        mtlsProvider: (any MTLSClientCredentialProvider)? = nil
+    ) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutInterval
         config.timeoutIntervalForResource = timeoutInterval
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.session = URLSession(configuration: config)
+        self.configuration = config
+        self.mtlsProvider = mtlsProvider
     }
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let delegate: SameOriginRedirectDelegate? = request.url.flatMap {
+            OriginGuard(allowedURL: $0).map {
+                SameOriginRedirectDelegate(originGuard: $0, mtlsProvider: mtlsProvider)
+            }
+        }
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw HealthProbeFailure(

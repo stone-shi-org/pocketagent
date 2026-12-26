@@ -108,19 +108,24 @@ public final class ServerStore: ObservableObject {
 
     @discardableResult
     public func add(
+        id: UUID = UUID(),
         name: String,
         urlString: String,
         kind: ServerKind = .unknown,
         lastVersion: String? = nil,
         select: Bool = true
     ) throws -> ServerProfile {
+        let now = Date()
         let profile: ServerProfile
         do {
             profile = try ServerProfile(
+                id: id,
                 name: name,
                 urlString: urlString,
                 kind: kind,
-                lastVersion: lastVersion
+                lastVersion: lastVersion,
+                createdAt: now,
+                updatedAtEpochMs: Int64(now.timeIntervalSince1970 * 1000)
             )
         } catch let error as ServerURLValidationError {
             throw ServerStoreError.invalidURL(error)
@@ -171,6 +176,7 @@ public final class ServerStore: ObservableObject {
         if let lastVersion {
             updated.lastVersion = lastVersion
         }
+        updated.updatedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
         profiles[index] = updated
         persist()
         return updated
@@ -256,6 +262,51 @@ public final class ServerStore: ObservableObject {
         activeProfileID = id
         persist()
         return true
+    }
+
+    /// Replaces the saved list with a deterministically merged profile array (e.g. from
+    /// opt-in `PaidRelease` iCloud KVS sync) while preserving device-local metadata
+    /// (`lastVersion`, `lastConnectedAt`, and `activeProfileID` when still present).
+    public func applyMergedProfiles(_ merged: [ServerProfile]) {
+        let existingByID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
+        let existingByURL = Dictionary(uniqueKeysWithValues: profiles.map { ($0.urlString, $0) })
+
+        var next: [ServerProfile] = []
+        var seenURLs: Set<String> = []
+        var seenIDs: Set<UUID> = []
+        for incoming in merged {
+            guard !seenIDs.contains(incoming.id),
+                  !seenURLs.contains(incoming.urlString) else {
+                continue
+            }
+            var resolved = incoming
+            if let local = existingByID[incoming.id] ?? existingByURL[incoming.urlString] {
+                if resolved.lastVersion == nil {
+                    resolved.lastVersion = local.lastVersion
+                }
+                if resolved.lastConnectedAt == nil {
+                    resolved.lastConnectedAt = local.lastConnectedAt
+                }
+                if resolved.kind == .unknown && local.kind != .unknown {
+                    resolved.kind = local.kind
+                }
+            }
+            seenIDs.insert(resolved.id)
+            seenURLs.insert(resolved.urlString)
+            next.append(resolved)
+        }
+
+        profiles = next
+        if let activeID = activeProfileID,
+           next.contains(where: { $0.id == activeID }) {
+            // Keep existing active selection.
+        } else if let prevActiveURL = activeProfileID.flatMap({ existingByID[$0]?.urlString }),
+                  let matchedByURL = next.first(where: { $0.urlString == prevActiveURL }) {
+            activeProfileID = matchedByURL.id
+        } else {
+            activeProfileID = next.first?.id
+        }
+        persist()
     }
 
     private func persist() {

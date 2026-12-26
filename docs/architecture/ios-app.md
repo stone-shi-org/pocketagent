@@ -647,6 +647,39 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     Lock (`AppLockPolicy.allowsFastPathPresentation` / `allowsFastPathNetworkActivity` /
     `allowsFastPathApprovalDecision`), logging out, switching servers, deleting a server, or toggling Fast-Path OFF
     immediately cancels active SSE/WS streams, bumps monotonic `stateGeneration`, and wipes all in-memory state.
+- **Automated `x86sim` visual/UI QA suite, optional mTLS client-certificate auth & `PaidRelease` iCloud non-secret profile/macro sync (PA-365):**
+  - **Automated `x86sim` visual & UI regression suite (`apps/ios/scripts/x86sim-qa.mjs`, `FreeDev`):**
+    Dependency-free Node ESM harness (no `package.json` under `apps/ios/`) managing an isolated throwaway scratch
+    PocketAgent server (`POCKETAGENT_DATA_DIR` outside workspace roots, `POCKETAGENT_COOKIE_SECURE=false`, deterministic
+    `fake-claude` structured session + live PTY shell session, cleaned up by exact PID), self-contained `web_eval`
+    DOM/color/contrast/dock probes (`AgentPage` `#ffffff` surface & WCAG AA contrast >= 4.5:1 on inline `<code>`,
+    pinned turn header, and `PromptBox` to prevent `b08795e0`-style dark `--console` bleed; `#root > .terminal-page.terminal-page--pty`
+    `#0b0e13` dark chrome; `NativeBottomDockView` clearance & hiding inside Chat/Terminal and on soft keyboard open),
+    zero-dependency 8-bit PNG pixel verification (`node:zlib`), Diagnostics secret-leak scanning, and deterministic
+    JSON/PNG reporting under gitignored `apps/ios/build/qa-report/`.
+  - **Optional mTLS client-certificate auth (`MTLSChallengeHandler.swift`, `ClientIdentityStore.swift`, `ServerOnboardingView.swift`; `FreeDev` + `PaidRelease`):**
+    `MTLSChallengePolicy` (Foundation-only in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible) enforces strict
+    `OriginGuard` exact `(https, host, port)` matching before presenting any client identity, rejects wrong hosts,
+    subdomains, ports, and plain HTTP, cancels after prior client-cert failure (`previousFailureCount > 0`), and ALWAYS
+    returns `.performDefaultHandling` for `NSURLAuthenticationMethodServerTrust` (never weakening OS TLS verification).
+    `ClientIdentityStore` (`#if canImport(Security)`) imports `.p12`/`.pfx` bundles picked via `UIDocumentPickerViewController`
+    into device-only Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false` —
+    never synced to iCloud, never exported/logged), zeroes passphrase UTF-8 buffers immediately via `memset_s`, and
+    revokes identities immediately on server profile deletion or origin edit. Wired into both `WKNavigationDelegate`
+    (`PocketWebViewController` + macOS `MacShellWindowView`) and all native `URLSession` transports via
+    `SameOriginRedirectDelegate` (`URLSessionHeadlessTransport`, `URLSessionCaptureTransport`,
+    `URLSessionStudyMasteryTransport`, `URLSessionStructuredSocket`, `URLSessionHTTPTransport` / `HealthProbe`,
+    `RemotePushManager`, `LiveActivityManager`), `QuickLookPresenter`, and `AssetPrefetchRunner`.
+  - **Multi-device non-secret profile & macro sync via iCloud KVS (`ICloudProfileSync.swift`, `ICloudProfileSyncManager.swift`, `PocketAgent-PaidRelease.entitlements`; `PaidRelease` only):**
+    `com.apple.developer.ubiquity-kvstore-identifier` lives strictly in `Resources/PocketAgent-PaidRelease.entitlements`
+    (`FreeDev` / `FreeRelease` remain 100% free of iCloud entitlements and never reference `NSUbiquitousKeyValueStore`).
+    Pure Foundation models, strict zero-secret schema validator (`ICloudSyncSchemaGuard`), and commutative/idempotent
+    last-write-wins + 30-day tombstone pruning merger (`ICloudSyncMerger`) live unguarded in `PocketAgentCore`
+    (macOS 14+ & `x86sim` unit-testable), while `UbiquitousICloudKeyValueStore`, external-change observation, and the
+    opt-in **Sync Server List & Macros via iCloud** toggle in `ServerSwitcherView` (strictly OFF by default, disabled
+    while App Lock is active) are compiled strictly under `#if PAID_RELEASE`. Syncs ONLY normalized `ServerProfile`
+    URLs + display labels/kinds and validated `TerminalMacroStore` snippets — cookies, session IDs, tokens, APNs tokens,
+    mTLS identities, Spotlight indexes, notes, transcripts, and offline captures can never be serialized into KVS.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.

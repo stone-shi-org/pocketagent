@@ -4,15 +4,22 @@ import Foundation
 
 /// `URLSessionTaskDelegate` that strictly refuses any cross-origin HTTP redirect so
 /// PocketAgent session cookies (`pocketagent_sid` / `pocketagent_hub_sid`) can never
-/// be forwarded to a different scheme, host, or port.
+/// be forwarded to a different scheme, host, or port, and handles mTLS client-certificate
+/// challenges (`NSURLAuthenticationMethodClientCertificate`) strictly for `originGuard`
+/// while preserving standard OS TLS server-trust verification (PA-365).
 public final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     public let originGuard: OriginGuard
+    private let mtlsProvider: (any MTLSClientCredentialProvider)?
 
     private let lock = NSLock()
     private var blockedCrossOriginRedirect = false
 
-    public init(originGuard: OriginGuard) {
+    public init(
+        originGuard: OriginGuard,
+        mtlsProvider: (any MTLSClientCredentialProvider)? = nil
+    ) {
         self.originGuard = originGuard
+        self.mtlsProvider = mtlsProvider
         super.init()
     }
 
@@ -39,6 +46,33 @@ public final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate,
             return
         }
         completionHandler(request)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        MTLSChallengeHandler.handleURLSessionChallenge(
+            challenge,
+            originGuard: originGuard,
+            provider: mtlsProvider,
+            completionHandler: completionHandler
+        )
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        MTLSChallengeHandler.handleURLSessionChallenge(
+            challenge,
+            originGuard: originGuard,
+            provider: mtlsProvider,
+            completionHandler: completionHandler
+        )
     }
 }
 

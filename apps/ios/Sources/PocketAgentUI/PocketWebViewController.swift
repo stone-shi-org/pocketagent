@@ -2414,6 +2414,18 @@ extension PocketWebViewController: WKNavigationDelegate {
 
     public func webView(
         _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        MTLSChallengeHandler.handleWebViewChallenge(
+            challenge,
+            originGuard: originGuard,
+            completionHandler: completionHandler
+        )
+    }
+
+    public func webView(
+        _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
     ) {

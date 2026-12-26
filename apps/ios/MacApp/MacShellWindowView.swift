@@ -416,6 +416,18 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
         func webView(
             _ webView: WKWebView,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            MTLSChallengeHandler.handleWebViewChallenge(
+                challenge,
+                originGuard: originGuard,
+                completionHandler: completionHandler
+            )
+        }
+
+        func webView(
+            _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {

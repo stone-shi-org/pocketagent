@@ -152,6 +152,7 @@ public final class SharedContainerCoordinator: ObservableObject {
         widgetSummaryGeneration &+= 1
         entityRefreshGeneration &+= 1
         clearSessionCookie(for: profile)
+        ClientIdentityStore.shared.handleServerDeleted(profile)
         queueStore.removeAll(forProfileID: profile.id)
         hintsStore.remove(forProfileID: profile.id)
         entityCacheStore.clear(forProfileID: profile.id)

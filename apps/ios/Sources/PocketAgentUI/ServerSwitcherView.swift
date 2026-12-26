@@ -15,6 +15,9 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var spokenCues = SpokenCueService.shared
     @ObservedObject private var handoffManager = HandoffManager.shared
     @ObservedObject private var meetingRecorder = LongFormAudioRecorder.shared
+    #if PAID_RELEASE
+    @ObservedObject private var iCloudSync = ICloudProfileSyncManager.shared
+    #endif
     public let windowProfile: ServerProfile?
     public let currentURL: URL?
     public let onReload: () -> Void
@@ -223,6 +226,7 @@ public struct ServerSwitcherView: View {
                             offlineNotesStore.handleServerDeleted(removed)
                             handoffManager.handleServerDeleted(removed)
                             DiagnosticsHealthTracker.shared.remove(for: removed.id)
+                            ICloudProfileSyncManager.shared.recordProfileDeleted(id: removed.id)
                             if removed.id == previousActiveID {
                                 PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
                             }
@@ -516,6 +520,57 @@ public struct ServerSwitcherView: View {
                     Text("On-device only (never synced to iCloud). Indexes only saved server names, recent note titles, and project/workspace names — never note bodies, transcripts, prompts, or secrets. Turning this off wipes all indexed items immediately.")
                 }
 
+                #if PAID_RELEASE
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { iCloudSync.isEnabled },
+                        set: { newValue in
+                            iCloudSync.setEnabled(newValue, isLocked: appLock.isLocked)
+                        }
+                    )) {
+                        Label("Sync Server List & Macros via iCloud", systemImage: "icloud")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("switcher.iCloudSyncToggle")
+
+                    if iCloudSync.isEnabled {
+                        HStack {
+                            Label(
+                                iCloudSync.isSyncing ? "Syncing…" : "Sync Now",
+                                systemImage: "arrow.triangle.2.circlepath.icloud"
+                            )
+                            .foregroundStyle(PocketTheme.accent)
+                            Spacer()
+                            if iCloudSync.isSyncing {
+                                ProgressView().controlSize(.small)
+                            } else if let syncedAt = iCloudSync.lastSyncedAt {
+                                Text(syncedAt, style: .relative)
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !appLock.isLocked, !iCloudSync.isSyncing else { return }
+                            iCloudSync.syncNow(isLocked: appLock.isLocked)
+                        }
+                        .accessibilityIdentifier("switcher.iCloudSyncNowButton")
+
+                        if let error = iCloudSync.lastErrorMessage {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.danger)
+                        }
+                    }
+                } header: {
+                    Text("iCloud Sync")
+                } footer: {
+                    Text("Off by default. Syncs strictly non-secret saved server URLs, display labels, and custom terminal command macros across your Apple devices via iCloud Key-Value Storage. Cookies, session IDs, tokens, APNs tokens, mTLS client certificates, Spotlight indexes, notes, transcripts, and offline captures NEVER leave this device.")
+                }
+                #endif
+
                 Section {
                     Toggle(isOn: Binding(
                         get: { appLock.isEnabled },
@@ -601,6 +656,13 @@ public struct ServerSwitcherView: View {
                                     .background(PocketTheme.elevated, in: Capsule())
                                     .foregroundStyle(PocketTheme.textDim)
                             }
+
+                            if ClientIdentityStore.shared.metadata(forProfileID: profile.id) != nil {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(PocketTheme.ok)
+                                    .accessibilityLabel("mTLS client certificate configured")
+                            }
                         }
                         HStack(spacing: 6) {
                             Text(profile.urlString)
@@ -646,6 +708,7 @@ public struct ServerSwitcherView: View {
                 offlineNotesStore.handleServerDeleted(profile)
                 handoffManager.handleServerDeleted(profile)
                 DiagnosticsHealthTracker.shared.remove(for: profile.id)
+                ICloudProfileSyncManager.shared.recordProfileDeleted(id: profile.id)
                 if wasActive {
                     PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
                 }

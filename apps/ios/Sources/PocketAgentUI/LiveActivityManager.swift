@@ -368,7 +368,10 @@ public final class LiveActivityManager: ObservableObject {
         ) else {
             return
         }
-        _ = try? await session.data(for: urlReq)
+        let delegate = OriginGuard(allowedURLString: serverURL).map {
+            SameOriginRedirectDelegate(originGuard: $0)
+        }
+        _ = try? await session.data(for: urlReq, delegate: delegate)
     }
 
     private func unregisterTrackedToken(forKey key: String) async {
@@ -387,7 +390,10 @@ public final class LiveActivityManager: ObservableObject {
               ) else {
             return
         }
-        _ = try? await session.data(for: urlReq)
+        let delegate = OriginGuard(allowedURLString: serverURL).map {
+            SameOriginRedirectDelegate(originGuard: $0)
+        }
+        _ = try? await session.data(for: urlReq, delegate: delegate)
     }
 
     private func sessionCookieHeader(for url: URL) async -> String? {

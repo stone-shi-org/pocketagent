@@ -311,6 +311,20 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
     public var lastVersion: String?
     public var lastConnectedAt: Date?
     public let createdAt: Date
+    /// Epoch milliseconds of the last user-initiated metadata edit (name/URL/kind),
+    /// used for deterministic last-write-wins iCloud KVS merge in `PaidRelease` (PA-365).
+    public var updatedAtEpochMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case urlString
+        case kind
+        case lastVersion
+        case lastConnectedAt
+        case createdAt
+        case updatedAtEpochMs
+    }
 
     public init(
         id: UUID = UUID(),
@@ -319,7 +333,8 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
         kind: ServerKind = .unknown,
         lastVersion: String? = nil,
         lastConnectedAt: Date? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        updatedAtEpochMs: Int64? = nil
     ) throws {
         let normalized = try ServerURLNormalizer.normalize(urlString)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -330,6 +345,28 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
         self.lastVersion = lastVersion
         self.lastConnectedAt = lastConnectedAt
         self.createdAt = createdAt
+        self.updatedAtEpochMs = updatedAtEpochMs ?? Int64(createdAt.timeIntervalSince1970 * 1000)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let name = try container.decode(String.self, forKey: .name)
+        let urlString = try container.decode(String.self, forKey: .urlString)
+        let kind = try container.decodeIfPresent(ServerKind.self, forKey: .kind) ?? .unknown
+        let lastVersion = try container.decodeIfPresent(String.self, forKey: .lastVersion)
+        let lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+        let createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        let updatedAtEpochMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtEpochMs)
+            ?? Int64(createdAt.timeIntervalSince1970 * 1000)
+        self.id = id
+        self.name = name
+        self.urlString = urlString
+        self.kind = kind
+        self.lastVersion = lastVersion
+        self.lastConnectedAt = lastConnectedAt
+        self.createdAt = createdAt
+        self.updatedAtEpochMs = updatedAtEpochMs
     }
 
     public var url: URL? {

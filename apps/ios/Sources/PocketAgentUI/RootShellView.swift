@@ -24,7 +24,7 @@ public struct RootShellView: View {
     @StateObject private var attentionInboxStore = AttentionInboxStore(
         service: AttentionInboxClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
-    @StateObject private var terminalMacroStore = TerminalMacroStore()
+    @ObservedObject private var terminalMacroStore = TerminalMacroStore.shared
     @StateObject private var diffViewerStore = NativeDiffViewerStore(
         service: SessionDiffAPIClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
@@ -949,6 +949,7 @@ public struct RootShellView: View {
                 activeProfileID: store.activeProfileID
             )
             SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
+            ICloudProfileSyncManager.shared.pushLocalChangesIfEligible()
             if newProfiles.isEmpty {
                 dismissAllNativeSheets(clearInboxStore: true)
                 attentionInboxStore.handleServerDeleted()
@@ -963,6 +964,17 @@ public struct RootShellView: View {
                     isLocked: appLock.isLocked
                 )
             }
+        }
+        .onChange(of: terminalMacroStore.lastUpdatedAtEpochMs) { _, _ in
+            ICloudProfileSyncManager.shared.pushLocalChangesIfEligible()
+        }
+        .onAppear {
+            let lockRef = appLock
+            ICloudProfileSyncManager.shared.bind(
+                serverStore: store,
+                macroStore: terminalMacroStore,
+                isLockedProvider: { [weak lockRef] in lockRef?.isLocked ?? false }
+            )
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -989,6 +1001,7 @@ public struct RootShellView: View {
             case .active:
                 KeepAwakeManager.shared.setLocked(appLock.isLocked)
                 appLock.refreshAvailability()
+                ICloudProfileSyncManager.shared.syncNow(isLocked: appLock.isLocked)
                 if let pendingLaunchURL = SharedContainerCoordinator.shared.pendingLaunchStore.consumeIfFresh() {
                     handleDeepLink(pendingLaunchURL)
                 }
