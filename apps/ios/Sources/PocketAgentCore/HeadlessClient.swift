@@ -468,9 +468,24 @@ public struct URLSessionHeadlessTransport: HeadlessHTTPTransport, @unchecked Sen
 public enum HeadlessRequestBuilder {
     public static func statusSummaryRequest(
         for profile: ServerProfile,
+        hostID: String? = nil,
         cookieHeader: String
     ) -> URLRequest? {
-        WidgetSummaryClient.makeRequest(for: profile, cookieHeader: cookieHeader)
+        if let cleanHost = PocketAgentEntitySanitizer.sanitizeID(hostID), profile.kind == .hub {
+            guard let normalized = try? ServerURLNormalizer.normalize(profile.urlString),
+                  let url = URL(
+                      string: "\(normalized)\(CaptureRequestBuilder.hostPrefix(for: cleanHost))/api/agents/summary"
+                  ) else {
+                return nil
+            }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            req.httpMethod = "GET"
+            req.httpShouldHandleCookies = false
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            return req
+        }
+        return WidgetSummaryClient.makeRequest(for: profile, cookieHeader: cookieHeader)
     }
 
     public static func listPlannerWorkspacesRequest(
@@ -570,10 +585,18 @@ public struct HeadlessClient: Sendable {
 
     // MARK: - 1. Check Status
 
-    public func checkStatus(profile: ServerProfile?) async throws -> HeadlessStatusSummary {
+    public func checkStatus(
+        profile: ServerProfile?,
+        hostID: String? = nil,
+        hostDisplayName: String? = nil
+    ) async throws -> HeadlessStatusSummary {
         let (activeProfile, originGuard, cookieHeader) = try await requireAuthenticatedContext(profile: profile)
+        let targetHostID = activeProfile.kind == .hub
+            ? PocketAgentEntitySanitizer.sanitizeID(hostID)
+            : nil
         guard let request = HeadlessRequestBuilder.statusSummaryRequest(
             for: activeProfile,
+            hostID: targetHostID,
             cookieHeader: cookieHeader
         ) else {
             throw HeadlessClientError.invalidServerURL
@@ -599,7 +622,7 @@ public struct HeadlessClient: Sendable {
         }
 
         let decoder = JSONDecoder()
-        if activeProfile.kind == .hub {
+        if activeProfile.kind == .hub && targetHostID == nil {
             guard let hubDTO = try? decoder.decode(HubAgentSummaryResponseDTO.self, from: data) else {
                 throw HeadlessClientError.serverError(
                     statusCode: http.statusCode,
@@ -625,9 +648,11 @@ public struct HeadlessClient: Sendable {
                     message: "Unexpected agent status response."
                 )
             }
+            let label = hostDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = (label?.isEmpty == false ? label! : nil) ?? targetHostID ?? activeProfile.name
             return HeadlessStatusSummary(
-                serverName: activeProfile.name,
-                serverKind: activeProfile.kind == .unknown ? .standalone : activeProfile.kind,
+                serverName: resolvedName,
+                serverKind: activeProfile.kind == .unknown ? .standalone : (targetHostID != nil ? .standalone : activeProfile.kind),
                 runningAgents: dto.running,
                 pendingApprovals: dto.needYou,
                 unreadCount: dto.unread,
@@ -645,6 +670,8 @@ public struct HeadlessClient: Sendable {
         text: String,
         urlString: String? = nil,
         destination: HeadlessCaptureDestination = .daily,
+        hostID: String? = nil,
+        vaultID: String? = nil,
         now: Date = Date()
     ) async throws -> HeadlessCaptureResult {
         let (activeProfile, originGuard, cookieHeader) = try await requireAuthenticatedContext(profile: profile)
@@ -672,11 +699,32 @@ public struct HeadlessClient: Sendable {
             throw HeadlessClientError.invalidInput("Provide text or a URL to capture.")
         }
 
-        let resolvedTarget = await resolveHostAndVault(
-            profile: activeProfile,
-            originGuard: originGuard,
-            cookieHeader: cookieHeader
-        )
+        let explicitHostID = activeProfile.kind == .hub
+            ? PocketAgentEntitySanitizer.sanitizeID(hostID)
+            : nil
+        let explicitVaultID = PocketAgentEntitySanitizer.sanitizeID(vaultID)
+
+        let resolvedTarget: (hostID: String?, vaultID: String?)
+        if let explicitVaultID {
+            let resolvedHost: String?
+            if let explicitHostID {
+                resolvedHost = explicitHostID
+            } else {
+                resolvedHost = await resolveTargetHostID(
+                    profile: activeProfile,
+                    originGuard: originGuard,
+                    cookieHeader: cookieHeader
+                )
+            }
+            resolvedTarget = (resolvedHost, explicitVaultID)
+        } else {
+            resolvedTarget = await resolveHostAndVault(
+                profile: activeProfile,
+                explicitHostID: explicitHostID,
+                originGuard: originGuard,
+                cookieHeader: cookieHeader
+            )
+        }
         guard let vaultID = resolvedTarget.vaultID else {
             throw HeadlessClientError.noVaultAvailable
         }
@@ -776,7 +824,9 @@ public struct HeadlessClient: Sendable {
     public func askPocketAgent(
         profile: ServerProfile?,
         prompt: String,
-        agentName: String? = nil
+        agentName: String? = nil,
+        workspaceID: String? = nil,
+        hostID: String? = nil
     ) async throws -> HeadlessAskResult {
         let (activeProfile, originGuard, cookieHeader) = try await requireAuthenticatedContext(profile: profile)
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -784,20 +834,33 @@ public struct HeadlessClient: Sendable {
             throw HeadlessClientError.invalidInput("Ask a question or enter a prompt.")
         }
 
-        let hostID = await resolveTargetHostID(
-            profile: activeProfile,
-            originGuard: originGuard,
-            cookieHeader: cookieHeader
-        )
+        let resolvedHostID: String?
+        if activeProfile.kind == .hub,
+           let explicitHost = PocketAgentEntitySanitizer.sanitizeID(hostID) {
+            resolvedHostID = explicitHost
+        } else {
+            resolvedHostID = await resolveTargetHostID(
+                profile: activeProfile,
+                originGuard: originGuard,
+                cookieHeader: cookieHeader
+            )
+        }
 
-        // 1. Resolve Pocket Agent workspace (explicit `agentName` or default workspace).
-        let workspace = try await resolvePlannerWorkspace(
-            profile: activeProfile,
-            originGuard: originGuard,
-            hostID: hostID,
-            requestedName: agentName,
-            cookieHeader: cookieHeader
-        )
+        // 1. Resolve Pocket Agent workspace (explicit AppEntity `workspaceID`, `agentName`, or default).
+        let workspace: PlannerWorkspaceSummary?
+        if let cleanWorkspaceID = PocketAgentEntitySanitizer.sanitizeID(workspaceID) {
+            let cleanName = PocketAgentEntitySanitizer.sanitizeDisplayName(agentName) ?? "Pocket Agent"
+            workspace = PlannerWorkspaceSummary(id: cleanWorkspaceID, name: cleanName, isDefault: nil)
+        } else {
+            workspace = try await resolvePlannerWorkspace(
+                profile: activeProfile,
+                originGuard: originGuard,
+                hostID: resolvedHostID,
+                requestedName: agentName,
+                cookieHeader: cookieHeader
+            )
+        }
+        let hostID = resolvedHostID
 
         // 2. Create a fresh chat so Siri never collides (409 busy) with an open interactive turn.
         let chatTitle = "Siri: \(HeadlessPlannerStreamOutcome.formatSnippet(trimmedPrompt, maxCodePoints: 48))"
@@ -1035,15 +1098,21 @@ public struct HeadlessClient: Sendable {
 
     private func resolveHostAndVault(
         profile: ServerProfile,
+        explicitHostID: String? = nil,
         originGuard: OriginGuard,
         cookieHeader: String
     ) async -> (hostID: String?, vaultID: String?) {
         let cached = hintsStore?.load(forProfileID: profile.id)
-        let hostID = await resolveTargetHostID(
-            profile: profile,
-            originGuard: originGuard,
-            cookieHeader: cookieHeader
-        )
+        let hostID: String?
+        if let explicitHostID, profile.kind == .hub {
+            hostID = explicitHostID
+        } else {
+            hostID = await resolveTargetHostID(
+                profile: profile,
+                originGuard: originGuard,
+                cookieHeader: cookieHeader
+            )
+        }
         let cachedVaults = cached?.vaults(forHostID: hostID) ?? []
         if let lastVault = cached?.lastVaultID,
            cachedVaults.contains(where: { $0.id == lastVault }) {

@@ -648,6 +648,7 @@ public struct NativeQuickCaptureView: View {
     public let autoLaunchDocumentScanner: Bool
     public let onCancel: () -> Void
     public let onCompleted: (String) -> Void
+    public let onOpenMeetingRecorder: (() -> Void)?
 
     public init(
         profile: ServerProfile?,
@@ -655,7 +656,8 @@ public struct NativeQuickCaptureView: View {
         appLock: AppLockManager,
         autoLaunchDocumentScanner: Bool = false,
         onCancel: @escaping () -> Void,
-        onCompleted: @escaping (String) -> Void
+        onCompleted: @escaping (String) -> Void,
+        onOpenMeetingRecorder: (() -> Void)? = nil
     ) {
         self.appLock = appLock
         self.autoLaunchDocumentScanner = autoLaunchDocumentScanner
@@ -667,6 +669,7 @@ public struct NativeQuickCaptureView: View {
         )
         self.onCancel = onCancel
         self.onCompleted = onCompleted
+        self.onOpenMeetingRecorder = onOpenMeetingRecorder
     }
 
     private var hasActiveOrStagedVoiceMemo: Bool {
@@ -1242,6 +1245,26 @@ public struct NativeQuickCaptureView: View {
                 .buttonStyle(.plain)
                 .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || viewModel.isSubmitting || appLock.isLocked || speechRecognizer.isListening)
                 .accessibilityIdentifier("quickCapture.voiceButton")
+
+                if let onOpenMeetingRecorder {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        speechRecognizer.cancel()
+                        voiceRecorder.discardRecording()
+                        onOpenMeetingRecorder()
+                    } label: {
+                        Label("Meeting", systemImage: "record.circle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.danger)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .pocketGlassSurface(in: Capsule(), interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isSubmitting || appLock.isLocked)
+                    .accessibilityLabel("Open background Meeting Recorder")
+                    .accessibilityIdentifier("quickCapture.meetingRecorderButton")
+                }
 
                 PhotosPicker(
                     selection: $selectedPhotoItems,

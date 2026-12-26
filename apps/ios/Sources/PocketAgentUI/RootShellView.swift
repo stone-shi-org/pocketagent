@@ -17,6 +17,7 @@ public struct RootShellView: View {
     @ObservedObject private var commandPaletteStore = CommandPaletteStore.shared
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
     @ObservedObject private var pipMonitor = PiPStatusMonitor.shared
+    @ObservedObject private var meetingRecorder = LongFormAudioRecorder.shared
     @StateObject private var shellState = WebShellState()
     @StateObject private var chromeStore = NativeChromeStore()
     @StateObject private var toastPresenter = ToastPresenter()
@@ -42,6 +43,7 @@ public struct RootShellView: View {
         case onboarding(ServerOnboardingMode)
         case quickCapture(hostID: String?, autoScan: Bool)
         case attentionInbox(section: AttentionInboxSection?)
+        case meetingRecorder(hostID: String?)
     }
 
     @State private var showingSwitcher = false
@@ -53,6 +55,8 @@ public struct RootShellView: View {
     @State private var nativeQuickCaptureAutoScan = false
     @State private var showingAttentionInbox = false
     @State private var attentionInboxSection: AttentionInboxSection?
+    @State private var showingMeetingRecorder = false
+    @State private var meetingRecorderHostID: String?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -151,6 +155,22 @@ public struct RootShellView: View {
         )
     }
 
+    private var meetingRecorderBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingMeetingRecorder
+                    && AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked)
+            },
+            set: { newValue in
+                let allowed = AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked)
+                showingMeetingRecorder = allowed ? newValue : false
+                if !showingMeetingRecorder {
+                    meetingRecorderHostID = nil
+                }
+            }
+        )
+    }
+
     public var body: some View {
         ZStack {
             activeSurfaceColor
@@ -181,11 +201,13 @@ public struct RootShellView: View {
                                     await SharedContainerCoordinator.shared.syncSessionCookie(for: loaded)
                                     await SharedContainerCoordinator.shared.flushCaptureQueue(for: loaded)
                                     await SharedContainerCoordinator.shared.refreshCaptureHints(for: loaded)
+                                    await SharedContainerCoordinator.shared.refreshEntityCache(for: loaded)
                                     await SharedContainerCoordinator.shared.refreshWidgetSummary(
                                         for: loaded,
                                         isLocked: appLock.isLocked
                                     )
                                     await offlineNotesStore.flushStudySyncQueue(for: loaded, isLocked: appLock.isLocked)
+                                    await meetingRecorder.uploadAllPending(for: loaded, isLocked: appLock.isLocked)
                                 }
                             }
                         },
@@ -202,6 +224,7 @@ public struct RootShellView: View {
                             attentionInboxStore.setAuthenticated(authenticated)
                             if !authenticated {
                                 showingAttentionInbox = false
+                                showingMeetingRecorder = false
                             }
                         },
                         onOpenWindow: { request in
@@ -403,6 +426,9 @@ public struct RootShellView: View {
                 },
                 onOpenDiagnostics: {
                     openDiagnosticsIfUnlocked()
+                },
+                onOpenMeetingRecorder: {
+                    openMeetingRecorderIfUnlocked(hostID: nil)
                 }
             )
             .presentationDetents([.medium, .large])
@@ -484,8 +510,28 @@ public struct RootShellView: View {
                         NativeToastPayload(kind: .success, message: confirmationMessage),
                         isLocked: appLock.isLocked
                     )
+                },
+                onOpenMeetingRecorder: {
+                    openMeetingRecorderIfUnlocked(hostID: nativeQuickCaptureHostID)
                 }
             )
+        }
+        .sheet(isPresented: meetingRecorderBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
+            MeetingRecorderView(
+                recorder: meetingRecorder,
+                appLock: appLock,
+                profile: activeProfile,
+                initialHostID: meetingRecorderHostID,
+                onDismiss: {
+                    showingMeetingRecorder = false
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(PocketTheme.elevated)
+            .preferredColorScheme(.light)
         }
         .sheet(isPresented: attentionInboxBinding, onDismiss: {
             promotePendingNextSheetIfAllowed()
@@ -578,11 +624,13 @@ public struct RootShellView: View {
                     consumeDeferredUnlockEventIfReady()
                     if let profile = activeProfile {
                         Task { @MainActor in
+                            await SharedContainerCoordinator.shared.refreshEntityCache(for: profile)
                             await SharedContainerCoordinator.shared.refreshWidgetSummary(
                                 for: profile,
                                 isLocked: false
                             )
                             await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: appLock.isLocked)
+                            await meetingRecorder.uploadAllPending(for: profile, isLocked: appLock.isLocked)
                         }
                     }
                 }
@@ -617,6 +665,7 @@ public struct RootShellView: View {
                 pipMonitor.resetOnServerSwitchOrDelete()
                 toastPresenter.dismiss()
                 KeepAwakeManager.shared.handleServerSwitched(from: oldID)
+                SharedContainerCoordinator.shared.clearEntityCache()
             }
             offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
@@ -687,11 +736,13 @@ public struct RootShellView: View {
                     Task { @MainActor in
                         await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
                         await SharedContainerCoordinator.shared.flushCaptureQueue(for: profile)
+                        await SharedContainerCoordinator.shared.refreshEntityCache(for: profile)
                         await SharedContainerCoordinator.shared.refreshWidgetSummary(
                             for: profile,
                             isLocked: appLock.isLocked
                         )
                         await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: appLock.isLocked)
+                        await meetingRecorder.uploadAllPending(for: profile, isLocked: appLock.isLocked)
                     }
                 }
             @unknown default:
@@ -699,6 +750,10 @@ public struct RootShellView: View {
             }
         }
         .task {
+            let storeRef = store
+            meetingRecorder.configureActiveProfileProvider { [weak storeRef] in
+                storeRef?.activeProfile
+            }
             chromeStore.setLocked(appLock.isLocked)
             attentionInboxStore.setLocked(appLock.isLocked)
             KeepAwakeManager.shared.setLocked(appLock.isLocked)
@@ -772,6 +827,29 @@ public struct RootShellView: View {
                         }
                     )
                     .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if (meetingRecorder.isRecording || meetingRecorder.isPaused) && !showingMeetingRecorder {
+                    Button {
+                        openMeetingRecorderIfUnlocked(hostID: nil)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(meetingRecorder.isRecording ? PocketTheme.danger : PocketTheme.warn)
+                                .frame(width: 8, height: 8)
+                            Text(meetingRecorder.isRecording ? "Meeting" : "Paused")
+                                .font(.caption.weight(.semibold))
+                            Text(meetingRecorder.formattedElapsedTotal)
+                                .font(.caption.monospacedDigit())
+                        }
+                        .foregroundStyle(isDarkSurfaceActive ? .white : PocketTheme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .pocketGlassSurface(in: Capsule(), interactive: true, isDarkSurface: isDarkSurfaceActive)
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .accessibilityIdentifier("shell.activeMeetingPill")
                 }
 
                 if let toast = toastPresenter.currentToast {
@@ -931,6 +1009,7 @@ public struct RootShellView: View {
             || onboardingSheetMode != nil
             || showingNativeQuickCapture
             || showingAttentionInbox
+            || showingMeetingRecorder
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -949,6 +1028,8 @@ public struct RootShellView: View {
         nativeQuickCaptureAutoScan = false
         showingAttentionInbox = false
         attentionInboxSection = nil
+        showingMeetingRecorder = false
+        meetingRecorderHostID = nil
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -982,6 +1063,9 @@ public struct RootShellView: View {
         case .quickCapture(let hostID, let autoScan) where showingNativeQuickCapture:
             nativeQuickCaptureHostID = hostID
             nativeQuickCaptureAutoScan = autoScan
+            return
+        case .meetingRecorder(let hostID) where showingMeetingRecorder:
+            meetingRecorderHostID = hostID
             return
         default:
             break
@@ -1035,6 +1119,11 @@ public struct RootShellView: View {
                   activeProfile != nil else { return }
             attentionInboxSection = section
             showingAttentionInbox = true
+        case .meetingRecorder(let hostID):
+            guard AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            meetingRecorderHostID = hostID
+            showingMeetingRecorder = true
         }
     }
 
@@ -1205,6 +1294,12 @@ public struct RootShellView: View {
         guard AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appLock.isLocked),
               activeProfile != nil else { return }
         presentNativeSheet(.attentionInbox(section: section))
+    }
+
+    private func openMeetingRecorderIfUnlocked(hostID: String?) {
+        guard AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.meetingRecorder(hostID: hostID))
     }
 
     private func dismissPresentedSwiftUISheets() {
@@ -1407,6 +1502,10 @@ public struct RootShellView: View {
             }
             if action == .openInbox {
                 openAttentionInboxIfUnlocked(section: nil)
+                return
+            }
+            if action == .meetingRecorder {
+                openMeetingRecorderIfUnlocked(hostID: hostID)
                 return
             }
             guard let profile = activeProfile else { return }

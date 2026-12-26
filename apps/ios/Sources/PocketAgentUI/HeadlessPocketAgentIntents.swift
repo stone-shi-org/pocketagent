@@ -78,6 +78,24 @@ public struct OpenNativeQuickCaptureIntent: AppIntent {
     }
 }
 
+/// Opens the crash-safe background Meeting & Lecture recorder (`pocketagent://meeting-recorder`).
+public struct OpenMeetingRecorderIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Record Meeting or Lecture"
+    public static let description = IntentDescription(
+        "Opens PocketAgent's crash-safe background Meeting & Lecture audio recorder."
+    )
+    public static let openAppWhenRun: Bool = true
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            PendingIntentRouter.shared.enqueue(.quickAction(.meetingRecorder, hostID: nil))
+        }
+        return .result()
+    }
+}
+
 /// Destination enum exposed to Apple Shortcuts & Siri for `CaptureToPocketAgentIntent`.
 public enum HeadlessCaptureDestinationAppEnum: String, AppEnum {
     case daily
@@ -101,12 +119,16 @@ public enum HeadlessCaptureDestinationAppEnum: String, AppEnum {
     }
 }
 
-/// Headless Siri & Shortcuts intent capturing text or a URL straight into PocketAgent
-/// Notes (or queueing offline when unreachable) without opening the app.
+/// Headless Siri & Shortcuts intent capturing text or a URL straight into a chosen
+/// PocketAgent Notes vault (or queueing offline when unreachable) without opening the app.
+///
+/// Upgraded in PA-363 with dynamic `PocketAgentVaultEntity` and `PocketAgentHostEntity`
+/// pickers so Shortcuts users select real vaults and Hub hosts from live dropdowns and
+/// chain structured outputs across actions.
 public struct CaptureToPocketAgentIntent: AppIntent {
     public static let title: LocalizedStringResource = "Capture to PocketAgent"
     public static let description = IntentDescription(
-        "Captures a text note or URL to your PocketAgent Daily Note, Inbox, or Notes Clip without opening the app."
+        "Captures a text note or URL to a chosen PocketAgent Notes vault (Daily Note, Inbox, or Notes Clip) without opening the app."
     )
     public static let openAppWhenRun: Bool = false
 
@@ -119,72 +141,101 @@ public struct CaptureToPocketAgentIntent: AppIntent {
     @Parameter(title: "Destination", default: .daily)
     public var destination: HeadlessCaptureDestinationAppEnum
 
+    @Parameter(title: "Vault", description: "Optional Notes vault to save into.")
+    public var vault: PocketAgentVaultEntity?
+
+    @Parameter(title: "Host", description: "Optional Hub host to target.")
+    public var host: PocketAgentHostEntity?
+
     public init() {}
 
     public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let (profile, container) = HeadlessIntentRuntime.resolveActiveProfile()
         let client = HeadlessIntentRuntime.makeClient(container: container)
+        let resolvedHostID = vault?.hostID ?? host?.id
         let result = try await client.capture(
             profile: profile,
             text: text,
             urlString: url?.absoluteString,
-            destination: destination.coreValue
+            destination: destination.coreValue,
+            hostID: resolvedHostID,
+            vaultID: vault?.vaultID
         )
         return .result(value: result.dialog, dialog: IntentDialog(stringLiteral: result.dialog))
     }
 }
 
 /// Headless Siri & Shortcuts intent checking running agents and pending approval counts
-/// via `GET /api/agents/summary` or `GET /api/hub/agents/summary` (counts only — zero
-/// private prompts, titles, or shell commands exposed).
+/// via `GET /api/agents/summary`, `GET /api/hub/agents/summary`, or per-host
+/// `GET /h/<hostId>/api/agents/summary` (counts only — zero private prompts, titles, or commands).
 public struct CheckPocketAgentStatusIntent: AppIntent {
     public static let title: LocalizedStringResource = "Check PocketAgent Status"
     public static let description = IntentDescription(
-        "Checks how many agents are running and how many approvals are waiting on your PocketAgent server or Hub."
+        "Checks how many agents are running and how many approvals are waiting on your PocketAgent server, Hub, or chosen host."
     )
     public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Host", description: "Optional Hub host to check.")
+    public var host: PocketAgentHostEntity?
 
     public init() {}
 
     public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let (profile, container) = HeadlessIntentRuntime.resolveActiveProfile()
         let client = HeadlessIntentRuntime.makeClient(container: container)
-        let summary = try await client.checkStatus(profile: profile)
-        let spoken = summary.spokenSummary
+        let summary = try await client.checkStatus(
+            profile: profile,
+            hostID: host?.id,
+            hostDisplayName: host?.displayName
+        )
+        let spoken: String
+        if let host {
+            spoken = "\(host.displayName): \(summary.spokenSummary)"
+        } else {
+            spoken = summary.spokenSummary
+        }
         return .result(value: spoken, dialog: IntentDialog(stringLiteral: spoken))
     }
 }
 
-/// Headless Siri & Shortcuts intent sending a prompt to a Pocket Agent and returning
-/// a concise response snippet without opening the app.
+/// Headless Siri & Shortcuts intent sending a prompt to a chosen Pocket Agent and
+/// returning structured reply text for chaining across Apple Shortcuts actions.
 ///
-/// Strictly preserves the never-auto-approve invariant: if the agent requests tool
-/// approval, reports "Approval needed — open PocketAgent to review." and never approves
-/// or executes raw shell commands.
+/// Upgraded in PA-363 with dynamic `PocketAgentBotEntity` and `PocketAgentHostEntity`
+/// pickers. Strictly preserves the never-auto-approve invariant: if the agent requests
+/// tool approval, reports "Approval needed — open PocketAgent to review." and never
+/// approves or executes raw shell commands.
 public struct AskPocketAgentIntent: AppIntent {
     public static let title: LocalizedStringResource = "Ask PocketAgent"
     public static let description = IntentDescription(
-        "Sends a prompt to a Pocket Agent and returns a concise reply. Tool approvals always require opening PocketAgent."
+        "Sends a prompt to a chosen Pocket Agent and returns a concise reply. Tool approvals always require opening PocketAgent."
     )
     public static let openAppWhenRun: Bool = false
 
     @Parameter(title: "Prompt", description: "What to ask your Pocket Agent.")
     public var prompt: String
 
-    @Parameter(title: "Agent Name", description: "Optional name of a specific Pocket Agent.")
-    public var agentName: String?
+    @Parameter(title: "Pocket Agent", description: "Optional Pocket Agent to ask.")
+    public var agent: PocketAgentBotEntity?
+
+    @Parameter(title: "Host", description: "Optional Hub host to run on.")
+    public var host: PocketAgentHostEntity?
 
     public init() {}
 
     public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let (profile, container) = HeadlessIntentRuntime.resolveActiveProfile()
         let client = HeadlessIntentRuntime.makeClient(container: container)
+        let resolvedHostID = agent?.hostID ?? host?.id
         let answer = try await client.askPocketAgent(
             profile: profile,
             prompt: prompt,
-            agentName: agentName
+            agentName: agent?.displayName,
+            workspaceID: agent?.workspaceID,
+            hostID: resolvedHostID
         )
-        return .result(value: answer.dialog, dialog: IntentDialog(stringLiteral: answer.dialog))
+        let outputText = answer.snippet.isEmpty ? answer.dialog : answer.snippet
+        return .result(value: outputText, dialog: IntentDialog(stringLiteral: answer.dialog))
     }
 }
 #endif

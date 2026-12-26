@@ -5,12 +5,14 @@ public enum AudioMicOwnerKind: String, Codable, Equatable, Hashable, Sendable, C
     case webVoice = "web-voice"
     case voiceMemo = "voice-memo"
     case onDeviceDictation = "on-device-dictation"
+    case meetingRecorder = "meeting-recorder"
 
     public var displayName: String {
         switch self {
         case .webVoice: return "active voice session"
         case .voiceMemo: return "voice memo recording"
         case .onDeviceDictation: return "offline dictation"
+        case .meetingRecorder: return "meeting recording"
         }
     }
 }

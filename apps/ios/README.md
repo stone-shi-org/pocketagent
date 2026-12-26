@@ -58,7 +58,8 @@ apps/ios/
 │   │                             #   WatchCompanion, WatchPhoneCoordinator, VoiceMode, SpokenCuePolicy,
 │   │                             #   OnDeviceSpeechPolicy, AttentionInbox, QRPairing, HomeQuickActions,
 │   │                             #   HandoffManager, PiPStatusPolicy, ExternalDisplayLayout,
-│   │                             #   DiagnosticsSnapshot, StandByWidgetModel, MacCompanion
+│   │                             #   DiagnosticsSnapshot, StandByWidgetModel, MacCompanion,
+│   │                             #   MeetingRecorderStore, PocketAgentEntityCache
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -68,7 +69,8 @@ apps/ios/
 │   │   │                         #   ToastOverlayView, NetworkPathObserver, BonjourBrowser, KeepAwakeManager,
 │   │   │                         #   HapticsManager, HardwareKeyRouter, PocketAgentMenuCommands,
 │   │   │                         #   DocumentScannerView, LiveTextScannerView, SpotlightIndexManager,
-│   │   │                         #   NativeQuickCaptureView, VoiceMemoRecorder, HeadlessPocketAgentIntents,
+│   │   │                         #   NativeQuickCaptureView, VoiceMemoRecorder, LongFormAudioRecorder,
+│   │   │                         #   MeetingRecorderView, PocketAgentEntities, HeadlessPocketAgentIntents,
 │   │   │                         #   QuickLookPresenter, CommandPaletteStore, CommandPaletteView,
 │   │   │                         #   DropTargetController, OfflineNotesStore, OfflineReaderView,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
@@ -89,7 +91,8 @@ apps/ios/
                                   #   OnDeviceSpeechPolicyTests, AttentionInboxTests, QRPairingTests,
                                   #   HomeQuickActionsTests, HandoffManagerTests,
                                   #   DiagnosticsSnapshotTests, StandByWidgetModelTests,
-                                  #   MacCompanionTests, ...)
+                                  #   MacCompanionTests, MeetingRecorderStoreTests,
+                                  #   PocketAgentEntitiesTests, ...)
 ```
 
 ### Key shell behaviors
@@ -182,6 +185,9 @@ apps/ios/
     - **Copy Sanitized Summary:** one-tap copy of a deterministic, defense-in-depth scrubbed plain-text bug-triage report (`DiagnosticsSnapshot.formattedSanitizedReport()` + boundary-anchored `DiagnosticsSanitizer.scrubReportText`).
   - **iOS StandBy Desk Monitor Widget (`StandByWidgetModel.swift`, `Extensions/WidgetExtension/PocketAgentStandByWidget.swift`, `PaidRelease` only):** Registered in `PocketAgentWidgetBundle` alongside `PocketAgentStatusWidget` (keeping `Package.swift` and `FreeDev` completely unaffected). High-contrast, oversized-typography `systemSmall` and `systemMedium` layouts inspect `@Environment(\.showsWidgetContainerBackground)` and `@Environment(\.widgetRenderingMode)` to drop opaque card slabs, emphasize border strokes, apply `.widgetAccentable(...)` to hero urgency cues, and pair distinct SF Symbols with fixed uppercase badges so StandBy Night Mode's monochrome red tint remains immediately legible. Maps counts-only `WidgetSummarySnapshot` (extended with backward-compatible counts-only CI build totals from existing `/api/ci/agent-builds` / `/api/hub/ci/agent-builds` endpoints—counting unseen failures via `unseenFailedCount`/`unseen`, checking Hub `hosts[].status` so unreachable/unavailable hosts with zero reported failures never turn into `"CI OK"` while failures from `ok` hosts stay visible, discarding all repo/branch/title strings, and tracking `ciStatusKnown`/`ciFetchedAt` so failed/incomplete CI fetches retain the same server's prior known status with age or hide the CI badge) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked` states with zero private strings, reuses PA-353's `RefreshPocketAgentSummaryIntent` (reloading both status and StandBy timelines), and deep-links to `pocketagent://inbox` (approvals / CI failures) and `pocketagent://agents` (fleet overview).
 - **Native PencilKit ink latency spike (PA-336, iPad opt-in):** `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is guarded with `#if canImport(PencilKit)` (and requires zero paid entitlements, so `FreeDev` stays free Apple ID compatible). `capabilities.pencilKit` is `true` only on iPad when `PencilKit` is importable, exposing an experimental **Native Ink** entry in `InkNotebookView`'s floating action bar and a sketch button in `NotesQuickCaptureSheet` (hidden / strict no-op in regular browsers and on iPhone). On **Done**, the drawing is rasterized purely in memory to a high-DPI 8-bit sRGB PNG (base64, `data:image/png;base64,...` compatible with `APP_CSP`) plus optional normalized vector stroke JSON (coordinates, pressure, W3C `tiltX`/`tiltY` derived from `altitude`/`azimuth`, tool metadata, compatible with `InkNotebookStroke`) and returned over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings are **never** written to disk; **Cancel** (or dismissing/switching servers) discards the `PKDrawing` immediately without mutating the open note.
+- **Crash-safe background Meeting & Lecture recorder & dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Long-form Meeting & Lecture recorder (`MeetingRecorderStore.swift`, `LongFormAudioRecorder.swift`, `MeetingRecorderView.swift`):** Opens from `ServerSwitcherView` → **Meeting Recorder**, `NativeQuickCaptureView` → **Meeting**, `pocketagent://meeting-recorder`, or `OpenMeetingRecorderIntent`. Reuses `UIBackgroundModes: audio` and coordinates single-mic ownership via `AudioSessionManager` (`.meetingRecorder`) to record 5–90 minute meetings/lectures with the screen locked. Writes sequential 5-minute M4A/AAC chunks (capped at 120 minutes total / 128 MiB disk budget) inside app-private staging (`FileProtectionType.completeUnlessOpen`, `isExcludedFromBackup = true`) backed by an atomic `manifest.json` so OS kills, battery drops, and phone-call interruptions (auto-pause on `.began`, resume or close chunk cleanly on `.ended`) never lose completed segments. On stop or automatic `NetworkPathObserver` reconnect when unlocked, transcodes chunks sequentially in memory to 16 kHz mono PCM16, uploads chronologically to `POST /api/voice/transcribe` (per-chunk `Idempotency-Key` headers, continuity prompt tails, idempotent partial-failure retry, and HTTP 413 sub-slice fallback), stitches timestamped Markdown into the chosen Notes vault (**Daily Note**, **Notes Inbox**, or **Knowledge Studio `raw/`**), optionally triggers a follow-up prompt (*"Summarize & extract action items"*) to a vault-attached Pocket Agent (never auto-approving edits), and deletes all local audio chunks immediately upon confirmed upload or explicit discard (with **Retry**, **Export Audio**, and **Delete** controls in **Pending Recordings**). Strictly gated by `AppLockPolicy` while allowing an already-running background recording to stay active safely until unlocked/stopped without leaking transcript text.
+  - **Dynamic `AppEntity` Siri & Shortcuts pickers (`PocketAgentEntityCache.swift`, `PocketAgentEntities.swift`, `HeadlessPocketAgentIntents.swift`):** Exposes real Hub Hosts (`PocketAgentHostEntity`), Pocket Agents (`PocketAgentBotEntity`), and Notes vaults (`PocketAgentVaultEntity`) via `AppEntity` + `EntityStringQuery`, backed strictly by sanitized non-sensitive metadata (`id`, `displayName`, `kind`, optional host label) refreshed on foreground and cleared immediately on logout, server switch, or server delete. Upgrades `CheckPocketAgentStatusIntent`, `CaptureToPocketAgentIntent`, and `AskPocketAgentIntent` to accept typed `AppEntity` pickers and return structured text outputs for Apple Shortcuts chaining while preserving never-auto-approve and `AppLockPolicy` refusal when locked or signed out.
 - **App icon:** `Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png` is an opaque 1024×1024 icon generated from `apps/web/public/apple-touch-icon.png`'s `#0b0b0d` palette and matching `>_` prompt geometry (no alpha channel or pre-rounded corners, since iOS applies its own mask).
 
 ---
@@ -500,6 +506,33 @@ If distributing publicly on the App Store as a bring-your-own-server client:
             (`#/breakout/notes`, `#/breakout/ink`, `/code/`) open independent macOS windows sharing
             `WKWebsiteDataStore.default()` cookies with `platform === 'macos'`, `NSSavePanel` handles downloads cleanly,
             and **Launch at Login** (`SMAppService.mainApp`) toggles cleanly in Preferences.
+      - [ ] Crash-safe background Meeting & Lecture recorder & dynamic `AppEntity` Siri/Shortcuts pickers (PA-363,
+            physical iPhone/iPad via `mbp` using `FreeRelease` or `PaidRelease`):
+            - Regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), install `FreeRelease` onto a physical iPhone
+              via `./scripts/install-device.sh`, sign in, and wait ~5 seconds on foreground so `PocketAgentEntityCache`
+              populates Hosts, Pocket Agents, and Notes vaults.
+            - **Background chunked recording & crash recovery:** Open `ServerSwitcherView` → **Meeting Recorder** (or
+              `pocketagent://meeting-recorder`), enter a title, choose a Notes vault (`Daily Note`, `Inbox`, or
+              `Knowledge Studio (raw/)`), start recording, lock the iPhone screen, and record across at least one
+              5-minute chunk boundary (or simulate an incoming phone call to verify `.began` auto-pause and `.ended`
+              resume / safe close without losing prior segments). Optionally force-quit mid-recording and relaunch to
+              confirm crash recovery restores completed segments in **Pending Recordings**.
+            - **Offline → reconnect auto-ingest & cleanup:** Record a multi-chunk session in Airplane Mode, stop
+              recording (verify it lands in **Pending Recordings** with **Retry**, **Export Audio**, and **Delete**
+              controls), turn off Airplane Mode, and verify sequential `POST /api/voice/transcribe` upload stitches a
+              timestamped Markdown transcript into the chosen Notes vault (and optional **Summarize & Extract Action
+              Items** starts a vault Pocket Agent turn without auto-approving edits) and immediately deletes all local
+              `.m4a` chunk files from app-private staging.
+            - **App Lock behavior:** Enable Face ID / passcode App Lock, verify starting/viewing/exporting/uploading is
+              refused while locked, and confirm an already-running background meeting recording continues safely while
+              locked without leaking transcript text.
+            - **Dynamic Apple Shortcuts `AppEntity` pickers:** Open Apple's **Shortcuts** app, create a multi-step
+              shortcut using **Check PocketAgent Status** (pick a live Hub Host), **Ask PocketAgent** (pick a live
+              Pocket Agent), and **Capture to PocketAgent** (pick a live Notes Vault, chaining the structured output
+              from Ask → Capture). Verify live dropdown pickers populate real Hosts/Agents/Vaults, tool approvals
+              report *"Approval needed — open PocketAgent to review."* (never auto-approving), engaging App Lock causes
+              pickers and intents to refuse with *"Unlock PocketAgent to continue."*, and logging out or switching
+              servers clears cached entities immediately.
 
 ---
 

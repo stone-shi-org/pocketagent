@@ -14,6 +14,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
     @ObservedObject private var spokenCues = SpokenCueService.shared
     @ObservedObject private var handoffManager = HandoffManager.shared
+    @ObservedObject private var meetingRecorder = LongFormAudioRecorder.shared
     public let windowProfile: ServerProfile?
     public let currentURL: URL?
     public let onReload: () -> Void
@@ -23,6 +24,7 @@ public struct ServerSwitcherView: View {
     public let onOpenCommandPalette: (() -> Void)?
     public let onOpenOfflineReader: (() -> Void)?
     public let onOpenDiagnostics: (() -> Void)?
+    public let onOpenMeetingRecorder: (() -> Void)?
 
     @State private var copiedURL = false
     @State private var isClearingWebCache = false
@@ -40,7 +42,8 @@ public struct ServerSwitcherView: View {
         onDismiss: @escaping () -> Void,
         onOpenCommandPalette: (() -> Void)? = nil,
         onOpenOfflineReader: (() -> Void)? = nil,
-        onOpenDiagnostics: (() -> Void)? = nil
+        onOpenDiagnostics: (() -> Void)? = nil,
+        onOpenMeetingRecorder: (() -> Void)? = nil
     ) {
         self.store = store
         self.appLock = appLock
@@ -53,6 +56,7 @@ public struct ServerSwitcherView: View {
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenOfflineReader = onOpenOfflineReader
         self.onOpenDiagnostics = onOpenDiagnostics
+        self.onOpenMeetingRecorder = onOpenMeetingRecorder
     }
 
     /// Profile currently displayed by the hosting window (pinned iPad window server, or
@@ -131,6 +135,39 @@ public struct ServerSwitcherView: View {
                         }
                         .disabled(appLock.isLocked || isClearingWebCache)
                         .accessibilityIdentifier("switcher.clearWebCacheButton")
+
+                        if let onOpenMeetingRecorder {
+                            let pendingMeetings = meetingRecorder.pendingUploadCount(forProfileID: scopedProfile?.id)
+                            Button {
+                                guard AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked) else {
+                                    return
+                                }
+                                onOpenMeetingRecorder()
+                            } label: {
+                                HStack {
+                                    Label(
+                                        "Meeting Recorder",
+                                        systemImage: meetingRecorder.isRecording ? "record.circle.fill" : "mic.badge.plus"
+                                    )
+                                    .foregroundStyle(meetingRecorder.isRecording ? PocketTheme.danger : PocketTheme.text)
+                                    Spacer()
+                                    if meetingRecorder.isRecording {
+                                        Text(meetingRecorder.formattedElapsedTotal)
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(PocketTheme.danger)
+                                    } else if pendingMeetings > 0 {
+                                        Text("\(pendingMeetings) pending")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(PocketTheme.accent)
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.meetingRecorderButton")
+                        }
 
                         if let onOpenDiagnostics {
                             Button {

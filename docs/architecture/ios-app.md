@@ -536,6 +536,44 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - **Separation from `helpers/macos-desktop/`:** `PocketAgentMac` (`apps/ios/MacApp/`) is strictly the end-user macOS
     GUI companion client; `helpers/macos-desktop/` remains the standalone headless MCP stdio desktop-control helper
     spawned by `apps/server`. They share no bundle ID, executable, or TCC grants.
+- **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
+    Stages sequential bounded M4A/AAC segments (default 5-minute chunks, capped at 120 min total duration and 128 MiB
+    total disk budget, max 24 pending sessions) inside app-private Application Support (`PocketAgentMeetingStaging/`,
+    `isExcludedFromBackup = true`, `#if os(iOS)` `FileProtectionType.completeUnlessOpen` on directory, chunks, and
+    atomic `manifest.json` — never in App Group, iCloud, Spotlight, or logs). Writes `manifest.json` atomically before
+    opening each segment and on every rollover, interruption pause/resume, and upload checkpoint so an OS kill, battery
+    drop, or phone call never loses completed segments (relaunch promotes non-empty in-flight segments to `.staged` and
+    sweeps 0-byte stubs and orphaned directories).
+  - **Background capture & interruption handling (`LongFormAudioRecorder.swift`, `MeetingRecorderView.swift`):**
+    Reuses `UIBackgroundModes: audio` and coordinates exclusive single-mic ownership via
+    `AudioSessionManager.acquireMicLease(..., owner: .meetingRecorder)`. Auto-pauses cleanly on
+    `AVAudioSession.interruptionNotification` `.began` (closing the current segment safely) and resumes into the next
+    sequential chunk on `.ended` when `.shouldResume` is set (or remains safely paused until user action). Accessible
+    from `ServerSwitcherView`, `NativeQuickCaptureView`, `pocketagent://meeting-recorder`, and `OpenMeetingRecorderIntent`,
+    with a pending-recordings list offering **Retry**, **Export Audio** (`UIActivityViewController`), and
+    confirmation-gated **Delete**.
+  - **Sequential transcription upload, Notes auto-ingest & guaranteed cleanup (`MeetingRecorderUploader`):**
+    On stop or automatic `NetworkPathObserver` reconnect (strictly when unlocked), `AVFoundationMeetingAudioTranscoder`
+    decodes each `.m4a` segment in memory to 16 kHz mono Int16 PCM and uploads sequentially in chronological order to
+    `POST [/h/<hostId>]/api/voice/transcribe` (with per-chunk `Idempotency-Key` headers, `target: "note"`, continuity
+    prompt tails `<= 240` chars, and `apps/server/src/routes/voice.ts` `bodyLimit` matching `VoiceAudioUpload`'s 10 MiB
+    cap plus automatic HTTP 413 20-second sub-slicing fallback for older servers). Retries after partial failure skip
+    already-transcribed chunks idempotently. `MeetingTranscriptStitcher` builds timestamped Markdown (`### [MM:SS – MM:SS]`)
+    and saves to the chosen Notes vault via `POST /api/notes/vaults/:id/capture` (`daily` / `inbox`, deterministic
+    `captureId`) or Knowledge Studio `raw/` (`GET /config` `knowledge.folders.raw` + `POST /note` deterministic path
+    handling `409` idempotently). Deletes every local `.m4a` audio chunk file immediately once server save is confirmed
+    (or on explicit user discard). Optional user-selected **Summarize & Extract Action Items** toggle creates a
+    vault-attached Pocket Agent chat (`docWorkspaceId`) and sends the follow-up prompt without ever auto-approving edits.
+  - **Dynamic `AppEntity` Siri & Shortcuts pickers (`PocketAgentEntityCache.swift`, `PocketAgentEntities.swift`, `HeadlessPocketAgentIntents.swift`):**
+    Exposes `PocketAgentHostEntity` (Hub hosts), `PocketAgentBotEntity` (Pocket Agents), and `PocketAgentVaultEntity`
+    (Notes vaults) as `AppEntity` + `EntityStringQuery` types (composite `hostID::itemID` IDs prevent multi-host Hub
+    collisions), backed strictly by sanitized non-sensitive metadata (`id`, `displayName`, `kind`, optional host label)
+    stored in `entity-cache.json` (`isExcludedFromBackup = true`), refreshed on foreground/auth by
+    `PocketAgentEntityRefresher`, and cleared immediately on logout (`setAuthenticated(false)` / HTTP 401/403), server
+    switch, or server deletion. Upgrades `CheckPocketAgentStatusIntent`, `CaptureToPocketAgentIntent`, and
+    `AskPocketAgentIntent` to accept typed `AppEntity` pickers and return structured `String` values for Shortcuts
+    chaining while preserving never-auto-approve and `AppLockPolicy` refusal when locked or signed out.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -567,6 +605,11 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   `setKeepAwake(false)`, logout, disable, server delete, or server switch; interactive Open/Allow/Deny actions,
   `CommandPaletteView`, `DropTargetController`, and `OfflineReaderView` are strictly denied/dismissed while locked);
   `DiagnosticsView` is strictly denied and dismissed while locked via `AppLockPolicy.allowsDiagnosticsPresentation`;
+  `MeetingRecorderView` presentation, starting/resuming recordings, audio export, and server uploads are strictly denied
+  while locked (`AppLockPolicy.allowsMeetingRecorderPresentation` / `allowsMeetingRecordingStart` /
+  `allowsMeetingRecordingUpload`), while an already-running background recording stays active safely until unlocked or
+  stopped without leaking transcript text (`allowsMeetingRecordingBackgroundContinuation`), and all dynamic `AppEntity`
+  queries (`AppLockPolicy.allowsEntityQuery`) refuse with `"Unlock PocketAgent to continue."` while locked;
   non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
   unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `syncPiPStatus`, `setPiPMonitor(false)`,

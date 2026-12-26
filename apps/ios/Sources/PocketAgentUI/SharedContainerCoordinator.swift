@@ -40,6 +40,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     public let widgetThrottleStore: WidgetRefreshThrottleStore
     public let pendingLaunchStore: SharedPendingLaunchStore
     public let hintsStore: SharedCaptureHintsStore
+    public let entityCacheStore: PocketAgentEntityCacheStore
 
     /// Pending (non-permanently-failed) offline captures scoped to the active server profile.
     @Published public private(set) var pendingCaptureCount: Int = 0
@@ -54,7 +55,9 @@ public final class SharedContainerCoordinator: ObservableObject {
     private let webKitCookies: WebKitSessionCookieProvider
     private let sharedKeychain: SharedSessionKeychain
     private var lastHintsRefresh: [UUID: Date] = [:]
+    private var lastEntityRefresh: [UUID: Date] = [:]
     private var widgetSummaryGeneration: UInt64 = 0
+    private var entityRefreshGeneration: UInt64 = 0
     private var activeProfileID: UUID?
 
     public init(
@@ -69,6 +72,7 @@ public final class SharedContainerCoordinator: ObservableObject {
         self.widgetThrottleStore = WidgetRefreshThrottleStore(paths: container.paths)
         self.pendingLaunchStore = SharedPendingLaunchStore(paths: container.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: container.paths)
+        self.entityCacheStore = PocketAgentEntityCacheStore(paths: container.paths)
         self.session = session
         self.webKitCookies = WebKitSessionCookieProvider()
         self.sharedKeychain = sharedKeychain
@@ -86,6 +90,9 @@ public final class SharedContainerCoordinator: ObservableObject {
         self.activeProfileID = snapshot.activeProfileID
         if previousActive != snapshot.activeProfileID || profiles.isEmpty {
             widgetSummaryGeneration &+= 1
+            entityRefreshGeneration &+= 1
+            entityCacheStore.clearAll()
+            lastEntityRefresh.removeAll()
         }
         try? serverSnapshotStore.save(snapshot)
         if profiles.isEmpty {
@@ -102,11 +109,15 @@ public final class SharedContainerCoordinator: ObservableObject {
             Task { @MainActor in
                 await syncSessionCookie(for: profile)
                 await refreshCaptureHints(for: profile, force: false)
+                await refreshEntityCache(for: profile, force: false)
                 await refreshWidgetSummary(for: profile)
                 await flushCaptureQueue(for: profile)
             }
         } else {
             widgetSummaryGeneration &+= 1
+            entityRefreshGeneration &+= 1
+            entityCacheStore.clearAll()
+            lastEntityRefresh.removeValue(forKey: profile.id)
             if let origin = profile.origin {
                 sharedKeychain.delete(for: origin)
             }
@@ -139,10 +150,14 @@ public final class SharedContainerCoordinator: ObservableObject {
 
     public func handleServerDeleted(_ profile: ServerProfile) {
         widgetSummaryGeneration &+= 1
+        entityRefreshGeneration &+= 1
         clearSessionCookie(for: profile)
         queueStore.removeAll(forProfileID: profile.id)
         hintsStore.remove(forProfileID: profile.id)
+        entityCacheStore.clear(forProfileID: profile.id)
         lastHintsRefresh.removeValue(forKey: profile.id)
+        lastEntityRefresh.removeValue(forKey: profile.id)
+        LongFormAudioRecorder.shared.handleServerDeleted(profile)
         if widgetSnapshotStore.load()?.profileID == profile.id {
             widgetSnapshotStore.clear()
             widgetThrottleStore.clear()
@@ -342,6 +357,44 @@ public final class SharedContainerCoordinator: ObservableObject {
             hints.updatedAt = Date()
             try? hintsStore.save(hints)
             lastHintsRefresh[profile.id] = Date()
+        }
+    }
+
+    /// Immediately wipes cached dynamic AppEntity metadata (called on logout or server switch).
+    public func clearEntityCache() {
+        entityRefreshGeneration &+= 1
+        entityCacheStore.clearAll()
+        lastEntityRefresh.removeAll()
+    }
+
+    /// Refreshes strictly non-sensitive Hosts, Pocket Agents, and Notes Vaults metadata
+    /// powering dynamic Siri & Shortcuts `AppEntity` pickers (`PA-363`).
+    public func refreshEntityCache(for profile: ServerProfile, force: Bool = false) async {
+        guard AppLockPolicy.allowsEntityQuery(
+            isLocked: AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
+        ) else {
+            return
+        }
+        if !force, let last = lastEntityRefresh[profile.id], Date().timeIntervalSince(last) < 60 {
+            return
+        }
+        let startGeneration = entityRefreshGeneration
+        let targetProfileID = profile.id
+        let refresher = PocketAgentEntityRefresher(
+            store: entityCacheStore,
+            transport: URLSessionHeadlessTransport(),
+            cookieProvider: webKitCookies,
+            lockChecker: RuntimeHeadlessAppLockChecker()
+        )
+        let snapshot = await refresher.refresh(for: profile)
+        guard entityRefreshGeneration == startGeneration,
+              activeProfileID == nil || activeProfileID == targetProfileID else {
+            // Server switched or logged out while request was in flight; ensure cache stays empty.
+            entityCacheStore.clear(forProfileID: targetProfileID)
+            return
+        }
+        if snapshot != nil {
+            lastEntityRefresh[targetProfileID] = Date()
         }
     }
 

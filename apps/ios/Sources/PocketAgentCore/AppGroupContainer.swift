@@ -134,6 +134,10 @@ public struct AppGroupPaths: Equatable, Hashable, Sendable {
         rootURL.appendingPathComponent("capture-hints.json", isDirectory: false)
     }
 
+    public var entityCacheURL: URL {
+        rootURL.appendingPathComponent("entity-cache.json", isDirectory: false)
+    }
+
     public func ensureDirectoriesExist(fileManager: FileManager = .default) throws {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: captureQueueDirectoryURL, withIntermediateDirectories: true)

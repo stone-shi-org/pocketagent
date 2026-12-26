@@ -11,6 +11,7 @@ public enum QuickAction: String, Codable, Equatable, Hashable, Sendable, CaseIte
     case openDailyNote = "daily-note"
     case openInbox = "inbox"
     case scanDocument = "scan-document"
+    case meetingRecorder = "meeting-recorder"
 }
 
 /// Optional follow-up UI action dispatched alongside a `pocketagent:navigate` event.
@@ -22,6 +23,7 @@ public enum DeepLinkAction: String, Codable, Equatable, Hashable, Sendable {
     case openDailyNote = "daily-note"
     case openInbox = "inbox"
     case scanDocument = "scan-document"
+    case meetingRecorder = "meeting-recorder"
     /// Navigates to the pending approval so the operator reviews and acts in the UI.
     /// Never auto-approves or auto-denies without in-app confirmation.
     case approvalOpen = "approval-open"
@@ -72,6 +74,8 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .quickAction(.openInbox, hostID: hostParam)
         case "scan-document", "scandocument", "scan":
             return .quickAction(.scanDocument, hostID: hostParam)
+        case "meeting-recorder", "meetingrecorder", "record-meeting", "meeting":
+            return .quickAction(.meetingRecorder, hostID: hostParam)
         case "pair":
             guard case .success(let payload) = QRPairingParser.parse(url) else {
                 return nil
@@ -124,6 +128,8 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .openInbox
         case "scan-document", "scandocument", "scan":
             return .scanDocument
+        case "meeting-recorder", "meetingrecorder", "record-meeting", "meeting":
+            return .meetingRecorder
         default:
             return nil
         }

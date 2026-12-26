@@ -546,6 +546,7 @@ public final class PocketWebViewController: UIViewController {
         if let previousProfileID = activeProfileID, previousProfileID != profile.id {
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
             CommandPaletteStore.shared.handleServerSwitched(from: previousProfileID)
+            SharedContainerCoordinator.shared.clearEntityCache()
         }
         swipeBackEnabled = false
         isTerminalFocused = false

@@ -231,6 +231,41 @@ public enum AppLockPolicy {
         allows(.modalPresentation, isLocked: isLocked)
     }
 
+    /// Meeting & Lecture Recorder sheet (viewing pending recordings, exporting audio,
+    /// starting new recordings) is strictly denied while App Lock is active.
+    public static func allowsMeetingRecorderPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Starting a new meeting/lecture recording is strictly denied while App Lock is active.
+    public static func allowsMeetingRecordingStart(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked) && allows(.mediaCapture, isLocked: isLocked)
+    }
+
+    /// Uploading staged meeting recordings or reading transcript output is strictly denied
+    /// while App Lock is active (queues safely until unlocked).
+    public static func allowsMeetingRecordingUpload(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// An already-running background meeting recording stays active safely while the device
+    /// or App Lock is locked until unlocked or stopped, without exposing transcript text.
+    public static func allowsMeetingRecordingBackgroundContinuation(
+        isActivelyRecording: Bool
+    ) -> Bool {
+        isActivelyRecording
+    }
+
+    /// Dynamic AppEntity (`EntityQuery`) lookups for Siri & Shortcuts strictly refuse while
+    /// App Lock is enabled and locked so cached host/agent/vault names are never leaked.
+    public static func allowsEntityQuery(state: AppLockState) -> Bool {
+        allowsHeadlessExecution(state: state)
+    }
+
+    public static func allowsEntityQuery(isLocked: Bool) -> Bool {
+        allowsHeadlessExecution(isLocked: isLocked)
+    }
+
     /// Evaluates App Lock disposition for a Home Screen app-icon Quick Action.
     /// Strictly deferred until unlock while App Lock is active.
     public static func evaluate(

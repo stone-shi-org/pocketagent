@@ -657,4 +657,37 @@ describe('PA-318: POST /api/voice/transcribe with target=note, language, and pro
       await liveStt.close();
     }
   });
+
+  it('PA-363: accepts multi-minute PCM16 payloads exceeding Fastify default 1 MiB bodyLimit up to VoiceAudioUpload cap', async () => {
+    const liveStt = await startFakeLiveStt((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res
+          .writeHead(200, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ text: 'Chunk transcript.' }));
+      });
+    });
+    const t = await createTestApp({ POCKETAGENT_LIVE_STT_URL: liveStt.url });
+    try {
+      // 1.5 MiB raw PCM16 (~49 s at 16 kHz mono) -> ~2 MiB base64 JSON (> 1 MiB default bodyLimit).
+      const largePcmBase64 = Buffer.alloc(1_572_864, 0).toString('base64');
+      const res = await t.app.inject({
+        method: 'POST',
+        url: '/api/voice/transcribe',
+        headers: {
+          cookie: t.cookie,
+          'idempotency-key': 'meeting-test-chunk-0',
+        },
+        payload: {
+          audio: { data: largePcmBase64, durationMs: 49_152 },
+          target: 'note',
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().text).toBe('Chunk transcript.');
+    } finally {
+      await t.cleanup();
+      await liveStt.close();
+    }
+  });
 });

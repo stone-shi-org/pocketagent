@@ -208,6 +208,16 @@ public struct PocketAgentShortcuts: AppShortcutsProvider {
             shortTitle: "Ask PocketAgent",
             systemImageName: "sparkles"
         )
+        AppShortcut(
+            intent: OpenMeetingRecorderIntent(),
+            phrases: [
+                "Record a meeting in \(.applicationName)",
+                "Record a lecture in \(.applicationName)",
+                "Meeting recorder in \(.applicationName)",
+            ],
+            shortTitle: "Meeting Recorder",
+            systemImageName: "record.circle"
+        )
     }
 }
 #endif
