@@ -63,6 +63,11 @@ import {
   describeDocumentScanError,
   documentScanResultToFiles,
 } from '../agent/document-scanner.js';
+import {
+  describeLiveTextScanError,
+  extractLiveTextScanText,
+  mergeLiveTextIntoDraft,
+} from '../agent/live-text-scanner.js';
 import { nativeBridge } from '../native-bridge.js';
 import { formatNativeInkFilename, nativeInkResultToPngFile } from '../notes/native-ink.js';
 
@@ -145,6 +150,7 @@ export function NotesQuickCaptureSheet({
   const [text, setText] = useState(() => (initialTarget === 'clip' ? '' : (initialText ?? '')));
   const [nativeInkOpen, setNativeInkOpen] = useState(false);
   const [scanningDocument, setScanningDocument] = useState(false);
+  const [scanningLiveText, setScanningLiveText] = useState(false);
 
   // PA-330: Clip URL -> raw/ state
   const [clipUrl, setClipUrl] = useState(() => initialClipUrl ?? '');
@@ -1434,7 +1440,7 @@ export function NotesQuickCaptureSheet({
                   data-testid="notes-capture-scan-document"
                   aria-label="Scan Document"
                   title="Scan Document"
-                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument || scanningLiveText}
                   onClick={() => {
                     if (scanningDocument) return;
                     setScanningDocument(true);
@@ -1457,6 +1463,47 @@ export function NotesQuickCaptureSheet({
                   }}
                 >
                   <Icon name="scan" size={16} />
+                </button>
+              )}
+              {nativeBridge.capabilities.liveTextScanner && (
+                <button
+                  type="button"
+                  className="attach-btn"
+                  data-testid="notes-capture-live-text"
+                  aria-label="Scan Live Text"
+                  title="Scan Live Text"
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument || scanningLiveText}
+                  onClick={() => {
+                    if (scanningLiveText) return;
+                    setScanningLiveText(true);
+                    void nativeBridge
+                      .openLiveTextScanner({ mode: 'all' })
+                      .then((result) => {
+                        if (result.status !== 'done') {
+                          const msg = describeLiveTextScanError(result);
+                          if (msg) setError(msg);
+                          return;
+                        }
+                        const extracted = extractLiveTextScanText(result);
+                        if (!extracted) return;
+                        setError(null);
+                        if (target === 'clip') {
+                          const singleUrl = detectSingleHttpUrl(extracted);
+                          if (singleUrl) {
+                            setClipUrl(singleUrl);
+                          } else {
+                            setClipNote((prev) => mergeLiveTextIntoDraft(prev, extracted));
+                          }
+                        } else {
+                          setText((prev) => mergeLiveTextIntoDraft(prev, extracted));
+                          textareaRef.current?.focus();
+                        }
+                        nativeBridge.haptic('success');
+                      })
+                      .finally(() => setScanningLiveText(false));
+                  }}
+                >
+                  <Icon name="live-text" size={16} />
                 </button>
               )}
               {target !== 'clip' && nativeBridge.capabilities.pencilKit && (

@@ -79,6 +79,7 @@ public struct AttentionInboxView: View {
                         }
                     }
                     .disabled(appLock.isLocked || inboxStore.isLoading || profile == nil)
+                    .pocketPointerEffect(.highlight, in: Circle())
                     .accessibilityLabel("Refresh Attention Inbox")
                     .accessibilityIdentifier("inbox.refreshButton")
                 }
@@ -86,6 +87,7 @@ public struct AttentionInboxView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done", action: onDismiss)
                         .fontWeight(.semibold)
+                        .pocketPointerEffect(.highlight, in: Capsule())
                         .accessibilityIdentifier("inbox.doneButton")
                 }
             }
@@ -137,6 +139,7 @@ public struct AttentionInboxView: View {
                                 .foregroundStyle(PocketTheme.textDim)
                         }
                         .buttonStyle(.plain)
+                        .pocketPointerEffect(.highlight, in: Circle())
                     }
                 }
                 .accessibilityIdentifier("inbox.feedbackBanner")
@@ -341,6 +344,7 @@ public struct AttentionInboxView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .disabled(isBusy || appLock.isLocked)
         .accessibilityIdentifier("inbox.approvalRow.\(item.sessionID)")
     }
@@ -419,6 +423,7 @@ public struct AttentionInboxView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .tint(PocketTheme.accent)
+                    .pocketPointerEffect(.lift, in: Capsule())
                     .disabled(appLock.isLocked)
                     .accessibilityIdentifier("inbox.ci.sendFailure.\(item.watchID)")
 
@@ -475,6 +480,7 @@ public struct AttentionInboxView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(PocketTheme.text)
+                .pocketPointerEffect(.highlight, in: Capsule())
                 .disabled(appLock.isLocked)
                 .accessibilityIdentifier("inbox.ci.openSession.\(item.watchID)")
             }
@@ -529,6 +535,7 @@ public struct AttentionInboxView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .disabled(appLock.isLocked)
                 .accessibilityIdentifier("inbox.reviewRow.\(review.path)")
             }
@@ -593,6 +600,7 @@ public struct AttentionInboxView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .disabled(appLock.isLocked || !inboxStore.inFlightDigestLines.isEmpty)
                 .accessibilityLabel(item.label)
                 .accessibilityValue(item.checked ? "Checked" : "Unchecked")
@@ -616,6 +624,7 @@ public struct AttentionInboxView: View {
                 }
             }
             .disabled(appLock.isLocked)
+            .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .accessibilityIdentifier("inbox.digest.openNoteButton")
         } header: {
             HStack {

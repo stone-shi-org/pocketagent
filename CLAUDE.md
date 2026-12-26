@@ -232,6 +232,7 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   `/health` probe → explicit user confirmation → PA-224 `/api/auth/device/start` + `poll` → `WKWebsiteDataStore` cookie
   injection. `HomeQuickActions` registers all 4 App Icon shortcuts (`native-capture`, `voice-mode`, `inbox`,
   `scan-document`) routed through `DeepLinkRouter` with App Lock deferral.
+- Handoff, Live Text OCR, iPad polish & FreeDev PiP mini-monitor (PA-358, `FreeDev` + `PaidRelease`): opt-in `HandoffManager` (`com.shifamily.pocketagent.view-route`, generic titles, `OriginGuard`-validated incoming routes, invalidated on lock/logout/disconnect), `#if canImport(VisionKit)` `openLiveTextScanner` → `pocketagent:native-live-text-result` (in-memory, denied while locked), `.pocketPointerEffect` + `ExternalDisplayLayout` scaling, and `#if canImport(AVKit)` `PiPStatusMonitor` (generic status-only canvas, torn down when idle/locked/logged out). See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
 
 ## Architecture
 

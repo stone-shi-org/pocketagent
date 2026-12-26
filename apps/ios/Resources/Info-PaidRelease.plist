@@ -67,7 +67,7 @@
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>PocketAgent uses on-device speech recognition for offline dictation in Quick Capture and voice search in the Command Palette.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>PocketAgent uses the camera to scan desktop QR pairing codes, take photos, and scan documents or whiteboards to attach to notes or agent chats on your configured server.</string>
+	<string>PocketAgent uses the camera to scan desktop QR pairing codes, extract live text, take photos, and scan documents or whiteboards to attach to notes or agent chats on your configured server.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>PocketAgent uses Face ID to unlock access to your saved servers and sessions.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
@@ -78,6 +78,10 @@
 	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.shifamily.pocketagent.view-route</string>
+	</array>
 	<key>PocketAgentAppIdentifierPrefix</key>
 	<string>$(AppIdentifierPrefix)</string>
 	<key>UIApplicationShortcutItems</key>

@@ -20,6 +20,7 @@ public struct CommandPaletteView: View {
     public let hasOfflineNotes: Bool
     public let isLocked: Bool
     public let isDarkSurface: Bool
+    public let containerSize: CGSize
     public let onSelectItem: (CommandPaletteItem, Bool) -> Void
     public let onDismiss: () -> Void
 
@@ -36,6 +37,7 @@ public struct CommandPaletteView: View {
         hasOfflineNotes: Bool,
         isLocked: Bool,
         isDarkSurface: Bool = false,
+        containerSize: CGSize = .zero,
         onSelectItem: @escaping (CommandPaletteItem, Bool) -> Void,
         onDismiss: @escaping () -> Void
     ) {
@@ -46,8 +48,17 @@ public struct CommandPaletteView: View {
         self.hasOfflineNotes = hasOfflineNotes
         self.isLocked = isLocked
         self.isDarkSurface = isDarkSurface
+        self.containerSize = containerSize
         self.onSelectItem = onSelectItem
         self.onDismiss = onDismiss
+    }
+
+    private var layoutMetrics: CommandPaletteLayoutMetrics {
+        ExternalDisplayLayout.commandPaletteMetrics(
+            sceneWidth: containerSize.width > 0 ? Double(containerSize.width) : (horizontalSizeClass == .compact ? 390 : 820),
+            sceneHeight: containerSize.height > 0 ? Double(containerSize.height) : 800,
+            isCompactWidth: horizontalSizeClass == .compact
+        )
     }
 
     private var results: [CommandPaletteItem] {
@@ -103,14 +114,14 @@ public struct CommandPaletteView: View {
                 Divider().overlay(dividerColor)
                 footerBar
             }
-            .frame(maxWidth: horizontalSizeClass == .compact ? .infinity : 600)
+            .frame(maxWidth: CGFloat(layoutMetrics.maxWidth))
             .pocketGlassSurface(
                 in: RoundedRectangle(cornerRadius: 20, style: .continuous),
                 interactive: false,
                 isDarkSurface: isDarkSurface
             )
-            .padding(.horizontal, horizontalSizeClass == .compact ? 14 : 32)
-            .padding(.top, horizontalSizeClass == .compact ? 24 : 72)
+            .padding(.horizontal, CGFloat(layoutMetrics.horizontalPadding))
+            .padding(.top, CGFloat(layoutMetrics.topPadding))
             .padding(.bottom, 20)
         }
         .accessibilityElement(children: .contain)
@@ -193,6 +204,7 @@ public struct CommandPaletteView: View {
                         .foregroundStyle(secondaryTextColor)
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Circle())
                 .accessibilityLabel("Clear search")
                 .accessibilityIdentifier("commandPalette.clearButton")
             }
@@ -215,6 +227,7 @@ public struct CommandPaletteView: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
                 .disabled(isLocked || speechRecognizer.isRequestingPermission)
                 .accessibilityLabel(speechRecognizer.isListening ? "Stop voice search" : "Voice search")
                 .accessibilityHint("Uses on-device speech recognition to search hosts, notes, and actions.")
@@ -236,6 +249,7 @@ public struct CommandPaletteView: View {
                     )
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .keyboardShortcut(.escape, modifiers: [])
             .accessibilityLabel("Close command palette")
             .accessibilityIdentifier("commandPalette.closeButton")
@@ -338,7 +352,7 @@ public struct CommandPaletteView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
-                .frame(maxHeight: horizontalSizeClass == .compact ? 320 : 380)
+                .frame(maxHeight: CGFloat(layoutMetrics.maxListHeight))
                 .onChange(of: clampedSelectedIndex) { _, newIdx in
                     guard results.indices.contains(newIdx) else { return }
                     let targetID = results[newIdx].id
@@ -419,6 +433,7 @@ public struct CommandPaletteView: View {
                         .background(PocketTheme.accent.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
                 .accessibilityLabel("Open \(item.title) in new window")
                 .accessibilityIdentifier("commandPalette.newWindowRowButton.\(index)")
             }
@@ -426,6 +441,7 @@ public struct CommandPaletteView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(rowBG, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture {
             selectedIndex = index
@@ -463,6 +479,7 @@ public struct CommandPaletteView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Capsule())
                 .disabled(selectedItem?.supportsOpenInNewWindow != true)
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityIdentifier("commandPalette.openInNewWindowButton")

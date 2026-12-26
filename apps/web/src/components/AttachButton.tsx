@@ -22,6 +22,14 @@ interface Props {
   onScanDocument?: () => void;
   /** Optional subtitle shown under "Scan Document" in the picker menu. */
   scanDocumentDetail?: string;
+  /**
+   * PA-358: Opt-in native VisionKit Live Text camera OCR & QR scanner action.
+   * Provided only when `nativeBridge.capabilities.liveTextScanner === true`;
+   * omitted in regular browsers so the menu stays identical there.
+   */
+  onScanLiveText?: () => void;
+  /** Optional subtitle shown under "Scan Live Text" in the picker menu. */
+  scanLiveTextDetail?: string;
 }
 
 /**
@@ -41,6 +49,8 @@ export function AttachButton({
   inputRef,
   onScanDocument,
   scanDocumentDetail,
+  onScanLiveText,
+  scanLiveTextDetail,
 }: Props): JSX.Element {
   const [open, setOpen] = useState(false);
   const fallbackRef = useRef<HTMLInputElement>(null);
@@ -132,6 +142,26 @@ export function AttachButton({
                 <span className="attach-menu-title">Scan Document</span>
                 <span className="attach-menu-detail">
                   {scanDocumentDetail ?? 'Scan paper or whiteboard'}
+                </span>
+              </span>
+            </button>
+          )}
+          {onScanLiveText && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="attach-menu-live-text"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setOpen(false);
+                onScanLiveText();
+              }}
+            >
+              <Icon name="live-text" size={17} />
+              <span className="attach-menu-text">
+                <span className="attach-menu-title">Scan Live Text</span>
+                <span className="attach-menu-detail">
+                  {scanLiveTextDetail ?? 'Extract text or QR codes with camera'}
                 </span>
               </span>
             </button>

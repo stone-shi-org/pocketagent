@@ -43,6 +43,7 @@ public enum DeferredUnlockEvent: Equatable, Sendable {
     case deepLink(PocketAgentDeepLink)
     case userActivity(WindowLaunchRequest)
     case spotlightActivity(SpotlightActivityTarget)
+    case handoffActivity(HandoffActivityTarget)
 }
 
 /// Bounded (capacity 1, latest-wins) holder for `DeferredUnlockEvent`s.
@@ -66,7 +67,7 @@ public struct DeferredUnlockBuffer: Equatable, Sendable {
         switch event {
         case .deepLink(let link):
             action = AppLockPolicy.evaluate(deepLink: link, isLocked: isLocked)
-        case .userActivity, .spotlightActivity:
+        case .userActivity, .spotlightActivity, .handoffActivity:
             action = AppLockPolicy.evaluate(.userActivity, isLocked: isLocked)
         }
         switch action {
@@ -172,6 +173,8 @@ public enum AppLockPolicy {
             return enabled ? .deny : .allow
         case .setKeepAwake(let active):
             return active ? .deferUntilUnlocked : .allow
+        case .setPiPMonitor(let active):
+            return active ? .deny : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
@@ -181,7 +184,8 @@ public enum AppLockPolicy {
              .syncNavState,
              .dismissApprovalBanner,
              .syncVoiceState,
-             .announceStatusCue:
+             .announceStatusCue,
+             .syncPiPStatus:
             return .allow
         case .showApprovalBanner,
              .syncSpotlightItems,
@@ -191,6 +195,7 @@ public enum AppLockPolicy {
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
+             .openLiveTextScanner,
              .openQuickLook,
              .syncOfflineNote,
              .openVoiceMode,
@@ -199,6 +204,21 @@ public enum AppLockPolicy {
              .showToast:
             return .deny
         }
+    }
+
+    /// VisionKit Live Text camera OCR may never open while App Lock is active.
+    public static func allowsLiveTextScanner(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked) && allows(.mediaCapture, isLocked: isLocked)
+    }
+
+    /// FreeDev Picture-in-Picture status mini-monitor is strictly denied and torn down while App Lock is active.
+    public static func allowsPiPMonitor(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Handoff Continuity `NSUserActivity` publication is immediately invalidated while App Lock is active.
+    public static func allowsHandoffPublish(isLocked: Bool) -> Bool {
+        !isLocked
     }
 
     /// Native Attention & Triage Inbox may never open or display items while App Lock is active.

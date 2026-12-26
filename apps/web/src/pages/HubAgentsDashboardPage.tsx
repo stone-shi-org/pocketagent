@@ -26,6 +26,7 @@ import {
 } from '../hosts/useCiBuilds.js';
 import { useHubAgentSummary } from '../hosts/useHubAgentSummary.js';
 import { useHubCiBuilds } from '../hosts/useHubCiBuilds.js';
+import { nativeBridge } from '../native-bridge.js';
 
 export interface HubAgentsDashboardContentProps {
   data: HubAgentSummaryResponse | null;
@@ -340,15 +341,32 @@ export function HubAgentsDashboardContent({
           </p>
         </div>
         {!onBack && (
-          <button
-            type="button"
-            className="round-btn plain hub-agents-refresh"
-            onClick={onRefresh}
-            aria-label="Refresh agent counts"
-            title="Refresh agent counts"
-          >
-            <Icon name="rotate" size={17} />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {nativeBridge.capabilities.pipStatusMonitor && (
+              <button
+                type="button"
+                className="round-btn plain"
+                data-testid="hub-agents-pip-monitor-btn"
+                onClick={() => {
+                  nativeBridge.haptic('light');
+                  nativeBridge.setPiPMonitor(true);
+                }}
+                aria-label="Pop out Picture-in-Picture status monitor"
+                title="Pop out Picture-in-Picture status monitor"
+              >
+                <Icon name="pip" size={17} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="round-btn plain hub-agents-refresh"
+              onClick={onRefresh}
+              aria-label="Refresh agent counts"
+              title="Refresh agent counts"
+            >
+              <Icon name="rotate" size={17} />
+            </button>
+          </div>
         )}
       </header>
 

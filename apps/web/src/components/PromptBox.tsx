@@ -96,6 +96,11 @@ import {
   documentScanResultToFiles,
 } from '../agent/document-scanner.js';
 import {
+  describeLiveTextScanError,
+  extractLiveTextScanText,
+  mergeLiveTextIntoDraft,
+} from '../agent/live-text-scanner.js';
+import {
   extractNativeDropTexts,
   extractNativeDropUrls,
   mergeNativeDropIntoDraft,
@@ -1225,9 +1230,11 @@ export function PromptBox({
   const uploadControllers = useRef(new Map<string, AbortController>());
   const [dragActive, setDragActive] = useState(false);
   const [scanningDocument, setScanningDocument] = useState(false);
+  const [scanningLiveText, setScanningLiveText] = useState(false);
   const supportsFiles = onUploadFile !== undefined;
   const canAttach = supportsImageAttachment || supportsFiles;
   const canScanDocument = canAttach && nativeBridge.capabilities.documentScanner === true;
+  const canScanLiveText = nativeBridge.capabilities.liveTextScanner === true;
   const fileBlock = filesBlockSend(pendingFiles);
   const hasAttachment = attachedImage !== null || pendingFiles.length > 0;
   // PA-191: hide pending note-context chips whenever the typed text invokes a
@@ -1974,6 +1981,30 @@ export function PromptBox({
       await attachAll(files);
     } finally {
       if (mountedRef.current) setScanningDocument(false);
+    }
+  }
+
+  async function handleScanLiveText(): Promise<void> {
+    if (!canScanLiveText || scanningLiveText || disabled || isVoiceRecording || isTranscribing) {
+      return;
+    }
+    setScanningLiveText(true);
+    try {
+      const result = await nativeBridge.openLiveTextScanner({ mode: 'all' });
+      if (!mountedRef.current) return;
+      if (result.status !== 'done') {
+        const msg = describeLiveTextScanError(result);
+        if (msg) setAttachError(msg);
+        return;
+      }
+      const extracted = extractLiveTextScanText(result);
+      if (!extracted) return;
+      setAttachError(null);
+      setText((prev) => mergeLiveTextIntoDraft(prev, extracted));
+      nativeBridge.haptic('success');
+      ref.current?.focus();
+    } finally {
+      if (mountedRef.current) setScanningLiveText(false);
     }
   }
 
@@ -2887,7 +2918,7 @@ export function PromptBox({
               inputRef={fileInputRef}
               onFiles={(files) => void attachAll(files)}
               anyFile={supportsFiles}
-              disabled={disabled || isVoiceRecording || isTranscribing || scanningDocument}
+              disabled={disabled || isVoiceRecording || isTranscribing || scanningDocument || scanningLiveText}
               {...(canScanDocument
                 ? {
                     onScanDocument: () => void handleScanDocument(),
@@ -2896,7 +2927,26 @@ export function PromptBox({
                       : 'Scan paper or whiteboard as photo',
                   }
                 : {})}
+              {...(canScanLiveText
+                ? {
+                    onScanLiveText: () => void handleScanLiveText(),
+                    scanLiveTextDetail: 'Extract text, stack traces, or QR codes',
+                  }
+                : {})}
             />
+          )}
+          {!canAttach && canScanLiveText && !isVoiceRecording && !isTranscribing && (
+            <button
+              type="button"
+              className="attach-btn"
+              data-testid="prompt-live-text-button"
+              aria-label="Scan Live Text"
+              title="Scan Live Text"
+              disabled={disabled || scanningLiveText}
+              onClick={() => void handleScanLiveText()}
+            >
+              <Icon name="live-text" size={17} />
+            </button>
           )}
           {!isVoiceRecording && !isTranscribing && supportsLiveListen && onSetLiveListen && liveListenActive && (
             <div className="live-listen-indicator" role="status" aria-live="polite">

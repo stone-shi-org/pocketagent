@@ -85,12 +85,22 @@ public final class DownloadHandler: NSObject, WKDownloadDelegate {
         }
 
         if let popover = sheet.popoverPresentationController {
+            let bounds = presenter.view.bounds
+            let insets = presenter.view.safeAreaInsets
+            let anchor = ExternalDisplayLayout.centeredPopoverAnchor(
+                boundsWidth: Double(bounds.width),
+                boundsHeight: Double(bounds.height),
+                safeTop: Double(insets.top),
+                safeBottom: Double(insets.bottom),
+                safeLeading: Double(insets.left),
+                safeTrailing: Double(insets.right)
+            )
             popover.sourceView = presenter.view
             popover.sourceRect = CGRect(
-                x: presenter.view.bounds.midX,
-                y: min(presenter.view.bounds.midY, 180),
-                width: 1,
-                height: 1
+                x: anchor.x,
+                y: anchor.y,
+                width: anchor.width,
+                height: anchor.height
             )
             popover.permittedArrowDirections = []
         }

@@ -13,6 +13,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
     @ObservedObject private var spokenCues = SpokenCueService.shared
+    @ObservedObject private var handoffManager = HandoffManager.shared
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
@@ -147,6 +148,10 @@ public struct ServerSwitcherView: View {
                             spotlightManager.handleServerDeleted(removed)
                             CommandPaletteStore.shared.handleServerDeleted(removed)
                             offlineNotesStore.handleServerDeleted(removed)
+                            handoffManager.handleServerDeleted(removed)
+                            if removed.id == previousActiveID {
+                                PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+                            }
                         }
                         store.delete(atOffsets: offsets)
                         let remaining = store.profiles
@@ -369,6 +374,25 @@ public struct ServerSwitcherView: View {
 
                 Section {
                     Toggle(isOn: Binding(
+                        get: { handoffManager.isEnabled },
+                        set: { newValue in
+                            handoffManager.setEnabled(newValue)
+                        }
+                    )) {
+                        Label("Share Active Route via Handoff", systemImage: "laptopcomputer.and.iphone")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("switcher.handoffToggle")
+                } header: {
+                    Text("Apple Handoff Continuity")
+                } footer: {
+                    Text("Off by default. Publishes only the active same-origin PocketAgent route URL and a generic title so you can resume on your iPad or Mac Dock — never tokens, cookies, prompts, or terminal content. Invalidates immediately when locked, logged out, or disconnected.")
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
                         get: { spotlightManager.isEnabled },
                         set: { newValue in
                             spotlightManager.setEnabled(
@@ -518,6 +542,10 @@ public struct ServerSwitcherView: View {
                 spotlightManager.handleServerDeleted(profile)
                 CommandPaletteStore.shared.handleServerDeleted(profile)
                 offlineNotesStore.handleServerDeleted(profile)
+                handoffManager.handleServerDeleted(profile)
+                if wasActive {
+                    PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+                }
                 store.delete(id: profile.id)
                 let remaining = store.profiles
                 keepAwake.handleServerDeleted(

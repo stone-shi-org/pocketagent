@@ -44,6 +44,8 @@ function installMockNativeBridge(offlineNotesEnabled: boolean) {
       voiceMode: false,
       spokenCues: false,
       attentionInbox: false,
+      liveTextScanner: false,
+      pipStatusMonitor: false,
     },
     setAudioActive: () => {},
     notify: () => {},

@@ -141,6 +141,8 @@ export interface NativeCapabilities {
   readonly voiceMode: boolean;
   readonly spokenCues: boolean;
   readonly attentionInbox: boolean;
+  readonly liveTextScanner: boolean;
+  readonly pipStatusMonitor: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -352,6 +354,29 @@ const VALID_ATTENTION_INBOX_ACTION_KINDS: ReadonlySet<string> =
     'ci-failure-sent',
     'digest-toggled',
   ]);
+const VALID_LIVE_TEXT_MODES: ReadonlySet<string> = new Set<NativeLiveTextScanMode>([
+  'text',
+  'barcode',
+  'all',
+]);
+const VALID_PIP_SOURCE_KINDS: ReadonlySet<string> = new Set<NativePiPStatusSourceKind>([
+  'idle',
+  'agent',
+  'ci',
+]);
+const VALID_PIP_PHASES: ReadonlySet<string> = new Set<NativePiPStatusPhase>([
+  'idle',
+  'running',
+  'waiting_approval',
+  'passed',
+  'failed',
+]);
+const VALID_PIP_CI_PHASES: ReadonlySet<string> = new Set<NativePiPStatusCiPhase>([
+  'idle',
+  'running',
+  'passed',
+  'failed',
+]);
 const VALID_CHROME_ACTIONS: ReadonlySet<string> = new Set<NativeChromeActionKind>([
   'dock-tab',
   'quick-capture',
@@ -582,6 +607,57 @@ export type NativeDocumentScanResult =
   | NativeDocumentScanDonePDFResult
   | NativeDocumentScanDoneJPEGResult
   | NativeDocumentScanCancelledResult;
+
+export type NativeLiveTextScanMode = 'text' | 'barcode' | 'all';
+export type NativeLiveTextRecognizedKind = 'text' | 'barcode';
+export type NativeLiveTextCancelReason =
+  | 'user'
+  | 'empty'
+  | 'unavailable'
+  | 'busy'
+  | 'dismissed'
+  | 'locked'
+  | 'failed';
+
+export interface NativeLiveTextScannerOptions {
+  requestId?: string;
+  mode?: NativeLiveTextScanMode;
+}
+
+export interface NativeLiveTextDoneResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly mode: NativeLiveTextScanMode;
+  readonly kind: NativeLiveTextRecognizedKind;
+  readonly text: string;
+  readonly itemCount: number;
+  readonly truncated?: boolean;
+  readonly createdAt: string;
+}
+
+export interface NativeLiveTextCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly reason: NativeLiveTextCancelReason;
+}
+
+export type NativeLiveTextScanResult =
+  | NativeLiveTextDoneResult
+  | NativeLiveTextCancelledResult;
+
+export type NativePiPStatusSourceKind = 'idle' | 'agent' | 'ci';
+export type NativePiPStatusPhase = 'idle' | 'running' | 'waiting_approval' | 'passed' | 'failed';
+export type NativePiPStatusCiPhase = 'idle' | 'running' | 'passed' | 'failed';
+
+export interface NativePiPStatusSyncPayload {
+  readonly activeKind: NativePiPStatusSourceKind;
+  readonly agentKind?: NativeApprovalAgentKind;
+  readonly phase: NativePiPStatusPhase;
+  readonly pendingApprovals: number;
+  readonly runningAgents: number;
+  readonly ciPhase?: NativePiPStatusCiPhase;
+  readonly startedAtEpochSec?: number;
+}
 
 export type NativeQuickLookCancelReason =
   | 'user'
@@ -1300,6 +1376,12 @@ export interface PocketAgentNativeBridge {
   announceStatusCue?(payload: NativeSpokenCuePayload): void;
   /** PA-357: Present the native 120 Hz SwiftUI Attention & Triage Inbox sheet. */
   openAttentionInbox?(options?: NativeAttentionInboxOpenOptions): void;
+  /** PA-358: VisionKit Live Text camera OCR & barcode/QR scanner (in-memory text). */
+  openLiveTextScanner?(options?: NativeLiveTextScannerOptions): Promise<NativeLiveTextScanResult>;
+  /** PA-358: Opt-in toggle for the FreeDev Picture-in-Picture status mini-monitor. */
+  setPiPMonitor?(active: boolean): void;
+  /** PA-358: Sync strictly privacy-minimal generic status into the PiP mini-monitor. */
+  syncPiPStatus?(payload: NativePiPStatusSyncPayload): void;
 }
 
 declare global {
@@ -1312,6 +1394,7 @@ export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
 export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
+export const NATIVE_LIVE_TEXT_RESULT_EVENT = 'pocketagent:native-live-text-result';
 export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resync';
 export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
 export const NATIVE_NETWORK_CHANGE_EVENT = 'pocketagent:network-change';
@@ -1344,6 +1427,8 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   voiceMode: false,
   spokenCues: false,
   attentionInbox: false,
+  liveTextScanner: false,
+  pipStatusMonitor: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -1489,6 +1574,107 @@ export const nativeBridge = {
     } catch {
       return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
     }
+  },
+
+  openLiveTextScanner(
+    options?: NativeLiveTextScannerOptions,
+  ): Promise<NativeLiveTextScanResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.liveTextScanner ||
+      typeof bridge.openLiveTextScanner !== 'function'
+    ) {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const mode: NativeLiveTextScanMode =
+      typeof opts.mode === 'string' && VALID_LIVE_TEXT_MODES.has(opts.mode)
+        ? (opts.mode as NativeLiveTextScanMode)
+        : 'all';
+    const sanitized: NativeLiveTextScannerOptions = {
+      ...(typeof opts.requestId === 'string' && OPAQUE_ID_RE.test(opts.requestId)
+        ? { requestId: opts.requestId }
+        : {}),
+      mode,
+    };
+    try {
+      return Promise.resolve(bridge.openLiveTextScanner(sanitized)).catch(() => ({
+        requestId: sanitized.requestId ?? '',
+        status: 'cancelled' as const,
+        reason: 'failed' as const,
+      }));
+    } catch {
+      return Promise.resolve({
+        requestId: sanitized.requestId ?? '',
+        status: 'cancelled',
+        reason: 'unavailable',
+      });
+    }
+  },
+
+  setPiPMonitor(active: boolean): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.pipStatusMonitor ||
+      typeof bridge.setPiPMonitor !== 'function'
+    ) {
+      return;
+    }
+    safeCall(() => bridge.setPiPMonitor?.(Boolean(active)));
+  },
+
+  syncPiPStatus(payload: NativePiPStatusSyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.pipStatusMonitor ||
+      typeof bridge.syncPiPStatus !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.activeKind !== 'string' || !VALID_PIP_SOURCE_KINDS.has(payload.activeKind)) {
+      return;
+    }
+    if (typeof payload.phase !== 'string' || !VALID_PIP_PHASES.has(payload.phase)) {
+      return;
+    }
+    const agentKind: NativeApprovalAgentKind =
+      typeof payload.agentKind === 'string' && VALID_APPROVAL_AGENT_KINDS.has(payload.agentKind)
+        ? payload.agentKind
+        : 'coding';
+    const pendingApprovals =
+      typeof payload.pendingApprovals === 'number' && Number.isFinite(payload.pendingApprovals)
+        ? Math.max(0, Math.min(999, Math.trunc(payload.pendingApprovals)))
+        : 0;
+    const runningAgents =
+      typeof payload.runningAgents === 'number' && Number.isFinite(payload.runningAgents)
+        ? Math.max(0, Math.min(999, Math.trunc(payload.runningAgents)))
+        : 0;
+    const ciPhase =
+      typeof payload.ciPhase === 'string' && VALID_PIP_CI_PHASES.has(payload.ciPhase)
+        ? payload.ciPhase
+        : undefined;
+    const startedAtEpochSec =
+      typeof payload.startedAtEpochSec === 'number' &&
+      Number.isFinite(payload.startedAtEpochSec) &&
+      payload.startedAtEpochSec >= 0
+        ? Math.trunc(payload.startedAtEpochSec)
+        : undefined;
+    // Strip any extra properties defensively so only closed enums & counts cross the bridge.
+    safeCall(() =>
+      bridge.syncPiPStatus?.({
+        activeKind: payload.activeKind,
+        agentKind,
+        phase: payload.phase,
+        pendingApprovals,
+        runningAgents,
+        ...(ciPhase !== undefined ? { ciPhase } : {}),
+        ...(startedAtEpochSec !== undefined ? { startedAtEpochSec } : {}),
+      }),
+    );
   },
 
   syncSpotlightItems(payload: NativeSpotlightSyncPayload): void {

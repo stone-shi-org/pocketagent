@@ -25,6 +25,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let voiceMode: Bool
     public let spokenCues: Bool
     public let attentionInbox: Bool
+    public let liveTextScanner: Bool
+    public let pipStatusMonitor: Bool
 
     public init(
         localNotify: Bool = true,
@@ -43,7 +45,9 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         offlineNotes: Bool = false,
         voiceMode: Bool = true,
         spokenCues: Bool = true,
-        attentionInbox: Bool = true
+        attentionInbox: Bool = true,
+        liveTextScanner: Bool = false,
+        pipStatusMonitor: Bool = false
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -62,6 +66,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.voiceMode = voiceMode
         self.spokenCues = spokenCues
         self.attentionInbox = attentionInbox
+        self.liveTextScanner = liveTextScanner
+        self.pipStatusMonitor = pipStatusMonitor
     }
 }
 
@@ -171,6 +177,9 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case openVoiceMode
     case announceStatusCue
     case openAttentionInbox
+    case openLiveTextScanner
+    case setPiPMonitor
+    case syncPiPStatus
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -202,6 +211,9 @@ public enum BridgeMessage: Equatable, Sendable {
     case openVoiceMode(VoiceModeOpenRequest)
     case announceStatusCue(SpokenCueRequest)
     case openAttentionInbox(AttentionInboxOpenRequest)
+    case openLiveTextScanner(LiveTextScanRequest)
+    case setPiPMonitor(Bool)
+    case syncPiPStatus(PiPStatusSyncPayload)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -232,6 +244,9 @@ public enum BridgeMessage: Equatable, Sendable {
         case .openVoiceMode: return .openVoiceMode
         case .announceStatusCue: return .announceStatusCue
         case .openAttentionInbox: return .openAttentionInbox
+        case .openLiveTextScanner: return .openLiveTextScanner
+        case .setPiPMonitor: return .setPiPMonitor
+        case .syncPiPStatus: return .syncPiPStatus
         }
     }
 }
@@ -833,6 +848,33 @@ public enum BridgeMessageDecoder {
             }
             return .openAttentionInbox(
                 try AttentionInboxRequestValidator.decodeOpenRequest(from: rawDict)
+            )
+
+        case .openLiveTextScanner:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .openLiveTextScanner(
+                try LiveTextRequestValidator.decode(from: rawDict)
+            )
+
+        case .setPiPMonitor:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .setPiPMonitor(
+                try PiPStatusValidator.decodeToggle(from: rawDict)
+            )
+
+        case .syncPiPStatus:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncPiPStatus(
+                try PiPStatusValidator.decodeSync(from: rawDict)
             )
 
         case .openWindow:

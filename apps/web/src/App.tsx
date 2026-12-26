@@ -7,7 +7,11 @@ import {
   resolveSwipeBackRoute,
   subscribeActiveSessionTransport,
 } from './agent/ios-navigation.js';
-import { resetLiveActivitySyncState, useCiBuildsLiveActivity } from './agent/live-activity.js';
+import {
+  resetLiveActivitySyncState,
+  useCiBuildsLiveActivity,
+  usePiPStatusSync,
+} from './agent/live-activity.js';
 import {
   ApprovalBannerSyncTracker,
   deriveNativeNavState,
@@ -867,6 +871,16 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const phoneCiItems = phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items;
   const phoneCiDock = useCiDockSummary(phoneCiItems);
   useCiBuildsLiveActivity(phoneCiItems, { enabled: phoneLiveEnabled });
+  usePiPStatusSync({
+    enabled: phoneLiveEnabled,
+    runningAgents: phoneSummary.totals?.running ?? 0,
+    pendingApprovals: phoneSummary.totals?.needYou ?? 0,
+    codingRunning: phoneSummary.totals?.byKind.coding.running,
+    pocketRunning: phoneSummary.totals?.byKind.pocket.running,
+    codingNeedYou: phoneSummary.totals?.byKind.coding.needYou,
+    pocketNeedYou: phoneSummary.totals?.byKind.pocket.needYou,
+    ciItems: phoneCiItems,
+  });
   const phoneLiveStatus = phoneLiveEnabled
     ? {
         totals: phoneSummary.totals,

@@ -16,6 +16,7 @@ public struct RootShellView: View {
     @ObservedObject private var intentRouter = PendingIntentRouter.shared
     @ObservedObject private var commandPaletteStore = CommandPaletteStore.shared
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
+    @ObservedObject private var pipMonitor = PiPStatusMonitor.shared
     @StateObject private var shellState = WebShellState()
     @StateObject private var chromeStore = NativeChromeStore()
     @StateObject private var toastPresenter = ToastPresenter()
@@ -235,6 +236,7 @@ public struct RootShellView: View {
                             hasOfflineNotes: offlineNotesStore.hasCachedNotes(for: activeProfile),
                             isLocked: appLock.isLocked,
                             isDarkSurface: isDarkSurfaceActive,
+                            containerSize: shellBounds,
                             onSelectItem: { item, openInNewWindow in
                                 handleCommandPaletteSelection(
                                     item,
@@ -253,6 +255,7 @@ public struct RootShellView: View {
                     if chromeStore.isVoiceModePresented {
                         VoiceModeView(
                             state: chromeStore.voiceMode,
+                            containerSize: shellBounds,
                             onPrimaryTap: {
                                 guard let action = chromeStore.voiceMode.actionForPrimaryTap(
                                     isLocked: appLock.isLocked
@@ -298,12 +301,21 @@ public struct RootShellView: View {
                     value: chromeStore.isVoiceModePresented
                 )
                 .background(
-                    GeometryReader { proxy in
-                        Color.clear
-                            .onAppear { shellBounds = proxy.size }
-                            .onChange(of: proxy.size) { _, newSize in shellBounds = newSize }
+                    ZStack {
+                        GeometryReader { proxy in
+                            Color.clear
+                                .onAppear { shellBounds = proxy.size }
+                                .onChange(of: proxy.size) { _, newSize in shellBounds = newSize }
+                        }
+                        .ignoresSafeArea(.keyboard)
+
+                        // Anchors `AVSampleBufferDisplayLayer` inside the window hierarchy
+                        // for opt-in `FreeDev` PiP mini-monitor (`PA-358`).
+                        PiPStatusHostView()
+                            .frame(width: 1, height: 1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
-                    .ignoresSafeArea(.keyboard)
                 )
             } else {
                 ServerOnboardingView(
@@ -494,6 +506,9 @@ public struct RootShellView: View {
         .onContinueUserActivity(SpotlightConstants.searchableItemActionType) { activity in
             handleSpotlightActivity(activity)
         }
+        .onContinueUserActivity(HandoffConstants.activityType) { activity in
+            handleHandoffActivity(activity)
+        }
         .focusedSceneValue(
             \.pocketAgentSceneActions,
             appLock.isLocked || activeProfile == nil
@@ -512,6 +527,8 @@ public struct RootShellView: View {
             SpokenCueService.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
             commandPaletteStore.setLocked(newLocked)
+            HandoffManager.shared.setLocked(newLocked)
+            pipMonitor.setLocked(newLocked)
             WatchConnectivityBridge.shared.handleAppLockChanged(
                 isLocked: newLocked,
                 activeProfile: activeProfile
@@ -565,6 +582,8 @@ public struct RootShellView: View {
                 attentionInboxStore.handleServerSwitched()
                 chromeStore.resetStateOnLogoutOrServerSwitch()
                 SpokenCueService.shared.handleServerSwitched()
+                HandoffManager.shared.handleServerSwitched()
+                pipMonitor.resetOnServerSwitchOrDelete()
                 toastPresenter.dismiss()
                 KeepAwakeManager.shared.handleServerSwitched(from: oldID)
             }
@@ -588,6 +607,8 @@ public struct RootShellView: View {
             if newProfiles.isEmpty {
                 showingAttentionInbox = false
                 attentionInboxStore.handleServerDeleted()
+                HandoffManager.shared.handleServerSwitched()
+                pipMonitor.resetOnServerSwitchOrDelete()
                 WatchConnectivityBridge.shared.handleServerSwitched(
                     to: nil,
                     isLocked: appLock.isLocked
@@ -689,6 +710,7 @@ public struct RootShellView: View {
                         additionalQueuedCount: chromeStore.additionalApprovalCount,
                         isLocked: appLock.isLocked,
                         isDarkSurface: isDarkSurfaceActive,
+                        containerSize: shellBounds,
                         onOpen: { dispatchApprovalDecision(.open) },
                         onAllow: { dispatchApprovalDecision(.allow) },
                         onDeny: { dispatchApprovalDecision(.deny) },
@@ -776,6 +798,8 @@ public struct RootShellView: View {
                     state: chromeStore.livePill,
                     containerSize: shellBounds,
                     isDarkSurface: isDarkSurfaceActive,
+                    isPiPSupported: PiPStatusMonitor.isSupportedOnCurrentDevice,
+                    isPiPActive: pipMonitor.isActive,
                     onOpenAgents: {
                         openAgentsFromLiveStatusPill(for: profile)
                     },
@@ -783,6 +807,16 @@ public struct RootShellView: View {
                         withAnimation(springAnim) {
                             chromeStore.setLivePillCollapsed(!chromeStore.livePill.isCollapsed)
                         }
+                    },
+                    onTogglePiP: {
+                        guard !appLock.isLocked else { return }
+                        pipMonitor.setLocked(appLock.isLocked)
+                        pipMonitor.setAuthenticated(true)
+                        pipMonitor.applyNavCounts(
+                            runningAgents: chromeStore.livePill.nav.runningAgents,
+                            pendingApprovals: chromeStore.livePill.nav.pendingApprovals
+                        )
+                        pipMonitor.toggle()
                     }
                 )
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
@@ -1097,7 +1131,53 @@ public struct RootShellView: View {
             applyLaunchRequest(request)
         case .spotlightActivity(let target):
             applySpotlightActivity(target)
+        case .handoffActivity(let target):
+            applyHandoffActivity(target)
         }
+    }
+
+    private func handleHandoffActivity(_ activity: NSUserActivity) {
+        // Validate strictly against saved `ServerStore` profiles via `OriginGuard`;
+        // never auto-connect to unknown URLs.
+        guard case .success(let target) = DeepLinkRouter.parseHandoffActivity(
+            activity,
+            savedProfiles: store.profiles
+        ) else {
+            return
+        }
+        switch deferredUnlock.enqueue(.handoffActivity(target), isLocked: appLock.isLocked) {
+        case .allow:
+            applyHandoffActivity(target)
+        case .deferUntilUnlocked, .deny:
+            break
+        }
+    }
+
+    private func applyHandoffActivity(_ target: HandoffActivityTarget) {
+        // Re-verify saved ServerStore profile & OriginGuard after unlock in case the
+        // server was deleted or edited while App Lock was active.
+        guard let matching = store.profiles.first(where: { profile in
+            profile.id == target.serverProfileID
+                && OriginGuard(allowedURLString: profile.urlString)?
+                    .isSameOriginNavigation(url: target.webpageURL) == true
+        }) else {
+            return
+        }
+        if matching.id != activeProfile?.id {
+            store.select(id: matching.id)
+            pinnedProfileID = nil
+            initialURL = nil
+        }
+        let context = deepLinkContext(for: matching)
+        guard let resolved = DeepLinkRouter.resolve(handoffTarget: target, context: context) else {
+            return
+        }
+        dispatchResolvedRoute(
+            resolved.resolvedRoute,
+            profile: matching,
+            actionOverride: nil,
+            notificationTag: nil
+        )
     }
 
     private func handleSpotlightActivity(_ activity: NSUserActivity) {
@@ -1343,6 +1423,7 @@ private struct FloatingShellMenuButton: View {
                 .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2)
         }
         .buttonStyle(.plain)
+        .pocketPointerEffect(.lift, in: Circle())
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
                 .updating($dragTranslation) { value, state, _ in

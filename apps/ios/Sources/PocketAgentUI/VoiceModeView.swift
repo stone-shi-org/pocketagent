@@ -20,6 +20,7 @@ public struct VoiceModeView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     public let state: VoiceModeState
+    public let containerSize: CGSize
     public let onPrimaryTap: () -> Void
     public let onToggleMute: () -> Void
     public let onEnd: () -> Void
@@ -28,6 +29,7 @@ public struct VoiceModeView: View {
 
     public init(
         state: VoiceModeState,
+        containerSize: CGSize = .zero,
         onPrimaryTap: @escaping () -> Void,
         onToggleMute: @escaping () -> Void,
         onEnd: @escaping () -> Void,
@@ -35,11 +37,17 @@ public struct VoiceModeView: View {
         onOpenApprovals: (() -> Void)? = nil
     ) {
         self.state = state
+        self.containerSize = containerSize
         self.onPrimaryTap = onPrimaryTap
         self.onToggleMute = onToggleMute
         self.onEnd = onEnd
         self.onMinimize = onMinimize
         self.onOpenApprovals = onOpenApprovals
+    }
+
+    private var adaptiveCaptionMaxWidth: CGFloat {
+        guard containerSize.width > 0 else { return 560 }
+        return CGFloat(ExternalDisplayLayout.voiceModeCaptionMaxWidth(sceneWidth: Double(containerSize.width)))
     }
 
     private var phaseColor: Color {
@@ -206,6 +214,7 @@ public struct VoiceModeView: View {
                     .background(Color.white.opacity(0.14), in: Circle())
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.lift, in: Circle())
             .accessibilityLabel("Minimize Voice Mode")
             .accessibilityHint("Closes full-screen Voice Mode and clears live captions.")
             .accessibilityIdentifier("voiceMode.minimizeButton")
@@ -241,6 +250,7 @@ public struct VoiceModeView: View {
             )
         }
         .buttonStyle(.plain)
+        .pocketPointerEffect(.lift, in: Capsule())
         .accessibilityIdentifier("voiceMode.approvalPill")
     }
 
@@ -297,7 +307,7 @@ public struct VoiceModeView: View {
                 }
             }
         }
-        .frame(maxWidth: 560)
+        .frame(maxWidth: adaptiveCaptionMaxWidth)
         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -330,6 +340,7 @@ public struct VoiceModeView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
                 .disabled(!state.voice.active)
                 .opacity(state.voice.active ? 1.0 : 0.45)
                 .accessibilityLabel(state.voice.muted ? "Unmute microphone" : "Mute microphone")
@@ -367,6 +378,7 @@ public struct VoiceModeView: View {
                 }
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.lift, in: Circle())
             .accessibilityLabel(state.isInterruptActionPrimary ? "Interrupt assistant" : "Push to talk")
             .accessibilityIdentifier("voiceMode.pttInterruptButton")
 
@@ -387,6 +399,7 @@ public struct VoiceModeView: View {
                 }
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.lift, in: Circle())
             .accessibilityLabel("End Voice Mode")
             .accessibilityIdentifier("voiceMode.endButton")
         }

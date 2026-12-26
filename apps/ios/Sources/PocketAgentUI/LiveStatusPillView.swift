@@ -22,8 +22,11 @@ public struct LiveStatusPillView: View {
     public let state: NativeLiveStatusPillStateMachine
     public let containerSize: CGSize
     public let isDarkSurface: Bool
+    public let isPiPSupported: Bool
+    public let isPiPActive: Bool
     public let onOpenAgents: () -> Void
     public let onToggleCollapsed: () -> Void
+    public let onTogglePiP: (() -> Void)?
 
     @State private var corner: Corner = .bottomTrailing
     @GestureState private var dragTranslation: CGSize = .zero
@@ -36,14 +39,20 @@ public struct LiveStatusPillView: View {
         state: NativeLiveStatusPillStateMachine,
         containerSize: CGSize,
         isDarkSurface: Bool = false,
+        isPiPSupported: Bool = false,
+        isPiPActive: Bool = false,
         onOpenAgents: @escaping () -> Void,
-        onToggleCollapsed: @escaping () -> Void
+        onToggleCollapsed: @escaping () -> Void,
+        onTogglePiP: (() -> Void)? = nil
     ) {
         self.state = state
         self.containerSize = containerSize
         self.isDarkSurface = isDarkSurface
+        self.isPiPSupported = isPiPSupported
+        self.isPiPActive = isPiPActive
         self.onOpenAgents = onOpenAgents
         self.onToggleCollapsed = onToggleCollapsed
+        self.onTogglePiP = onTogglePiP
     }
 
     private var alignmentForCorner: Alignment {
@@ -80,6 +89,7 @@ public struct LiveStatusPillView: View {
                     .pocketGlassSurface(in: Capsule(), interactive: true, isDarkSurface: isDarkSurface)
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Capsule())
                 .accessibilityLabel(state.statusLabel ?? "Background agent activity")
                 .accessibilityHint("Expands live status pill.")
                 .accessibilityIdentifier("liveStatusPill.collapseToggleButton")
@@ -110,9 +120,38 @@ public struct LiveStatusPillView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .pocketPointerEffect(.highlight, in: Capsule())
                     .accessibilityLabel(state.statusLabel ?? "Open Agents and Approvals")
                     .accessibilityHint("Opens Agents and Approvals.")
                     .accessibilityIdentifier("liveStatusPill.openAgentsButton")
+
+                    if isPiPSupported, let onTogglePiP {
+                        Button {
+                            guard !state.isLocked else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: state.isLocked)
+                            onTogglePiP()
+                        } label: {
+                            Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(isPiPActive ? .white : PocketTheme.accent)
+                                .frame(width: 26, height: 26)
+                                .background(
+                                    isPiPActive
+                                        ? PocketTheme.accent
+                                        : PocketTheme.accent.opacity(isDarkSurface ? 0.22 : 0.12),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .pocketPointerEffect(.lift, in: Circle())
+                        .accessibilityLabel(
+                            isPiPActive
+                                ? "Stop Picture-in-Picture status monitor"
+                                : "Pop out Picture-in-Picture status monitor"
+                        )
+                        .accessibilityHint("Shows generic agent and CI status in a floating system window over other apps.")
+                        .accessibilityIdentifier("liveStatusPill.pipButton")
+                    }
 
                     Button {
                         guard !state.isLocked else { return }
@@ -129,6 +168,7 @@ public struct LiveStatusPillView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .pocketPointerEffect(.highlight, in: Circle())
                     .accessibilityLabel("Collapse status pill")
                     .accessibilityIdentifier("liveStatusPill.collapseToggleButton")
                     .padding(.trailing, 6)
@@ -138,7 +178,7 @@ public struct LiveStatusPillView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("liveStatusPill.container")
-        .offset(dragTranslation)
+        .offset(clampedDragTranslation)
         .simultaneousGesture(
             DragGesture(minimumDistance: 10)
                 .updating($dragTranslation) { value, translation, _ in
@@ -173,6 +213,18 @@ public struct LiveStatusPillView: View {
         .padding(.bottom, bottomInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignmentForCorner)
         .opacity(containerSize.width > 0 && containerSize.height > 0 ? 1 : 0)
+    }
+
+    /// Clamps live drag offsets within the visible Stage Manager / external display bounds
+    /// so the pill can never be pushed off-screen while dragging across corners.
+    private var clampedDragTranslation: CGSize {
+        guard containerSize.width > 0, containerSize.height > 0 else { return .zero }
+        let maxDX = max(40, containerSize.width - 120)
+        let maxDY = max(40, containerSize.height - 140)
+        return CGSize(
+            width: min(max(dragTranslation.width, -maxDX), maxDX),
+            height: min(max(dragTranslation.height, -maxDY), maxDY)
+        )
     }
 }
 #endif

@@ -27,6 +27,7 @@ public final class AudioSessionManager {
     private var nowPlayingByInstance: [UUID: VoiceNowPlayingSnapshot] = [:]
     private var voiceLeaseStartedCallbacks: [UUID: @MainActor () -> Void] = [:]
     private var wasActiveBeforeInterruption = false
+    private var isPiPPlaybackLeaseActive = false
     private var isConfigured = false
     private var observers: [NSObjectProtocol] = []
 
@@ -132,6 +133,30 @@ public final class AudioSessionManager {
         }
     }
 
+    /// Acquires or releases a non-intrusive `.playback` (`.mixWithOthers`) audio session
+    /// lease for `PiPStatusMonitor` (`PA-358`) strictly when no voice/mic lease is held.
+    /// Voice sessions always take priority and never get clobbered by PiP.
+    public func setPiPPlaybackLease(_ active: Bool) {
+        guard isPiPPlaybackLeaseActive != active else { return }
+        isPiPPlaybackLeaseActive = active
+        guard !isAudioActive else { return }
+        let session = AVAudioSession.sharedInstance()
+        if active {
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true, options: [])
+            } catch {
+                // Audio hardware may be unavailable in the simulator; ignore gracefully.
+            }
+        } else {
+            do {
+                try session.setActive(false, options: [.notifyOthersOnDeactivation])
+            } catch {
+                // Ignore if system already reclaimed audio.
+            }
+        }
+    }
+
     private func notifyVoiceLeaseStarted() {
         for callback in voiceLeaseStartedCallbacks.values {
             callback()
@@ -220,6 +245,15 @@ public final class AudioSessionManager {
         removeRemoteCommandTargets()
         clearNowPlayingMetadata()
         let session = AVAudioSession.sharedInstance()
+        if isPiPPlaybackLeaseActive {
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true, options: [])
+            } catch {
+                // Ignore errors restoring PiP playback category.
+            }
+            return
+        }
         do {
             try session.setActive(false, options: [.notifyOthersOnDeactivation])
         } catch {

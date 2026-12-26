@@ -92,6 +92,7 @@ public struct VoiceHUDView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
                 .accessibilityLabel("Expand full-screen Voice Mode")
                 .accessibilityIdentifier("voiceHUD.expandButton")
             }
@@ -114,6 +115,7 @@ public struct VoiceHUDView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: Circle())
                 .accessibilityLabel(voice.muted ? "Unmute microphone" : "Mute microphone")
                 .accessibilityIdentifier("voiceHUD.muteButton")
             }
@@ -130,6 +132,7 @@ public struct VoiceHUDView: View {
                     .background(PocketTheme.danger, in: Circle())
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.lift, in: Circle())
             .accessibilityLabel("Stop \(mode.displayTitle)")
             .accessibilityIdentifier("voiceHUD.stopButton")
         }

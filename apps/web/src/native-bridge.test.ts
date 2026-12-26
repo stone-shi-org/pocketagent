@@ -16,6 +16,7 @@ import {
   NATIVE_DROP_EVENT,
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
+  NATIVE_LIVE_TEXT_RESULT_EVENT,
   NATIVE_NAVIGATE_EVENT,
   NATIVE_NETWORK_CHANGE_EVENT,
   NATIVE_OFFLINE_NOTES_RESYNC_EVENT,
@@ -54,6 +55,7 @@ import {
   type NativeDropEventDetail,
   type NativeHapticStyle,
   type NativeInkSheetResult,
+  type NativeLiveTextScanResult,
   type NativeNetworkChangeDetail,
   type NativeOfflineNoteSyncPayload,
   type NativeQuickLookResult,
@@ -114,6 +116,8 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       voiceMode: false,
       spokenCues: false,
       attentionInbox: false,
+      liveTextScanner: false,
+      pipStatusMonitor: false,
       ...caps,
     },
     setAudioActive,
@@ -168,6 +172,8 @@ describe('native-bridge (PA-335)', () => {
       voiceMode: false,
       spokenCues: false,
       attentionInbox: false,
+      liveTextScanner: false,
+      pipStatusMonitor: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -2543,6 +2549,8 @@ describe('native-bridge (PA-335)', () => {
         voiceMode: true,
         spokenCues: true,
         attentionInbox: true,
+        liveTextScanner: false,
+        pipStatusMonitor: false,
       },
       setAudioActive: vi.fn(),
       notify: vi.fn(),
@@ -2646,6 +2654,226 @@ describe('native-bridge (PA-335)', () => {
       { type: 'openAttentionInbox', section: 'digest' },
       { type: 'openAttentionInbox' },
       { type: 'openAttentionInbox' },
+    ]);
+  });
+
+  it('keeps PA-358 openLiveTextScanner and PiP monitor methods strict no-ops in regular browsers and validates in native shell', async () => {
+    // Regular browser (no __pocketAgentNative): strict no-op, zero listeners attached.
+    const { win: browserWin, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = browserWin;
+    expect(nativeBridge.capabilities.liveTextScanner).toBe(false);
+    expect(nativeBridge.capabilities.pipStatusMonitor).toBe(false);
+    await expect(nativeBridge.openLiveTextScanner({ mode: 'text' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    expect(() => nativeBridge.setPiPMonitor(true)).not.toThrow();
+    expect(() =>
+      nativeBridge.syncPiPStatus({
+        activeKind: 'agent',
+        agentKind: 'coding',
+        phase: 'running',
+        pendingApprovals: 0,
+        runningAgents: 1,
+      }),
+    ).not.toThrow();
+    expect(addSpy).not.toHaveBeenCalled();
+
+    // Native shell with capabilities disabled -> strict no-op.
+    const disabledSpy = vi.fn();
+    const pipToggleSpy = vi.fn();
+    const pipSyncSpy = vi.fn();
+    const withoutCaps = makeMockBridge({ liveTextScanner: false, pipStatusMonitor: false });
+    withoutCaps.bridge.openLiveTextScanner = disabledSpy;
+    withoutCaps.bridge.setPiPMonitor = pipToggleSpy;
+    withoutCaps.bridge.syncPiPStatus = pipSyncSpy;
+    browserWin.__pocketAgentNative = withoutCaps.bridge;
+
+    await expect(nativeBridge.openLiveTextScanner({ mode: 'all' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    nativeBridge.setPiPMonitor(true);
+    nativeBridge.syncPiPStatus({
+      activeKind: 'agent',
+      agentKind: 'coding',
+      phase: 'running',
+      pendingApprovals: 0,
+      runningAgents: 1,
+    });
+    expect(disabledSpy).not.toHaveBeenCalled();
+    expect(pipToggleSpy).not.toHaveBeenCalled();
+    expect(pipSyncSpy).not.toHaveBeenCalled();
+
+    // Native shell with liveTextScanner and pipStatusMonitor enabled.
+    const doneResult: NativeLiveTextScanResult = {
+      requestId: 'lt_1',
+      status: 'done',
+      mode: 'all',
+      kind: 'text',
+      text: 'ReferenceError: foo is not defined',
+      itemCount: 1,
+      truncated: false,
+      createdAt: '2026-12-25T16:00:00.000Z',
+    };
+    const withCaps = makeMockBridge({ liveTextScanner: true, pipStatusMonitor: true });
+    withCaps.bridge.openLiveTextScanner = vi.fn().mockResolvedValue(doneResult);
+    withCaps.bridge.setPiPMonitor = pipToggleSpy;
+    withCaps.bridge.syncPiPStatus = pipSyncSpy;
+    browserWin.__pocketAgentNative = withCaps.bridge;
+
+    await expect(
+      nativeBridge.openLiveTextScanner({ requestId: 'lt_1', mode: 'all' }),
+    ).resolves.toEqual(doneResult);
+    expect(withCaps.bridge.openLiveTextScanner).toHaveBeenCalledWith({
+      requestId: 'lt_1',
+      mode: 'all',
+    });
+
+    // Invalid mode normalizes to 'all' and invalid requestId is omitted.
+    await nativeBridge.openLiveTextScanner({
+      requestId: 'bad id with spaces',
+      mode: 'invalid' as 'all',
+    });
+    expect(withCaps.bridge.openLiveTextScanner).toHaveBeenLastCalledWith({
+      mode: 'all',
+    });
+
+    // Bridge rejection resolves cleanly to cancelled(failed).
+    withCaps.bridge.openLiveTextScanner = vi.fn().mockRejectedValue(new Error('camera unavailable'));
+    await expect(nativeBridge.openLiveTextScanner({ mode: 'text' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'failed',
+    });
+
+    // PiP monitor toggle & privacy-minimal status sync strip disallowed fields.
+    nativeBridge.setPiPMonitor(true);
+    expect(pipToggleSpy).toHaveBeenCalledWith(true);
+
+    nativeBridge.syncPiPStatus({
+      activeKind: 'agent',
+      agentKind: 'coding',
+      phase: 'running',
+      pendingApprovals: 0,
+      runningAgents: 2,
+      ciPhase: 'running',
+      startedAtEpochSec: 1735150000,
+      title: 'secret chat title',
+      prompt: 'secret prompt',
+    } as unknown as Parameters<typeof nativeBridge.syncPiPStatus>[0]);
+    expect(pipSyncSpy).toHaveBeenCalledWith({
+      activeKind: 'agent',
+      agentKind: 'coding',
+      phase: 'running',
+      pendingApprovals: 0,
+      runningAgents: 2,
+      ciPhase: 'running',
+      startedAtEpochSec: 1735150000,
+    });
+  });
+
+  it('installs BridgeScript.js PA-358 openLiveTextScanner (with pocketagent:native-live-text-result lazy cleanup) and PiP methods', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: Array<Record<string, unknown>> = [];
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        liveTextScanner: true,
+        pipStatusMonitor: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.liveTextScanner).toBe(true);
+    expect(installed.capabilities.pipStatusMonitor).toBe(true);
+
+    // Zero listeners until openLiveTextScanner is called; listener removed after result resolves.
+    expect(addSpy).not.toHaveBeenCalled();
+    const pending = installed.openLiveTextScanner!({
+      requestId: 'lt_test_42',
+      mode: 'text',
+    });
+    expect(addSpy).toHaveBeenCalledWith(NATIVE_LIVE_TEXT_RESULT_EVENT, expect.any(Function));
+    expect(posted[0]).toEqual({
+      type: 'openLiveTextScanner',
+      requestId: 'lt_test_42',
+      mode: 'text',
+    });
+
+    // Unrelated requestId does not resolve the pending promise.
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_LIVE_TEXT_RESULT_EVENT, {
+        detail: {
+          requestId: 'lt_other',
+          status: 'done',
+          mode: 'text',
+          kind: 'text',
+          text: 'wrong',
+          itemCount: 1,
+          createdAt: '2026-12-25T16:00:00.000Z',
+        },
+      }),
+    );
+
+    const expectedDetail = {
+      requestId: 'lt_test_42',
+      status: 'done',
+      mode: 'text',
+      kind: 'text',
+      text: 'Error: ECONNREFUSED\n  at connect (net.js:12)',
+      itemCount: 1,
+      truncated: false,
+      createdAt: '2026-12-25T16:00:00.000Z',
+    };
+    win.dispatchEvent(new CustomEvent(NATIVE_LIVE_TEXT_RESULT_EVENT, { detail: expectedDetail }));
+    await expect(pending).resolves.toEqual(expectedDetail);
+    expect(removeSpy).toHaveBeenCalledWith(NATIVE_LIVE_TEXT_RESULT_EVENT, expect.any(Function));
+
+    // PiP bridge messages forward strictly allowlisted fields.
+    installed.setPiPMonitor!(true);
+    installed.syncPiPStatus!({
+      activeKind: 'ci',
+      agentKind: 'coding',
+      phase: 'failed',
+      pendingApprovals: 0,
+      runningAgents: 0,
+      ciPhase: 'failed',
+      secret: 'dropped',
+    } as unknown as Parameters<NonNullable<typeof installed.syncPiPStatus>>[0]);
+
+    expect(posted.slice(1)).toEqual([
+      { type: 'setPiPMonitor', active: true },
+      {
+        type: 'syncPiPStatus',
+        activeKind: 'ci',
+        agentKind: 'coding',
+        phase: 'failed',
+        pendingApprovals: 0,
+        runningAgents: 0,
+        ciPhase: 'failed',
+      },
     ]);
   });
 });

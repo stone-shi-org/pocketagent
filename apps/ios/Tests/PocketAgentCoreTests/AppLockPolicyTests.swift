@@ -142,6 +142,15 @@ final class AppLockPolicyTests: XCTestCase {
             markdown: "# Intro",
             updatedAtMs: 1_735_150_000_000
         )
+        let liveTextReq = LiveTextScanRequest(requestId: "lt-1", mode: .all)
+        let pipSyncPayload = PiPStatusSyncPayload(
+            activeKind: .agent,
+            agentKind: .coding,
+            phase: .running,
+            pendingApprovals: 0,
+            runningAgents: 1,
+            startedAtEpochSec: 1_735_150_000
+        )
 
         // Explicit locked-state expectations for every BridgeMessageKind (including
         // both boolean directions for state-toggle messages).
@@ -180,6 +189,10 @@ final class AppLockPolicyTests: XCTestCase {
             (.openVoiceMode, .openVoiceMode(VoiceModeOpenRequest(mode: .geminiLive, hostLabel: "homesrv")), .deny),
             (.announceStatusCue, .announceStatusCue(SpokenCueRequest(kind: .agentFinished, hostLabel: "homesrv")), .allow),
             (.openAttentionInbox, .openAttentionInbox(AttentionInboxOpenRequest(section: .approvals)), .deny),
+            (.openLiveTextScanner, .openLiveTextScanner(liveTextReq), .deny),
+            (.setPiPMonitor, .setPiPMonitor(true), .deny),
+            (.setPiPMonitor, .setPiPMonitor(false), .allow),
+            (.syncPiPStatus, .syncPiPStatus(pipSyncPayload), .allow),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -215,11 +228,13 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
             case .setKeepAwake(let active):
                 XCTAssertEqual(entry.expectedWhenLocked, active ? .deferUntilUnlocked : .allow)
-            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState, .announceStatusCue:
+            case .setPiPMonitor(let active):
+                XCTAssertEqual(entry.expectedWhenLocked, active ? .deny : .allow)
+            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState, .announceStatusCue, .syncPiPStatus:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .openAttentionInbox, .haptic, .showToast:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openLiveTextScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .openAttentionInbox, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -674,5 +689,67 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertEqual(AppLockPolicy.evaluate(deepLink: pairLink, isLocked: true), .deferUntilUnlocked)
         XCTAssertEqual(AppLockPolicy.evaluate(deepLink: pairLink, isLocked: false), .allow)
         XCTAssertFalse(AppLockPolicy.shouldConsumePendingIntent(deepLink: pairLink, isLocked: false))
+    }
+
+    func testPhase5CHandoffLiveTextAndPiPAppLockPolicies() throws {
+        // Live Text OCR, PiP monitor, and Handoff publication are strictly denied while locked.
+        XCTAssertTrue(AppLockPolicy.allowsLiveTextScanner(isLocked: false))
+        XCTAssertFalse(AppLockPolicy.allowsLiveTextScanner(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsPiPMonitor(isLocked: false))
+        XCTAssertFalse(AppLockPolicy.allowsPiPMonitor(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsHandoffPublish(isLocked: false))
+        XCTAssertFalse(AppLockPolicy.allowsHandoffPublish(isLocked: true))
+
+        // Incoming Handoff activity defers in DeferredUnlockBuffer while locked and drains on unlock.
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let target = HandoffActivityTarget(
+            serverProfileID: UUID(),
+            origin: origin,
+            hashRoute: "#/h/homesrv/s/abc",
+            webpageURL: try XCTUnwrap(URL(string: "https://hub.example.com/#/h/homesrv/s/abc"))
+        )
+        var buffer = DeferredUnlockBuffer()
+        XCTAssertEqual(buffer.enqueue(.handoffActivity(target), isLocked: false), .allow)
+        XCTAssertNil(buffer.pending)
+
+        XCTAssertEqual(buffer.enqueue(.handoffActivity(target), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(buffer.pending, .handoffActivity(target))
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .handoffActivity(target))
+        XCTAssertNil(buffer.pending)
+
+        // PiP state machine denies opt-in while locked and tears down immediately on lock/logout/idle.
+        var pip = PiPStatusStateMachine(
+            status: PiPStatusSyncPayload(
+                activeKind: .agent,
+                agentKind: .coding,
+                phase: .running,
+                pendingApprovals: 0,
+                runningAgents: 1,
+                startedAtEpochSec: 1_000
+            ),
+            isSupported: true,
+            isAuthenticated: true,
+            isLocked: true
+        )
+        XCTAssertFalse(pip.canStartPiP)
+        XCTAssertFalse(pip.setOptedIn(true))
+        XCTAssertFalse(pip.shouldRunPiP)
+        XCTAssertNil(pip.displaySnapshot(nowEpochSec: 1_080))
+
+        // Unlocking allows explicit opt-in and renders strictly fixed generic label.
+        pip.setLocked(false)
+        XCTAssertTrue(pip.setOptedIn(true))
+        XCTAssertTrue(pip.shouldRunPiP)
+        XCTAssertEqual(pip.displaySnapshot(nowEpochSec: 1_080)?.headline, "Coding Agent · Running 1m 20s")
+
+        // Engaging App Lock immediately stops PiP and clears opt-in (unlock does not auto-resume).
+        pip.setLocked(true)
+        XCTAssertFalse(pip.shouldRunPiP)
+        XCTAssertFalse(pip.isOptedIn)
+        XCTAssertNil(pip.displaySnapshot(nowEpochSec: 1_090))
+
+        pip.setLocked(false)
+        XCTAssertFalse(pip.shouldRunPiP)
     }
 }

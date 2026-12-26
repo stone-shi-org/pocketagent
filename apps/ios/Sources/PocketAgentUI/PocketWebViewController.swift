@@ -201,12 +201,14 @@ public final class PocketWebViewController: UIViewController {
     private var commandPaletteResyncObserver: NSObjectProtocol?
     private var offlineNotesResyncObserver: NSObjectProtocol?
     private var networkPathObserver: NSObjectProtocol?
+    private var handoffPreferenceObserver: NSObjectProtocol?
     private var pendingSpotlightResyncReason: SpotlightResyncReason?
     private var pendingCommandPaletteResyncReason: CommandPaletteResyncReason?
     private var pendingOfflineNotesResyncReason: OfflineNotesResyncReason?
     private var pendingNetworkChange: NetworkChangeEventPayload?
     private var dropTargetController: DropTargetController?
     private var windowTitleState = WindowTitleStateMachine()
+    private let handoffManager = HandoffManager()
     private var lastProcessTermination: Date?
     private var consecutiveTerminations = 0
     private var isTornDown = false
@@ -214,6 +216,8 @@ public final class PocketWebViewController: UIViewController {
     private weak var presentedInkController: UIViewController?
     private var activeScanRequestID: String?
     private weak var presentedScannerController: UIViewController?
+    private var activeLiveTextRequestID: String?
+    private weak var presentedLiveTextController: UIViewController?
     private var activeQuickLookRequestID: String?
     private var activeQuickLookHandle: QuickLookPresentationHandle?
     private var isTerminalFocused = false
@@ -296,6 +300,11 @@ public final class PocketWebViewController: UIViewController {
             guard let self else { return }
             AudioSessionManager.shared.updateNowPlaying(snapshot, for: self.audioSessionInstanceID)
         }
+        if !isPresentedAsSheet {
+            handoffManager.onActivityChanged = { [weak self] activity in
+                self?.view.window?.windowScene?.userActivity = activity
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -337,6 +346,8 @@ public final class PocketWebViewController: UIViewController {
         chromeStore?.setLocked(locked)
         if !isPresentedAsSheet {
             KeepAwakeManager.shared.setLocked(locked)
+            handoffManager.setLocked(locked)
+            PiPStatusMonitor.shared.setLocked(locked)
         }
         windowTitleState.setLocked(locked)
         applyWindowSceneTitle()
@@ -368,6 +379,7 @@ public final class PocketWebViewController: UIViewController {
     public func dismissPresentedModalsForLock() {
         dismissActiveInkSheet(notifyWeb: true)
         dismissActiveDocumentScanner(notifyWeb: true)
+        dismissActiveLiveTextScanner(notifyReason: .locked)
         dismissActiveQuickLook(notifyReason: .locked)
         uiDelegateProxy?.cancelPendingJSDialog()
         if let presented = presentedViewController {
@@ -423,6 +435,9 @@ public final class PocketWebViewController: UIViewController {
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         applyWindowSceneTitle()
+        if !isPresentedAsSheet {
+            view.window?.windowScene?.userActivity = handoffManager.currentActivity
+        }
     }
 
     public func configure(
@@ -462,8 +477,11 @@ public final class PocketWebViewController: UIViewController {
         dropTargetController?.uninstall()
         dropTargetController = nil
         toastPresenter?.dismiss()
+        handoffManager.onActivityChanged = nil
+        handoffManager.invalidate()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
+        dismissActiveLiveTextScanner(notifyReason: nil)
         dismissActiveQuickLook(notifyReason: nil)
         uiDelegateProxy?.cancelPendingJSDialog()
         AudioSessionManager.shared.unregisterRemoteCommandHandler(for: audioSessionInstanceID)
@@ -498,6 +516,10 @@ public final class PocketWebViewController: UIViewController {
             NotificationCenter.default.removeObserver(networkPathObserver)
             self.networkPathObserver = nil
         }
+        if let handoffPreferenceObserver {
+            NotificationCenter.default.removeObserver(handoffPreferenceObserver)
+            self.handoffPreferenceObserver = nil
+        }
         pendingSpotlightResyncReason = nil
         pendingCommandPaletteResyncReason = nil
         pendingOfflineNotesResyncReason = nil
@@ -531,8 +553,13 @@ public final class PocketWebViewController: UIViewController {
         updateSwipeBackRecognizerState()
         updateTerminalPinchRecognizerState()
         toastPresenter?.dismiss()
+        handoffManager.handleServerSwitched()
+        if !isPresentedAsSheet {
+            PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+        }
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
+        dismissActiveLiveTextScanner(notifyReason: nil)
         dismissActiveQuickLook(notifyReason: nil)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
@@ -861,6 +888,13 @@ public final class PocketWebViewController: UIViewController {
             onAuthenticatedChanged?(authenticated)
             windowTitleState.setAuthenticated(authenticated)
             applyWindowSceneTitle()
+            if !isPresentedAsSheet {
+                handoffManager.setAuthenticated(authenticated)
+                if authenticated {
+                    handoffManager.updateRoute(profile: activeProfile, currentURL: webView.url)
+                }
+                PiPStatusMonitor.shared.setAuthenticated(authenticated)
+            }
             if !authenticated {
                 toastPresenter?.dismiss()
                 pendingNetworkChange = nil
@@ -938,6 +972,22 @@ public final class PocketWebViewController: UIViewController {
         case .openDocumentScanner(let request):
             presentDocumentScanner(request)
 
+        case .openLiveTextScanner(let request):
+            presentLiveTextScanner(request)
+
+        case .setPiPMonitor(let active):
+            guard !isPresentedAsSheet else { return }
+            PiPStatusMonitor.shared.setLocked(isCurrentlyLocked)
+            _ = PiPStatusMonitor.shared.setOptedIn(active)
+
+        case .syncPiPStatus(let payload):
+            guard !isPresentedAsSheet else { return }
+            PiPStatusMonitor.shared.setLocked(isCurrentlyLocked)
+            if payload.hasMonitorableActivity {
+                PiPStatusMonitor.shared.setAuthenticated(true)
+            }
+            PiPStatusMonitor.shared.applyStatus(payload)
+
         case .syncSpotlightItems(let request):
             SpotlightIndexManager.shared.syncWebItems(
                 request,
@@ -959,6 +1009,15 @@ public final class PocketWebViewController: UIViewController {
 
         case .syncNavState(let payload):
             chromeStore?.applyNavState(payload)
+            if !isPresentedAsSheet {
+                if payload.showDock || payload.routeKind != .other || payload.pendingApprovals > 0 || payload.runningAgents > 0 {
+                    PiPStatusMonitor.shared.setAuthenticated(true)
+                }
+                PiPStatusMonitor.shared.applyNavCounts(
+                    runningAgents: payload.runningAgents,
+                    pendingApprovals: payload.pendingApprovals
+                )
+            }
             updateTerminalPinchRecognizerState()
 
         case .showApprovalBanner(let payload):
@@ -1403,6 +1462,7 @@ public final class PocketWebViewController: UIViewController {
             return
         }
         guard activeScanRequestID == nil,
+              activeLiveTextRequestID == nil,
               activeInkRequestID == nil,
               activeQuickLookRequestID == nil,
               presentedViewController == nil,
@@ -1449,6 +1509,74 @@ public final class PocketWebViewController: UIViewController {
         }
     }
 
+    private func presentLiveTextScanner(_ request: LiveTextScanRequest) {
+        guard AppLockPolicy.allowsLiveTextScanner(isLocked: isCurrentlyLocked) else {
+            NativeBridgeHandler.dispatchNativeLiveTextResult(
+                .cancelled(requestId: request.requestId, reason: .locked),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard LiveTextScannerPresenter.isSupportedOnCurrentDevice else {
+            NativeBridgeHandler.dispatchNativeLiveTextResult(
+                .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard activeLiveTextRequestID == nil,
+              activeScanRequestID == nil,
+              activeInkRequestID == nil,
+              activeQuickLookRequestID == nil,
+              presentedViewController == nil,
+              !isTornDown else {
+            NativeBridgeHandler.dispatchNativeLiveTextResult(
+                .cancelled(requestId: request.requestId, reason: .busy),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+
+        let requestID = request.requestId
+        activeLiveTextRequestID = requestID
+        presentedLiveTextController = LiveTextScannerPresenter.present(
+            request: request,
+            from: self
+        ) { [weak self] result in
+            guard let self else { return }
+            guard self.activeLiveTextRequestID == requestID, !self.isTornDown else { return }
+            self.activeLiveTextRequestID = nil
+            self.presentedLiveTextController = nil
+            NativeBridgeHandler.dispatchNativeLiveTextResult(
+                result,
+                to: self.webView,
+                originGuard: self.originGuard
+            )
+        }
+    }
+
+    private func dismissActiveLiveTextScanner(notifyReason: LiveTextScanCancelReason?) {
+        let requestID = activeLiveTextRequestID
+        activeLiveTextRequestID = nil
+        if let controller = presentedLiveTextController {
+            presentedLiveTextController = nil
+            if let modal = controller as? LockDismissibleModal {
+                modal.prepareForLockDismissal()
+            }
+            controller.dismiss(animated: false)
+        }
+        if let notifyReason, let requestID {
+            NativeBridgeHandler.dispatchNativeLiveTextResult(
+                .cancelled(requestId: requestID, reason: notifyReason),
+                to: webView,
+                originGuard: originGuard
+            )
+        }
+    }
+
     private func presentNativeInkSheet(_ request: NativeInkRequest) {
         guard AppLockPolicy.allows(.modalPresentation, isLocked: isCurrentlyLocked) else {
             NativeBridgeHandler.dispatchNativeInkResult(
@@ -1468,6 +1596,7 @@ public final class PocketWebViewController: UIViewController {
         }
         guard activeInkRequestID == nil,
               activeScanRequestID == nil,
+              activeLiveTextRequestID == nil,
               activeQuickLookRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
@@ -1540,6 +1669,7 @@ public final class PocketWebViewController: UIViewController {
         }
         guard activeQuickLookRequestID == nil,
               activeScanRequestID == nil,
+              activeLiveTextRequestID == nil,
               activeInkRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
@@ -1626,9 +1756,15 @@ public final class PocketWebViewController: UIViewController {
                     self.applyWindowSceneTitle()
                     self.applyThemeSurface(.defaultLight)
                     self.syncNativeDockAttribute(visible: false)
+                    if !self.isPresentedAsSheet {
+                        self.handoffManager.updateRoute(profile: self.activeProfile, currentURL: nil)
+                    }
                 } else {
                     self.updateSwipeBackRecognizerState()
                     self.updateTerminalPinchRecognizerState()
+                    if !self.isPresentedAsSheet {
+                        self.handoffManager.updateRoute(profile: self.activeProfile, currentURL: url)
+                    }
                 }
                 if let profileID = self.activeProfileID,
                    self.originGuard?.isSameOriginNavigation(url: url) == true {
@@ -1687,6 +1823,19 @@ public final class PocketWebViewController: UIViewController {
                 self?.handleNetworkPathDidChange(payload)
             }
         }
+        if !isPresentedAsSheet {
+            handoffPreferenceObserver = NotificationCenter.default.addObserver(
+                forName: HandoffManager.preferenceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let enabled = notification.userInfo?[HandoffManager.enabledUserInfoKey] as? Bool
+                Task { @MainActor [weak self] in
+                    guard let self, let enabled else { return }
+                    self.handoffManager.syncEnabledPreference(enabled)
+                }
+            }
+        }
     }
 
     private func handleNavigationError(_ error: Error) {
@@ -1712,11 +1861,18 @@ public final class PocketWebViewController: UIViewController {
         shellState.hasFinishedInitialPaint = true
         shellState.loadError = HealthProbeFailure.from(error: error, targetURL: targetURL)
         chromeStore?.setHasLoadError(true)
+        if !isPresentedAsSheet {
+            handoffManager.setConnected(false)
+        }
         KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
     }
 
     private func handleNetworkPathDidChange(_ payload: NetworkChangeEventPayload) {
-        guard !isTornDown, payload.online else { return }
+        guard !isTornDown else { return }
+        if !isPresentedAsSheet {
+            handoffManager.setConnected(payload.online)
+        }
+        guard payload.online else { return }
         if !isCurrentlyLocked, let profile = activeProfile {
             Task { @MainActor [weak self] in
                 guard let self, !self.isTornDown, !self.isCurrentlyLocked else { return }
@@ -1889,6 +2045,10 @@ extension PocketWebViewController: WKNavigationDelegate {
             if let activeProfileID, originGuard?.isSameOriginNavigation(url: url) == true {
                 lastRouteStore.record(url: url, for: activeProfileID)
             }
+            if !isPresentedAsSheet {
+                handoffManager.setConnected(true)
+                handoffManager.updateRoute(profile: activeProfile, currentURL: url)
+            }
         }
         if let activeProfileID {
             onDidFinishLoad?(activeProfileID, Date())
@@ -1931,6 +2091,10 @@ extension PocketWebViewController: WKNavigationDelegate {
         updateTerminalPinchRecognizerState()
         windowTitleState.resetForServerSwitch()
         applyWindowSceneTitle()
+        if !isPresentedAsSheet {
+            handoffManager.setConnected(false)
+            PiPStatusMonitor.shared.stopImmediately()
+        }
         self.webView.suppressInputAssistant = false
         setSwipeBackEnabled(false)
         applyThemeSurface(.defaultLight)

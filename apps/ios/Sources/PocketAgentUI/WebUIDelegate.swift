@@ -188,6 +188,16 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
         safari.modalPresentationStyle = .pageSheet
 
         let top = presenter.topmostPresentedViewController
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let bounds = top.view.bounds
+            if bounds.width >= 1000 {
+                let preferred = ExternalDisplayLayout.inAppSheetPreferredSize(
+                    sceneWidth: Double(bounds.width),
+                    sceneHeight: Double(bounds.height)
+                )
+                safari.preferredContentSize = CGSize(width: preferred.width, height: preferred.height)
+            }
+        }
         if top is SFSafariViewController {
             top.dismiss(animated: false) {
                 presenter.topmostPresentedViewController.present(safari, animated: true)
@@ -219,6 +229,16 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
             onOpenInMain: onOpenInMain
         )
         nav.modalPresentationStyle = .pageSheet
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let bounds = presenter.topmostPresentedViewController.view.bounds
+            if bounds.width >= 1000 {
+                let preferred = ExternalDisplayLayout.inAppSheetPreferredSize(
+                    sceneWidth: Double(bounds.width),
+                    sceneHeight: Double(bounds.height)
+                )
+                nav.preferredContentSize = CGSize(width: preferred.width, height: preferred.height)
+            }
+        }
         sheetVC.loadViewIfNeeded()
         sheetVC.load(profile: profile, initialURL: url)
         presenter.topmostPresentedViewController.present(nav, animated: true)

@@ -25,6 +25,7 @@ import {
 } from '../agent/fleet-groups.js';
 import { Icon } from '../components/Icon.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import { nativeBridge } from '../native-bridge.js';
 
 const REFRESH_MS = 4000;
 
@@ -391,6 +392,22 @@ export function AgentsFleetPage({
             />
             <span>Hide idle</span>
           </label>
+          {nativeBridge.capabilities.pipStatusMonitor && (
+            <button
+              type="button"
+              className="fleet-close-finished-btn"
+              data-testid="agents-pip-monitor-btn"
+              aria-label="Pop out Picture-in-Picture status monitor"
+              title="Pop out Picture-in-Picture status monitor"
+              onClick={() => {
+                nativeBridge.haptic('light');
+                nativeBridge.setPiPMonitor(true);
+              }}
+            >
+              <Icon name="pip" size={14} />
+              <span>PiP Monitor</span>
+            </button>
+          )}
           <button
             type="button"
             className="fleet-close-finished-btn"

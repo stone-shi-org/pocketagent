@@ -79,6 +79,7 @@ public struct NativeBottomDockView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .pocketPointerEffect(.highlight, in: Capsule())
                     .accessibilityLabel("Command palette")
                     .accessibilityHint("Opens quick search and actions.")
                     .accessibilityIdentifier("dock.commandPaletteButton")
@@ -109,6 +110,7 @@ public struct NativeBottomDockView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .pocketPointerEffect(.highlight, in: Circle())
                     .accessibilityLabel(
                         state.nav.pendingApprovals > 0
                             ? "Attention Inbox, \(state.nav.pendingApprovals) pending approvals"
@@ -131,6 +133,7 @@ public struct NativeBottomDockView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .pocketPointerEffect(.highlight, in: Circle())
                     .accessibilityLabel("Voice Mode")
                     .accessibilityHint("Opens full-screen hands-free Voice Mode.")
                     .accessibilityIdentifier("dock.voiceModeButton")
@@ -148,6 +151,7 @@ public struct NativeBottomDockView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Circle())
                 .accessibilityLabel("Server switcher")
                 .accessibilityHint("Opens reload, copy URL, server switcher, and app lock.")
                 .accessibilityIdentifier("dock.serverSwitcherButton")
@@ -173,6 +177,7 @@ public struct NativeBottomDockView: View {
                     .shadow(color: PocketTheme.accent.opacity(0.32), radius: 10, x: 0, y: 4)
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.lift, in: Circle())
             .accessibilityLabel("Quick capture to Notes")
             .accessibilityHint("Opens Notes Quick Capture.")
             .accessibilityIdentifier("dock.quickCaptureButton")
@@ -239,6 +244,7 @@ public struct NativeBottomDockView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .pocketPointerEffect(.highlight, in: Capsule())
         .accessibilityLabel(tabAccessibilityLabel(tab, badgeText: badgeText))
         .accessibilityAddTraits(isActive ? [.isSelected] : [])
         .accessibilityIdentifier("dock.tab.\(tab.rawValue)")

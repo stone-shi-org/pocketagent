@@ -59,6 +59,24 @@ public struct ResolvedSpotlightActivity: Equatable, Sendable {
     }
 }
 
+/// Resolved incoming Apple Handoff Continuity target validated against saved
+/// `ServerStore` profiles via `OriginGuard` (`PA-358`).
+public struct ResolvedHandoffActivity: Equatable, Sendable {
+    public let serverProfileID: UUID
+    public let origin: Origin
+    public let resolvedRoute: ResolvedRoute
+
+    public init(
+        serverProfileID: UUID,
+        origin: Origin,
+        resolvedRoute: ResolvedRoute
+    ) {
+        self.serverProfileID = serverProfileID
+        self.origin = origin
+        self.resolvedRoute = resolvedRoute
+    }
+}
+
 /// Maps `pocketagent://open?route=...` links, `AppIntents`, Spotlight activities,
 /// and notification URLs onto the exact hash routes parsed by
 /// `apps/web/src/hooks/useHashRoute.ts`.
@@ -256,6 +274,53 @@ public enum DeepLinkRouter {
     ) -> ResolvedSpotlightActivity? {
         guard let target = parseSpotlightActivity(userActivity) else { return nil }
         return resolve(spotlightTarget: target, context: context)
+    }
+
+    /// Validates and extracts a `HandoffActivityTarget` from an incoming
+    /// `com.shifamily.pocketagent.view-route` `NSUserActivity` against saved
+    /// `ServerStore` profiles via `OriginGuard` (never accepting unknown origins).
+    public static func parseHandoffActivity(
+        _ userActivity: NSUserActivity,
+        savedProfiles: [ServerProfile]
+    ) -> Result<HandoffActivityTarget, HandoffIncomingValidationError> {
+        HandoffCodec.validateIncoming(userActivity, savedProfiles: savedProfiles)
+    }
+
+    /// Resolves a validated `HandoffActivityTarget` into a canonical in-app route.
+    public static func resolve(
+        handoffTarget: HandoffActivityTarget,
+        context: DeepLinkContext
+    ) -> ResolvedHandoffActivity? {
+        guard let resolved = resolve(rawRoute: handoffTarget.hashRoute, context: context) else {
+            return nil
+        }
+        return ResolvedHandoffActivity(
+            serverProfileID: handoffTarget.serverProfileID,
+            origin: handoffTarget.origin,
+            resolvedRoute: resolved
+        )
+    }
+
+    public static func resolveHandoffActivity(
+        _ userActivity: NSUserActivity,
+        savedProfiles: [ServerProfile],
+        contextForProfile: (ServerProfile) -> DeepLinkContext
+    ) -> Result<ResolvedHandoffActivity, HandoffIncomingValidationError> {
+        switch parseHandoffActivity(userActivity, savedProfiles: savedProfiles) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let target):
+            guard let profile = savedProfiles.first(where: { $0.id == target.serverProfileID }) else {
+                return .failure(.untrustedOrigin)
+            }
+            guard let resolved = resolve(
+                handoffTarget: target,
+                context: contextForProfile(profile)
+            ) else {
+                return .failure(.unsafeRoute)
+            }
+            return .success(resolved)
+        }
     }
 
     /// Normalizes a raw route (`#/agents`, `/#/agents`, `/agents`, `s/123`) into

@@ -1,7 +1,15 @@
 import { useEffect, useRef } from 'react';
 import type { AgentBuildWatch, CiBuildState } from '@pocketagent/protocol';
 import { DEFAULT_HOST_ID } from '../api/host.js';
-import { nativeBridge, type NativeLiveActivityPhase } from '../native-bridge.js';
+import {
+  nativeBridge,
+  type NativeApprovalAgentKind,
+  type NativeLiveActivityPhase,
+  type NativePiPStatusCiPhase,
+  type NativePiPStatusPhase,
+  type NativePiPStatusSourceKind,
+  type NativePiPStatusSyncPayload,
+} from '../native-bridge.js';
 
 /**
  * PA-338: Drives native iOS/iPadOS ActivityKit Live Activities via
@@ -24,6 +32,7 @@ const MAX_CONCURRENT_CI_ACTIVITIES = 4;
 const activeSignatures = new Map<string, string>();
 const trackedCiKeys = new Map<string, { targetId: string; hostId?: string }>();
 const trackedCiCueStates = new Map<string, CiBuildState>();
+let lastPiPSignature: string | null = null;
 
 function trackingKey(kind: 'agent' | 'ci', targetId: string, hostId?: string): string {
   return `${kind}|${hostId ?? ''}|${targetId}`;
@@ -267,6 +276,147 @@ export function resetLiveActivitySyncState(): void {
   activeSignatures.clear();
   trackedCiKeys.clear();
   trackedCiCueStates.clear();
+  lastPiPSignature = null;
+}
+
+export interface PiPStatusSummaryInput {
+  readonly runningAgents: number;
+  readonly pendingApprovals: number;
+  readonly codingRunning?: number | undefined;
+  readonly pocketRunning?: number | undefined;
+  readonly codingNeedYou?: number | undefined;
+  readonly pocketNeedYou?: number | undefined;
+  readonly ciItems: readonly CiBuildWatchLike[];
+  readonly startedAtEpochSec?: number | null | undefined;
+}
+
+/**
+ * PA-358: Derives a strictly privacy-minimal `NativePiPStatusSyncPayload`
+ * (closed enums & bounded counts only) for the FreeDev PiP mini-monitor.
+ */
+export function buildPiPStatusPayload(input: PiPStatusSummaryInput): NativePiPStatusSyncPayload {
+  const runningAgents = Math.max(0, Math.min(999, Math.trunc(input.runningAgents || 0)));
+  const pendingApprovals = Math.max(0, Math.min(999, Math.trunc(input.pendingApprovals || 0)));
+
+  let ciPhase: NativePiPStatusCiPhase | undefined;
+  let hasRunningCi = false;
+  let hasFailedCi = false;
+  let hasPassedCi = false;
+  for (const watch of input.ciItems) {
+    if (watch.state === 'failed') hasFailedCi = true;
+    else if (watch.state === 'running' || watch.state === 'queued' || watch.state === 'waiting') {
+      hasRunningCi = true;
+    } else if (watch.state === 'passed') hasPassedCi = true;
+  }
+  if (hasFailedCi) ciPhase = 'failed';
+  else if (hasRunningCi) ciPhase = 'running';
+  else if (hasPassedCi) ciPhase = 'passed';
+
+  let agentKind: NativeApprovalAgentKind = 'coding';
+  if (pendingApprovals > 0) {
+    if ((input.pocketNeedYou ?? 0) > 0 && (input.codingNeedYou ?? 0) === 0) {
+      agentKind = 'pocket';
+    }
+  } else if (runningAgents > 0) {
+    if ((input.pocketRunning ?? 0) > 0 && (input.codingRunning ?? 0) === 0) {
+      agentKind = 'pocket';
+    }
+  }
+
+  let activeKind: NativePiPStatusSourceKind = 'idle';
+  let phase: NativePiPStatusPhase = 'idle';
+  if (pendingApprovals > 0) {
+    activeKind = 'agent';
+    phase = 'waiting_approval';
+  } else if (runningAgents > 0) {
+    activeKind = 'agent';
+    phase = 'running';
+  } else if (ciPhase) {
+    activeKind = 'ci';
+    phase = ciPhase;
+  }
+
+  const startedAtEpochSec =
+    runningAgents > 0 &&
+    typeof input.startedAtEpochSec === 'number' &&
+    Number.isFinite(input.startedAtEpochSec) &&
+    input.startedAtEpochSec >= 0
+      ? Math.trunc(input.startedAtEpochSec)
+      : undefined;
+
+  return {
+    activeKind,
+    agentKind,
+    phase,
+    pendingApprovals,
+    runningAgents,
+    ...(ciPhase ? { ciPhase } : {}),
+    ...(startedAtEpochSec !== undefined ? { startedAtEpochSec } : {}),
+  };
+}
+
+/**
+ * PA-358: Synchronizes strictly generic agent/approval/CI status into the
+ * FreeDev PiP mini-monitor (`syncPiPStatus`), deduplicating identical updates.
+ * Strict no-op in regular browsers.
+ */
+export function usePiPStatusSync(
+  input: {
+    readonly enabled: boolean;
+    readonly runningAgents: number;
+    readonly pendingApprovals: number;
+    readonly codingRunning?: number | undefined;
+    readonly pocketRunning?: number | undefined;
+    readonly codingNeedYou?: number | undefined;
+    readonly pocketNeedYou?: number | undefined;
+    readonly ciItems: readonly CiBuildWatchLike[];
+  },
+): void {
+  const startedAtRef = useRef<number | null>(null);
+  const {
+    enabled,
+    runningAgents,
+    pendingApprovals,
+    codingRunning,
+    pocketRunning,
+    codingNeedYou,
+    pocketNeedYou,
+    ciItems,
+  } = input;
+
+  useEffect(() => {
+    if (!enabled || !nativeBridge.capabilities.pipStatusMonitor) return;
+    if (runningAgents > 0) {
+      if (startedAtRef.current === null) {
+        startedAtRef.current = Math.floor(Date.now() / 1000);
+      }
+    } else {
+      startedAtRef.current = null;
+    }
+    const payload = buildPiPStatusPayload({
+      runningAgents,
+      pendingApprovals,
+      codingRunning,
+      pocketRunning,
+      codingNeedYou,
+      pocketNeedYou,
+      ciItems,
+      startedAtEpochSec: startedAtRef.current,
+    });
+    const sig = `${payload.activeKind}|${payload.agentKind ?? ''}|${payload.phase}|${payload.pendingApprovals}|${payload.runningAgents}|${payload.ciPhase ?? ''}|${payload.startedAtEpochSec ?? ''}`;
+    if (lastPiPSignature === sig) return;
+    lastPiPSignature = sig;
+    nativeBridge.syncPiPStatus(payload);
+  }, [
+    enabled,
+    runningAgents,
+    pendingApprovals,
+    codingRunning,
+    pocketRunning,
+    codingNeedYou,
+    pocketNeedYou,
+    ciItems,
+  ]);
 }
 
 /**
