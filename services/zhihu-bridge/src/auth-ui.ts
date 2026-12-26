@@ -181,6 +181,7 @@ export function renderAdminAppHtml(): string {
     const typeInput = document.getElementById('typeInput');
 
     let ws = null;
+    let pendingNavUrl = null;
     let viewportW = 412;
     let viewportH = 820;
 
@@ -246,15 +247,28 @@ export function renderAdminAppHtml(): string {
     }
 
     function connectWs(initialUrl) {
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        if (initialUrl) ws.send(JSON.stringify({ type: 'navigate', url: initialUrl }));
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        if (initialUrl) {
+          setToast('Opening page…');
+          ws.send(JSON.stringify({ type: 'navigate', url: initialUrl }));
+        }
         return;
       }
+      if (ws && ws.readyState === WebSocket.CONNECTING) {
+        if (initialUrl) pendingNavUrl = initialUrl;
+        return;
+      }
+      pendingNavUrl = initialUrl || null;
+      setToast('Launching Chromium…');
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(proto + '//' + location.host + '/auth/ws');
       ws.onopen = () => {
-        setToast('Live browser connected.');
-        if (initialUrl) ws.send(JSON.stringify({ type: 'navigate', url: initialUrl }));
+        setToast(pendingNavUrl ? 'Live browser connected. Loading Zhihu…' : 'Live browser connected.');
+        if (pendingNavUrl) {
+          const target = pendingNavUrl;
+          pendingNavUrl = null;
+          ws.send(JSON.stringify({ type: 'navigate', url: target }));
+        }
       };
       ws.onmessage = (ev) => {
         try {

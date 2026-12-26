@@ -16,7 +16,11 @@ import {
   safeTokenEqual,
 } from './auth.js';
 import { renderAdminAppHtml, renderLoginHtml } from './auth-ui.js';
-import { isAllowedZhihuInteractiveUrl, type BridgeBrowserManager } from './browser.js';
+import {
+  isAllowedZhihuInteractiveUrl,
+  type BridgeBrowserManager,
+  type ManagedBrowserInstance,
+} from './browser.js';
 import type { BridgeConfig, BridgeLogger } from './config.js';
 import { decodeFeedCursor, type BridgeDatabase } from './db.js';
 import { buildJsonFeed11, buildRss20 } from './feeds.js';
@@ -782,8 +786,21 @@ export class BridgeServer {
 
     let releaseLease: (() => void) | null = null;
     let stopScreencast: (() => Promise<void>) | null = null;
+    let removeNavListener: (() => void) | null = null;
+    let readyBrowser: ManagedBrowserInstance | null = null;
+    let closed = false;
+    const pendingMessages: string[] = [];
+    const MAX_PENDING_WS_MESSAGES = 32;
+    let actionChain: Promise<void> = Promise.resolve();
 
     const cleanup = async (): Promise<void> => {
+      closed = true;
+      pendingMessages.length = 0;
+      if (removeNavListener) {
+        const off = removeNavListener;
+        removeNavListener = null;
+        off();
+      }
       if (stopScreencast) {
         const stop = stopScreencast;
         stopScreencast = null;
@@ -796,6 +813,94 @@ export class BridgeServer {
       }
     };
 
+    const sendFreshFrame = async (browser: ManagedBrowserInstance): Promise<void> => {
+      if (closed || ws.readyState !== ws.OPEN) return;
+      const snap = await browser.captureScreenshot().catch(() => null);
+      if (snap && !closed && ws.readyState === ws.OPEN) {
+        send({
+          type: 'frame',
+          data: snap.data,
+          width: snap.width,
+          height: snap.height,
+        });
+      }
+    };
+
+    const handleClientMessage = async (
+      browser: ManagedBrowserInstance,
+      rawText: string,
+    ): Promise<void> => {
+      if (closed || ws.readyState !== ws.OPEN) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const type = msg.type;
+      try {
+        if (type === 'navigate' && typeof msg.url === 'string') {
+          if (!isAllowedZhihuInteractiveUrl(msg.url)) {
+            send({ type: 'error', message: 'Only https://*.zhihu.com URLs are allowed.' });
+            return;
+          }
+          const current = await browser.navigate(msg.url);
+          send({ type: 'url', url: current });
+          await sendFreshFrame(browser);
+        } else if (type === 'reload') {
+          await browser.reload();
+          send({ type: 'url', url: browser.getCurrentUrl() });
+          await sendFreshFrame(browser);
+        } else if (type === 'back') {
+          await browser.goBack();
+          send({ type: 'url', url: browser.getCurrentUrl() });
+          await sendFreshFrame(browser);
+        } else if (
+          type === 'tap' &&
+          typeof msg.x === 'number' &&
+          typeof msg.y === 'number'
+        ) {
+          await browser.tap(msg.x, msg.y);
+          send({ type: 'url', url: browser.getCurrentUrl() });
+        } else if (
+          type === 'scroll' &&
+          typeof msg.x === 'number' &&
+          typeof msg.y === 'number' &&
+          typeof msg.deltaX === 'number' &&
+          typeof msg.deltaY === 'number'
+        ) {
+          await browser.scroll(msg.x, msg.y, msg.deltaX, msg.deltaY);
+        } else if (type === 'type' && typeof msg.text === 'string') {
+          // Never log typed text (may contain credentials/SMS OTPs).
+          await browser.typeText(msg.text);
+        } else if (type === 'key' && typeof msg.key === 'string') {
+          await browser.pressKey(msg.key);
+        }
+      } catch {
+        send({ type: 'error', message: 'Action failed.' });
+      }
+    };
+
+    const enqueueClientMessage = (rawText: string): void => {
+      if (closed) return;
+      if (!readyBrowser) {
+        if (pendingMessages.length >= MAX_PENDING_WS_MESSAGES) {
+          pendingMessages.shift();
+        }
+        pendingMessages.push(rawText);
+        return;
+      }
+      const browser = readyBrowser;
+      actionChain = actionChain.then(() => handleClientMessage(browser, rawText));
+    };
+
+    // Register message listener synchronously BEFORE awaiting Chromium launch so
+    // early messages sent on `ws.onopen` (like initial `navigate` to /signin) are
+    // queued rather than dropped while the browser boots.
+    ws.on('message', (raw) => {
+      enqueueClientMessage(raw.toString('utf8'));
+    });
+
     ws.once('close', () => {
       void cleanup();
     });
@@ -805,7 +910,7 @@ export class BridgeServer {
 
     try {
       const lease = await this.deps.browserManager.acquireLease();
-      if (ws.readyState !== ws.OPEN) {
+      if (closed || ws.readyState !== ws.OPEN) {
         lease.release();
         return;
       }
@@ -823,66 +928,36 @@ export class BridgeServer {
         });
       });
 
-      send({ type: 'url', url: browser.getCurrentUrl() });
-      const initial = await browser.captureScreenshot().catch(() => null);
-      if (initial) {
-        send({
-          type: 'frame',
-          data: initial.data,
-          width: initial.width,
-          height: initial.height,
-        });
+      try {
+        const page = browser.getPage();
+        if (
+          page &&
+          typeof page.on === 'function' &&
+          typeof page.off === 'function' &&
+          typeof page.mainFrame === 'function'
+        ) {
+          const onFrameNavigated = (frame: unknown): void => {
+            if (frame === page.mainFrame()) {
+              send({ type: 'url', url: browser.getCurrentUrl() });
+            }
+          };
+          page.on('framenavigated', onFrameNavigated);
+          removeNavListener = () => {
+            page.off('framenavigated', onFrameNavigated);
+          };
+        }
+      } catch {
+        // Optional page event hook (fake browsers in tests may not implement getPage()).
       }
 
-      ws.on('message', (raw) => {
-        void (async () => {
-          let msg: Record<string, unknown>;
-          try {
-            msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
-          } catch {
-            return;
-          }
-          const type = msg.type;
-          try {
-            if (type === 'navigate' && typeof msg.url === 'string') {
-              if (!isAllowedZhihuInteractiveUrl(msg.url)) {
-                send({ type: 'error', message: 'Only https://*.zhihu.com URLs are allowed.' });
-                return;
-              }
-              const current = await browser.navigate(msg.url);
-              send({ type: 'url', url: current });
-            } else if (type === 'reload') {
-              await browser.reload();
-              send({ type: 'url', url: browser.getCurrentUrl() });
-            } else if (type === 'back') {
-              await browser.goBack();
-              send({ type: 'url', url: browser.getCurrentUrl() });
-            } else if (
-              type === 'tap' &&
-              typeof msg.x === 'number' &&
-              typeof msg.y === 'number'
-            ) {
-              await browser.tap(msg.x, msg.y);
-              send({ type: 'url', url: browser.getCurrentUrl() });
-            } else if (
-              type === 'scroll' &&
-              typeof msg.x === 'number' &&
-              typeof msg.y === 'number' &&
-              typeof msg.deltaX === 'number' &&
-              typeof msg.deltaY === 'number'
-            ) {
-              await browser.scroll(msg.x, msg.y, msg.deltaX, msg.deltaY);
-            } else if (type === 'type' && typeof msg.text === 'string') {
-              // Never log typed text (may contain credentials/SMS OTPs).
-              await browser.typeText(msg.text);
-            } else if (type === 'key' && typeof msg.key === 'string') {
-              await browser.pressKey(msg.key);
-            }
-          } catch {
-            send({ type: 'error', message: 'Action failed.' });
-          }
-        })();
-      });
+      send({ type: 'url', url: browser.getCurrentUrl() });
+      await sendFreshFrame(browser);
+
+      readyBrowser = browser;
+      while (pendingMessages.length > 0 && !closed) {
+        const queued = pendingMessages.shift()!;
+        actionChain = actionChain.then(() => handleClientMessage(browser, queued));
+      }
     } catch {
       send({ type: 'error', message: 'Failed to launch browser.' });
       await cleanup();

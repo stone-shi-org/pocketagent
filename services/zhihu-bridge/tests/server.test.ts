@@ -366,6 +366,121 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     });
   });
 
+  it('queues early /auth/ws navigate sent on open while Chromium is still launching', async () => {
+    const slowDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zhihu-bridge-slow-ws-'));
+    const slowDb = BridgeDatabase.openInDataDir(slowDataDir);
+    const slowNavigated: string[] = [];
+    const slowConfig = createTestConfig(slowDataDir);
+    const slowBrowserManager = new BridgeBrowserManager({
+      dataDir: slowDataDir,
+      idleMs: 60_000,
+      launcher: async () => {
+        // Simulate real Chromium cold-start latency while ws.onopen already fires.
+        await new Promise((r) => setTimeout(r, 80));
+        return {
+          viewportWidth: 412,
+          viewportHeight: 820,
+          getPage: () => {
+            throw new Error('unused');
+          },
+          openSyncPage: async () => {
+            throw new Error('unused');
+          },
+          getCurrentUrl: () => slowNavigated.at(-1) ?? 'about:blank',
+          navigate: async (u) => {
+            slowNavigated.push(u);
+            return u;
+          },
+          reload: async () => undefined,
+          goBack: async () => undefined,
+          tap: async () => undefined,
+          scroll: async () => undefined,
+          typeText: async () => undefined,
+          pressKey: async () => undefined,
+          startScreencast: async () => async () => undefined,
+          captureScreenshot: async () => ({
+            data: Buffer.from('jpg').toString('base64'),
+            width: 412,
+            height: 820,
+            timestamp: Date.now(),
+          }),
+          closeGracefully: async () => undefined,
+          isClosed: () => false,
+        };
+      },
+    });
+    const slowMedia = new MediaOptimizer({
+      db: slowDb,
+      cacheDir: path.join(slowDataDir, 'media-cache'),
+      maxCacheBytes: slowConfig.mediaCacheMaxBytes,
+      maxWidth: slowConfig.mediaMaxWidth,
+      webpQuality: slowConfig.mediaWebpQuality,
+      maxGifBytes: slowConfig.mediaMaxGifBytes,
+      maxFetchBytes: slowConfig.mediaMaxFetchBytes,
+      fetchTimeoutMs: slowConfig.mediaFetchTimeoutMs,
+    });
+    const slowSync = new SyncEngine({
+      db: slowDb,
+      source: {
+        fetchCollections: async () => [],
+        fetchCollectionPage: async () => ({ items: [], nextOffset: 0, isEnd: true }),
+      },
+      backfillMaxItems: slowConfig.backfillMaxItems,
+      pageDelayMinMs: 0,
+      pageDelayMaxMs: 0,
+    });
+    const slowServer = new BridgeServer({
+      config: slowConfig,
+      db: slowDb,
+      browserManager: slowBrowserManager,
+      sync: slowSync,
+      media: slowMedia,
+    });
+    const slowPort = await slowServer.start('127.0.0.1', 0);
+    const slowBase = `http://127.0.0.1:${slowPort}`;
+    const slowWsBase = `ws://127.0.0.1:${slowPort}`;
+
+    try {
+      const loginRes = await fetch(`${slowBase}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: ADMIN_TOKEN }),
+      });
+      expect(loginRes.status).toBe(200);
+      const cookiePair = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${slowWsBase}/auth/ws`, {
+          headers: { Cookie: cookiePair, Origin: slowBase },
+        });
+        ws.on('open', () => {
+          // Exact pattern used by auth-ui.ts: send navigate immediately on open.
+          ws.send(JSON.stringify({ type: 'navigate', url: 'https://www.zhihu.com/signin' }));
+        });
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+          if (msg.type === 'url' && msg.url === 'https://www.zhihu.com/signin') {
+            ws.close();
+          }
+        });
+        ws.once('close', () => {
+          try {
+            expect(slowNavigated).toEqual(['https://www.zhihu.com/signin']);
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+        });
+        ws.once('error', reject);
+      });
+    } finally {
+      await slowServer.close();
+      await slowBrowserManager.closeBrowser();
+      slowDb.close();
+      fs.rmSync(slowDataDir, { recursive: true, force: true });
+    }
+  });
+
   it('serves paginated JSON Feed 1.1 with next_url, tags, _bridge metadata, and auth_required header', async () => {
     const authHeaders = { Authorization: `Bearer ${FEED_TOKEN}` };
 
