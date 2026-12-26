@@ -422,9 +422,15 @@ public final class RemotePushManager: ObservableObject {
         }
 
         do {
-            // Use `bytes(for:)` so streaming SSE endpoints (planner approval resume)
-            // report their HTTP status immediately instead of waiting for the whole turn.
-            let (_, response) = try await session.bytes(for: request)
+            let delegate = OriginGuard(allowedURLString: profile.urlString).map {
+                SameOriginRedirectDelegate(originGuard: $0)
+            }
+            // Use `bytes(for:delegate:)` so streaming SSE endpoints (planner approval resume)
+            // report their HTTP status immediately and honor same-origin redirects + mTLS.
+            let (_, response) = try await session.bytes(for: request, delegate: delegate)
+            if delegate?.didBlockCrossOriginRedirect == true {
+                return ApprovalActionResult(outcome: .failed, targetOrigin: profile.origin)
+            }
             guard let http = response as? HTTPURLResponse else {
                 return ApprovalActionResult(outcome: .failed, targetOrigin: profile.origin)
             }
@@ -485,7 +491,11 @@ public final class RemotePushManager: ObservableObject {
         }
 
         do {
-            let (_, response) = try await session.data(for: request)
+            let delegate = OriginGuard(allowedURLString: entry.serverURLString).map {
+                SameOriginRedirectDelegate(originGuard: $0)
+            }
+            let (_, response) = try await session.data(for: request, delegate: delegate)
+            if delegate?.didBlockCrossOriginRedirect == true { return }
             guard let http = response as? HTTPURLResponse else { return }
             if NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: http.statusCode) {
                 let pruneID = deletedServerURLsPendingPrune.remove(entry.serverURLString) != nil
@@ -521,7 +531,11 @@ public final class RemotePushManager: ObservableObject {
         }
 
         do {
-            let (_, response) = try await session.data(for: request)
+            let delegate = OriginGuard(allowedURLString: baseURLString).map {
+                SameOriginRedirectDelegate(originGuard: $0)
+            }
+            let (_, response) = try await session.data(for: request, delegate: delegate)
+            if delegate?.didBlockCrossOriginRedirect == true { return }
             guard let http = response as? HTTPURLResponse else { return }
             if (200...299).contains(http.statusCode) {
                 deletedServerURLsPendingPrune.remove(baseURLString)
@@ -546,7 +560,11 @@ public final class RemotePushManager: ObservableObject {
             return
         }
         do {
-            let (data, response) = try await session.data(for: request)
+            let delegate = OriginGuard(allowedURLString: baseURLString).map {
+                SameOriginRedirectDelegate(originGuard: $0)
+            }
+            let (data, response) = try await session.data(for: request, delegate: delegate)
+            if delegate?.didBlockCrossOriginRedirect == true { return }
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
                   let decoded = try? JSONDecoder().decode(NativePushStatusResponse.self, from: data),

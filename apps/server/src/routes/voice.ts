@@ -285,10 +285,24 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
     return transcribeAudioBody(request, reply);
   };
 
-  /** PA-195 (Notes 8): Sessionless push-to-talk transcription for Quick Capture. */
-  app.post('/api/voice/transcribe', transcribeAudioBody);
-  app.post<{ Params: { id: string } }>('/api/sessions/:id/voice/transcribe', handleTranscribe);
-  app.post<{ Params: { id: string } }>('/api/planner/chats/:id/voice/transcribe', handleTranscribe);
+  /**
+   * PA-195 (Notes 8) & PA-363: Sessionless push-to-talk & long-form chunk transcription.
+   * Matches `VoiceAudioUpload`'s 10 MiB raw PCM16 (`MAX_VOICE_AUDIO_BASE64_CHARS`)
+   * cap so multi-minute 16 kHz mono PCM16 chunks are not rejected by Fastify's
+   * default 1 MiB JSON `bodyLimit` (same cap as `POST /api/page-watch/audio`).
+   */
+  const voiceTranscribeBodyLimit = LIMITS.maxVoiceAudioBase64Chars + 64 * 1024;
+  app.post('/api/voice/transcribe', { bodyLimit: voiceTranscribeBodyLimit }, transcribeAudioBody);
+  app.post<{ Params: { id: string } }>(
+    '/api/sessions/:id/voice/transcribe',
+    { bodyLimit: voiceTranscribeBodyLimit },
+    handleTranscribe,
+  );
+  app.post<{ Params: { id: string } }>(
+    '/api/planner/chats/:id/voice/transcribe',
+    { bodyLimit: voiceTranscribeBodyLimit },
+    handleTranscribe,
+  );
 
   /**
    * PA-81: Query models available on live-stt (covers ASR and TTS).

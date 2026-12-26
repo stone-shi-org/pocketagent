@@ -135,7 +135,7 @@ public enum AppLockPolicy {
     ) -> AppLockAction {
         guard isLocked else { return .allow }
         switch deepLink {
-        case .openRoute, .quickAction, .prefillServer, .pairServer:
+        case .openRoute, .quickAction, .prefillServer, .pairServer, .openDiffViewer:
             return .deferUntilUnlocked
         case .openSwitcher:
             return .deny
@@ -175,6 +175,8 @@ public enum AppLockPolicy {
             return active ? .deferUntilUnlocked : .allow
         case .setPiPMonitor(let active):
             return active ? .deny : .allow
+        case .setTerminalTrackpadMode(let request):
+            return request.enabled ? .deny : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
@@ -200,10 +202,47 @@ public enum AppLockPolicy {
              .syncOfflineNote,
              .openVoiceMode,
              .openAttentionInbox,
+             .openDiffViewer,
              .haptic,
              .showToast:
             return .deny
         }
+    }
+
+    /// Native SwiftUI Git Diff & Artifact Viewer may never open or retain cached diff
+    /// content while App Lock is active (PA-362).
+    public static func allowsDiffViewerPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native SwiftUI Fast-Path Home/Fleet & Streaming Chat views must stay hidden
+    /// and strictly cleared from memory while App Lock is active (PA-361).
+    public static func allowsFastPathPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Fast-Path network fetches, SSE observers, and WebSocket streams are
+    /// strictly refused while App Lock is active (PA-361).
+    public static func allowsFastPathNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Fast-Path inline approval Allow/Deny decisions require explicit human
+    /// confirmation and are strictly denied while App Lock is active (PA-361).
+    public static func allowsFastPathApprovalDecision(isLocked: Bool) -> Bool {
+        allows(chromeAction: .approvalAllow, isLocked: isLocked)
+    }
+
+    /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
+    /// denied while App Lock is active (PA-362).
+    public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
+    /// Touch Trackpad Mode gesture capture & key dispatch is strictly denied while
+    /// App Lock is active (PA-362).
+    public static func allowsTerminalTrackpad(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
     }
 
     /// VisionKit Live Text camera OCR may never open while App Lock is active.
@@ -229,6 +268,41 @@ public enum AppLockPolicy {
     /// On-device Diagnostics & Network Inspector sheet may never open or copy summaries while App Lock is active.
     public static func allowsDiagnosticsPresentation(isLocked: Bool) -> Bool {
         allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Meeting & Lecture Recorder sheet (viewing pending recordings, exporting audio,
+    /// starting new recordings) is strictly denied while App Lock is active.
+    public static func allowsMeetingRecorderPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Starting a new meeting/lecture recording is strictly denied while App Lock is active.
+    public static func allowsMeetingRecordingStart(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked) && allows(.mediaCapture, isLocked: isLocked)
+    }
+
+    /// Uploading staged meeting recordings or reading transcript output is strictly denied
+    /// while App Lock is active (queues safely until unlocked).
+    public static func allowsMeetingRecordingUpload(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// An already-running background meeting recording stays active safely while the device
+    /// or App Lock is locked until unlocked or stopped, without exposing transcript text.
+    public static func allowsMeetingRecordingBackgroundContinuation(
+        isActivelyRecording: Bool
+    ) -> Bool {
+        isActivelyRecording
+    }
+
+    /// Dynamic AppEntity (`EntityQuery`) lookups for Siri & Shortcuts strictly refuse while
+    /// App Lock is enabled and locked so cached host/agent/vault names are never leaked.
+    public static func allowsEntityQuery(state: AppLockState) -> Bool {
+        allowsHeadlessExecution(state: state)
+    }
+
+    public static func allowsEntityQuery(isLocked: Bool) -> Bool {
+        allowsHeadlessExecution(isLocked: isLocked)
     }
 
     /// Evaluates App Lock disposition for a Home Screen app-icon Quick Action.
@@ -401,7 +475,7 @@ public enum AppLockPolicy {
     ) -> Bool {
         guard !isLocked else { return false }
         switch deepLink {
-        case .openRoute, .quickAction:
+        case .openRoute, .quickAction, .openDiffViewer:
             return true
         case .openSwitcher, .prefillServer, .pairServer:
             return false

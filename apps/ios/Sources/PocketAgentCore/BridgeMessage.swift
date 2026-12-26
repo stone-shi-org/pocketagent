@@ -4,6 +4,7 @@ import Foundation
 public enum BridgePlatform: String, Codable, Equatable, Hashable, Sendable {
     case ios
     case ipados
+    case macos
 }
 
 /// Feature flags advertised on `window.__pocketAgentNative.capabilities`.
@@ -27,6 +28,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let attentionInbox: Bool
     public let liveTextScanner: Bool
     public let pipStatusMonitor: Bool
+    public let diffViewer: Bool
+    public let terminalControls: Bool
 
     public init(
         localNotify: Bool = true,
@@ -47,7 +50,9 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         spokenCues: Bool = true,
         attentionInbox: Bool = true,
         liveTextScanner: Bool = false,
-        pipStatusMonitor: Bool = false
+        pipStatusMonitor: Bool = false,
+        diffViewer: Bool = false,
+        terminalControls: Bool = false
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -68,6 +73,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.attentionInbox = attentionInbox
         self.liveTextScanner = liveTextScanner
         self.pipStatusMonitor = pipStatusMonitor
+        self.diffViewer = diffViewer
+        self.terminalControls = terminalControls
     }
 }
 
@@ -180,6 +187,8 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case openLiveTextScanner
     case setPiPMonitor
     case syncPiPStatus
+    case openDiffViewer
+    case setTerminalTrackpadMode
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -214,6 +223,8 @@ public enum BridgeMessage: Equatable, Sendable {
     case openLiveTextScanner(LiveTextScanRequest)
     case setPiPMonitor(Bool)
     case syncPiPStatus(PiPStatusSyncPayload)
+    case openDiffViewer(DiffViewerOpenRequest)
+    case setTerminalTrackpadMode(TerminalTrackpadModeRequest)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -247,6 +258,8 @@ public enum BridgeMessage: Equatable, Sendable {
         case .openLiveTextScanner: return .openLiveTextScanner
         case .setPiPMonitor: return .setPiPMonitor
         case .syncPiPStatus: return .syncPiPStatus
+        case .openDiffViewer: return .openDiffViewer
+        case .setTerminalTrackpadMode: return .setTerminalTrackpadMode
         }
     }
 }
@@ -296,6 +309,7 @@ public struct NativeKeyEventPayload: Codable, Equatable, Hashable, Sendable {
     public let altKey: Bool
     public let shiftKey: Bool
     public let sequence: String?
+    public let source: String?
 
     public init(
         key: String,
@@ -304,7 +318,8 @@ public struct NativeKeyEventPayload: Codable, Equatable, Hashable, Sendable {
         metaKey: Bool = false,
         altKey: Bool = false,
         shiftKey: Bool = false,
-        sequence: String? = nil
+        sequence: String? = nil,
+        source: String? = nil
     ) {
         self.key = key
         self.code = code
@@ -313,6 +328,7 @@ public struct NativeKeyEventPayload: Codable, Equatable, Hashable, Sendable {
         self.altKey = altKey
         self.shiftKey = shiftKey
         self.sequence = sequence
+        self.source = source
     }
 }
 
@@ -411,6 +427,35 @@ public enum BridgeJSON {
         let applyLine = visible
             ? "document.documentElement.dataset.nativeDock = 'visible';"
             : "delete document.documentElement.dataset.nativeDock;"
+        return """
+        (function(){
+          if (typeof window === 'undefined' || typeof document === 'undefined' || !document.documentElement) return false;
+          if (window !== window.top || !window.__pocketAgentNative) return false;
+          try {
+            if (!window.location || window.location.origin !== \(originJSON)) return false;
+          } catch (e) {
+            return false;
+          }
+          \(applyLine)
+          return true;
+        })();
+        """
+    }
+
+    /// Builds an origin-checked JS snippet that sets or clears
+    /// `document.documentElement.dataset.nativeMacroBar` so `.terminal-page--pty`
+    /// reserves space above `MobileKeyBar` strictly while `TerminalMacroBarView`
+    /// is visible without blocking terminal rows (PA-362).
+    public static func makeTerminalMacroBarVisibilityScript(
+        visible: Bool,
+        allowedOrigin: Origin
+    ) -> String? {
+        guard let originJSON = encodeForJavaScript(allowedOrigin.serialized) else {
+            return nil
+        }
+        let applyLine = visible
+            ? "document.documentElement.dataset.nativeMacroBar = 'visible';"
+            : "delete document.documentElement.dataset.nativeMacroBar;"
         return """
         (function(){
           if (typeof window === 'undefined' || typeof document === 'undefined' || !document.documentElement) return false;
@@ -875,6 +920,24 @@ public enum BridgeMessageDecoder {
             }
             return .syncPiPStatus(
                 try PiPStatusValidator.decodeSync(from: rawDict)
+            )
+
+        case .openDiffViewer:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .openDiffViewer(
+                try DiffViewerRequestValidator.decodeOpenRequest(from: rawDict)
+            )
+
+        case .setTerminalTrackpadMode:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .setTerminalTrackpadMode(
+                try TerminalTrackpadModeValidator.decode(from: rawDict)
             )
 
         case .openWindow:

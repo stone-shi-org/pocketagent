@@ -151,6 +151,9 @@ final class AppLockPolicyTests: XCTestCase {
             runningAgents: 1,
             startedAtEpochSec: 1_735_150_000
         )
+        let diffReq = DiffViewerOpenRequest(sessionId: "sess-1", hostId: "dev01", initialPath: "src/app.ts")
+        let trackpadOn = TerminalTrackpadModeRequest(enabled: true, mode: .arrows)
+        let trackpadOff = TerminalTrackpadModeRequest(enabled: false, mode: .arrows)
 
         // Explicit locked-state expectations for every BridgeMessageKind (including
         // both boolean directions for state-toggle messages).
@@ -193,6 +196,9 @@ final class AppLockPolicyTests: XCTestCase {
             (.setPiPMonitor, .setPiPMonitor(true), .deny),
             (.setPiPMonitor, .setPiPMonitor(false), .allow),
             (.syncPiPStatus, .syncPiPStatus(pipSyncPayload), .allow),
+            (.openDiffViewer, .openDiffViewer(diffReq), .deny),
+            (.setTerminalTrackpadMode, .setTerminalTrackpadMode(trackpadOn), .deny),
+            (.setTerminalTrackpadMode, .setTerminalTrackpadMode(trackpadOff), .allow),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -230,11 +236,13 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, active ? .deferUntilUnlocked : .allow)
             case .setPiPMonitor(let active):
                 XCTAssertEqual(entry.expectedWhenLocked, active ? .deny : .allow)
+            case .setTerminalTrackpadMode(let req):
+                XCTAssertEqual(entry.expectedWhenLocked, req.enabled ? .deny : .allow)
             case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState, .announceStatusCue, .syncPiPStatus:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openLiveTextScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .openAttentionInbox, .haptic, .showToast:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openLiveTextScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .openAttentionInbox, .openDiffViewer, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -758,5 +766,28 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertFalse(AppLockPolicy.allowsDiagnosticsPresentation(isLocked: true))
         XCTAssertTrue(AppLockPolicy.shouldPromotePendingSheet(isLocked: false, hasPendingSheet: true))
         XCTAssertFalse(AppLockPolicy.shouldPromotePendingSheet(isLocked: true, hasPendingSheet: true))
+    }
+
+    func testPA362DiffViewerAndTerminalMacroTrackpadDeniedWhileLocked() {
+        XCTAssertTrue(AppLockPolicy.allowsDiffViewerPresentation(isLocked: false))
+        XCTAssertFalse(AppLockPolicy.allowsDiffViewerPresentation(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsTerminalMacroDispatch(isLocked: false))
+        XCTAssertFalse(AppLockPolicy.allowsTerminalMacroDispatch(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsTerminalTrackpad(isLocked: false))
+        XCTAssertFalse(AppLockPolicy.allowsTerminalTrackpad(isLocked: true))
+
+        // `openDiffViewer` deep link defers while locked and executes only once unlocked.
+        let diffLink = PocketAgentDeepLink.openDiffViewer(
+            DiffViewerOpenRequest(sessionId: "sess-1", hostId: "dev01")
+        )
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: diffLink, isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: diffLink, isLocked: false), .allow)
+        XCTAssertFalse(AppLockPolicy.shouldConsumePendingIntent(deepLink: diffLink, isLocked: true))
+        XCTAssertTrue(AppLockPolicy.shouldConsumePendingIntent(deepLink: diffLink, isLocked: false))
+
+        var buffer = DeferredUnlockBuffer()
+        XCTAssertEqual(buffer.enqueue(.deepLink(diffLink), isLocked: true), .deferUntilUnlocked)
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .deepLink(diffLink))
     }
 }

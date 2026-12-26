@@ -50,6 +50,8 @@ function installMockNativeBridge(commandPaletteEnabled: boolean) {
       attentionInbox: false,
       liveTextScanner: false,
       pipStatusMonitor: false,
+      diffViewer: false,
+      terminalControls: false,
     },
     setAudioActive: () => {},
     notify: () => {},

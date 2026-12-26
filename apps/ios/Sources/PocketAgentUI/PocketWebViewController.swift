@@ -54,6 +54,30 @@ public struct WebAttentionInboxEventCommand: Equatable, Sendable {
     }
 }
 
+/// Request delivered from SwiftUI `TerminalMacroBarView` to dispatch a validated
+/// macro key sequence via origin-scoped `pocketagent:native-key` (PA-362).
+public struct WebNativeKeyDispatchCommand: Equatable, Sendable {
+    public let id: UUID
+    public let payload: NativeKeyEventPayload
+
+    public init(id: UUID = UUID(), payload: NativeKeyEventPayload) {
+        self.id = id
+        self.payload = payload
+    }
+}
+
+/// Request delivered from SwiftUI `NativeDiffViewerView` when the user taps
+/// "Ask Agent about this line" — strictly pre-fills the composer, never auto-sends (PA-362).
+public struct WebDiffAskAgentCommand: Equatable, Sendable {
+    public let id: UUID
+    public let payload: DiffViewerAskAgentPayload
+
+    public init(id: UUID = UUID(), payload: DiffViewerAskAgentPayload) {
+        self.id = id
+        self.payload = payload
+    }
+}
+
 /// Request delivered from SwiftUI into `PocketWebViewController` to navigate the SPA.
 public struct WebNavigationCommand: Equatable, Sendable {
     public let id: UUID
@@ -189,6 +213,7 @@ public final class PocketWebViewController: UIViewController {
     private var onOpenServerSwitcher: (() -> Void)?
     private var onOpenCommandPalette: (() -> Void)?
     private var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
+    private var onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     private var onAuthenticatedChanged: ((Bool) -> Void)?
     private var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     private var onRequestNewWindow: (() -> Void)?
@@ -224,6 +249,10 @@ public final class PocketWebViewController: UIViewController {
     private var isTerminalFocused = false
     private var terminalPinchQuantizer = TerminalPinchQuantizer()
     private var terminalPinchGestureRecognizer: UIPinchGestureRecognizer?
+    private var terminalTrackpadQuantizer = TerminalTrackpadQuantizer()
+    private var terminalTrackpadPanGestureRecognizer: UIPanGestureRecognizer?
+    private var terminalTrackpadLastTranslation: CGPoint = .zero
+    private var pendingDiffAskAgent: DiffViewerAskAgentPayload?
     private var swipeBackEnabled = false
     private var swipeBackDidTriggerThresholdHaptic = false
     private var swipeBackGestureRecognizer: UIScreenEdgePanGestureRecognizer?
@@ -250,6 +279,7 @@ public final class PocketWebViewController: UIViewController {
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenCommandPalette: (() -> Void)? = nil,
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
+        onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
@@ -263,6 +293,7 @@ public final class PocketWebViewController: UIViewController {
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onOpenDiffViewer = onOpenDiffViewer
         self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
@@ -296,6 +327,10 @@ public final class PocketWebViewController: UIViewController {
         }
         chromeStore?.onDockVisibilityChanged = { [weak self] visible in
             self?.syncNativeDockAttribute(visible: visible)
+        }
+        chromeStore?.onTerminalMacroBarVisibilityChanged = { [weak self] visible in
+            self?.syncTerminalMacroBarAttribute(visible: visible)
+            self?.updateTerminalTrackpadRecognizerState()
         }
         chromeStore?.onVoiceNowPlayingChanged = { [weak self] snapshot in
             guard let self else { return }
@@ -356,13 +391,16 @@ public final class PocketWebViewController: UIViewController {
             toastPresenter?.dismiss()
             dropTargetController?.cancelActiveDrop()
             isTerminalFocused = false
+            pendingDiffAskAgent = nil
             cancelActiveSwipeBackGesture()
             cancelActiveTerminalPinchGesture()
+            cancelActiveTerminalTrackpadGesture()
             dismissPresentedModalsForLock()
             webView.endEditing(true)
             resignFirstResponder()
         } else {
             flushPendingNavigationIfNeeded()
+            flushPendingDiffAskAgentIfNeeded()
             flushPendingSpotlightResyncIfNeeded()
             flushPendingCommandPaletteResyncIfNeeded()
             flushPendingOfflineNotesResyncIfNeeded()
@@ -375,6 +413,7 @@ public final class PocketWebViewController: UIViewController {
         }
         updateSwipeBackRecognizerState()
         updateTerminalPinchRecognizerState()
+        updateTerminalTrackpadRecognizerState()
     }
 
     public func dismissPresentedModalsForLock() {
@@ -429,6 +468,7 @@ public final class PocketWebViewController: UIViewController {
 
         installSwipeBackGesture()
         installTerminalPinchGesture()
+        installTerminalTrackpadGesture()
         installDropInteraction()
         installObservations()
     }
@@ -447,6 +487,7 @@ public final class PocketWebViewController: UIViewController {
         onOpenServerSwitcher: (() -> Void)?,
         onOpenCommandPalette: (() -> Void)? = nil,
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
+        onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)?,
         onRequestNewWindow: (() -> Void)?
@@ -458,6 +499,7 @@ public final class PocketWebViewController: UIViewController {
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onOpenDiffViewer = onOpenDiffViewer
         self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
@@ -471,10 +513,13 @@ public final class PocketWebViewController: UIViewController {
         initialPaintRevealTask = nil
         swipeBackEnabled = false
         isTerminalFocused = false
+        pendingDiffAskAgent = nil
         cancelActiveSwipeBackGesture()
         cancelActiveTerminalPinchGesture()
+        cancelActiveTerminalTrackpadGesture()
         updateSwipeBackRecognizerState()
         updateTerminalPinchRecognizerState()
+        updateTerminalTrackpadRecognizerState()
         dropTargetController?.uninstall()
         dropTargetController = nil
         toastPresenter?.dismiss()
@@ -489,6 +534,7 @@ public final class PocketWebViewController: UIViewController {
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.onDockVisibilityChanged = nil
+        chromeStore?.onTerminalMacroBarVisibilityChanged = nil
         chromeStore?.onVoiceNowPlayingChanged = nil
         chromeStore?.teardown()
         webView.suppressInputAssistant = false
@@ -546,13 +592,17 @@ public final class PocketWebViewController: UIViewController {
         if let previousProfileID = activeProfileID, previousProfileID != profile.id {
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
             CommandPaletteStore.shared.handleServerSwitched(from: previousProfileID)
+            SharedContainerCoordinator.shared.clearEntityCache()
         }
         swipeBackEnabled = false
         isTerminalFocused = false
+        pendingDiffAskAgent = nil
         cancelActiveSwipeBackGesture()
         cancelActiveTerminalPinchGesture()
+        cancelActiveTerminalTrackpadGesture()
         updateSwipeBackRecognizerState()
         updateTerminalPinchRecognizerState()
+        updateTerminalTrackpadRecognizerState()
         toastPresenter?.dismiss()
         handoffManager.handleServerSwitched()
         if !isPresentedAsSheet {
@@ -568,6 +618,7 @@ public final class PocketWebViewController: UIViewController {
         chromeStore?.resetStateOnLogoutOrServerSwitch()
         chromeStore?.setHasLoadError(false)
         syncNativeDockAttribute(visible: false)
+        syncTerminalMacroBarAttribute(visible: false)
         webView.suppressInputAssistant = false
         windowTitleState.resetForServerSwitch()
         applyWindowSceneTitle()
@@ -783,6 +834,42 @@ public final class PocketWebViewController: UIViewController {
         )
     }
 
+    public func dispatchMacroKey(_ payload: NativeKeyEventPayload) {
+        guard !isTornDown,
+              AppLockPolicy.allowsTerminalMacroDispatch(isLocked: isCurrentlyLocked) else {
+            return
+        }
+        NativeBridgeHandler.dispatchNativeKey(
+            payload,
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
+    public func dispatchDiffAskAgent(_ payload: DiffViewerAskAgentPayload) {
+        guard !isTornDown,
+              AppLockPolicy.allowsDiffViewerPresentation(isLocked: isCurrentlyLocked) else {
+            return
+        }
+        let currentURL = webView.url
+        let isSameOriginSPA = shellState.hasLoadedOnce
+            && originGuard?.isAllowed(url: currentURL, isMainFrame: true) == true
+            && !(currentURL?.path.hasPrefix("/code") ?? false)
+        if isSameOriginSPA {
+            NativeBridgeHandler.dispatchDiffAskAgent(
+                payload,
+                to: webView,
+                originGuard: originGuard
+            )
+        } else {
+            pendingDiffAskAgent = payload
+        }
+    }
+
+    public func syncTerminalTrackpadState() {
+        updateTerminalTrackpadRecognizerState()
+    }
+
     private func handleRemoteMediaCommand(_ command: NativeRemoteMediaCommand) {
         guard !isTornDown else { return }
         let action: NativeChromeActionPayload?
@@ -809,6 +896,15 @@ public final class PocketWebViewController: UIViewController {
     private func syncNativeDockAttribute(visible: Bool) {
         guard !isTornDown else { return }
         NativeBridgeHandler.syncNativeDockVisibilityAttribute(
+            visible: visible,
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
+    private func syncTerminalMacroBarAttribute(visible: Bool) {
+        guard !isTornDown else { return }
+        NativeBridgeHandler.syncTerminalMacroBarVisibilityAttribute(
             visible: visible,
             to: webView,
             originGuard: originGuard
@@ -904,15 +1000,19 @@ public final class PocketWebViewController: UIViewController {
             if !authenticated {
                 toastPresenter?.dismiss()
                 pendingNetworkChange = nil
+                pendingDiffAskAgent = nil
                 isTerminalFocused = false
                 cancelActiveTerminalPinchGesture()
+                cancelActiveTerminalTrackpadGesture()
                 updateTerminalPinchRecognizerState()
+                updateTerminalTrackpadRecognizerState()
                 AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
                 KeepAwakeManager.shared.handleLogout(
                     ownerID: audioSessionInstanceID,
                     profileID: activeProfileID
                 )
                 syncNativeDockAttribute(visible: false)
+                syncTerminalMacroBarAttribute(visible: false)
             }
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
             SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
@@ -1025,6 +1125,7 @@ public final class PocketWebViewController: UIViewController {
                 )
             }
             updateTerminalPinchRecognizerState()
+            updateTerminalTrackpadRecognizerState()
 
         case .showApprovalBanner(let payload):
             chromeStore?.applyShowApprovalBanner(payload)
@@ -1093,6 +1194,23 @@ public final class PocketWebViewController: UIViewController {
                 return
             }
             onOpenAttentionInbox?(request.section)
+
+        case .openDiffViewer(let request):
+            guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: isCurrentlyLocked) else {
+                return
+            }
+            onOpenDiffViewer?(request)
+
+        case .setTerminalTrackpadMode(let request):
+            if request.enabled {
+                guard AppLockPolicy.allowsTerminalTrackpad(isLocked: isCurrentlyLocked) else {
+                    return
+                }
+                chromeStore?.setTerminalTrackpad(enabled: true, mode: request.mode)
+            } else {
+                chromeStore?.setTerminalTrackpad(enabled: false, mode: request.mode)
+            }
+            updateTerminalTrackpadRecognizerState()
         }
     }
 
@@ -1312,6 +1430,92 @@ public final class PocketWebViewController: UIViewController {
             }
         case .ended, .cancelled, .failed:
             terminalPinchQuantizer.end()
+        default:
+            break
+        }
+    }
+
+    // MARK: - Native PTY Touch Trackpad Mode (PA-362)
+
+    private var shouldTerminalTrackpadBeEnabled: Bool {
+        let onTerminalRoute = chromeStore?.dock.nav.routeKind == .terminal
+        let enabled = chromeStore?.terminalTrackpadEnabled == true
+        return onTerminalRoute
+            && enabled
+            && !isCurrentlyLocked
+            && !isTornDown
+            && isSwipeBackURLAllowed
+    }
+
+    private var canTerminalTrackpadNow: Bool {
+        shouldTerminalTrackpadBeEnabled
+            && AppLockPolicy.allowsTerminalTrackpad(isLocked: isCurrentlyLocked)
+            && presentedViewController == nil
+    }
+
+    private func installTerminalTrackpadGesture() {
+        let recognizer = UIPanGestureRecognizer(
+            target: self,
+            action: #selector(handleTerminalTrackpadPan(_:))
+        )
+        recognizer.minimumNumberOfTouches = 1
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.cancelsTouchesInView = true
+        recognizer.delegate = self
+        recognizer.isEnabled = false
+        view.addGestureRecognizer(recognizer)
+        terminalTrackpadPanGestureRecognizer = recognizer
+    }
+
+    private func updateTerminalTrackpadRecognizerState() {
+        let enabled = shouldTerminalTrackpadBeEnabled
+        if !enabled {
+            terminalTrackpadQuantizer.end()
+            terminalTrackpadLastTranslation = .zero
+        } else if let mode = chromeStore?.terminalTrackpadMode {
+            terminalTrackpadQuantizer.setMode(mode)
+        }
+        terminalTrackpadPanGestureRecognizer?.isEnabled = enabled
+    }
+
+    private func cancelActiveTerminalTrackpadGesture() {
+        terminalTrackpadQuantizer.end()
+        terminalTrackpadLastTranslation = .zero
+        if let recognizer = terminalTrackpadPanGestureRecognizer, recognizer.isEnabled {
+            recognizer.isEnabled = false
+            recognizer.isEnabled = shouldTerminalTrackpadBeEnabled
+        }
+    }
+
+    @objc private func handleTerminalTrackpadPan(_ recognizer: UIPanGestureRecognizer) {
+        guard canTerminalTrackpadNow else {
+            cancelActiveTerminalTrackpadGesture()
+            return
+        }
+        let currentMode = chromeStore?.terminalTrackpadMode ?? .arrows
+        switch recognizer.state {
+        case .began:
+            terminalTrackpadLastTranslation = .zero
+            terminalTrackpadQuantizer.begin(mode: currentMode)
+        case .changed:
+            let translation = recognizer.translation(in: view)
+            let dx = Double(translation.x - terminalTrackpadLastTranslation.x)
+            let dy = Double(translation.y - terminalTrackpadLastTranslation.y)
+            terminalTrackpadLastTranslation = translation
+            terminalTrackpadQuantizer.setMode(currentMode)
+            let steps = terminalTrackpadQuantizer.update(deltaX: dx, deltaY: dy)
+            for step in steps {
+                guard canTerminalTrackpadNow else { break }
+                HapticsManager.shared.trigger(.selection, isLocked: isCurrentlyLocked)
+                NativeBridgeHandler.dispatchNativeKey(
+                    step.nativeKeyPayload,
+                    to: webView,
+                    originGuard: originGuard
+                )
+            }
+        case .ended, .cancelled, .failed:
+            terminalTrackpadQuantizer.end()
+            terminalTrackpadLastTranslation = .zero
         default:
             break
         }
@@ -1816,17 +2020,21 @@ public final class PocketWebViewController: UIViewController {
                 if self.originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                     self.setSwipeBackEnabled(false)
                     self.isTerminalFocused = false
+                    self.chromeStore?.setTerminalTrackpad(enabled: false)
                     self.updateTerminalPinchRecognizerState()
+                    self.updateTerminalTrackpadRecognizerState()
                     self.windowTitleState.resetForServerSwitch()
                     self.applyWindowSceneTitle()
                     self.applyThemeSurface(.defaultLight)
                     self.syncNativeDockAttribute(visible: false)
+                    self.syncTerminalMacroBarAttribute(visible: false)
                     if !self.isPresentedAsSheet {
                         self.handoffManager.updateRoute(profile: self.activeProfile, currentURL: nil)
                     }
                 } else {
                     self.updateSwipeBackRecognizerState()
                     self.updateTerminalPinchRecognizerState()
+                    self.updateTerminalTrackpadRecognizerState()
                     if !self.isPresentedAsSheet {
                         self.handoffManager.updateRoute(profile: self.activeProfile, currentURL: url)
                     }
@@ -1989,6 +2197,18 @@ public final class PocketWebViewController: UIViewController {
         NativeBridgeHandler.dispatchNavigate(pending, to: webView, originGuard: originGuard)
     }
 
+    private func flushPendingDiffAskAgentIfNeeded() {
+        guard !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let pending = pendingDiffAskAgent,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        pendingDiffAskAgent = nil
+        NativeBridgeHandler.dispatchDiffAskAgent(pending, to: webView, originGuard: originGuard)
+    }
+
     private func handleSpotlightResyncRequested(rawReason: String?) {
         guard !isTornDown, SpotlightIndexManager.shared.isEnabled else {
             pendingSpotlightResyncReason = nil
@@ -2091,9 +2311,12 @@ extension PocketWebViewController: WKNavigationDelegate {
             if originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                 setSwipeBackEnabled(false)
                 isTerminalFocused = false
+                chromeStore?.setTerminalTrackpad(enabled: false)
                 updateTerminalPinchRecognizerState()
+                updateTerminalTrackpadRecognizerState()
                 applyThemeSurface(.defaultLight)
                 syncNativeDockAttribute(visible: false)
+                syncTerminalMacroBarAttribute(visible: false)
             }
         }
         consecutiveTerminations = 0
@@ -2119,10 +2342,12 @@ extension PocketWebViewController: WKNavigationDelegate {
             onDidFinishLoad?(activeProfileID, Date())
         }
         syncNativeDockAttribute(visible: chromeStore?.dock.shouldReserveBottomInset ?? false)
+        syncTerminalMacroBarAttribute(visible: chromeStore?.isTerminalMacroBarVisible ?? false)
         applyWindowSceneTitle()
         revealAfterFirstPaint()
         scheduleAssetPrefetchIfEligible()
         flushPendingNavigationIfNeeded()
+        flushPendingDiffAskAgentIfNeeded()
         flushPendingSpotlightResyncIfNeeded()
         flushPendingCommandPaletteResyncIfNeeded()
         flushPendingOfflineNotesResyncIfNeeded()
@@ -2152,8 +2377,11 @@ extension PocketWebViewController: WKNavigationDelegate {
         chromeStore?.resetStateOnLogoutOrServerSwitch()
         toastPresenter?.dismiss()
         isTerminalFocused = false
+        pendingDiffAskAgent = nil
         cancelActiveTerminalPinchGesture()
+        cancelActiveTerminalTrackpadGesture()
         updateTerminalPinchRecognizerState()
+        updateTerminalTrackpadRecognizerState()
         windowTitleState.resetForServerSwitch()
         applyWindowSceneTitle()
         if !isPresentedAsSheet {
@@ -2182,6 +2410,18 @@ extension PocketWebViewController: WKNavigationDelegate {
                 guidance: "Tap Retry to reload the page."
             )
         }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        MTLSChallengeHandler.handleWebViewChallenge(
+            challenge,
+            originGuard: originGuard,
+            completionHandler: completionHandler
+        )
     }
 
     public func webView(
@@ -2269,6 +2509,14 @@ extension PocketWebViewController: UIGestureRecognizerDelegate {
         if gestureRecognizer === terminalPinchGestureRecognizer {
             return canTerminalPinchNow
         }
+        if gestureRecognizer === terminalTrackpadPanGestureRecognizer {
+            guard canTerminalTrackpadNow else { return false }
+            let loc = gestureRecognizer.location(in: view)
+            // Keep topbar controls and bottom MobileKeyBar/TerminalMacroBarView tappable.
+            let minY = view.safeAreaInsets.top + 56
+            let maxY = view.bounds.height - view.safeAreaInsets.bottom - 104
+            return loc.y >= minY && loc.y <= maxY
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return true }
         guard canSwipeBackNow else { return false }
         if let pan = gestureRecognizer as? UIPanGestureRecognizer {
@@ -2291,6 +2539,9 @@ extension PocketWebViewController: UIGestureRecognizerDelegate {
             // intercepting the pinch as page zoom; Notes/Ink/Chat stay untouched.
             return canTerminalPinchNow && (otherGestureRecognizer is UIPinchGestureRecognizer)
         }
+        if gestureRecognizer === terminalTrackpadPanGestureRecognizer {
+            return canTerminalTrackpadNow && (otherGestureRecognizer is UIPanGestureRecognizer)
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return false }
         // Require WKScrollView and inner overflow scroll views (WKChildScrollView)
         // to yield to the left-edge recognizer on enabled detail routes.
@@ -2301,7 +2552,7 @@ extension PocketWebViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        if gestureRecognizer === terminalPinchGestureRecognizer {
+        if gestureRecognizer === terminalPinchGestureRecognizer || gestureRecognizer === terminalTrackpadPanGestureRecognizer {
             return false
         }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return false }

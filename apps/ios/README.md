@@ -14,11 +14,22 @@ apps/ios/
 ├── scripts/
 │   ├── generate.sh               # Generates PocketAgent.xcodeproj via XcodeGen
 │   ├── install-device.sh         # macOS-only (mbp) CLI build + Wi-Fi/USB install via xcodebuild & devicectl
-│   └── archive-testflight.sh     # macOS-only (mbp) PaidRelease archive & TestFlight export/upload
+│   ├── build-macos.sh            # macOS-only (mbp) PocketAgentMac build (ad-hoc or free Personal Team, zero paid entitlements)
+│   ├── archive-testflight.sh     # macOS-only (mbp) PaidRelease archive & TestFlight export/upload
+│   └── x86sim-qa.mjs             # PA-365 dependency-free x86sim visual/UI QA harness (scratch server, DOM/PNG probes, JSON report)
+├── MacApp/                       # PA-364 (macOS 14+ companion app; excluded from Package.swift & iOS targets)
+│   ├── PocketAgentMacApp.swift   # @main WindowGroup + MenuBarExtra + Settings + macOS menu commands (⌘N/⌘K/⌘R/⌘⇧S)
+│   ├── MacAppState.swift         # Shared store, live WidgetSummary/AttentionInbox polling, SMAppService Launch at Login
+│   ├── MacMenuBarView.swift      # MenuBarExtra popover: live counts, explicit Allow/Deny, CI failures, Hub hosts, quick links
+│   ├── MacGlobalHotkey.swift     # Opt-in Carbon RegisterEventHotKey manager (⌥Space / ⌥⌘K, zero Accessibility permission)
+│   ├── MacQuickCapturePanel.swift # Floating translucent NSPanel above full-screen apps (Quick Capture + Command Palette)
+│   ├── MacShellWindowView.swift  # Multi-window chromeless WKWebView shell (platform:'macos', NSSavePanel downloads)
+│   ├── MacPreferencesView.swift  # Settings window (Launch at Login, Global Shortcuts, Servers, Web Cache)
+│   └── Info.plist / Assets.xcassets/
 ├── Resources/
 │   ├── Info.plist                # Multiple scenes, ATS local networking, Live Activities, pocketagent://
 │   ├── Info-PaidRelease.plist    # PaidRelease Info.plist (adds $(AppIdentifierPrefix) & version vars)
-│   ├── PocketAgent-PaidRelease.entitlements  # APNs, App Group, Keychain access group (PaidRelease only)
+│   ├── PocketAgent-PaidRelease.entitlements  # APNs, App Group, Keychain access group, iCloud KVS (PaidRelease only)
 │   ├── ExportOptions-TestFlight.plist.template # Template rendered into build/ (no Team ID or secrets)
 │   ├── PrivacyInfo.xcprivacy     # Apple required-reason API manifest (CA92.1 UserDefaults, C617.1 file timestamps)
 │   └── Assets.xcassets/          # AccentColor (#0a66ff) and 1024x1024 opaque AppIcon
@@ -48,7 +59,12 @@ apps/ios/
 │   │                             #   WatchCompanion, WatchPhoneCoordinator, VoiceMode, SpokenCuePolicy,
 │   │                             #   OnDeviceSpeechPolicy, AttentionInbox, QRPairing, HomeQuickActions,
 │   │                             #   HandoffManager, PiPStatusPolicy, ExternalDisplayLayout,
-│   │                             #   DiagnosticsSnapshot, StandByWidgetModel
+│   │                             #   DiagnosticsSnapshot, StandByWidgetModel, MacCompanion,
+│   │                             #   MacCompanion, MeetingRecorderStore, PocketAgentEntityCache,
+│   │                             #   GitDiffParser, DiffViewerModels, TerminalMacroStore,
+│   │                             #   FastPathRouter, NativeFleetClient, NativeHomeStore,
+│   │                             #   NativeChatClient, NativeChatStore, MTLSChallengeHandler,
+│   │                             #   ClientIdentityStore, ICloudProfileSync
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -58,9 +74,12 @@ apps/ios/
 │   │   │                         #   ToastOverlayView, NetworkPathObserver, BonjourBrowser, KeepAwakeManager,
 │   │   │                         #   HapticsManager, HardwareKeyRouter, PocketAgentMenuCommands,
 │   │   │                         #   DocumentScannerView, LiveTextScannerView, SpotlightIndexManager,
-│   │   │                         #   NativeQuickCaptureView, VoiceMemoRecorder, HeadlessPocketAgentIntents,
+│   │   │                         #   NativeQuickCaptureView, VoiceMemoRecorder, LongFormAudioRecorder,
+│   │   │                         #   MeetingRecorderView, PocketAgentEntities, HeadlessPocketAgentIntents,
 │   │   │                         #   QuickLookPresenter, CommandPaletteStore, CommandPaletteView,
 │   │   │                         #   DropTargetController, OfflineNotesStore, OfflineReaderView,
+│   │   │                         #   TerminalMacroBarView, NativeDiffViewerView,
+│   │   │                         #   NativeHomeView, NativeChatView, ICloudProfileSyncManager,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
@@ -78,14 +97,24 @@ apps/ios/
                                   #   WatchCompanionTests, VoiceModeTests, SpokenCuePolicyTests,
                                   #   OnDeviceSpeechPolicyTests, AttentionInboxTests, QRPairingTests,
                                   #   HomeQuickActionsTests, HandoffManagerTests,
-                                  #   DiagnosticsSnapshotTests, StandByWidgetModelTests, ...)
+                                  #   DiagnosticsSnapshotTests, StandByWidgetModelTests,
+                                  #   MacCompanionTests, MeetingRecorderStoreTests,
+                                  #   PocketAgentEntitiesTests, GitDiffParserTests,
+                                  #   TerminalMacroStoreTests, NativeFastPathTests,
+                                  #   MTLSChallengePolicyTests, ICloudProfileSyncTests, ...)
 ```
 
 ### Key shell behaviors
 
+- **Automated `x86sim` visual/UI regression suite, mTLS client-certificate auth & `PaidRelease` iCloud non-secret profile/macro sync (PA-365):**
+  - **Automated `x86sim` QA harness (`scripts/x86sim-qa.mjs`, `FreeDev`):** Dependency-free Node ESM script (no `package.json` under `apps/ios/`) that starts an isolated throwaway scratch server (`POCKETAGENT_DATA_DIR` outside workspace roots, deterministic `fake-claude` structured session + live PTY shell session), exposes deterministic `web_eval` DOM/color/contrast/dock probes (`AgentPage` `#ffffff` surface & WCAG AA contrast >= 4.5 on inline `<code>`, pinned prompt bar, and `PromptBox`; `.terminal-page--pty` `#0b0e13` dark surface; `NativeBottomDockView` clearance & hiding in Chat/Terminal and when soft keyboard opens), inspects captured PNGs with zero-dependency `node:zlib`, scans Diagnostics summaries for zero leaked secrets/cookies, and writes screenshots + JSON pass/fail report under gitignored `apps/ios/build/qa-report/`.
+  - **Optional mTLS client-certificate auth (`MTLSChallengeHandler.swift`, `ClientIdentityStore.swift`, `ServerOnboardingView.swift`; `FreeDev` + `PaidRelease`):** Import a `.p12` / `.pfx` client identity per `ServerProfile` via Files.app (`UIDocumentPickerViewController`) + passphrase prompt into the device-only Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false` — never synced to iCloud, never exported/logged, passphrase zeroed via `memset_s`). Reference-counts shared Keychain `SecIdentity` items across server profiles (`MTLSIdentityLifecyclePolicy.shouldDeleteKeychainIdentity`, so removing one profile never breaks another sharing the same `.p12`) and revokes only stale-origin identities on URL edit (`MTLSIdentityLifecyclePolicy.shouldRevokeStoredIdentity`, preserving a replacement `.p12` re-imported before Save). Handles `NSURLAuthenticationMethodClientCertificate` in both `WKNavigationDelegate` (`PocketWebViewController` + macOS `MacShellWindowView`) and all native `URLSession` clients (`HealthProbe`, `HeadlessClient`, `AttentionInbox`, `OfflineCaptureQueue`, `WidgetSummary`, `NativeFleetClient`, `NativeChatClient`, `SessionDiffAPIClient`, `MeetingRecorderStore`, `QuickLookPresenter`, `AssetPrefetchRunner`, `RemotePushManager`, `LiveActivityManager`, `SharedContainerCoordinator.refreshCaptureHints`, and `ShareComposeView`) strictly matching exact `OriginGuard` `(https, host, port)` while preserving standard OS TLS server-trust verification. **Share Extension Keychain decision:** `FreeDev`/`FreeRelease` stay 100% free of `keychain-access-groups` and omit Share Extension; `PaidRelease` (`PocketAgentPaid` + `PocketAgentShareExtension` + `PocketAgentWidgetsExtension`) shares `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared` (passed as `kSecAttrAccessGroup` by `ClientIdentityStore`). If an mTLS profile's identity is inaccessible from the Share Extension process (tracked via non-secret `SharedServerSnapshot.mtlsProfileIDs` or TLS `-1205`/`-1206` errors), `ShareComposeView` fails fast with an explicit *"open PocketAgent to send"* message instead of failing silently.
+  - **Multi-device iCloud non-secret profile & macro sync (`ICloudProfileSync.swift`, `ICloudProfileSyncManager.swift`, `Resources/PocketAgent-PaidRelease.entitlements`; `PaidRelease` only):** Guarded strictly under `#if PAID_RELEASE` with `com.apple.developer.ubiquity-kvstore-identifier` ONLY in `PocketAgent-PaidRelease.entitlements` (`FreeDev`/`FreeRelease` stay 100% free of iCloud entitlements). Opt-in **Sync Server List & Macros via iCloud** toggle in `ServerSwitcherView` (default **OFF** with explicit privacy disclosure, blocked while App Lock is active) merges ONLY normalized `ServerProfile` URLs + display labels and custom `TerminalMacroStore` snippets via deterministic last-write-wins, preserving explicit macro drag reorder (`sortOrder`/`orderUpdatedAtEpochMs`), recording tombstones for removed custom macros on `resetToDefaults()`, and pruning tombstones after 30 days (`ICloudSyncMerger`). **Profile reconciliation & unsent-data preservation policy (`ServerLifecycleCleanupPolicy`):** same-URL (normalized origin + path) iCloud ID differences keep the existing local profile ID via device-local canonical ID aliasing (treated as a rename with zero delete cleanup so mTLS certificates and local state are never wiped); same-origin label/path edits revoke and discard nothing; true deletions and real origin changes (local or iCloud-synced) revoke credentials and read-only caches (mTLS cert, cookies, push, cached note bodies, hints, entity cache, Spotlight, Command Palette, Handoff, WebKit cache) while **never silently deleting** unsent offline captures, active or pending meeting audio recordings, or queued Knowledge Studio study updates — instead detaching them to their original server label & origin so they can never flush to a different origin and stay visible for Export Audio / explicit user Discard. Strict zero-secret schema validation (`ICloudSyncSchemaGuard`, sharing `TerminalMacroValidator.looksLikeSecret` 1:1 with local macro validation so locally accepted macros are never silently dropped) guarantees cookies, session IDs, tokens, APNs tokens, mTLS identities, Spotlight indexes, notes, transcripts, and offline captures are never written to iCloud.
+- **Zero-WebView cold-start native SwiftUI Home/Fleet browser & 120 Hz streaming Chat fast-path (PA-361, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  Opt-in **Native Fast-Path Home & Chat** toggle in `ServerSwitcherView` (`FastPathRouter.swift`, storing only the boolean preference in `UserDefaults`; default OFF) launches straight into pure SwiftUI `NativeHomeView` (`NavigationSplitView` persistent sidebar on iPad, push stack on iPhone) while silently pre-warming `PocketWebViewController` off-screen after frame 1 for instant 1-tap handoff into PTY terminals, Notes vaults, Ink notebooks, Excalidraw, `/code/`, and Full View (with a compact **Native Home** return pill). `NativeFleetClient.swift` + `NativeHomeStore.swift` fetch cookie-authenticated Hub (`/api/hub/hosts`, `/h/<hostId>/api/...`) and standalone endpoints via `OriginGuard` + `SameOriginRedirectDelegate` (HTTP `401` hands off cleanly to WebView login and returns automatically on auth), supporting Pending Approvals, Hosts, Coding Agents/Sessions (+ Shells), Pocket Agents, Notes Vaults, Projects, pull-to-refresh, instant local `.searchable`, swipe actions (Pin, Stop with confirmation dialog, Open in Terminal), and context menus (Open Native Chat, Open Full Web View, Open in New iPad Window, View Diff → PA-362 `NativeDiffViewerView`). `NativeChatClient.swift` + `NativeChatStore.swift` + `NativeChatView.swift` stream Pocket Agent chats (SSE) and live structured coding sessions (WS `/api/ws?v=21`) with selectable Markdown, syntax-tinted code blocks with 1-tap Copy (+haptic), collapsible Thinking & Tool-Call pills, inline explicit-only Approval Cards (never auto-approving, zero timers, `409`/questions → Full View), a floating Liquid Glass composer (text, on-device dictation/Voice Mode, Photos/Camera, VisionKit Document Scan, Live Text OCR via `/api/attachments`), persistent **Full View** toolbar jump, and **View Diff** / **Ask Agent** pre-fill (never auto-sending). Strictly memory-only (zero transcript or list persistence) and immediately hidden & cleared on App Lock (`AppLockPolicy`), logout, server switch, or deletion.
 - **Top-level document & persistent cookies:** Loads the configured Hub/server URL as a top-level document (preserving `X-Frame-Options: DENY` and `APP_CSP`) using `WKWebsiteDataStore.default()`, so `HttpOnly` session cookies (`pocketagent_sid` / `pocketagent_hub_sid`) and sliding expiry survive force-quit and relaunch.
 - **Keyboard & gesture compatibility:** Applies `.ignoresSafeArea(.keyboard)` on `WebShellView` so WebKit shrinks `window.visualViewport` cleanly for `useVisualViewportBox` and `MobileKeyBar` without double-shrinking, and disables `allowsBackForwardNavigationGestures` so Notes sidebar swipes and Ink canvas gestures are unaffected.
-- **Origin-scoped JS↔Swift bridge:** `BridgeScript.js` is injected via `WKUserContentController` at `.atDocumentStart` (main frame only, outside page CSP `script-src`) tagging `document.documentElement` with `ios-native` (plus `ios-native-ipad` on iPad) on the allowed origin only and exposing `window.__pocketAgentNative` (`platform`, `appVersion`, `serverId`, `capabilities`, `setAudioActive`, `notify`, `openWindow`, `setTerminalFocused`, `openServerSwitcher`, `setAuthenticated`, `openNativeInkSheet`, `syncLiveActivity`, `endLiveActivity`, `openDocumentScanner`, `syncSpotlightItems`, `haptic`, `setSwipeBackEnabled`, `setThemeSurface`, `syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`, `syncVoiceState`, `showToast`, `setWindowTitle`, `setKeepAwake`, `openQuickLook`, `syncCommandPaletteIndex`, `syncOfflineNote`, `openVoiceMode`, `announceStatusCue`, `openAttentionInbox`, `openLiveTextScanner`, `setPiPMonitor`, `syncPiPStatus`). `NativeBridgeHandler` validates every message against `frameInfo.isMainFrame == true` and `OriginGuard` (exact active server/Hub origin, rejecting subframes, cross-origin frames, and unsafe/cross-origin URLs). Native → Web events (`pocketagent:native-key`, `pocketagent:navigate`, `pocketagent:native-ink-result`, `pocketagent:native-scan-result`, `pocketagent:native-live-text-result`, `pocketagent:native-quicklook-result`, `pocketagent:native-spotlight-resync`, `pocketagent:native-command-palette-resync`, `pocketagent:native-drop`, `pocketagent:native-offline-notes-resync`, `pocketagent:native-chrome-action`, `pocketagent:attention-inbox-action`, `pocketagent:network-change`, `pocketagent:terminal-zoom`) are only dispatched when the committed main-frame URL matches `OriginGuard`. `apps/web/src/native-bridge.ts` is a strict no-op with zero listeners in regular browsers.
+- **Origin-scoped JS↔Swift bridge:** `BridgeScript.js` is injected via `WKUserContentController` at `.atDocumentStart` (main frame only, outside page CSP `script-src`) tagging `document.documentElement` with `ios-native` (plus `ios-native-ipad` on iPad) on the allowed origin only and exposing `window.__pocketAgentNative` (`platform`, `appVersion`, `serverId`, `capabilities`, `setAudioActive`, `notify`, `openWindow`, `setTerminalFocused`, `openServerSwitcher`, `setAuthenticated`, `openNativeInkSheet`, `syncLiveActivity`, `endLiveActivity`, `openDocumentScanner`, `syncSpotlightItems`, `haptic`, `setSwipeBackEnabled`, `setThemeSurface`, `syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`, `syncVoiceState`, `showToast`, `setWindowTitle`, `setKeepAwake`, `openQuickLook`, `syncCommandPaletteIndex`, `syncOfflineNote`, `openVoiceMode`, `announceStatusCue`, `openAttentionInbox`, `openLiveTextScanner`, `setPiPMonitor`, `syncPiPStatus`, `openDiffViewer`, `setTerminalTrackpadMode`; also aliased as `window.pocketAgentNative` on the allowed main-frame origin). `NativeBridgeHandler` validates every message against `frameInfo.isMainFrame == true` and `OriginGuard` (exact active server/Hub origin, rejecting subframes, cross-origin frames, and unsafe/cross-origin URLs). Native → Web events (`pocketagent:native-key`, `pocketagent:navigate`, `pocketagent:native-ink-result`, `pocketagent:native-scan-result`, `pocketagent:native-live-text-result`, `pocketagent:native-quicklook-result`, `pocketagent:native-spotlight-resync`, `pocketagent:native-command-palette-resync`, `pocketagent:native-drop`, `pocketagent:native-offline-notes-resync`, `pocketagent:native-chrome-action`, `pocketagent:attention-inbox-action`, `pocketagent:native-diff-ask-agent`, `pocketagent:network-change`, `pocketagent:terminal-zoom`) are only dispatched when the committed main-frame URL matches `OriginGuard`. `apps/web/src/native-bridge.ts` is a strict no-op with zero listeners in regular browsers.
 - **iPadOS multi-window & breakout routing:** `WindowGroup(id:for: WindowLaunchRequest.self)` opens independent `UIWindowScene`s on iPadOS Split View / Stage Manager sharing `WKWebsiteDataStore.default()` cookies. `window.open` / `target="_blank"` is intercepted in `PocketWebUIDelegate`: same-origin URLs (including `#/breakout/notes/...`, `#/breakout/ink/...`, `#/h/<id>/...`, `/code/`) open a new window on iPad, or an in-app sheet (with *Open in Main* / *Done*) or in-place navigation on iPhone; external `http(s)` links open in `SFSafariViewController`.
 - **Hardware keyboard capture, iPad hold-`⌘` Shortcut HUD & native menu bar (PA-335 / PA-349):** `HardwareKeyCatalog` (Foundation-only) and `HardwareKeyRouter` register `UIKeyCommand`s with non-empty `discoverabilityTitle` and `wantsPriorityOverSystemBehavior = true` alongside SwiftUI `PocketAgentMenuCommands` (`.commands` in `PocketAgentApp.swift`) and UIKit `UIMenuBuilder` menus grouped into **PocketAgent**, **Navigation** (`⌘K` Quick Search / Command, `⌘R` Reload, `⌘⇧S` Server Switcher, `⌘[` Back), **Session** (`Esc` Escape, `Ctrl+C` Interrupt, `Ctrl+D` EOF, `Ctrl+Z` Suspend, `Ctrl+L` Clear, `Ctrl+R` History Search), and **Window** (`⌘N` New Window on iPad). Holding **`⌘`** on an iPad Magic Keyboard displays Apple's native shortcut HUD overlay; all menu items and key commands obey `AppLockPolicy` (blocked while locked). While `TerminalPage` holds focus (`setTerminalFocused(true)`), `PocketWKWebView` hides iOS's Undo/Redo/Paste `inputAssistantItem` shortcut bar so `MobileKeyBar` stays unobstructed.
 - **VisionKit document & whiteboard scanner (PA-349, `FreeDev` + `PaidRelease`):** `DocumentScannerView.swift` (`#if canImport(VisionKit)`, zero paid entitlements, reuses `NSCameraUsageDescription`) advertises `capabilities.documentScanner` (`VNDocumentCameraViewController.isSupported`) and handles `openDocumentScanner({ requestId, outputFormat: 'pdf' | 'jpeg', maxPages?: number })` (capped at 1..20 pages and 12 MiB total in-memory payload). Scanned pages are normalized and rendered strictly in memory into a multi-page PDF or JPEG page array, returned over `pocketagent:native-scan-result` after re-checking `OriginGuard`, and never written to disk; Cancel leaves UI untouched and App Lock denies opening (or dismisses active scans cleanly). `NotesQuickCaptureSheet` and `PromptBox`'s `AttachButton` picker expose **Scan Document** only when `capabilities.documentScanner === true` (strict no-op in regular browsers).
@@ -171,6 +200,9 @@ apps/ios/
     - **Copy Sanitized Summary:** one-tap copy of a deterministic, defense-in-depth scrubbed plain-text bug-triage report (`DiagnosticsSnapshot.formattedSanitizedReport()` + boundary-anchored `DiagnosticsSanitizer.scrubReportText`).
   - **iOS StandBy Desk Monitor Widget (`StandByWidgetModel.swift`, `Extensions/WidgetExtension/PocketAgentStandByWidget.swift`, `PaidRelease` only):** Registered in `PocketAgentWidgetBundle` alongside `PocketAgentStatusWidget` (keeping `Package.swift` and `FreeDev` completely unaffected). High-contrast, oversized-typography `systemSmall` and `systemMedium` layouts inspect `@Environment(\.showsWidgetContainerBackground)` and `@Environment(\.widgetRenderingMode)` to drop opaque card slabs, emphasize border strokes, apply `.widgetAccentable(...)` to hero urgency cues, and pair distinct SF Symbols with fixed uppercase badges so StandBy Night Mode's monochrome red tint remains immediately legible. Maps counts-only `WidgetSummarySnapshot` (extended with backward-compatible counts-only CI build totals from existing `/api/ci/agent-builds` / `/api/hub/ci/agent-builds` endpoints—counting unseen failures via `unseenFailedCount`/`unseen`, checking Hub `hosts[].status` so unreachable/unavailable hosts with zero reported failures never turn into `"CI OK"` while failures from `ok` hosts stay visible, discarding all repo/branch/title strings, and tracking `ciStatusKnown`/`ciFetchedAt` so failed/incomplete CI fetches retain the same server's prior known status with age or hide the CI badge) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked` states with zero private strings, reuses PA-353's `RefreshPocketAgentSummaryIntent` (reloading both status and StandBy timelines), and deep-links to `pocketagent://inbox` (approvals / CI failures) and `pocketagent://agents` (fleet overview).
 - **Native PencilKit ink latency spike (PA-336, iPad opt-in):** `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is guarded with `#if canImport(PencilKit)` (and requires zero paid entitlements, so `FreeDev` stays free Apple ID compatible). `capabilities.pencilKit` is `true` only on iPad when `PencilKit` is importable, exposing an experimental **Native Ink** entry in `InkNotebookView`'s floating action bar and a sketch button in `NotesQuickCaptureSheet` (hidden / strict no-op in regular browsers and on iPhone). On **Done**, the drawing is rasterized purely in memory to a high-DPI 8-bit sRGB PNG (base64, `data:image/png;base64,...` compatible with `APP_CSP`) plus optional normalized vector stroke JSON (coordinates, pressure, W3C `tiltX`/`tiltY` derived from `altitude`/`azimuth`, tool metadata, compatible with `InkNotebookStroke`) and returned over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings are **never** written to disk; **Cancel** (or dismissing/switching servers) discards the `PKDrawing` immediately without mutating the open note.
+- **Crash-safe background Meeting & Lecture recorder & dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Long-form Meeting & Lecture recorder (`MeetingRecorderStore.swift`, `LongFormAudioRecorder.swift`, `MeetingRecorderView.swift`):** Opens from `ServerSwitcherView` → **Meeting Recorder**, `NativeQuickCaptureView` → **Meeting**, `pocketagent://meeting-recorder`, or `OpenMeetingRecorderIntent`. Reuses `UIBackgroundModes: audio` and coordinates single-mic ownership via `AudioSessionManager` (`.meetingRecorder`) to record 5–90 minute meetings/lectures with the screen locked. Writes sequential 5-minute truncation-tolerant AAC-in-CAF (`.caf`) chunks (capped at 120 minutes total / 128 MiB disk budget) inside app-private staging (`FileProtectionType.completeUnlessOpen`, `isExcludedFromBackup = true`) backed by an atomic `manifest.json` (deferring manifest read failures while the device is locked without quarantining or sweeping orphans, reloading on `protectedDataDidBecomeAvailable`, and quarantining `manifest.corrupt-*` only on JSON decode failure) so OS kills, battery drops, and phone-call interruptions (auto-pause on `.began`, resume or close chunk cleanly on `.ended`) never lose completed segments. On stop, `NetworkPathObserver` reconnect, or device unlock (`protectedDataDidBecomeAvailable`) when App Lock is unlocked, OS protected data is available, and the active server matches the recording's originating server profile (refusing cross-server uploads and re-checking App Lock & protected-data availability dynamically before every chunk/ingest/follow-up step), transcodes chunks sequentially in memory to 16 kHz mono PCM16, treats file-open/permission errors as retryable while keeping audio intact, replaces confirmed corrupt crash-recovered segments with `"[audio segment N unrecoverable]"` when other segments decode (never auto-deleting non-crash chunks or saving placeholder-only notes when zero chunks decode), uploads chronologically to `POST /api/voice/transcribe` (per-chunk `Idempotency-Key` headers, continuity prompt tails, idempotent partial-failure retry, and HTTP 413 sub-slice fallback), stitches timestamped Markdown into the chosen Notes vault (**Daily Note** / **Notes Inbox** with deterministic ordered multi-part splitting under the `128 Ki` char cap, or **Knowledge Studio `raw/`**), optionally triggers a follow-up prompt (*"Summarize & extract action items"*) to a vault-attached Pocket Agent (never auto-approving edits), and deletes all local audio chunks immediately upon confirmed upload or explicit discard (with **Retry**, **Export Audio**, and **Delete** controls in **Pending Recordings**). Strictly gated by `AppLockPolicy` while allowing an already-running background recording to stay active safely until unlocked/stopped without leaking transcript text.
+  - **Dynamic `AppEntity` Siri & Shortcuts pickers (`PocketAgentEntityCache.swift`, `PocketAgentEntities.swift`, `HeadlessPocketAgentIntents.swift`):** Exposes real Hub Hosts (`PocketAgentHostEntity`), Pocket Agents (`PocketAgentBotEntity`), and Notes vaults (`PocketAgentVaultEntity`) via `AppEntity` + `EntityStringQuery`, backed strictly by sanitized non-sensitive metadata (`id`, `displayName`, `kind`, optional host label) refreshed on foreground and cleared immediately on logout, server switch, or server delete. Upgrades `CheckPocketAgentStatusIntent`, `CaptureToPocketAgentIntent`, and `AskPocketAgentIntent` to accept typed `AppEntity` pickers and return structured text outputs for Apple Shortcuts chaining while preserving never-auto-approve and `AppLockPolicy` refusal when locked or signed out.
 - **App icon:** `Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png` is an opaque 1024×1024 icon generated from `apps/web/public/apple-touch-icon.png`'s `#0b0b0d` palette and matching `>_` prompt geometry (no alpha channel or pre-rounded corners, since iOS applies its own mask).
 
 ---
@@ -191,6 +223,34 @@ Use the `x86sim` MCP server with the absolute path to `apps/ios` (under `/data/h
 6. **Inspect & verify:** Use `snapshot`, `screenshot`, `sim_orientation` (`portrait` / `landscapeLeft` on iPad), and `app_terminate` + `app_launch` to confirm session cookies survive force-quit.
 
 Build artifacts (`.build/`, `build/`, `xtool/`) are gitignored (and ignored by `eslint.config.js`) and excluded from Docker contexts. Never call `dev_ship` or pass `accept_risk` on Linux.
+
+### Automated `x86sim` visual & UI regression QA suite (PA-365)
+
+Run the dependency-free QA harness against a throwaway scratch server and live `x86sim` simulators (`iphone` and `ipad`, portrait & landscape):
+
+```bash
+# 1) Start an isolated throwaway scratch server (outside workspace roots, deterministic fake-claude + PTY shell):
+node apps/ios/scripts/x86sim-qa.mjs start-server &
+QA_SRV=$!
+
+# 2) Print the repeatable MCP/homesrv runbook & deterministic web_eval DOM probes:
+node apps/ios/scripts/x86sim-qa.mjs runbook
+node apps/ios/scripts/x86sim-qa.mjs probes
+
+# 3) Inspect captured simulator screenshots (zero-dependency PNG pixel checks) & scan Diagnostics for zero leaks:
+node apps/ios/scripts/x86sim-qa.mjs inspect-png apps/ios/build/qa-report/iphone-structured-chat.png --expect=light-chat
+node apps/ios/scripts/x86sim-qa.mjs inspect-png apps/ios/build/qa-report/iphone-pty-terminal.png --expect=dark-terminal
+node apps/ios/scripts/x86sim-qa.mjs inspect-png apps/ios/build/qa-report/iphone-app-lock.png --expect=lock-screen
+node apps/ios/scripts/x86sim-qa.mjs check-leaks --text-file=/tmp/diag.txt --token=<scratch-token>
+
+# 4) Write deterministic JSON pass/fail report into gitignored apps/ios/build/qa-report/report.json:
+node apps/ios/scripts/x86sim-qa.mjs write-report --input=/tmp/results.json --output=apps/ios/build/qa-report/report.json
+
+# 5) Stop ONLY the scratch server by exact PID (never pkill -f dist/server.js):
+kill "$QA_SRV"
+```
+
+All generated PNGs and `report.json` live under gitignored `apps/ios/build/qa-report/`.
 
 ### Pre-`mbp` `PAID_RELEASE` compile sanity check (Linux / `x86sim`)
 
@@ -318,6 +378,31 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
    - Optionally pass `APNS_RELAY_URL=https://...` to `scripts/archive-testflight.sh` (or set `PocketAgentAPNsRelayURL`
      in `Info.plist`) for builds targeting a stateless APNs relay, or configure direct `.p8` signing on your
      server/Hub via `POCKETAGENT_APNS_*` / `POCKETAGENT_HUB_APNS_*` (see `.env.example`).
+
+- **Native macOS 14+ menu-bar & multi-window companion app (`apps/ios/MacApp/`, PA-364, zero paid entitlements):**
+  - Reuses the Foundation-only `PocketAgentCore` library (`MacCompanion.swift`, compiled for macOS via `PocketAgentCoreMac` in `project.yml`) to deliver a standalone native macOS 14+ companion app (`com.shifamily.pocketagent.macos`) on `mbp` with zero paid Apple Developer entitlements.
+  - **Menu-Bar Status Extra (`MacMenuBarView.swift`):** Displays live counts from `WidgetSummary` / `AttentionInboxStore` (pending approvals badge prioritized over failing CI builds and running agents; unknown CI never fabricated as `"CI OK"`). Clicking opens a native popover listing pending approvals with explicit **Allow** / **Deny** buttons (human click required, never auto-approving), failing CI builds (**Send** / **Open**), active agents across Hub hosts, offline capture sync, and quick links (**Open Main Window**, **Quick Capture**, **Command Palette**, **Switch Server**, **Preferences**, **Quit**). Includes optional **Launch at Login** (`SMAppService.mainApp`) in Preferences.
+  - **Global Hotkey Quick Capture & Command Palette (`MacGlobalHotkey.swift`, `MacQuickCapturePanel.swift`):** Opt-in configurable global shortcuts (default **`⌥Space`** Quick Capture, **`⌥⌘K`** Command Palette; OFF by default in **Preferences → Shortcuts**) registered via Carbon `RegisterEventHotKey` (**zero Accessibility permission required**) and validated by `MacHotkeyValidator` against bare keys, Shift-only bindings, reserved macOS system shortcuts (`⌘Space`, `⌘Tab`, `⌘Q`, etc.), and duplicate assignments. Opens floating translucent `NSPanel`s (`.hudWindow`, `[.canJoinAllSpaces, .fullScreenAuxiliary]`) above full-screen apps/IDEs: type a note, paste a URL or screenshot from `NSPasteboard`, record a transient `.m4a` voice memo (`VoiceMemoStagingStore`), or dictate with on-device `SFSpeechRecognizer`, delivering to **Notes Clip**, **Daily Note**, **Inbox**, or **Pocket Agent** (reusing `OfflineCaptureQueueStore`).
+  - **Multi-Window Chromeless `WKWebView` Shell (`MacShellWindowView.swift`):** Dedicated macOS windows sharing persistent `WKWebsiteDataStore.default()` cookies (`⌘N`, breakouts `#/breakout/notes`, `#/breakout/ink`, `/code/`), origin-scoped `BridgeScript.js` (`platform: 'macos'`, tagging `html.macos-native` instead of `html.ios-native`), native macOS menu bar commands (`⌘N`, `⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), `NSSavePanel` download handling, and `NSOpenPanel` uploads. Never persists terminal output or raw chat transcripts to disk, iCloud, Spotlight, or logs.
+  - **Strict separation from `helpers/macos-desktop/`:** `PocketAgentMac` (`apps/ios/MacApp/`, bundle ID `com.shifamily.pocketagent.macos`) is solely the user-facing macOS menu-bar and window companion client. `helpers/macos-desktop/` (`com.pocketagent.desktophelper`) remains the separate headless MCP stdio desktop-control helper spawned by `apps/server` — they do not share binaries, build scripts, or TCC permissions.
+
+### Building & running on macOS (`mbp`, PA-364)
+
+```bash
+cd apps/ios
+
+# Run Foundation-only unit tests directly on macOS:
+swift test --filter PocketAgentCoreTests
+
+# Build a runnable PocketAgent.app (FreeRelease -O, auto-detects Personal Team or falls back to ad-hoc signing):
+./scripts/build-macos.sh
+
+# Force ad-hoc signing (zero Apple ID required), run tests first, and launch:
+./scripts/build-macos.sh --ad-hoc --test --open
+
+# Optional: copy built app to ~/Applications/PocketAgent.app:
+./scripts/build-macos.sh --install
+```
 
 ---
 
@@ -453,6 +538,141 @@ If distributing publicly on the App Store as a bring-your-own-server client:
               approval alert (color + icon), CI pass/fail badge, relative timestamp, `RefreshPocketAgentSummaryIntent`
               tap, `pocketagent://inbox` / `pocketagent://agents` deep-linking, App Lock redaction (`.locked` hides all
               counts), and legibility in StandBy **Night Mode** (red ambient tint with transparent card backgrounds).
+      - [ ] Native macOS 14+ menu-bar companion app (`PocketAgentMac`, PA-364 on `mbp`, zero paid entitlements):
+            run `swift test --filter PocketAgentCoreTests` and `./scripts/build-macos.sh --ad-hoc --open` (or Personal
+            Team signing) to confirm a runnable `PocketAgent.app` without any paid developer account; verify the
+            `MenuBarExtra` badge updates live for running agents / pending approvals / failing CI builds, clicking
+            **Allow** / **Deny** resolves a pending approval (explicit click only), enabling **Global Shortcuts** in
+            Preferences registers `⌥Space` (Quick Capture) and `⌥⌘K` (Command Palette) via Carbon without prompting for
+            Accessibility permission and floats the translucent `NSPanel` above full-screen Xcode/Terminal (pasting a
+            URL/screenshot or recording a voice memo into Notes / Pocket Agent / offline queue), `⌘N` and breakout links
+            (`#/breakout/notes`, `#/breakout/ink`, `/code/`) open independent macOS windows sharing
+            `WKWebsiteDataStore.default()` cookies with `platform === 'macos'`, `NSSavePanel` handles downloads cleanly,
+            and **Launch at Login** (`SMAppService.mainApp`) toggles cleanly in Preferences.
+      - [ ] Crash-safe background Meeting & Lecture recorder & dynamic `AppEntity` Siri/Shortcuts pickers (PA-363,
+            physical iPhone/iPad via `mbp` using `FreeRelease` or `PaidRelease`):
+            - Regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), install `FreeRelease` onto a physical iPhone
+              via `./scripts/install-device.sh`, sign in, and wait ~5 seconds on foreground so `PocketAgentEntityCache`
+              populates Hosts, Pocket Agents, and Notes vaults.
+            - **Background chunked recording & crash recovery:** Open `ServerSwitcherView` → **Meeting Recorder** (or
+              `pocketagent://meeting-recorder`), enter a title, choose a Notes vault (`Daily Note`, `Inbox`, or
+              `Knowledge Studio (raw/)`), start recording, lock the iPhone screen, and record across at least one
+              5-minute chunk boundary (or simulate an incoming phone call to verify `.began` auto-pause and `.ended`
+              resume / safe close without losing prior segments). Optionally force-quit mid-recording and relaunch to
+              confirm crash recovery restores completed segments in **Pending Recordings**.
+            - **Offline → reconnect auto-ingest & cleanup:** Record a multi-chunk session in Airplane Mode, stop
+              recording (verify it lands in **Pending Recordings** with **Retry**, **Export Audio**, and **Delete**
+              controls), turn off Airplane Mode, and verify sequential `POST /api/voice/transcribe` upload stitches a
+              timestamped Markdown transcript into the chosen Notes vault (and optional **Summarize & Extract Action
+              Items** starts a vault Pocket Agent turn without auto-approving edits) and immediately deletes all local
+              `.caf` audio chunk files from app-private staging.
+            - **App Lock behavior:** Enable Face ID / passcode App Lock, verify starting/viewing/exporting/uploading is
+              refused while locked, and confirm an already-running background meeting recording continues safely while
+              locked without leaking transcript text.
+            - **Dynamic Apple Shortcuts `AppEntity` pickers:** Open Apple's **Shortcuts** app, create a multi-step
+              shortcut using **Check PocketAgent Status** (pick a live Hub Host), **Ask PocketAgent** (pick a live
+              Pocket Agent), and **Capture to PocketAgent** (pick a live Notes Vault, chaining the structured output
+              from Ask → Capture). Verify live dropdown pickers populate real Hosts/Agents/Vaults, tool approvals
+              report *"Approval needed — open PocketAgent to review."* (never auto-approving), engaging App Lock causes
+              pickers and intents to refuse with *"Unlock PocketAgent to continue."*, and logging out or switching
+              servers clears cached entities immediately.
+      - [ ] Native terminal touch trackpad, custom command macro strip & SwiftUI Git Diff / artifact reviewer (PA-362,
+            physical iPhone & iPad via `mbp` using `FreeDev` / `FreeRelease` / `PaidRelease`):
+            - Regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), install onto physical iPhone and iPad via
+              `./scripts/install-device.sh --all`, and connect to a live PocketAgent server or Hub (`FreeDev`/
+              `FreeRelease` require zero paid entitlements).
+            - **Touch Trackpad Mode (`TerminalPage`):** Open a live PTY terminal session, toggle **Trackpad** ON (via
+              the `Pad` header pill or the native macro bar), slide one finger horizontally/vertically in **Arrows**
+              mode (`\x1b[A/B/C/D`) to confirm discrete cursor moves with crisp `.selection` haptic detents, then switch
+              to **Scroll** mode inside `tmux` copy-mode (`Ctrl+B [`) to verify smooth scroll steps. Navigate to Notes,
+              Ink, and Structured Chat to confirm Trackpad Mode automatically disables and never hijacks normal
+              scrolling or drawing.
+            - **Custom Command Macro Strip & Editor:** Verify the compact native pill bar renders above `MobileKeyBar`
+              without occluding terminal rows (both with soft keyboard hidden and visible). Tap default macros
+              (`git status`, `git diff`, `tmux ls`, `Ctrl+B [`, `Ctrl+C`) and verify execution in `xterm.js`. Open
+              **Edit**, add a custom command macro, reorder and delete macros, close and relaunch the app to verify
+              local persistence, and confirm secret-like inputs (e.g. `Authorization: Bearer ...` / `sk-...`) are
+              rejected.
+            - **Native SwiftUI Git Diff & Artifact Reviewer:** On a session with staged, unstaged, renamed, new,
+              deleted, and binary changes, tap **Diff** in `TerminalPage`, `AgentPane`, or `AttentionInboxView` (or open
+              `pocketagent://diff?session=<id>[&host=<hostId>]`). Verify unified diff rendering with colored gutter line
+              numbers, file jumper, and Prev/Next hunk controls on iPhone; on iPad (portrait & landscape), toggle
+              **Side-by-Side** split view and verify aligned old/new gutters. Tap any diff line and choose **Ask Agent
+              about this line** — verify PocketAgent routes to the session and pre-fills `PromptBox` with
+              `<file>:<line>` + snippet **without auto-sending**. Switch to the **Artifacts** tab and open a session or
+              planner artifact in native Quick Look.
+            - **App Lock & Zero Persistence:** Enable Face ID / passcode App Lock while `NativeDiffViewerView` is open
+              and while `Trackpad` is active; verify the diff viewer dismisses immediately, memory caches clear,
+              trackpad turns off, `pocketagent://diff` defers until unlock, and neither terminal output nor diff content
+              is written to disk, `UserDefaults`, App Group, Spotlight, or iCloud.
+      - [ ] Zero-WebView cold-start native SwiftUI Home/Fleet browser & 120 Hz streaming Chat fast-path (PA-361,
+            physical iPhone & iPad via `mbp` using `FreeDev` / `FreeRelease` / `PaidRelease`):
+            - Regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), install onto physical iPhone and iPad via
+              `./scripts/install-device.sh --all`, and sign in to a live Hub or standalone server (`FreeDev` /
+              `FreeRelease` require zero paid entitlements).
+            - **Zero-WebView cold start & off-screen pre-warm:** Open `ServerSwitcherView`, toggle **Native Fast-Path
+              Home & Chat** ON, force-quit PocketAgent, and relaunch. Verify frame 0 lands directly in pure SwiftUI
+              `NativeHomeView` with no React/WebKit splash delay (iPad persistent `NavigationSplitView` sidebar in
+              portrait & landscape; iPhone push stack), and confirm the placeholder/handoff indicator transitions to
+              *"Full WebView pre-warmed and ready"* silently in the background.
+            - **Home/Fleet browser & actions:** On a Hub server, verify Pending Approvals, Hosts (live online/offline &
+              switching hosts), Coding Agents & Sessions (+ Shells), Pocket Agents, Notes Vaults, and Projects. Test
+              pull-to-refresh, instant `.searchable` filtering, swipe-leading **Pin**, swipe-trailing **Stop** (confirm
+              dialog terminates session) and **Terminal**, and long-press context menus (**Open Native Chat**, **Open
+              Full Web View**, **Open in New iPad Window**, **View Diff** → PA-362 `NativeDiffViewerView`). Verify
+              tapping a PTY terminal or Notes vault transitions instantaneously into the pre-warmed `WKWebView` on that
+              exact route and that the **Native Home** glass pill returns immediately.
+            - **120 Hz streaming Chat, inline Approvals & composer:** Open both a Pocket Agent chat (SSE) and a live
+              structured coding session (WS `/api/ws?v=21`). Stream a multi-paragraph response with fenced code blocks
+              and tool calls; confirm smooth ProMotion scrolling, selectable Markdown, 1-tap **Copy** (+haptic) on code
+              blocks, collapsible thinking/tool-call pills, and explicit **Allow** / **Deny** on an inline Approval Card
+              (confirming zero auto-approval and that `AskUserQuestion` routes cleanly to **Full View**). Exercise the
+              floating composer across text send (and busy `/queue` follow-up), on-device dictation / Voice Mode,
+              Photos/Camera, VisionKit Document Scan, and Live Text OCR; tap **Full View** to verify instant handoff to
+              `#/h/<hostId>/s/<id>` or `#/planner/<id>` and **View Diff** → **Ask Agent about this line** to verify
+              native composer pre-fill without auto-sending.
+            - **401 login handoff, App Lock & memory-only privacy:** Expire/clear the server session cookie to confirm
+              HTTP `401` hands off cleanly to `WKWebView` sign-in and returns to Native Home once authenticated. Engage
+              Face ID / passcode App Lock while viewing a live chat and confirm the native UI hides and wipes all
+              in-memory messages, approvals, and home lists immediately (and refuses approvals while locked). Verify
+              logout, server switch, and toggling Fast-Path OFF clear all in-memory state and leave zero chat
+              transcripts or home lists in `UserDefaults`, disk caches, App Group, Spotlight, or logs.
+      - [ ] Optional mTLS client-certificate auth & `PaidRelease` iCloud non-secret profile/macro sync (PA-365,
+            physical iPhone & iPad via `mbp`):
+            - **mTLS `.p12`/`.pfx` against a local mTLS test proxy (`FreeDev` / `FreeRelease` / `PaidRelease`):**
+              - Stand up a local HTTPS reverse proxy (Nginx `ssl_verify_client on;`, Caddy `client_auth`, or Cloudflare
+                Zero Trust mTLS) fronting a PocketAgent server with a private test CA + client `.p12` bundle.
+              - Install and trust the private test CA root profile on the physical iPhone/iPad (**Settings → General →
+                VPN & Device Management**, then enable under **About → Certificate Trust Settings**).
+              - Open **Add Server** (`ServerOnboardingView`), enter the `https://<host>:<port>` URL, tap **Test
+                Connection** first without a certificate and confirm a clear `"Client certificate required"` error.
+              - Tap **Import .p12 / .pfx from Files…**, choose the `.p12` file, enter the wrong passphrase once to
+                confirm a clean error (and zero crash), then enter the real passphrase to import into the device-only
+                Keychain (confirming Common Name + SHA-256 prefix badge displays).
+              - Tap **Test Connection** (`HealthProbe`) and **Connect** — verify `WKWebView`, Native Quick Capture
+                (`OfflineCaptureQueue`), Attention Inbox, Diagnostics `/health`, Native Fast-Path Home/Chat, Diff
+                Viewer, and Headless Siri intents all authenticate cleanly over mTLS.
+              - Verify standard TLS server-trust validation is never weakened: point to an untrusted/mismatched HTTPS
+                host and confirm connection fails with a TLS trust error (and that the client identity is NEVER sent to
+                a different host, subdomain, or port).
+              - Edit the server's URL to a different origin (confirm the old identity is revoked automatically) and
+                delete the server profile from `ServerSwitcherView` (confirm the `SecIdentity` is immediately deleted
+                from Keychain and a freshly re-added profile requires re-importing the `.p12`).
+            - **Multi-device iCloud KVS non-secret profile & macro sync (`PaidRelease` only on `mbp`):**
+              - Regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), verify `com.apple.developer.ubiquity-kvstore-identifier`
+                appears ONLY in `Resources/PocketAgent-PaidRelease.entitlements` (absent from `FreeDev` / `FreeRelease`),
+                and install `PocketAgentPaid` on both a physical iPhone and a physical iPad signed into the same Apple ID
+                with iCloud Drive / Key-Value Storage enabled.
+              - Open `ServerSwitcherView` on both devices and confirm **Sync Server List & Macros via iCloud** defaults
+                to **OFF** with the explicit zero-secret privacy disclosure (and is disabled while App Lock is active).
+              - Enable the toggle on both devices; add a new server profile and a custom terminal macro on iPhone, wait
+                for `NSUbiquitousKeyValueStore` propagation (or tap **Sync Now**), and confirm both appear on iPad.
+              - Rename a server on iPad while offline and edit a different macro on iPhone, then reconnect both and
+                verify conflict-free last-write-wins convergence; delete a server profile and a custom macro on iPad and
+                confirm deletion tombstones remove them on iPhone without resurrection.
+              - Inspect both devices to verify strict zero-secret isolation: iPad must still prompt to sign in (no
+                cookies/session IDs synced), APNs tokens and mTLS `.p12` identities stay strictly device-local, and zero
+                Spotlight indexes, notes, transcripts, or offline captures transfer via iCloud.
 
 ---
 

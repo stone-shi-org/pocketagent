@@ -22,6 +22,8 @@ public final class OfflineNotesStore: ObservableObject {
     @Published public private(set) var cachedNotes: [OfflineCachedNote] = []
     @Published public private(set) var stats: OfflineNotesCacheStats = OfflineNotesCacheStats()
     @Published public private(set) var pendingStudyUpdates: [QueuedMasteryUpdate] = []
+    /// Unsent study updates detached from a removed or URL-changed server (never silently deleted).
+    @Published public private(set) var detachedStudyUpdates: [QueuedMasteryUpdate] = []
     @Published public private(set) var isFlushingStudySync = false
     @Published public private(set) var lastStudySyncMessage: String?
 
@@ -38,6 +40,7 @@ public final class OfflineNotesStore: ObservableObject {
         self.studyQueue = studyQueue
         self.cookieProvider = cookieProvider
         self.isEnabled = cache.isEnabled
+        self.detachedStudyUpdates = studyQueue.detachedItems()
     }
 
     public var pendingMasteryCount: Int {
@@ -52,6 +55,7 @@ public final class OfflineNotesStore: ObservableObject {
         let serverID = profile?.id.uuidString.lowercased()
         activeServerID = serverID
         isEnabled = cache.isEnabled
+        detachedStudyUpdates = studyQueue.detachedItems()
         guard isEnabled, let serverID, !loggedOutServerIDs.contains(serverID) else {
             cachedNotes = []
             stats = OfflineNotesCacheStats()
@@ -72,8 +76,9 @@ public final class OfflineNotesStore: ObservableObject {
 
     /// Toggles the opt-in "Cache Recent Notes Offline" setting.
     ///
-    /// - Turning OFF immediately wipes all cached notes and queued study updates across
-    ///   all servers from disk.
+    /// - Turning OFF immediately wipes all cached notes and active-server queued study
+    ///   updates from disk while preserving any detached study updates belonging to a
+    ///   removed or URL-changed server until explicit user discard.
     /// - Turning ON while unlocked triggers an `OriginGuard`-checked web resync event so
     ///   the currently open Markdown note (and Knowledge Studio lesson metadata) caches immediately.
     public func setEnabled(
@@ -85,7 +90,8 @@ public final class OfflineNotesStore: ObservableObject {
         cache.setEnabled(enabled)
         isEnabled = cache.isEnabled
         if !enabled {
-            studyQueue.wipeAll()
+            studyQueue.wipeAll(includeDetached: false)
+            detachedStudyUpdates = studyQueue.detachedItems()
             lastStudySyncMessage = nil
             cachedNotes = []
             stats = OfflineNotesCacheStats()
@@ -132,13 +138,16 @@ public final class OfflineNotesStore: ObservableObject {
         refresh(for: profile)
     }
 
-    /// Immediately wipes cached notes and queued study updates for a logged-out server.
+    /// Immediately wipes cached notes and active-session study updates for a logged-out
+    /// server while preserving any detached study updates belonging to an older origin
+    /// (for example right after an origin edit when the new origin is not yet signed in).
     public func handleLogout(for profile: ServerProfile?) {
         guard let profile else { return }
         let serverID = profile.id.uuidString.lowercased()
         loggedOutServerIDs.insert(serverID)
         cache.wipeServer(serverID: serverID)
-        studyQueue.wipeServer(serverID: serverID)
+        studyQueue.wipeServer(serverID: serverID, includeDetached: false)
+        detachedStudyUpdates = studyQueue.detachedItems()
         if activeServerID == serverID {
             cachedNotes = []
             stats = OfflineNotesCacheStats()
@@ -147,18 +156,65 @@ public final class OfflineNotesStore: ObservableObject {
         }
     }
 
-    /// Immediately wipes cached notes and queued study updates when a server is deleted.
+    /// Immediately wipes read-only cached notes when a server is deleted, while
+    /// DETACHING (never silently deleting) unsent study mastery updates so they can
+    /// never flush to another server and remain visible for explicit user Discard.
     public func handleServerDeleted(_ profile: ServerProfile) {
         let serverID = profile.id.uuidString.lowercased()
         loggedOutServerIDs.remove(serverID)
         cache.wipeServer(serverID: serverID)
-        studyQueue.wipeServer(serverID: serverID)
+        let reason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: profile,
+            mutation: .deleted
+        )
+        _ = studyQueue.detachItemsFromServer(
+            serverID: serverID,
+            previousProfileName: profile.name,
+            previousOrigin: profile.origin,
+            reason: reason
+        )
+        detachedStudyUpdates = studyQueue.detachedItems()
         if activeServerID == serverID {
             cachedNotes = []
             stats = OfflineNotesCacheStats()
             pendingStudyUpdates = []
             lastStudySyncMessage = nil
         }
+    }
+
+    /// Immediately wipes read-only cached notes when a server's normalized origin
+    /// changes, while DETACHING (never silently deleting) unsent study mastery updates
+    /// so they can never flush to the new origin and remain visible for explicit user Discard.
+    public func handleServerOriginChanged(previous: ServerProfile, updated: ServerProfile) {
+        guard ServerLifecycleCleanupPolicy.classifyEdit(previous: previous, updated: updated) == .originChanged else {
+            return
+        }
+        let serverID = previous.id.uuidString.lowercased()
+        loggedOutServerIDs.remove(serverID)
+        cache.wipeServer(serverID: serverID)
+        let reason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: previous,
+            mutation: .originChanged
+        )
+        _ = studyQueue.detachItemsFromServer(
+            serverID: serverID,
+            previousProfileName: previous.name,
+            previousOrigin: previous.origin,
+            reason: reason
+        )
+        detachedStudyUpdates = studyQueue.detachedItems()
+        if activeServerID == serverID {
+            cachedNotes = []
+            stats = OfflineNotesCacheStats()
+            pendingStudyUpdates = []
+            lastStudySyncMessage = nil
+        }
+    }
+
+    /// Explicitly discards all detached study updates belonging to removed or URL-changed servers.
+    public func discardDetachedStudyUpdates() {
+        studyQueue.discardDetachedItems()
+        detachedStudyUpdates = studyQueue.detachedItems()
     }
 
     public func clearCachedNotes(for profile: ServerProfile?) {
@@ -195,7 +251,9 @@ public final class OfflineNotesStore: ObservableObject {
             mastery: mastery,
             lastReviewed: lastReviewed,
             nextReview: nextReview,
-            baseVersion: freshestBaseVersion
+            baseVersion: freshestBaseVersion,
+            originSerialized: profile.origin?.serialized,
+            serverLabel: profile.name
         )
         if queued != nil {
             cache.updateLessonMetadata(

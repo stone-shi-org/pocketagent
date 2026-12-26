@@ -26,6 +26,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeDropEventName = "pocketagent:native-drop"
     public static let nativeOfflineNotesResyncEventName = "pocketagent:native-offline-notes-resync"
     public static let attentionInboxActionEventName = "pocketagent:attention-inbox-action"
+    public static let nativeDiffAskAgentEventName = "pocketagent:native-diff-ask-agent"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
@@ -110,7 +111,9 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 spokenCues: true,
                 attentionInbox: true,
                 liveTextScanner: LiveTextScannerPresenter.isSupportedOnCurrentDevice,
-                pipStatusMonitor: PiPStatusMonitor.isSupportedOnCurrentDevice
+                pipStatusMonitor: PiPStatusMonitor.isSupportedOnCurrentDevice,
+                diffViewer: true,
+                terminalControls: true
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -228,6 +231,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         dispatchEvent(name: attentionInboxActionEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
+    public static func dispatchDiffAskAgent(
+        _ payload: DiffViewerAskAgentPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeDiffAskAgentEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
     /// Hands off validated in-memory drag-and-drop payloads to `window` via
     /// `callAsyncJavaScript` arguments (zero untrusted string interpolation into JS
     /// source and avoids lexical parsing of multi-megabyte inline literals).
@@ -268,6 +279,22 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         guard let originGuard,
               originGuard.isAllowed(url: webView.url, isMainFrame: true),
               let script = BridgeJSON.makeDockVisibilityScript(
+                  visible: visible,
+                  allowedOrigin: originGuard.allowedOrigin
+              ) else {
+            return
+        }
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    public static func syncTerminalMacroBarVisibilityAttribute(
+        visible: Bool,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        guard let originGuard,
+              originGuard.isAllowed(url: webView.url, isMainFrame: true),
+              let script = BridgeJSON.makeTerminalMacroBarVisibilityScript(
                   visible: visible,
                   allowedOrigin: originGuard.allowedOrigin
               ) else {

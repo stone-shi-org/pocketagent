@@ -414,4 +414,44 @@ describe('the proxy refuses without dialing the backend', () => {
       });
     }
   });
+
+  it('proxies PA-362 session Git Diff endpoints for default and named hosts', async () => {
+    expect(resolveProxyTarget('/api/sessions/sess-1/diff?maxChars=5000')).toEqual({
+      kind: 'proxy',
+      hostId: null,
+      upstreamPath: '/api/sessions/sess-1/diff?maxChars=5000',
+    });
+    expect(resolveProxyTarget('/h/dev01/api/sessions/sess-1/diff?maxChars=5000')).toEqual({
+      kind: 'proxy',
+      hostId: 'dev01',
+      upstreamPath: '/api/sessions/sess-1/diff?maxChars=5000',
+    });
+
+    const response = await fetch(`${hub.baseUrl}/h/dev01/api/sessions/sess-1/diff?maxChars=5000`, {
+      headers: { cookie: hub.cookie },
+    });
+    expect(response.status).toBe(200);
+    expect(backend.requests).toHaveLength(1);
+    expect(backend.requests[0]?.url).toBe('/api/sessions/sess-1/diff?maxChars=5000');
+  });
+
+  it('proxies PA-361 session pending permissions endpoint for default and named hosts', async () => {
+    expect(resolveProxyTarget('/api/sessions/sess-1/permissions')).toEqual({
+      kind: 'proxy',
+      hostId: null,
+      upstreamPath: '/api/sessions/sess-1/permissions',
+    });
+    expect(resolveProxyTarget('/h/dev01/api/sessions/sess-1/permissions')).toEqual({
+      kind: 'proxy',
+      hostId: 'dev01',
+      upstreamPath: '/api/sessions/sess-1/permissions',
+    });
+
+    const response = await fetch(`${hub.baseUrl}/h/dev01/api/sessions/sess-1/permissions`, {
+      headers: { cookie: hub.cookie },
+    });
+    expect(response.status).toBe(200);
+    expect(backend.requests).toHaveLength(1);
+    expect(backend.requests[0]?.url).toBe('/api/sessions/sess-1/permissions');
+  });
 });

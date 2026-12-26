@@ -1,13 +1,13 @@
 /**
  * Thin, zero-overhead wrapper around `window.__pocketAgentNative`, injected by
- * the native iOS/iPadOS shell (`apps/ios`) at document start for the active
- * server origin (main frame only, outside page CSP `script-src`).
+ * the native iOS/iPadOS/macOS shells (`apps/ios`) at document start for the
+ * active server origin (main frame only, outside page CSP `script-src`).
  *
  * Every method is a strict no-op in regular browsers when
  * `window.__pocketAgentNative` is undefined.
  */
 
-export type NativePlatform = 'ios' | 'ipados';
+export type NativePlatform = 'ios' | 'ipados' | 'macos';
 
 export type NativeHapticStyle =
   | 'light'
@@ -143,6 +143,8 @@ export interface NativeCapabilities {
   readonly attentionInbox: boolean;
   readonly liveTextScanner: boolean;
   readonly pipStatusMonitor: boolean;
+  readonly diffViewer: boolean;
+  readonly terminalControls: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -211,6 +213,47 @@ export type NativeAttentionInboxActionKind =
   | 'approval-resolved'
   | 'ci-failure-sent'
   | 'digest-toggled';
+
+export type NativeDiffViewerTargetKind = 'session' | 'planner';
+export type NativeDiffViewerTab = 'diff' | 'artifacts';
+export type NativeDiffViewerSessionTransport = 'structured' | 'terminal';
+
+export interface NativeDiffViewerOpenOptions {
+  readonly sessionId: string;
+  readonly hostId?: string;
+  readonly initialPath?: string;
+  readonly kind?: NativeDiffViewerTargetKind;
+  readonly initialTab?: NativeDiffViewerTab;
+  readonly transport?: NativeDiffViewerSessionTransport;
+}
+
+export interface TerminalDiffPromptPaste {
+  readonly plainText: string;
+  readonly bracketedPaste: string;
+}
+
+export const TERMINAL_BRACKETED_PASTE_START = '\x1b[200~';
+export const TERMINAL_BRACKETED_PASTE_END = '\x1b[201~';
+export const MAX_TERMINAL_DIFF_PASTE_CODE_POINTS = 600;
+
+export interface NativeDiffAskAgentDetail {
+  readonly sessionId: string;
+  readonly hostId?: string;
+  readonly kind: NativeDiffViewerTargetKind;
+  readonly filePath: string;
+  readonly lineNumber?: number;
+  readonly promptText: string;
+}
+
+export type NativeTerminalTrackpadMode = 'arrows' | 'tmux-scroll';
+
+export interface NativeTerminalTrackpadOptions {
+  readonly enabled: boolean;
+  readonly mode?: NativeTerminalTrackpadMode;
+}
+
+export const MAX_DIFF_INITIAL_PATH_LENGTH = 512;
+export const MAX_DIFF_ASK_AGENT_PROMPT_LENGTH = 600;
 
 export interface NativeAttentionInboxActionDetail {
   readonly kind: NativeAttentionInboxActionKind;
@@ -354,6 +397,22 @@ const VALID_ATTENTION_INBOX_ACTION_KINDS: ReadonlySet<string> =
     'ci-failure-sent',
     'digest-toggled',
   ]);
+const VALID_DIFF_VIEWER_KINDS: ReadonlySet<string> = new Set<NativeDiffViewerTargetKind>([
+  'session',
+  'planner',
+]);
+const VALID_DIFF_VIEWER_TABS: ReadonlySet<string> = new Set<NativeDiffViewerTab>([
+  'diff',
+  'artifacts',
+]);
+const VALID_DIFF_VIEWER_TRANSPORTS: ReadonlySet<string> = new Set<NativeDiffViewerSessionTransport>([
+  'structured',
+  'terminal',
+]);
+const VALID_TERMINAL_TRACKPAD_MODES: ReadonlySet<string> = new Set<NativeTerminalTrackpadMode>([
+  'arrows',
+  'tmux-scroll',
+]);
 const VALID_LIVE_TEXT_MODES: ReadonlySet<string> = new Set<NativeLiveTextScanMode>([
   'text',
   'barcode',
@@ -413,6 +472,7 @@ export interface NativeKeyEventDetail {
   altKey?: boolean;
   shiftKey?: boolean;
   sequence?: string;
+  source?: 'hardware' | 'macro' | 'trackpad' | string;
 }
 
 export interface NativeNavigateEventDetail {
@@ -1383,11 +1443,16 @@ export interface PocketAgentNativeBridge {
   setPiPMonitor?(active: boolean): void;
   /** PA-358: Sync strictly privacy-minimal generic status into the PiP mini-monitor. */
   syncPiPStatus?(payload: NativePiPStatusSyncPayload): void;
+  /** PA-362: Open the native SwiftUI Git Diff & session artifact reviewer sheet. */
+  openDiffViewer?(options: NativeDiffViewerOpenOptions): void;
+  /** PA-362: Toggle one-finger Touch Trackpad Mode strictly on PTY terminal routes. */
+  setTerminalTrackpadMode?(options: NativeTerminalTrackpadOptions): void;
 }
 
 declare global {
   interface Window {
     __pocketAgentNative?: PocketAgentNativeBridge;
+    pocketAgentNative?: PocketAgentNativeBridge;
   }
 }
 
@@ -1405,6 +1470,7 @@ export const NATIVE_COMMAND_PALETTE_RESYNC_EVENT = 'pocketagent:native-command-p
 export const NATIVE_DROP_EVENT = 'pocketagent:native-drop';
 export const NATIVE_OFFLINE_NOTES_RESYNC_EVENT = 'pocketagent:native-offline-notes-resync';
 export const NATIVE_ATTENTION_INBOX_ACTION_EVENT = 'pocketagent:attention-inbox-action';
+export const NATIVE_DIFF_ASK_AGENT_EVENT = 'pocketagent:native-diff-ask-agent';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 export const VOICE_ASSIST_EVENT = 'pocketagent:open-voice-assist';
 export const OPEN_DAILY_NOTE_EVENT = 'pocketagent:open-daily-note';
@@ -1430,11 +1496,13 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   attentionInbox: false,
   liveTextScanner: false,
   pipStatusMonitor: false,
+  diffViewer: false,
+  terminalControls: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
   if (typeof window === 'undefined') return null;
-  const candidate = window.__pocketAgentNative;
+  const candidate = window.__pocketAgentNative ?? window.pocketAgentNative;
   return candidate && typeof candidate === 'object' ? candidate : null;
 }
 
@@ -2006,6 +2074,91 @@ export const nativeBridge = {
     );
   },
 
+  openDiffViewer(options: NativeDiffViewerOpenOptions): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.diffViewer ||
+      typeof bridge.openDiffViewer !== 'function'
+    ) {
+      return;
+    }
+    if (!options || typeof options !== 'object') return;
+    const sessionId = typeof options.sessionId === 'string' ? options.sessionId.trim() : '';
+    if (!OPAQUE_ID_RE.test(sessionId)) return;
+
+    let hostId: string | undefined;
+    if (typeof options.hostId === 'string') {
+      const trimmedHost = options.hostId.trim();
+      if (trimmedHost) {
+        if (!OPAQUE_ID_RE.test(trimmedHost)) return;
+        hostId = trimmedHost;
+      }
+    }
+
+    let initialPath: string | undefined;
+    if (typeof options.initialPath === 'string') {
+      const cleanPath = options.initialPath.trim().replace(/\\/g, '/');
+      if (cleanPath) {
+        if (
+          cleanPath.startsWith('/') ||
+          /[\x00-\x1f\x7f]/.test(cleanPath) ||
+          utf8ByteLength(cleanPath) > MAX_DIFF_INITIAL_PATH_LENGTH ||
+          cleanPath.split('/').some((seg) => seg === '..')
+        ) {
+          return;
+        }
+        initialPath = cleanPath;
+      }
+    }
+
+    const kind =
+      typeof options.kind === 'string' && VALID_DIFF_VIEWER_KINDS.has(options.kind)
+        ? options.kind
+        : undefined;
+    const initialTab =
+      typeof options.initialTab === 'string' && VALID_DIFF_VIEWER_TABS.has(options.initialTab)
+        ? options.initialTab
+        : undefined;
+    const transport =
+      typeof options.transport === 'string' && VALID_DIFF_VIEWER_TRANSPORTS.has(options.transport)
+        ? options.transport
+        : undefined;
+
+    safeCall(() =>
+      bridge.openDiffViewer?.({
+        sessionId,
+        ...(hostId !== undefined ? { hostId } : {}),
+        ...(initialPath !== undefined ? { initialPath } : {}),
+        ...(kind !== undefined ? { kind } : {}),
+        ...(initialTab !== undefined ? { initialTab } : {}),
+        ...(transport !== undefined ? { transport } : {}),
+      }),
+    );
+  },
+
+  setTerminalTrackpadMode(options: NativeTerminalTrackpadOptions): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.terminalControls ||
+      typeof bridge.setTerminalTrackpadMode !== 'function'
+    ) {
+      return;
+    }
+    if (!options || typeof options !== 'object') return;
+    const mode =
+      typeof options.mode === 'string' && VALID_TERMINAL_TRACKPAD_MODES.has(options.mode)
+        ? options.mode
+        : undefined;
+    safeCall(() =>
+      bridge.setTerminalTrackpadMode?.({
+        enabled: Boolean(options.enabled),
+        ...(mode !== undefined ? { mode } : {}),
+      }),
+    );
+  },
+
   showToast(payload: NativeToastPayload): void {
     const bridge = getNativeBridge();
     if (!bridge || typeof bridge.showToast !== 'function') return;
@@ -2348,6 +2501,59 @@ export const nativeBridge = {
     window.addEventListener(NATIVE_ATTENTION_INBOX_ACTION_EVENT, handler);
     return () => window.removeEventListener(NATIVE_ATTENTION_INBOX_ACTION_EVENT, handler);
   },
+
+  onDiffAskAgent(
+    listener: (
+      detail: NativeDiffAskAgentDetail,
+      event: CustomEvent<NativeDiffAskAgentDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window === 'undefined') return () => {};
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeDiffAskAgentDetail>;
+      const rawDetail = event.detail;
+      if (!rawDetail || typeof rawDetail !== 'object') return;
+      const sessionId =
+        typeof rawDetail.sessionId === 'string' ? rawDetail.sessionId.trim() : '';
+      if (!OPAQUE_ID_RE.test(sessionId)) return;
+      const filePath =
+        typeof rawDetail.filePath === 'string' ? rawDetail.filePath.trim() : '';
+      if (!filePath || filePath.length > MAX_DIFF_INITIAL_PATH_LENGTH) return;
+      const rawPrompt = typeof rawDetail.promptText === 'string' ? rawDetail.promptText : '';
+      const promptText = truncateSafeUnicode(
+        rawPrompt.replace(/\0/g, ''),
+        MAX_DIFF_ASK_AGENT_PROMPT_LENGTH,
+      ).trim();
+      if (!promptText) return;
+      const hostId =
+        typeof rawDetail.hostId === 'string' && OPAQUE_ID_RE.test(rawDetail.hostId.trim())
+          ? rawDetail.hostId.trim()
+          : undefined;
+      const kind: NativeDiffViewerTargetKind =
+        typeof rawDetail.kind === 'string' && VALID_DIFF_VIEWER_KINDS.has(rawDetail.kind)
+          ? rawDetail.kind
+          : 'session';
+      const lineNumber =
+        typeof rawDetail.lineNumber === 'number' &&
+        Number.isInteger(rawDetail.lineNumber) &&
+        rawDetail.lineNumber > 0
+          ? rawDetail.lineNumber
+          : undefined;
+      listener(
+        {
+          sessionId,
+          ...(hostId !== undefined ? { hostId } : {}),
+          kind,
+          filePath,
+          ...(lineNumber !== undefined ? { lineNumber } : {}),
+          promptText,
+        },
+        event,
+      );
+    };
+    window.addEventListener(NATIVE_DIFF_ASK_AGENT_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_DIFF_ASK_AGENT_EVENT, handler);
+  },
 };
 
 /**
@@ -2358,8 +2564,14 @@ export function resolveNativeTerminalSequence(detail: NativeKeyEventDetail): str
   if (typeof detail.sequence === 'string' && detail.sequence.length > 0) {
     return detail.sequence;
   }
-  if (detail.key === 'Escape' && !detail.ctrlKey && !detail.metaKey && !detail.altKey) {
-    return '\x1b';
+  if (!detail.ctrlKey && !detail.metaKey && !detail.altKey) {
+    if (detail.key === 'Escape') return '\x1b';
+    if (detail.key === 'ArrowUp') return '\x1b[A';
+    if (detail.key === 'ArrowDown') return '\x1b[B';
+    if (detail.key === 'ArrowRight') return '\x1b[C';
+    if (detail.key === 'ArrowLeft') return '\x1b[D';
+    if (detail.key === 'PageUp') return '\x1b[5~';
+    if (detail.key === 'PageDown') return '\x1b[6~';
   }
   if (detail.ctrlKey && !detail.metaKey && !detail.altKey && detail.key.length === 1) {
     const lower = detail.key.toLowerCase();
@@ -2384,6 +2596,8 @@ let pendingOpenDailyNote = false;
 const openDailyNoteListeners = new Set<() => void>();
 let pendingScanDocument = false;
 const scanDocumentListeners = new Set<() => void>();
+let pendingDiffAskAgent: NativeDiffAskAgentDetail | null = null;
+const diffAskAgentListeners = new Set<(detail: NativeDiffAskAgentDetail) => void>();
 
 type NetworkChangeListener = (
   detail: NativeNetworkChangeDetail,
@@ -2763,6 +2977,111 @@ export function subscribeScanDocument(listener: () => void): () => void {
   };
 }
 
+function stripTerminalEscapeSequences(raw: string): string {
+  // Strip CSI (`ESC [` ... final byte), OSC (`ESC ]` ... BEL or ST), 2-byte ESC,
+  // and any remaining lone ESC (`\x1b`) so injected sequences like `\x1b[201~`
+  // can never terminate bracketed paste or execute terminal controls.
+  return raw
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '')
+    .replace(/\x1b/g, '');
+}
+
+/**
+ * Formats a diff ask-agent prompt for safe insertion into a PTY terminal input
+ * buffer using bracketed paste (`\x1b[200~ ... \x1b[201~`). Neutralizes all
+ * newlines, carriage returns, escape sequences, and C0/DEL/C1 control
+ * characters so the inserted text can NEVER auto-execute or escape paste mode.
+ */
+export function formatTerminalDiffPromptPaste(
+  promptText: string,
+  maxCodePoints = MAX_TERMINAL_DIFF_PASTE_CODE_POINTS,
+): TerminalDiffPromptPaste | null {
+  if (typeof promptText !== 'string' || !promptText) return null;
+  const noEscapes = stripTerminalEscapeSequences(promptText);
+  const singleLine = noEscapes
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .replace(/ {2,}/g, ' ')
+    .trim();
+  const plainText = truncateSafeUnicode(singleLine, maxCodePoints).trim();
+  if (!plainText) return null;
+  return {
+    plainText,
+    bracketedPaste: `${TERMINAL_BRACKETED_PASTE_START}${plainText}${TERMINAL_BRACKETED_PASTE_END}`,
+  };
+}
+
+function matchesPendingDiffTarget(
+  detail: NativeDiffAskAgentDetail,
+  targetSessionId: string,
+  targetHostId?: string | null,
+): boolean {
+  const expectedKey =
+    detail.kind === 'planner' ? `planner_${detail.sessionId}` : detail.sessionId;
+  if (targetSessionId !== detail.sessionId && targetSessionId !== expectedKey) {
+    return false;
+  }
+  const detailHost = detail.hostId?.trim() || null;
+  const targetHost = targetHostId?.trim() || null;
+  if (detailHost && targetHost && detailHost !== targetHost) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * PA-362: Delivers a line-level "Ask Agent about this line" draft prefill from
+ * `NativeDiffViewerView` into the matching session composer (`PromptBox`) or
+ * PTY terminal (`TerminalPage`, bracketed paste without submitting).
+ * Strictly pre-fills — NEVER auto-sends. Strict no-op in browsers.
+ */
+export function requestDiffAskAgent(detail: NativeDiffAskAgentDetail): void {
+  pendingDiffAskAgent = detail;
+  for (const listener of [...diffAskAgentListeners]) {
+    listener(detail);
+  }
+}
+
+export function peekPendingDiffAskAgent(
+  targetSessionId: string,
+  targetHostId?: string | null,
+): NativeDiffAskAgentDetail | null {
+  if (!pendingDiffAskAgent) return null;
+  if (!matchesPendingDiffTarget(pendingDiffAskAgent, targetSessionId, targetHostId)) {
+    return null;
+  }
+  return pendingDiffAskAgent;
+}
+
+export function consumePendingDiffAskAgent(
+  targetSessionId: string,
+  targetHostId?: string | null,
+): NativeDiffAskAgentDetail | null {
+  if (!pendingDiffAskAgent) return null;
+  if (!matchesPendingDiffTarget(pendingDiffAskAgent, targetSessionId, targetHostId)) {
+    return null;
+  }
+  const value = pendingDiffAskAgent;
+  pendingDiffAskAgent = null;
+  return value;
+}
+
+export function clearPendingDiffAskAgent(): void {
+  pendingDiffAskAgent = null;
+}
+
+export function subscribeDiffAskAgent(
+  listener: (detail: NativeDiffAskAgentDetail) => void,
+): () => void {
+  if (!isNativeApp()) return () => {};
+  diffAskAgentListeners.add(listener);
+  return () => {
+    diffAskAgentListeners.delete(listener);
+  };
+}
+
 export function resetNativeBridgePendingState(): void {
   pendingQuickCapture = false;
   quickCaptureListeners.clear();
@@ -2774,6 +3093,8 @@ export function resetNativeBridgePendingState(): void {
   openDailyNoteListeners.clear();
   pendingScanDocument = false;
   scanDocumentListeners.clear();
+  pendingDiffAskAgent = null;
+  diffAskAgentListeners.clear();
   networkChangeListeners.clear();
   removeNetworkChangeWindowListener?.();
   removeNetworkChangeWindowListener = null;
@@ -2854,8 +3175,13 @@ export function installNativeBridgeHandlers(): () => void {
     });
   });
 
+  const unsubDiffAskAgent = nativeBridge.onDiffAskAgent((detail) => {
+    requestDiffAskAgent(detail);
+  });
+
   return () => {
     unsubNavigate();
     unsubKey();
+    unsubDiffAskAgent();
   };
 }

@@ -746,6 +746,79 @@ describe('PA-337: server native push routes, auth boundaries, and delivery', () 
     expect(againRes.statusCode).toBe(404);
   });
 
+  it('lists pending structured session permissions over GET /api/sessions/:id/permissions with cookie auth and rejects MCP/unauthenticated/unknown', async () => {
+    testApp = await createTestApp();
+    const session = await testApp.context.sessions.create({
+      agent: 'claude',
+      cwd: testApp.projectDir,
+      cols: 0,
+      rows: 0,
+      transport: 'structured',
+      title: 'Pending permissions read test',
+    });
+
+    (session as unknown as { pending: Map<string, unknown> }).pending.set('perm-read-1', {
+      event: {
+        kind: 'permission_request',
+        id: 'perm-read-1',
+        toolName: 'Bash',
+        input: { command: 'git status && pnpm test' },
+        title: 'Run shell command',
+        displayName: 'Bash',
+        filePath: null,
+        reason: 'Verify test suite',
+        canAllowForSession: true,
+        questions: null,
+      },
+      resolve: () => {},
+    });
+
+    // Unauthenticated caller -> 401
+    const unauthRes = await testApp.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/permissions`,
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    // MCP principal -> 403
+    const internalApi = (
+      testApp.context.mcpServer as unknown as { opts: { deps: { api: InternalApiClient } } }
+    ).opts.deps.api;
+    const mcpRes = await internalApi.request(
+      { id: 'mcp-1', label: 'test-mcp', scopes: [...MCP_SCOPES] },
+      'GET',
+      `/api/sessions/${session.id}/permissions`,
+    );
+    expect(mcpRes.status).toBe(403);
+
+    // Unknown session -> 404
+    const missingRes = await testApp.app.inject({
+      method: 'GET',
+      url: '/api/sessions/nonexistent-session/permissions',
+      headers: { cookie: testApp.cookie },
+    });
+    expect(missingRes.statusCode).toBe(404);
+
+    // Cookie session receives validated permissions list with Cache-Control: no-store
+    const okRes = await testApp.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/permissions`,
+      headers: { cookie: testApp.cookie },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.headers['cache-control']).toBe('no-store');
+    const body = okRes.json() as { permissions: Array<{ id: string; toolName: string; input: Record<string, unknown> }> };
+    expect(body.permissions).toHaveLength(1);
+    expect(body.permissions[0]).toMatchObject({
+      kind: 'permission_request',
+      id: 'perm-read-1',
+      toolName: 'Bash',
+      input: { command: 'git status && pnpm test' },
+      canAllowForSession: true,
+      questions: null,
+    });
+  });
+
   it('hardens client-supplied relayUrl at send time (DNS resolution, private IPs, redirects) while preserving operator env relay behavior', async () => {
     const blockedAddresses = [
       '127.0.0.1',

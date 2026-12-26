@@ -157,6 +157,10 @@ public enum DeepLinkRouter {
         case .scanDocument:
             let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
             return ResolvedRoute(hashRoute: hash, action: .scanDocument)
+
+        case .meetingRecorder:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .meetingRecorder)
         }
     }
 
@@ -187,6 +191,8 @@ public enum DeepLinkRouter {
             return resolve(action: .openInbox, context: context, hostID: hostID)
         case "scan-document", "scandocument", "scan":
             return resolve(action: .scanDocument, context: context, hostID: hostID)
+        case "meeting-recorder", "meetingrecorder", "record-meeting", "meeting":
+            return resolve(action: .meetingRecorder, context: context, hostID: hostID)
         default:
             break
         }
@@ -221,7 +227,7 @@ public enum DeepLinkRouter {
             return resolve(rawRoute: rawRoute, context: context, hostID: hostID)
         case .quickAction(let action, let hostID):
             return resolve(action: action, context: context, hostID: hostID)
-        case .openSwitcher, .prefillServer, .pairServer:
+        case .openSwitcher, .prefillServer, .pairServer, .openDiffViewer:
             return nil
         }
     }

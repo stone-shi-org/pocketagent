@@ -30,6 +30,9 @@ final class ShareComposeViewModel: ObservableObject {
     @Published var toastMessage: String?
     @Published var toastIsError = false
     @Published var isOfflineHint = false
+    /// Non-nil when the selected server requires an mTLS client certificate that
+    /// cannot be accessed from the Share Extension process.
+    @Published var mtlsUnavailableMessage: String?
 
     private let container: ResolvedAppGroupContainer
     private let serverStore: SharedServerSnapshotStore
@@ -37,6 +40,7 @@ final class ShareComposeViewModel: ObservableObject {
     private let queueStore: OfflineCaptureQueueStore
     private let keychain: SharedSessionKeychain
     private let session: URLSession
+    private var profileUsesMTLS = false
 
     init(
         container: ResolvedAppGroupContainer = AppGroupContainerResolver.resolve(),
@@ -75,6 +79,14 @@ final class ShareComposeViewModel: ObservableObject {
 
         if let snapshot = serverStore.load(), let profile = snapshot.activeProfile {
             self.activeProfile = profile
+            self.profileUsesMTLS = snapshot.hasMTLSIdentity(forProfileID: profile.id)
+            let hasLocalMTLSIdentity = profile.origin.map {
+                MTLSIdentityRegistry.shared.currentProvider.hasIdentity(forOrigin: $0)
+            } ?? false
+            self.mtlsUnavailableMessage = MTLSIdentityLifecyclePolicy.extensionAccessError(
+                profileUsesMTLS: self.profileUsesMTLS,
+                hasLocalIdentity: hasLocalMTLSIdentity
+            )
             if let hints = hintsStore.load(forProfileID: profile.id) {
                 self.hosts = hints.hosts.filter(\.enabled)
                 self.vaultsByHost = hints.vaultsByHost
@@ -89,7 +101,9 @@ final class ShareComposeViewModel: ObservableObject {
                 self.selectedVaultID = vaults.first(where: { $0.id == hints.lastVaultID })?.id ?? vaults.first?.id
             }
             self.isLoading = false
-            await refreshLiveMetadata(for: profile)
+            if self.mtlsUnavailableMessage == nil {
+                await refreshLiveMetadata(for: profile)
+            }
         } else {
             self.isLoading = false
         }
@@ -97,17 +111,21 @@ final class ShareComposeViewModel: ObservableObject {
 
     func refreshLiveMetadata(for profile: ServerProfile) async {
         guard let baseURL = profile.url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString),
               let cookieHeader = await keychain.cookieHeader(for: baseURL),
               !cookieHeader.isEmpty else {
             isOfflineHint = true
             return
         }
 
+        let delegate = SameOriginRedirectDelegate(originGuard: originGuard)
         if profile.kind == .hub,
            let req = CaptureRequestBuilder.listHubHostsRequest(baseURLString: profile.urlString, cookieHeader: cookieHeader) {
             do {
-                let (data, resp) = try await session.data(for: req)
-                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                let (data, resp) = try await session.data(for: req, delegate: delegate)
+                if !delegate.didBlockCrossOriginRedirect,
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode) {
                     struct Env: Decodable { let hosts: [SharedHostHint] }
                     if let parsed = try? JSONDecoder().decode(Env.self, from: data) {
                         hosts = parsed.hosts.filter(\.enabled)
@@ -117,27 +135,37 @@ final class ShareComposeViewModel: ObservableObject {
                     }
                 }
             } catch {
+                if MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(error) {
+                    mtlsUnavailableMessage = "This server requires a client certificate — open PocketAgent to send."
+                    return
+                }
                 isOfflineHint = true
             }
         }
 
-        await refreshVaultsAndChats(for: profile, cookieHeader: cookieHeader)
+        await refreshVaultsAndChats(for: profile, cookieHeader: cookieHeader, delegate: delegate)
     }
 
     func onHostChanged() {
         selectedVaultID = availableVaults.first?.id
         liveChats = []
         selectedChatID = ""
-        guard let profile = activeProfile else { return }
+        guard let profile = activeProfile, mtlsUnavailableMessage == nil else { return }
         Task { @MainActor in
             guard let baseURL = profile.url,
+                  let originGuard = OriginGuard(allowedURLString: profile.urlString),
                   let cookie = await keychain.cookieHeader(for: baseURL),
                   !cookie.isEmpty else { return }
-            await refreshVaultsAndChats(for: profile, cookieHeader: cookie)
+            let delegate = SameOriginRedirectDelegate(originGuard: originGuard)
+            await refreshVaultsAndChats(for: profile, cookieHeader: cookie, delegate: delegate)
         }
     }
 
-    private func refreshVaultsAndChats(for profile: ServerProfile, cookieHeader: String) async {
+    private func refreshVaultsAndChats(
+        for profile: ServerProfile,
+        cookieHeader: String,
+        delegate: SameOriginRedirectDelegate
+    ) async {
         let hostForReq = profile.kind == .hub ? selectedHostID : nil
         if let vReq = CaptureRequestBuilder.listVaultsRequest(
             baseURLString: profile.urlString,
@@ -145,8 +173,10 @@ final class ShareComposeViewModel: ObservableObject {
             cookieHeader: cookieHeader
         ) {
             do {
-                let (data, resp) = try await session.data(for: vReq)
-                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                let (data, resp) = try await session.data(for: vReq, delegate: delegate)
+                if !delegate.didBlockCrossOriginRedirect,
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode) {
                     struct Env: Decodable { let vaults: [SharedVaultHint] }
                     if let parsed = try? JSONDecoder().decode(Env.self, from: data) {
                         let key = hostForReq ?? SharedCaptureHints.defaultHostKey
@@ -158,6 +188,10 @@ final class ShareComposeViewModel: ObservableObject {
                     }
                 }
             } catch {
+                if MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(error) {
+                    mtlsUnavailableMessage = "This server requires a client certificate — open PocketAgent to send."
+                    return
+                }
                 isOfflineHint = true
             }
         }
@@ -170,17 +204,24 @@ final class ShareComposeViewModel: ObservableObject {
             req.httpShouldHandleCookies = false
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-            if let (data, resp) = try? await session.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200...299).contains(http.statusCode) {
-                struct ChatRow: Decodable { let id: String; let title: String?; let workspaceName: String? }
-                struct Env: Decodable { let chats: [ChatRow] }
-                if let parsed = try? JSONDecoder().decode(Env.self, from: data) {
-                    liveChats = parsed.chats.prefix(15).map { row in
-                        let label = row.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let fallback = row.workspaceName ?? "Pocket Agent Chat"
-                        return LivePlannerChatOption(id: row.id, label: (label?.isEmpty == false ? label! : fallback))
+            do {
+                let (data, resp) = try await session.data(for: req, delegate: delegate)
+                if !delegate.didBlockCrossOriginRedirect,
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode) {
+                    struct ChatRow: Decodable { let id: String; let title: String?; let workspaceName: String? }
+                    struct Env: Decodable { let chats: [ChatRow] }
+                    if let parsed = try? JSONDecoder().decode(Env.self, from: data) {
+                        liveChats = parsed.chats.prefix(15).map { row in
+                            let label = row.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let fallback = row.workspaceName ?? "Pocket Agent Chat"
+                            return LivePlannerChatOption(id: row.id, label: (label?.isEmpty == false ? label! : fallback))
+                        }
                     }
+                }
+            } catch {
+                if MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(error) {
+                    mtlsUnavailableMessage = "This server requires a client certificate — open PocketAgent to send."
                 }
             }
         }
@@ -188,6 +229,11 @@ final class ShareComposeViewModel: ObservableObject {
 
     func submit() async -> Bool {
         guard let profile = activeProfile, canSubmit else { return false }
+        if let mtlsUnavailableMessage {
+            toastMessage = mtlsUnavailableMessage
+            toastIsError = true
+            return false
+        }
         isSubmitting = true
         toastMessage = nil
         toastIsError = false
@@ -270,7 +316,9 @@ final class ShareComposeViewModel: ObservableObject {
                 urlString: payload.urlString,
                 text: bodyText,
                 title: titleText,
-                attachments: queuedAttachments
+                attachments: queuedAttachments,
+                originSerialized: profile.origin?.serialized,
+                serverLabel: profile.name
             )
             switch queueStore.enqueue(draft) {
             case .enqueued:
@@ -380,7 +428,14 @@ struct ShareComposeRootView: View {
                         Label(profile.name, systemImage: profile.kind == .hub ? "server.rack" : "desktopcomputer")
                             .font(.subheadline.weight(.medium))
                         Spacer()
-                        if viewModel.isOfflineHint {
+                        if viewModel.mtlsUnavailableMessage != nil {
+                            Text("Open App")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(dangerColor.opacity(0.15), in: Capsule())
+                                .foregroundStyle(dangerColor)
+                        } else if viewModel.isOfflineHint {
                             Text("Offline / Queue")
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
@@ -388,6 +443,11 @@ struct ShareComposeRootView: View {
                                 .background(Color.orange.opacity(0.15), in: Capsule())
                                 .foregroundStyle(.orange)
                         }
+                    }
+                    if let mtlsMessage = viewModel.mtlsUnavailableMessage {
+                        Label(mtlsMessage, systemImage: "lock.shield")
+                            .font(.caption)
+                            .foregroundStyle(dangerColor)
                     }
                 }
 

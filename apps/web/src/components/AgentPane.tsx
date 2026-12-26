@@ -2687,6 +2687,26 @@ export function AgentPane({
             {transcript.files.length} file{transcript.files.length === 1 ? '' : 's'} touched
           </button>
         )}
+        {nativeBridge.capabilities.diffViewer && (
+          <button
+            type="button"
+            className="chip"
+            onClick={() => {
+              nativeBridge.haptic('light');
+              nativeBridge.openDiffViewer({
+                sessionId,
+                ...(hubHostId ? { hostId: hubHostId } : {}),
+                kind: 'session',
+                transport: 'structured',
+              });
+            }}
+            aria-label="Open native Git Diff and artifact reviewer"
+            title="Review Git Diff & session artifacts"
+          >
+            <Icon name="code" size={13} />
+            <span>Diff</span>
+          </button>
+        )}
         {showArtifactsUi && (
           <button
             type="button"

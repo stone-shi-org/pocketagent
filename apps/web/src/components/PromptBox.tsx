@@ -106,7 +106,11 @@ import {
   mergeNativeDropIntoDraft,
   nativeDropItemsToFiles,
 } from '../agent/native-drop.js';
-import { nativeBridge } from '../native-bridge.js';
+import {
+  consumePendingDiffAskAgent,
+  nativeBridge,
+  subscribeDiffAskAgent,
+} from '../native-bridge.js';
 
 export {
   extractNextWord,
@@ -1957,6 +1961,28 @@ export function PromptBox({
       }
     });
   }, [active, effectiveDisabled, canAttach, setText]);
+
+  // PA-362: Pre-fill the composer draft when the user taps "Ask Agent about this line"
+  // inside `NativeDiffViewerView` (`pocketagent:native-diff-ask-agent`).
+  // Strictly pre-fills the draft and focuses the textarea — NEVER auto-sends.
+  useEffect(() => {
+    if (!active || !nativeBridge.capabilities.diffViewer) return;
+    const applyAskAgent = (promptText: string): void => {
+      setText((prev) => mergePrefillDraft(prev, promptText));
+      requestAnimationFrame(() => ref.current?.focus());
+    };
+    const pending = consumePendingDiffAskAgent(sessionId);
+    if (pending) {
+      applyAskAgent(pending.promptText);
+    }
+    return subscribeDiffAskAgent((detail) => {
+      const expectedKey =
+        detail.kind === 'planner' ? `planner_${detail.sessionId}` : detail.sessionId;
+      if (sessionId !== detail.sessionId && sessionId !== expectedKey) return;
+      const consumed = consumePendingDiffAskAgent(sessionId);
+      applyAskAgent((consumed ?? detail).promptText);
+    });
+  }, [active, sessionId, setText]);
 
   async function handleScanDocument(): Promise<void> {
     if (!canScanDocument || scanningDocument || disabled || isVoiceRecording || isTranscribing) {

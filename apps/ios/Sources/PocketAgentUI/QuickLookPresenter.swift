@@ -267,6 +267,31 @@ public enum QuickLookPresenter {
 
         func urlSession(
             _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            MTLSChallengeHandler.handleURLSessionChallenge(
+                challenge,
+                originGuard: originGuard,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            MTLSChallengeHandler.handleURLSessionChallenge(
+                challenge,
+                originGuard: originGuard,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
             task: URLSessionTask,
             willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest,

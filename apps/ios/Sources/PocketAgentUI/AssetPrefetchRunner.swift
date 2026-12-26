@@ -5,8 +5,16 @@ import UIKit
 import WebKit
 
 /// Blocks all HTTP redirects during static asset prefetch so a misbehaving
-/// endpoint can never redirect a cache-warming request cross-origin or to `/api/*`.
+/// endpoint can never redirect a cache-warming request cross-origin or to `/api/*`,
+/// and handles mTLS client-certificate challenges strictly for `originGuard`.
 private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let originGuard: OriginGuard
+
+    init(originGuard: OriginGuard) {
+        self.originGuard = originGuard
+        super.init()
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -14,6 +22,31 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
         newRequest request: URLRequest
     ) async -> URLRequest? {
         nil
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        MTLSChallengeHandler.handleURLSessionChallenge(
+            challenge,
+            originGuard: originGuard,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        MTLSChallengeHandler.handleURLSessionChallenge(
+            challenge,
+            originGuard: originGuard,
+            completionHandler: completionHandler
+        )
     }
 }
 
@@ -42,12 +75,11 @@ public final class WebCacheManager: ObservableObject {
     ]
 
     private let defaults: UserDefaults
-    private let redirectDelegate = NoRedirectSessionDelegate()
     private var isConfigured = false
     private var index: PrefetchedAssetIndex
     private var activeTasksByOrigin: [String: Task<Void, Never>] = [:]
 
-    private lazy var prefetchSession: URLSession = {
+    private static func makePrefetchSession(originGuard: OriginGuard) -> URLSession {
         let config = URLSessionConfiguration.default
         config.urlCache = URLCache.shared
         config.requestCachePolicy = .returnCacheDataElseLoad
@@ -57,8 +89,9 @@ public final class WebCacheManager: ObservableObject {
         config.timeoutIntervalForRequest = AssetCacheConfig.requestTimeoutSeconds
         config.timeoutIntervalForResource = AssetCacheConfig.requestTimeoutSeconds * 2
         config.waitsForConnectivity = false
-        return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
-    }()
+        let delegate = NoRedirectSessionDelegate(originGuard: originGuard)
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -112,8 +145,9 @@ public final class WebCacheManager: ObservableObject {
         activeTasksByOrigin[originKey]?.cancel()
         lastPrefetchStatus = .running(targetCount: targets.count)
 
-        let session = prefetchSession
+        let session = Self.makePrefetchSession(originGuard: originGuard)
         let task = Task { [weak self] in
+            defer { session.finishTasksAndInvalidate() }
             var warmedURLs: [URL] = []
             var hitCount = 0
             var failedCount = 0

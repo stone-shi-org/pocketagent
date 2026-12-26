@@ -40,6 +40,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     public let widgetThrottleStore: WidgetRefreshThrottleStore
     public let pendingLaunchStore: SharedPendingLaunchStore
     public let hintsStore: SharedCaptureHintsStore
+    public let entityCacheStore: PocketAgentEntityCacheStore
 
     /// Pending (non-permanently-failed) offline captures scoped to the active server profile.
     @Published public private(set) var pendingCaptureCount: Int = 0
@@ -47,6 +48,9 @@ public final class SharedContainerCoordinator: ObservableObject {
     @Published public private(set) var failedCaptureCount: Int = 0
     /// Queued/failed offline captures belonging to other (non-active) saved servers.
     @Published public private(set) var otherServersCaptureCount: Int = 0
+    /// Unsent captures detached from a removed or URL-changed server (never silently deleted).
+    @Published public private(set) var detachedCaptureCount: Int = 0
+    @Published public private(set) var detachedCaptureItems: [QueuedCaptureItem] = []
     @Published public private(set) var isFlushingCaptures = false
     @Published public private(set) var lastFlushMessage: String?
 
@@ -54,7 +58,9 @@ public final class SharedContainerCoordinator: ObservableObject {
     private let webKitCookies: WebKitSessionCookieProvider
     private let sharedKeychain: SharedSessionKeychain
     private var lastHintsRefresh: [UUID: Date] = [:]
+    private var lastEntityRefresh: [UUID: Date] = [:]
     private var widgetSummaryGeneration: UInt64 = 0
+    private var entityRefreshGeneration: UInt64 = 0
     private var activeProfileID: UUID?
 
     public init(
@@ -69,6 +75,7 @@ public final class SharedContainerCoordinator: ObservableObject {
         self.widgetThrottleStore = WidgetRefreshThrottleStore(paths: container.paths)
         self.pendingLaunchStore = SharedPendingLaunchStore(paths: container.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: container.paths)
+        self.entityCacheStore = PocketAgentEntityCacheStore(paths: container.paths)
         self.session = session
         self.webKitCookies = WebKitSessionCookieProvider()
         self.sharedKeychain = sharedKeychain
@@ -82,10 +89,22 @@ public final class SharedContainerCoordinator: ObservableObject {
 
     public func syncServers(profiles: [ServerProfile], activeProfileID: UUID?) {
         let previousActive = serverSnapshotStore.load()?.activeProfileID
-        let snapshot = SharedServerSnapshot(profiles: profiles, activeProfileID: activeProfileID)
+        let mtlsProfileIDs = Set(
+            profiles
+                .filter { ClientIdentityStore.shared.metadata(forProfileID: $0.id) != nil }
+                .map(\.id)
+        )
+        let snapshot = SharedServerSnapshot(
+            profiles: profiles,
+            activeProfileID: activeProfileID,
+            mtlsProfileIDs: mtlsProfileIDs
+        )
         self.activeProfileID = snapshot.activeProfileID
         if previousActive != snapshot.activeProfileID || profiles.isEmpty {
             widgetSummaryGeneration &+= 1
+            entityRefreshGeneration &+= 1
+            entityCacheStore.clearAll()
+            lastEntityRefresh.removeAll()
         }
         try? serverSnapshotStore.save(snapshot)
         if profiles.isEmpty {
@@ -102,11 +121,15 @@ public final class SharedContainerCoordinator: ObservableObject {
             Task { @MainActor in
                 await syncSessionCookie(for: profile)
                 await refreshCaptureHints(for: profile, force: false)
+                await refreshEntityCache(for: profile, force: false)
                 await refreshWidgetSummary(for: profile)
                 await flushCaptureQueue(for: profile)
             }
         } else {
             widgetSummaryGeneration &+= 1
+            entityRefreshGeneration &+= 1
+            entityCacheStore.clearAll()
+            lastEntityRefresh.removeValue(forKey: profile.id)
             if let origin = profile.origin {
                 sharedKeychain.delete(for: origin)
             }
@@ -139,10 +162,26 @@ public final class SharedContainerCoordinator: ObservableObject {
 
     public func handleServerDeleted(_ profile: ServerProfile) {
         widgetSummaryGeneration &+= 1
+        entityRefreshGeneration &+= 1
         clearSessionCookie(for: profile)
-        queueStore.removeAll(forProfileID: profile.id)
+        ClientIdentityStore.shared.handleServerDeleted(profile)
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: profile,
+            mutation: .deleted
+        )
+        // Preserve unsent captures and active/pending meeting recordings detached to
+        // the removed server's origin until explicit user Export or Discard.
+        _ = queueStore.detachItemsFromServer(
+            forProfileID: profile.id,
+            previousProfileName: profile.name,
+            previousOrigin: profile.origin,
+            reason: detachReason
+        )
         hintsStore.remove(forProfileID: profile.id)
+        entityCacheStore.clear(forProfileID: profile.id)
         lastHintsRefresh.removeValue(forKey: profile.id)
+        lastEntityRefresh.removeValue(forKey: profile.id)
+        LongFormAudioRecorder.shared.handleServerDeleted(profile)
         if widgetSnapshotStore.load()?.profileID == profile.id {
             widgetSnapshotStore.clear()
             widgetThrottleStore.clear()
@@ -154,6 +193,51 @@ public final class SharedContainerCoordinator: ObservableObject {
             profile,
             remainingActiveProfile: remaining
         )
+    }
+
+    /// Cleans up origin-scoped credentials and read-only caches (mirrored cookies,
+    /// hints, entity cache, widget snapshot) when a profile's normalized origin
+    /// changes, while DETACHING (never silently deleting) unsent captures and active
+    /// or pending meeting recordings so they can never be sent to the new origin and
+    /// stay available for Export or explicit user Discard.
+    public func handleServerOriginChanged(previous: ServerProfile, updated: ServerProfile) {
+        guard ServerLifecycleCleanupPolicy.classifyEdit(previous: previous, updated: updated) == .originChanged else {
+            return
+        }
+        widgetSummaryGeneration &+= 1
+        entityRefreshGeneration &+= 1
+        clearSessionCookie(for: previous)
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: previous,
+            mutation: .originChanged
+        )
+        _ = queueStore.detachItemsFromServer(
+            forProfileID: previous.id,
+            previousProfileName: previous.name,
+            previousOrigin: previous.origin,
+            reason: detachReason
+        )
+        hintsStore.remove(forProfileID: previous.id)
+        entityCacheStore.clear(forProfileID: previous.id)
+        lastHintsRefresh.removeValue(forKey: previous.id)
+        lastEntityRefresh.removeValue(forKey: previous.id)
+        LongFormAudioRecorder.shared.handleServerOriginChanged(previous: previous, updated: updated)
+        if widgetSnapshotStore.load()?.profileID == previous.id {
+            widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
+        }
+        refreshPendingCounts()
+        reloadWidgets()
+        WatchConnectivityBridge.shared.handleServerDeleted(
+            previous,
+            remainingActiveProfile: updated
+        )
+    }
+
+    /// Explicitly discards all detached captures belonging to removed or URL-changed servers.
+    public func discardDetachedCaptures() {
+        queueStore.discardDetachedItems()
+        refreshPendingCounts()
     }
 
     /// Computes live active-server vs other-servers capture counts for `profileID`.
@@ -171,6 +255,8 @@ public final class SharedContainerCoordinator: ObservableObject {
         pendingCaptureCount = scoped.activePending
         failedCaptureCount = scoped.activeFailed
         otherServersCaptureCount = scoped.otherServersTotal
+        detachedCaptureCount = scoped.detachedCount
+        detachedCaptureItems = queueStore.detachedItems()
         if let indexErr = queueStore.lastIndexError {
             lastFlushMessage = indexErr
         }
@@ -291,17 +377,20 @@ public final class SharedContainerCoordinator: ObservableObject {
             return
         }
         guard let baseURL = profile.url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString),
               let cookieHeader = await webKitCookies.cookieHeader(for: baseURL),
               !cookieHeader.isEmpty else {
             return
         }
 
+        let delegate = SameOriginRedirectDelegate(originGuard: originGuard)
         var hints = hintsStore.load(forProfileID: profile.id) ?? SharedCaptureHints(profileID: profile.id)
         var didUpdate = false
 
         if profile.kind == .hub,
            let hostsReq = CaptureRequestBuilder.listHubHostsRequest(baseURLString: profile.urlString, cookieHeader: cookieHeader),
-           let (data, resp) = try? await session.data(for: hostsReq),
+           let (data, resp) = try? await session.data(for: hostsReq, delegate: delegate),
+           !delegate.didBlockCrossOriginRedirect,
            let http = resp as? HTTPURLResponse,
            (200...299).contains(http.statusCode) {
             struct HostsEnvelope: Decodable {
@@ -322,7 +411,8 @@ public final class SharedContainerCoordinator: ObservableObject {
             hostID: hostForVaults,
             cookieHeader: cookieHeader
         ),
-           let (data, resp) = try? await session.data(for: vaultsReq),
+           let (data, resp) = try? await session.data(for: vaultsReq, delegate: delegate),
+           !delegate.didBlockCrossOriginRedirect,
            let http = resp as? HTTPURLResponse,
            (200...299).contains(http.statusCode) {
             struct VaultsEnvelope: Decodable {
@@ -342,6 +432,44 @@ public final class SharedContainerCoordinator: ObservableObject {
             hints.updatedAt = Date()
             try? hintsStore.save(hints)
             lastHintsRefresh[profile.id] = Date()
+        }
+    }
+
+    /// Immediately wipes cached dynamic AppEntity metadata (called on logout or server switch).
+    public func clearEntityCache() {
+        entityRefreshGeneration &+= 1
+        entityCacheStore.clearAll()
+        lastEntityRefresh.removeAll()
+    }
+
+    /// Refreshes strictly non-sensitive Hosts, Pocket Agents, and Notes Vaults metadata
+    /// powering dynamic Siri & Shortcuts `AppEntity` pickers (`PA-363`).
+    public func refreshEntityCache(for profile: ServerProfile, force: Bool = false) async {
+        guard AppLockPolicy.allowsEntityQuery(
+            isLocked: AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
+        ) else {
+            return
+        }
+        if !force, let last = lastEntityRefresh[profile.id], Date().timeIntervalSince(last) < 60 {
+            return
+        }
+        let startGeneration = entityRefreshGeneration
+        let targetProfileID = profile.id
+        let refresher = PocketAgentEntityRefresher(
+            store: entityCacheStore,
+            transport: URLSessionHeadlessTransport(),
+            cookieProvider: webKitCookies,
+            lockChecker: RuntimeHeadlessAppLockChecker()
+        )
+        let snapshot = await refresher.refresh(for: profile)
+        guard entityRefreshGeneration == startGeneration,
+              activeProfileID == nil || activeProfileID == targetProfileID else {
+            // Server switched or logged out while request was in flight; ensure cache stays empty.
+            entityCacheStore.clear(forProfileID: targetProfileID)
+            return
+        }
+        if snapshot != nil {
+            lastEntityRefresh[targetProfileID] = Date()
         }
     }
 

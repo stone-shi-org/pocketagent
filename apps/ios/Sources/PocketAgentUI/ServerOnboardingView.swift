@@ -2,6 +2,7 @@
 import PocketAgentCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 public enum ServerOnboardingMode: Identifiable, Equatable {
@@ -60,6 +61,16 @@ public struct ServerOnboardingView: View {
     @State private var pairingTask: Task<Void, Never>?
     @State private var countdownTick: Date = Date()
     @State private var pendingPairingTarget: PendingQRPairingTarget?
+    @State private var draftProfileID: UUID
+    @State private var importedCertificate: MTLSClientIdentityMetadata?
+    @State private var didImportCertDuringDraft = false
+    @State private var didCommitServer = false
+    @State private var showingPKCS12Picker = false
+    @State private var pendingPKCS12Data: Data?
+    @State private var pendingPKCS12FileName: String = ""
+    @State private var showingPassphrasePrompt = false
+    @State private var pkcs12Passphrase: String = ""
+    @State private var mtlsErrorMessage: String?
     @StateObject private var bonjourBrowser = BonjourBrowser()
 
     private let probeClient = HealthProbeClient()
@@ -80,16 +91,33 @@ public struct ServerOnboardingView: View {
         case .initial:
             _urlInput = State(initialValue: "")
             _nameInput = State(initialValue: "")
+            _draftProfileID = State(initialValue: UUID())
+            _importedCertificate = State(initialValue: nil)
         case .add(let prefillURL, let prefillName):
             _urlInput = State(initialValue: prefillURL ?? "")
             _nameInput = State(initialValue: prefillName ?? "")
+            _draftProfileID = State(initialValue: UUID())
+            _importedCertificate = State(initialValue: nil)
         case .pair(let payload):
             _urlInput = State(initialValue: payload.normalizedURLString)
             _nameInput = State(initialValue: payload.name ?? "")
+            _draftProfileID = State(initialValue: UUID())
+            _importedCertificate = State(initialValue: nil)
         case .edit(let profile):
             _urlInput = State(initialValue: profile.urlString)
             _nameInput = State(initialValue: profile.name)
+            _draftProfileID = State(initialValue: profile.id)
+            _importedCertificate = State(initialValue: ClientIdentityStore.shared.metadata(forProfileID: profile.id))
         }
+    }
+
+    private var liveOrigin: Origin? {
+        guard let normalized = liveNormalizedURL else { return nil }
+        return Origin(urlString: normalized)
+    }
+
+    private var isLiveHTTPS: Bool {
+        liveOrigin?.scheme == "https"
     }
 
     private var liveNormalizedURL: String? {
@@ -146,6 +174,15 @@ public struct ServerOnboardingView: View {
                                         probeTask?.cancel()
                                         probeState = .idle
                                     }
+                                    // If a draft cert was imported for a different origin, revoke it
+                                    // immediately so an identity never binds to the wrong host/port.
+                                    if didImportCertDuringDraft,
+                                       let existing = importedCertificate,
+                                       existing.origin != liveOrigin {
+                                        ClientIdentityStore.shared.removeIdentity(forProfileID: draftProfileID)
+                                        importedCertificate = nil
+                                        didImportCertDuringDraft = false
+                                    }
                                 }
 
                             Text("Include https:// or http://. Default ports are 8787 (standalone) and 8788 (Hub).")
@@ -189,6 +226,8 @@ public struct ServerOnboardingView: View {
                         if let notice = liveTransportNotice {
                             transportNoticeCard(notice)
                         }
+
+                        mtlsCertificateCard
 
                         probeResultView
 
@@ -260,8 +299,11 @@ public struct ServerOnboardingView: View {
             .toolbar {
                 if !mode.isInitial, let onCancel {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel", action: onCancel)
-                            .accessibilityIdentifier("onboarding.cancelButton")
+                        Button("Cancel") {
+                            cleanupUnsavedDraftIdentity()
+                            onCancel()
+                        }
+                        .accessibilityIdentifier("onboarding.cancelButton")
                     }
                 }
             }
@@ -269,6 +311,9 @@ public struct ServerOnboardingView: View {
         .onAppear {
             if !mode.isEditing {
                 bonjourBrowser.start()
+            }
+            if case .edit(let existing) = mode {
+                importedCertificate = ClientIdentityStore.shared.metadata(forProfileID: existing.id)
             }
             if case .pair(let payload) = mode, pairingMachine.state == .idle {
                 beginQRPairing(with: payload)
@@ -278,6 +323,8 @@ public struct ServerOnboardingView: View {
             bonjourBrowser.stop()
             probeTask?.cancel()
             cancelQRPairingFlow()
+            clearPendingPKCS12State()
+            cleanupUnsavedDraftIdentity()
         }
         .sheet(isPresented: $showingQRScanner) {
             QRPairingScannerView(
@@ -289,6 +336,30 @@ public struct ServerOnboardingView: View {
                     showingQRScanner = false
                 }
             )
+        }
+        .sheet(isPresented: $showingPKCS12Picker) {
+            PKCS12DocumentPicker(
+                onPicked: { data, fileName in
+                    showingPKCS12Picker = false
+                    mtlsErrorMessage = nil
+                    pendingPKCS12Data = data
+                    pendingPKCS12FileName = fileName
+                    pkcs12Passphrase = ""
+                    showingPassphrasePrompt = true
+                },
+                onError: { message in
+                    showingPKCS12Picker = false
+                    mtlsErrorMessage = message
+                },
+                onCancel: {
+                    showingPKCS12Picker = false
+                }
+            )
+        }
+        .sheet(isPresented: $showingPassphrasePrompt, onDismiss: {
+            clearPendingPKCS12State()
+        }) {
+            mtlsPassphraseSheet
         }
         .interactiveDismissDisabled(mode.isInitial)
     }
@@ -1194,6 +1265,7 @@ public struct ServerOnboardingView: View {
             switch mode {
             case .initial, .add, .pair:
                 saved = try store.add(
+                    id: draftProfileID,
                     name: nameInput,
                     urlString: urlInput,
                     kind: probedKind,
@@ -1201,6 +1273,7 @@ public struct ServerOnboardingView: View {
                     select: true
                 )
             case .edit(let existing):
+                let wasActive = existing.id == store.activeProfileID
                 saved = try store.update(
                     id: existing.id,
                     name: nameInput,
@@ -1208,10 +1281,295 @@ public struct ServerOnboardingView: View {
                     kind: probedKind == .unknown ? existing.kind : probedKind,
                     lastVersion: probedVersion ?? existing.lastVersion
                 )
+                if ServerLifecycleCleanupPolicy.classifyEdit(previous: existing, updated: saved) == .originChanged {
+                    // Real origin change (`scheme`, `host`, or `port` changed): revokes stale
+                    // mTLS cert (preserving a replacement cert already imported for `saved.origin`),
+                    // old cookies, push registration, and read-only caches while DETACHING (never
+                    // silently deleting) unsent captures, meeting recordings, and study updates.
+                    ServerProfileLifecycleCleanup.shared.handleServerOriginChanged(
+                        previous: existing,
+                        updated: saved,
+                        remainingProfiles: store.profiles,
+                        wasActive: wasActive
+                    )
+                }
+                // Same-origin edits (display name, kind, or path-only URL edits) revoke
+                // and discard NOTHING per `ServerLifecycleCleanupPolicy`.
             }
+            SharedContainerCoordinator.shared.syncServers(
+                profiles: store.profiles,
+                activeProfileID: store.activeProfileID
+            )
+            didCommitServer = true
             onComplete?(saved)
         } catch {
             validationError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Optional mTLS Client Certificate UI (PA-365)
+
+    private var mtlsCertificateCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: importedCertificate != nil ? "lock.shield.fill" : "lock.shield")
+                    .foregroundStyle(importedCertificate != nil ? PocketTheme.ok : PocketTheme.textDim)
+                Text("Client Certificate (mTLS · Optional)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PocketTheme.text)
+                Spacer()
+            }
+
+            if let cert = importedCertificate {
+                let originMismatch = liveOrigin != nil && cert.origin != liveOrigin
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(cert.commonName)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                        .lineLimit(1)
+                    Text("SHA-256: \(cert.sha256FingerprintPrefix)… · Bound to \(cert.originSerialized)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(PocketTheme.textDim)
+                        .lineLimit(2)
+                    Text("Stored in device-only Keychain. Never exported or synced to iCloud.")
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.textDim)
+                    if originMismatch {
+                        Text("URL origin changed — saving will revoke this certificate until re-imported for the new origin.")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(PocketTheme.warn)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        mtlsErrorMessage = nil
+                        showingPKCS12Picker = true
+                    } label: {
+                        Label("Replace .p12", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!isLiveHTTPS)
+                    .accessibilityIdentifier("onboarding.mtlsImportButton")
+
+                    Button(role: .destructive) {
+                        ClientIdentityStore.shared.removeIdentity(forProfileID: draftProfileID)
+                        importedCertificate = nil
+                        didImportCertDuringDraft = false
+                        mtlsErrorMessage = nil
+                    } label: {
+                        Label("Remove", systemImage: "trash")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("onboarding.mtlsRemoveButton")
+                }
+            } else {
+                Text("For Cloudflare Zero Trust, Nginx mTLS, or private PKI. Import a .p12 or .pfx identity from Files; stored strictly in this device's Keychain.")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    mtlsErrorMessage = nil
+                    showingPKCS12Picker = true
+                } label: {
+                    Label("Import .p12 / .pfx from Files…", systemImage: "doc.badge.plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .disabled(!isLiveHTTPS)
+                .accessibilityIdentifier("onboarding.mtlsImportButton")
+
+                if !isLiveHTTPS && !urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("Enter an https:// server URL to attach a client certificate.")
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.textDim)
+                }
+            }
+
+            if let mtlsErrorMessage {
+                Text(mtlsErrorMessage)
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.danger)
+                    .accessibilityIdentifier("onboarding.mtlsError")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(PocketTheme.border, lineWidth: 1)
+        )
+        .accessibilityIdentifier("onboarding.mtlsSection")
+    }
+
+    private var mtlsPassphraseSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill")
+                            .foregroundStyle(PocketTheme.accent)
+                        Text(pendingPKCS12FileName.isEmpty ? "Certificate (.p12)" : pendingPKCS12FileName)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+
+                    SecureField("Certificate passphrase (optional)", text: $pkcs12Passphrase)
+                        .textContentType(.password)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.done)
+                        .onSubmit { commitPKCS12Import() }
+                        .accessibilityIdentifier("onboarding.mtlsPassphraseField")
+                } header: {
+                    Text("Unlock PKCS#12 Identity")
+                } footer: {
+                    Text("The passphrase is used only to unlock the archive in memory and is cleared immediately after import. The private key stays strictly in this device's Keychain (never synced to iCloud).")
+                }
+
+                if let mtlsErrorMessage {
+                    Section {
+                        Text(mtlsErrorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(PocketTheme.danger)
+                    }
+                }
+            }
+            .navigationTitle("Import Certificate")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        clearPendingPKCS12State()
+                        showingPassphrasePrompt = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Import") {
+                        commitPKCS12Import()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("onboarding.mtlsPassphraseConfirmButton")
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .preferredColorScheme(.light)
+    }
+
+    private func commitPKCS12Import() {
+        guard let origin = liveOrigin, origin.scheme == "https" else {
+            mtlsErrorMessage = MTLSImportError.httpsRequired.errorDescription
+            return
+        }
+        guard let data = pendingPKCS12Data else {
+            mtlsErrorMessage = MTLSImportError.emptyData.errorDescription
+            return
+        }
+        var passphraseBytes = Array(pkcs12Passphrase.utf8)
+        pkcs12Passphrase = ""
+        defer { MTLSPassphraseZeroizer.zeroize(&passphraseBytes) }
+
+        do {
+            let metadata = try ClientIdentityStore.shared.importPKCS12(
+                data: data,
+                passphraseBytes: &passphraseBytes,
+                forProfileID: draftProfileID,
+                origin: origin
+            )
+            importedCertificate = metadata
+            if !mode.isEditing {
+                didImportCertDuringDraft = true
+            }
+            mtlsErrorMessage = nil
+            clearPendingPKCS12State()
+            showingPassphrasePrompt = false
+        } catch {
+            mtlsErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func clearPendingPKCS12State() {
+        pkcs12Passphrase = ""
+        pendingPKCS12Data = nil
+        pendingPKCS12FileName = ""
+    }
+
+    private func cleanupUnsavedDraftIdentity() {
+        if !mode.isEditing && !didCommitServer && didImportCertDuringDraft {
+            ClientIdentityStore.shared.removeIdentity(forProfileID: draftProfileID)
+            didImportCertDuringDraft = false
+            importedCertificate = nil
+        }
+    }
+}
+
+/// Files.app `UIDocumentPickerViewController` wrapper accepting `.p12` / `.pfx`
+/// client certificates (`asCopy: true`, cleaning up the copied temp file immediately).
+private struct PKCS12DocumentPicker: UIViewControllerRepresentable {
+    let onPicked: (Data, String) -> Void
+    let onError: (String) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPicked: onPicked, onError: onError, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        var types: [UTType] = [.pkcs12]
+        if let pfx = UTType(filenameExtension: "pfx"), !types.contains(pfx) {
+            types.append(pfx)
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPicked: (Data, String) -> Void
+        let onError: (String) -> Void
+        let onCancel: () -> Void
+
+        init(
+            onPicked: @escaping (Data, String) -> Void,
+            onError: @escaping (String) -> Void,
+            onCancel: @escaping () -> Void
+        ) {
+            self.onPicked = onPicked
+            self.onError = onError
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onCancel()
+                return
+            }
+            defer {
+                try? FileManager.default.removeItem(at: url)
+            }
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                if let size = attrs[.size] as? Int, size > ClientIdentityStore.maxPKCS12Bytes {
+                    onError(MTLSImportError.fileTooLarge(maxBytes: ClientIdentityStore.maxPKCS12Bytes).errorDescription ?? "Certificate file is too large.")
+                    return
+                }
+                let data = try Data(contentsOf: url)
+                onPicked(data, url.lastPathComponent)
+            } catch {
+                onError("Could not read selected certificate file: \(error.localizedDescription)")
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
         }
     }
 }

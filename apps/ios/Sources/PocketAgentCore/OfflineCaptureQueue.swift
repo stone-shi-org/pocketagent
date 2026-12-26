@@ -100,6 +100,8 @@ public struct CaptureDraft: Equatable, Sendable {
     public let text: String
     public let title: String?
     public let attachments: [CaptureAttachmentPayload]
+    public let originSerialized: String?
+    public let serverLabel: String?
 
     public init(
         id: UUID = UUID(),
@@ -112,7 +114,9 @@ public struct CaptureDraft: Equatable, Sendable {
         urlString: String? = nil,
         text: String = "",
         title: String? = nil,
-        attachments: [CaptureAttachmentPayload] = []
+        attachments: [CaptureAttachmentPayload] = [],
+        originSerialized: String? = nil,
+        serverLabel: String? = nil
     ) {
         self.id = id
         let trimmedCaptureID = captureID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -126,6 +130,9 @@ public struct CaptureDraft: Equatable, Sendable {
         self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         self.title = SharePayloadExtractor.normalizeTitle(title)
         self.attachments = attachments
+        self.originSerialized = originSerialized?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanServerLabel = serverLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.serverLabel = cleanServerLabel?.isEmpty == true ? nil : cleanServerLabel
     }
 }
 
@@ -156,6 +163,15 @@ public struct QueuedCaptureItem: Codable, Equatable, Hashable, Identifiable, Sen
     public var nextRetryAt: Date?
     public var lastError: String?
     public var status: QueuedCaptureStatus
+    /// Serialized origin (`scheme://host[:port]`) the capture was authored for,
+    /// ensuring an origin edit on `profileID` can never send this capture to a different origin.
+    public var originSerialized: String?
+    /// Non-secret server display label captured when enqueued or detached.
+    public var serverLabel: String?
+    /// Non-nil when the originating server was removed or changed to a different origin.
+    /// Detached items are NEVER silently deleted and NEVER flushed to a different origin;
+    /// they remain visible for explicit user Discard.
+    public var detachedFromServerReason: String?
 
     public init(
         id: UUID = UUID(),
@@ -177,7 +193,10 @@ public struct QueuedCaptureItem: Codable, Equatable, Hashable, Identifiable, Sen
         maxAttempts: Int = CaptureRetryPolicy.default.maxAttempts,
         nextRetryAt: Date? = nil,
         lastError: String? = nil,
-        status: QueuedCaptureStatus = .pending
+        status: QueuedCaptureStatus = .pending,
+        originSerialized: String? = nil,
+        serverLabel: String? = nil,
+        detachedFromServerReason: String? = nil
     ) {
         self.id = id
         let trimmedCaptureID = captureID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -200,6 +219,9 @@ public struct QueuedCaptureItem: Codable, Equatable, Hashable, Identifiable, Sen
         self.nextRetryAt = nextRetryAt
         self.lastError = lastError
         self.status = status
+        self.originSerialized = originSerialized?.lowercased()
+        self.serverLabel = serverLabel
+        self.detachedFromServerReason = detachedFromServerReason
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -223,6 +245,9 @@ public struct QueuedCaptureItem: Codable, Equatable, Hashable, Identifiable, Sen
         case nextRetryAt
         case lastError
         case status
+        case originSerialized
+        case serverLabel
+        case detachedFromServerReason
     }
 
     public init(from decoder: Decoder) throws {
@@ -248,6 +273,13 @@ public struct QueuedCaptureItem: Codable, Equatable, Hashable, Identifiable, Sen
         self.nextRetryAt = try c.decodeIfPresent(Date.self, forKey: .nextRetryAt)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         self.status = try c.decode(QueuedCaptureStatus.self, forKey: .status)
+        self.originSerialized = try c.decodeIfPresent(String.self, forKey: .originSerialized)?.lowercased()
+        self.serverLabel = try c.decodeIfPresent(String.self, forKey: .serverLabel)
+        self.detachedFromServerReason = try c.decodeIfPresent(String.self, forKey: .detachedFromServerReason)
+    }
+
+    public var isDetachedFromServer: Bool {
+        detachedFromServerReason != nil
     }
 
     public var totalAttachmentBytes: Int {
@@ -255,6 +287,7 @@ public struct QueuedCaptureItem: Codable, Equatable, Hashable, Identifiable, Sen
     }
 
     public func isDue(at now: Date) -> Bool {
+        guard !isDetachedFromServer else { return false }
         switch status {
         case .pending, .failedRetryable:
             guard let nextRetryAt else { return true }
@@ -466,26 +499,31 @@ public enum CaptureQueueDedup {
 }
 
 /// Scoped counts of queued offline captures split between the active server
-/// profile (which Retry Now / Discard operate on) and any other saved servers.
+/// profile (which Retry Now / Discard operate on), other saved servers, and
+/// detached captures bound to a removed or URL-changed server.
 public struct ScopedCaptureQueueCounts: Equatable, Hashable, Sendable {
     public static let zero = ScopedCaptureQueueCounts(
         activePending: 0,
         activeFailed: 0,
-        otherServersTotal: 0
+        otherServersTotal: 0,
+        detachedCount: 0
     )
 
     public let activePending: Int
     public let activeFailed: Int
     public let otherServersTotal: Int
+    public let detachedCount: Int
 
     public init(
         activePending: Int = 0,
         activeFailed: Int = 0,
-        otherServersTotal: Int = 0
+        otherServersTotal: Int = 0,
+        detachedCount: Int = 0
     ) {
         self.activePending = max(0, activePending)
         self.activeFailed = max(0, activeFailed)
         self.otherServersTotal = max(0, otherServersTotal)
+        self.detachedCount = max(0, detachedCount)
     }
 
     /// Total queued + failed items belonging to the active server profile.
@@ -494,24 +532,26 @@ public struct ScopedCaptureQueueCounts: Equatable, Hashable, Sendable {
     }
 
     public var allServersTotal: Int {
-        activeTotal + otherServersTotal
+        activeTotal + otherServersTotal + detachedCount
     }
 
     public static func compute(
         from items: [QueuedCaptureItem],
         activeProfileID: UUID?
     ) -> ScopedCaptureQueueCounts {
-        guard let activeProfileID else {
-            return ScopedCaptureQueueCounts(
-                activePending: 0,
-                activeFailed: 0,
-                otherServersTotal: items.count
-            )
-        }
         var activePending = 0
         var activeFailed = 0
         var otherServersTotal = 0
+        var detachedCount = 0
         for item in items {
+            if item.isDetachedFromServer {
+                detachedCount += 1
+                continue
+            }
+            guard let activeProfileID else {
+                otherServersTotal += 1
+                continue
+            }
             if item.profileID == activeProfileID {
                 if item.status == .failedPermanent {
                     activeFailed += 1
@@ -525,7 +565,8 @@ public struct ScopedCaptureQueueCounts: Equatable, Hashable, Sendable {
         return ScopedCaptureQueueCounts(
             activePending: activePending,
             activeFailed: activeFailed,
-            otherServersTotal: otherServersTotal
+            otherServersTotal: otherServersTotal,
+            detachedCount: detachedCount
         )
     }
 }
@@ -588,11 +629,16 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
     }
 
     public func items(forProfileID profileID: UUID) -> [QueuedCaptureItem] {
-        allItems().filter { $0.profileID == profileID }
+        allItems().filter { $0.profileID == profileID && !$0.isDetachedFromServer }
+    }
+
+    public func detachedItems() -> [QueuedCaptureItem] {
+        allItems().filter(\.isDetachedFromServer)
     }
 
     public func pendingCount(forProfileID profileID: UUID? = nil) -> Int {
         allItems().filter { item in
+            guard !item.isDetachedFromServer else { return false }
             if let profileID, item.profileID != profileID { return false }
             return item.status != .failedPermanent
         }.count
@@ -646,8 +692,9 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
 
                 let dedupKey = CaptureQueueDedup.key(for: draft)
 
-                // Deduplicate against any active or retryable item (or permanent within window).
+                // Deduplicate against any active or retryable non-detached item (or permanent within window).
                 if let existing = index.items.first(where: { item in
+                    guard !item.isDetachedFromServer else { return false }
                     guard item.dedupKey == dedupKey || item.captureID == draft.captureID else { return false }
                     if item.status == .pending || item.status == .uploading || item.status == .failedRetryable {
                         return true
@@ -715,7 +762,10 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
                         maxAttempts: policy.maxAttempts,
                         nextRetryAt: nil,
                         lastError: nil,
-                        status: .pending
+                        status: .pending,
+                        originSerialized: draft.originSerialized,
+                        serverLabel: draft.serverLabel,
+                        detachedFromServerReason: nil
                     )
                     index.items.append(item)
                     try saveIndexLocked(index)
@@ -820,12 +870,70 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
     @discardableResult
     public func resetForImmediateRetry(id: UUID, now: Date = Date()) -> QueuedCaptureItem? {
         updateItem(id: id) { item in
+            guard !item.isDetachedFromServer else { return }
             item.status = .pending
             item.attemptCount = 0
             item.connectivityFailureCount = 0
             item.nextRetryAt = nil
             item.lastError = nil
             item.updatedAt = now
+        }
+    }
+
+    /// Detaches queued captures bound to `profileID` when that server's origin changes
+    /// or the server is deleted. Preserves all unsent text and staged attachment files
+    /// (never silently deleting user data) while guaranteeing they can never flush to a
+    /// different origin and remain visible for explicit user Discard.
+    @discardableResult
+    public func detachItemsFromServer(
+        forProfileID profileID: UUID,
+        previousProfileName: String,
+        previousOrigin: Origin?,
+        reason: String,
+        now: Date = Date()
+    ) -> Int {
+        (try? withLockedQueue {
+            var index = try loadIndexLocked()
+            var detachedCount = 0
+            for i in index.items.indices where index.items[i].profileID == profileID && !index.items[i].isDetachedFromServer {
+                if index.items[i].originSerialized == nil {
+                    index.items[i].originSerialized = previousOrigin?.serialized.lowercased()
+                }
+                if index.items[i].serverLabel == nil {
+                    index.items[i].serverLabel = previousProfileName
+                }
+                index.items[i].detachedFromServerReason = reason
+                index.items[i].lastError = reason
+                index.items[i].nextRetryAt = nil
+                index.items[i].status = .pending
+                index.items[i].updatedAt = now
+                detachedCount += 1
+            }
+            if detachedCount > 0 {
+                try saveIndexLocked(index)
+            }
+            return detachedCount
+        }) ?? 0
+    }
+
+    /// Explicitly discards all detached captures belonging to removed or URL-changed servers.
+    public func discardDetachedItems() {
+        _ = try? withLockedQueue {
+            var index = try loadIndexLocked()
+            var kept: [QueuedCaptureItem] = []
+            var changed = false
+            for item in index.items {
+                if item.isDetachedFromServer {
+                    deleteAttachmentFilesLocked(for: item)
+                    changed = true
+                } else {
+                    kept.append(item)
+                }
+            }
+            if changed {
+                index.items = kept
+                try saveIndexLocked(index)
+            }
         }
     }
 
@@ -860,13 +968,19 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
         }
     }
 
-    public func removeAll(forProfileID profileID: UUID) {
+    /// Removes queued captures for `profileID`.
+    ///
+    /// By default (`includeDetached == false`), skips detached items belonging to a
+    /// previous origin so active-server bulk clears (such as Diagnostics "Discard Active
+    /// Captures") never delete preserved previous-server items or their attachment files;
+    /// detached items are removed only via explicit `discardDetachedItems()`.
+    public func removeAll(forProfileID profileID: UUID, includeDetached: Bool = false) {
         _ = try? withLockedQueue {
             var index = try loadIndexLocked()
             var kept: [QueuedCaptureItem] = []
             var changed = false
             for item in index.items {
-                if item.profileID == profileID {
+                if item.profileID == profileID && (includeDetached || !item.isDetachedFromServer) {
                     deleteAttachmentFilesLocked(for: item)
                     changed = true
                 } else {
@@ -1077,7 +1191,22 @@ public struct CaptureQueueFlusher: Sendable {
         var pausedForAuth = false
         var pausedForOffline = false
 
+        let profileOrigin = profile.origin?.serialized.lowercased()
         for candidate in due {
+            guard !candidate.isDetachedFromServer else { continue }
+            if let boundOrigin = candidate.originSerialized,
+               let profileOrigin,
+               boundOrigin != profileOrigin {
+                // Never deliver a capture authored for an older origin to a different origin.
+                _ = store.detachItemsFromServer(
+                    forProfileID: candidate.profileID,
+                    previousProfileName: candidate.serverLabel ?? boundOrigin,
+                    previousOrigin: Origin(urlString: boundOrigin),
+                    reason: "Belongs to \(candidate.serverLabel ?? boundOrigin) (\(boundOrigin)) — server URL changed. Discard explicitly when no longer needed.",
+                    now: now
+                )
+                continue
+            }
             // Re-read & atomically claim under the cross-process lock so another process cannot double-send.
             guard let claimed = store.markUploading(id: candidate.id, now: now) else { continue }
             attempted += 1
@@ -1643,6 +1772,9 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
     }
 
     private func classifyTransportError(_ error: Error, progress: CaptureDeliveryProgress) -> CaptureDeliveryResult {
+        if MTLSIdentityLifecyclePolicy.isClientCertificateTransportError(error) {
+            return .permanentFailure("Client certificate required — open PocketAgent to send.")
+        }
         if Self.isConnectivityError(error) {
             return .connectivityFailure(error.localizedDescription, progress: progress)
         }

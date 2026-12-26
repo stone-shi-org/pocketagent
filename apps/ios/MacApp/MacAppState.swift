@@ -1,0 +1,957 @@
+#if os(macOS)
+import AppKit
+import Combine
+import Foundation
+import PocketAgentCore
+import ServiceManagement
+import SwiftUI
+import UserNotifications
+import WebKit
+
+/// Reads strictly matching PocketAgent session cookies (`pocketagent_sid` / `pocketagent_hub_sid`)
+/// from the app-private macOS Keychain first (zero WebKit boot) and falls back to
+/// `WKWebsiteDataStore.default().httpCookieStore`.
+public struct MacSessionCookieProvider: SessionCookieProvider, Sendable {
+    private let keychain: SharedSessionKeychain
+
+    public init(keychain: SharedSessionKeychain = SharedSessionKeychain(isEnabled: true, accessGroup: nil)) {
+        self.keychain = keychain
+    }
+
+    public func cookieHeader(for url: URL) async -> String? {
+        if let fromKeychain = await keychain.cookieHeader(for: url), !fromKeychain.isEmpty {
+            return fromKeychain
+        }
+        return await fetchFromWebKit(for: url)
+    }
+
+    @MainActor
+    private func fetchFromWebKit(for url: URL) async -> String? {
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        return NativePushCookieFilter.cookieHeader(from: cookies, for: url)
+    }
+}
+
+/// Manages the optional "Launch at Login" preference using macOS 13+ `SMAppService.mainApp`
+/// (zero helper bundle or paid entitlements required).
+@MainActor
+public final class MacLoginItemManager: ObservableObject {
+    @Published public private(set) var isEnabled: Bool = false
+    @Published public private(set) var requiresApproval: Bool = false
+    @Published public private(set) var lastError: String?
+
+    public init() {
+        refreshStatus()
+    }
+
+    public func refreshStatus() {
+        let status = SMAppService.mainApp.status
+        isEnabled = (status == .enabled)
+        requiresApproval = (status == .requiresApproval)
+    }
+
+    public func setEnabled(_ enabled: Bool) {
+        lastError = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+        refreshStatus()
+    }
+}
+
+/// App-wide notification names coordinating active macOS windows and menu commands.
+extension Notification.Name {
+    static let pocketAgentMacReloadActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.reload")
+    static let pocketAgentMacGoBackActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.goBack")
+    static let pocketAgentMacAttentionAction = Notification.Name("com.shifamily.pocketagent.macos.attentionAction")
+}
+
+/// Profile-scoped attention-inbox mutation event so Server A's window never
+/// receives refresh events triggered from Server B.
+struct MacScopedAttentionAction: Sendable {
+    let profileID: UUID
+    let payload: AttentionInboxWebEventPayload
+}
+
+/// Local macOS notification center wrapper (never auto-approves; clicking opens the window).
+@MainActor
+final class MacLocalNotificationManager: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = MacLocalNotificationManager()
+
+    var onOpenRoute: ((String) -> Void)?
+    private var configured = false
+
+    func configure() {
+        guard !configured else { return }
+        configured = true
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+    }
+
+    func post(_ payload: NativeNotificationPayload) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = payload.title
+            content.body = payload.body
+            content.sound = .default
+            content.userInfo = ["url": payload.url]
+
+            let identifier = payload.tag ?? UUID().uuidString
+            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+            center.add(request, withCompletionHandler: nil)
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let route = response.notification.request.content.userInfo["url"] as? String
+        Task { @MainActor in
+            if let route, !route.isEmpty {
+                MacLocalNotificationManager.shared.onOpenRoute?(route)
+            }
+        }
+        completionHandler()
+    }
+}
+
+/// Central `@MainActor` coordinator shared by `MenuBarExtra`, floating `NSPanel`s,
+/// `Settings`, and every native `MacShellWindowView` window.
+///
+/// Privacy & safety invariants:
+/// - Never auto-approves: every approval resolution requires explicit human click (`explicitUserAction == true`).
+/// - Never persists terminal output, raw chat transcripts, or secrets to disk/iCloud/Spotlight/logs.
+/// - Zero paid entitlements: uses local Application Support fallback + app-private Keychain (`accessGroup == nil`).
+@MainActor
+public final class MacAppState: ObservableObject {
+    public let serverStore: ServerStore
+    public let container: ResolvedAppGroupContainer
+    public let queueStore: OfflineCaptureQueueStore
+    public let hintsStore: SharedCaptureHintsStore
+    public let voiceMemoStagingStore: VoiceMemoStagingStore
+    public let keychain: SharedSessionKeychain
+    public let cookieProvider: MacSessionCookieProvider
+    public let attentionInboxStore: AttentionInboxStore
+    public let loginItemManager: MacLoginItemManager
+    public let hotkeyConfigStore: MacHotkeyConfigurationStore
+    public let hotkeyManager: MacGlobalHotkeyManager
+
+    @Published public private(set) var summarySnapshot: WidgetSummarySnapshot?
+    @Published public private(set) var hubHosts: [MacMenuBarHostRow] = []
+    @Published public private(set) var pendingCaptureCount: Int = 0
+    @Published public private(set) var failedCaptureCount: Int = 0
+    @Published public private(set) var isRefreshing = false
+    @Published public private(set) var isFlushingCaptures = false
+    @Published public private(set) var lastFlushMessage: String?
+    @Published public private(set) var hotkeyConfiguration: MacHotkeyConfiguration
+    @Published public private(set) var hotkeyErrorMessage: String?
+
+    /// Strictly in-memory Command Palette index (wiped immediately on logout, server switch, or delete).
+    @Published public private(set) var commandPaletteState = CommandPaletteIndexState(isLocked: false)
+
+    /// Injected from SwiftUI scenes to open new `WindowGroup` windows from `MenuBarExtra` or floating panels.
+    public var openWindowAction: ((WindowLaunchRequest?) -> Void)?
+    /// Injected from `PocketAgentMacApp` to present the floating Quick Capture `NSPanel`.
+    public var openQuickCaptureAction: (() -> Void)?
+    /// Injected from `PocketAgentMacApp` to present the floating Command Palette `NSPanel`.
+    public var openCommandPaletteAction: (() -> Void)?
+
+    private struct RegisteredShellWindow {
+        let id: UUID
+        weak var window: NSWindow?
+        var profileID: UUID?
+        var isBreakout: Bool
+        var focusSequence: UInt64
+        var onNavigate: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
+        var onShowServerSwitcher: (@MainActor () -> Void)?
+    }
+
+    private let summaryClient: WidgetSummaryClient
+    private let transport: HeadlessHTTPTransport
+    private let session: URLSession
+    nonisolated(unsafe) private var pollTask: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
+    private var refreshGeneration: UInt64 = 0
+    private var registeredShellWindows: [UUID: RegisteredShellWindow] = [:]
+    private var shellWindowOrder: [UUID] = []
+    private var focusClock: UInt64 = 0
+    private var pendingServerSwitcherPresentation = false
+
+    public init() {
+        // Zero paid entitlements: always use local Application Support fallback & app-private Keychain.
+        let resolvedContainer = AppGroupContainerResolver.resolve(preferAppGroup: false)
+        let localKeychain = SharedSessionKeychain(isEnabled: true, accessGroup: nil)
+        let provider = MacSessionCookieProvider(keychain: localKeychain)
+        let httpTransport = URLSessionHeadlessTransport()
+        let inboxClient = AttentionInboxClient(transport: httpTransport, cookieProvider: provider)
+
+        self.serverStore = ServerStore()
+        self.container = resolvedContainer
+        self.queueStore = OfflineCaptureQueueStore(paths: resolvedContainer.paths)
+        self.hintsStore = SharedCaptureHintsStore(paths: resolvedContainer.paths)
+        self.voiceMemoStagingStore = VoiceMemoStagingStore(paths: resolvedContainer.paths)
+        self.keychain = localKeychain
+        self.cookieProvider = provider
+        self.attentionInboxStore = AttentionInboxStore(service: inboxClient)
+        self.loginItemManager = MacLoginItemManager()
+        self.hotkeyConfigStore = MacHotkeyConfigurationStore()
+        self.hotkeyManager = MacGlobalHotkeyManager.shared
+        self.transport = httpTransport
+        self.session = .shared
+        self.summaryClient = WidgetSummaryClient(transport: httpTransport, cookieProvider: provider)
+
+        let storedHotkeys = hotkeyConfigStore.load()
+        self.hotkeyConfiguration = storedHotkeys
+
+        // Clean up any stale interrupted uploads or orphaned transient voice files on launch.
+        _ = queueStore.recoverInterruptedUploads(staleAfterSeconds: 180)
+        _ = queueStore.pruneOrphanedAttachmentFiles()
+        _ = voiceMemoStagingStore.pruneStaleFiles()
+
+        configureSharedURLCache()
+        refreshCaptureCounts()
+
+        // Mirror `serverStore` and `attentionInboxStore` changes so menu-bar views stay live.
+        serverStore.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        attentionInboxStore.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        MacLocalNotificationManager.shared.configure()
+        MacLocalNotificationManager.shared.onOpenRoute = { [weak self] route in
+            self?.openRouteInWindow(route, preferNewWindow: false)
+        }
+
+        hotkeyManager.onAction = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .quickCapture:
+                self.openQuickCaptureAction?()
+            case .commandPalette:
+                self.openCommandPaletteAction?()
+            }
+        }
+        applyHotkeyConfiguration(storedHotkeys, persist: false)
+        startPolling()
+    }
+
+    deinit {
+        pollTask?.cancel()
+    }
+
+    // MARK: - Computed Menu-Bar Presentation Model
+
+    public var menuBarStatus: MacMenuBarStatusModel {
+        let liveApprovals: Int?
+        let liveCIFailed: Int?
+        if attentionInboxStore.lastRefreshedAt != nil && attentionInboxStore.isAuthenticated {
+            liveApprovals = attentionInboxStore.approvals.count
+            liveCIFailed = attentionInboxStore.ciFailures.count
+        } else {
+            liveApprovals = nil
+            liveCIFailed = nil
+        }
+        return MacMenuBarStatusFormatter.format(
+            snapshot: summarySnapshot,
+            livePendingApprovals: liveApprovals,
+            liveFailedCICount: liveCIFailed
+        )
+    }
+
+    // MARK: - Polling & Refresh
+
+    public func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshAll()
+                try? await Task.sleep(for: .seconds(20))
+            }
+        }
+    }
+
+    public func refreshAll() async {
+        guard let profile = serverStore.activeProfile else {
+            summarySnapshot = WidgetSummaryMapper.unconfigured()
+            hubHosts = []
+            attentionInboxStore.clearAll()
+            refreshCaptureCounts()
+            return
+        }
+
+        let startGen = refreshGeneration
+        isRefreshing = true
+        defer {
+            if refreshGeneration == startGen {
+                isRefreshing = false
+            }
+        }
+
+        await syncSessionCookie(for: profile)
+
+        let outcome = await summaryClient.fetchSummaryOutcome(
+            for: profile,
+            previous: summarySnapshot,
+            includeCIStatus: true
+        )
+        guard refreshGeneration == startGen, serverStore.activeProfileID == profile.id else {
+            return
+        }
+        summarySnapshot = outcome.snapshot
+
+        if outcome.snapshot.reachability == .online || outcome.snapshot.reachability == .degraded {
+            async let hostsTask: [MacMenuBarHostRow] = fetchHubHostRows(for: profile)
+            async let inboxTask: Void = attentionInboxStore.refresh(for: profile)
+            let fetchedHosts = await hostsTask
+            _ = await inboxTask
+            guard refreshGeneration == startGen, serverStore.activeProfileID == profile.id else {
+                return
+            }
+            hubHosts = fetchedHosts
+            await flushOfflineCaptures(for: profile)
+        } else if outcome.snapshot.reachability == .unauthenticated {
+            hubHosts = []
+            attentionInboxStore.setAuthenticated(false)
+        }
+        refreshCaptureCounts()
+    }
+
+    private func fetchHubHostRows(for profile: ServerProfile) async -> [MacMenuBarHostRow] {
+        guard profile.kind == .hub,
+              let baseURL = profile.url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString),
+              let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+              !cookieHeader.isEmpty,
+              let req = WidgetSummaryClient.makeRequest(for: profile, cookieHeader: cookieHeader) else {
+            return []
+        }
+        do {
+            let (data, http) = try await transport.data(for: req, originGuard: originGuard)
+            guard (200...299).contains(http.statusCode) else { return [] }
+            return MacHubHostSummaryDecoder.decodeHosts(from: data)
+        } catch {
+            return []
+        }
+    }
+
+    // MARK: - Explicit Approval Resolution (NEVER Auto-Approves)
+
+    /// Submits an Allow or Deny decision strictly on explicit user click in `MacMenuBarView`.
+    @discardableResult
+    public func resolveApproval(
+        itemID: String,
+        decision: AttentionApprovalDecision,
+        explicitUserAction: Bool
+    ) async -> AttentionApprovalActionOutcome {
+        guard explicitUserAction else {
+            return .requiresExplicitUserAction
+        }
+        let targetProfile = serverStore.activeProfile
+        let outcome = await attentionInboxStore.resolveApproval(
+            itemID: itemID,
+            decision: decision,
+            explicitUserAction: true,
+            profile: targetProfile
+        )
+        switch outcome {
+        case .resolved(let approvalID, _), .alreadyResolved(let approvalID):
+            if let targetProfile {
+                NotificationCenter.default.post(
+                    name: .pocketAgentMacAttentionAction,
+                    object: MacScopedAttentionAction(
+                        profileID: targetProfile.id,
+                        payload: AttentionInboxWebEventPayload(kind: .approvalResolved, approvalId: approvalID)
+                    )
+                )
+            }
+            await refreshAll()
+        case .requiresInApp(let route):
+            openRouteInWindow(route, preferNewWindow: false, forProfile: targetProfile)
+        case .needsReauth:
+            openMainWindow()
+        case .deniedWhileLocked, .requiresExplicitUserAction, .notPending, .staleGeneration, .failed:
+            break
+        }
+        return outcome
+    }
+
+    @discardableResult
+    public func sendCIFailureToAgent(itemID: String) async -> AttentionCISendOutcome {
+        let targetProfile = serverStore.activeProfile
+        let outcome = await attentionInboxStore.sendCIFailure(
+            itemID: itemID,
+            profile: targetProfile
+        )
+        if case .sent(let watchID, _, let route) = outcome {
+            if let targetProfile {
+                NotificationCenter.default.post(
+                    name: .pocketAgentMacAttentionAction,
+                    object: MacScopedAttentionAction(
+                        profileID: targetProfile.id,
+                        payload: AttentionInboxWebEventPayload(kind: .ciFailureSent, watchId: watchID)
+                    )
+                )
+            }
+            openRouteInWindow(route, preferNewWindow: false, forProfile: targetProfile)
+        }
+        return outcome
+    }
+
+    // MARK: - Session Cookies & Lifecycle Wipes
+
+    public func syncSessionCookie(for profile: ServerProfile) async {
+        guard let url = profile.url, let origin = profile.origin else { return }
+        let allCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let matched = NativePushCookieFilter.matchingSessionCookies(from: allCookies, for: url)
+        guard !matched.isEmpty,
+              let header = HTTPCookie.requestHeaderFields(with: matched)["Cookie"] else {
+            return
+        }
+        let earliestExpiry = matched.compactMap(\.expiresDate).min()
+        keychain.save(cookieHeader: header, for: origin, expiresAt: earliestExpiry)
+    }
+
+    public func handleAuthenticationChanged(_ authenticated: Bool, for profile: ServerProfile?) {
+        guard let profile else { return }
+        if authenticated {
+            commandPaletteState.handleLogin(serverID: profile.id.uuidString)
+            Task { @MainActor [weak self] in
+                await self?.syncSessionCookie(for: profile)
+                await self?.refreshCaptureHints(for: profile)
+                await self?.refreshAll()
+            }
+        } else {
+            refreshGeneration &+= 1
+            if let origin = profile.origin {
+                keychain.delete(for: origin)
+            }
+            attentionInboxStore.setAuthenticated(false)
+            commandPaletteState.handleLogout(serverID: profile.id.uuidString)
+            hubHosts = []
+            summarySnapshot = WidgetSummaryMapper.unauthenticated(profile: profile)
+        }
+    }
+
+    public func selectServer(id: UUID) {
+        let previousID = serverStore.activeProfileID
+        guard serverStore.select(id: id) else { return }
+        if let previousID, previousID != id {
+            refreshGeneration &+= 1
+            commandPaletteState.handleServerSwitched(fromServerID: previousID.uuidString)
+            attentionInboxStore.handleServerSwitched()
+            hubHosts = []
+            summarySnapshot = nil
+        }
+        refreshCaptureCounts()
+        Task { @MainActor [weak self] in
+            await self?.refreshAll()
+        }
+    }
+
+    public func deleteServer(id: UUID) {
+        guard let profile = serverStore.profile(id: id) else { return }
+        refreshGeneration &+= 1
+        if let origin = profile.origin {
+            keychain.delete(for: origin)
+        }
+        ClientIdentityStore.shared.handleServerDeleted(profile)
+        // Follow ServerLifecycleCleanupPolicy: keep unsent captures detached to the
+        // removed server's origin rather than silently deleting them on server delete.
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: profile,
+            mutation: .deleted
+        )
+        _ = queueStore.detachItemsFromServer(
+            forProfileID: id,
+            previousProfileName: profile.name,
+            previousOrigin: profile.origin,
+            reason: detachReason
+        )
+        hintsStore.remove(forProfileID: id)
+        commandPaletteState.handleServerDeleted(serverID: id.uuidString)
+        attentionInboxStore.handleServerDeleted()
+        serverStore.delete(id: id)
+        hubHosts = []
+        summarySnapshot = nil
+        refreshCaptureCounts()
+        Task { @MainActor [weak self] in
+            await self?.refreshAll()
+        }
+    }
+
+    // MARK: - Command Palette In-Memory Index
+
+    public func syncCommandPaletteItems(_ request: CommandPaletteSyncRequest, for profile: ServerProfile) {
+        commandPaletteState.receiveSync(request, forServerID: profile.id.uuidString)
+    }
+
+    public func searchCommandPalette(query: String) -> [CommandPaletteItem] {
+        var candidates: [CommandPaletteItem] = []
+
+        // Built-in macOS quick actions
+        candidates.append(CommandPaletteItem(
+            id: CommandPaletteBuiltInAction.quickCapture.itemID,
+            kind: .action,
+            title: "Quick Capture",
+            subtitle: "Note, clipboard clip, or voice memo (\(hotkeyConfiguration.quickCapture.displayString))",
+            route: "#/",
+            builtInAction: .quickCapture
+        ))
+        candidates.append(CommandPaletteItem(
+            id: CommandPaletteBuiltInAction.openApprovals.itemID,
+            kind: .action,
+            title: "Open Agents & Approvals",
+            subtitle: "Review running agents and pending approvals",
+            route: serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents",
+            builtInAction: .openApprovals
+        ))
+        candidates.append(CommandPaletteItem(
+            id: CommandPaletteBuiltInAction.newWindow.itemID,
+            kind: .action,
+            title: "New PocketAgent Window",
+            subtitle: "Open another PocketAgent window (⌘N)",
+            route: "#/",
+            builtInAction: .newWindow
+        ))
+        candidates.append(CommandPaletteItem(
+            id: CommandPaletteBuiltInAction.switchServer.itemID,
+            kind: .action,
+            title: "Switch Server",
+            subtitle: "Switch or add a PocketAgent server (⌘⇧S)",
+            route: "#/",
+            builtInAction: .switchServer
+        ))
+
+        // Saved servers
+        for profile in serverStore.profiles {
+            let isCurrent = profile.id == serverStore.activeProfileID
+            candidates.append(CommandPaletteItem(
+                id: "server:\(profile.id.uuidString.lowercased())",
+                kind: .server,
+                title: profile.name,
+                subtitle: isCurrent ? "\(profile.kind.displayName) · Active" : profile.kind.displayName,
+                route: "#/",
+                serverProfileID: profile.id
+            ))
+        }
+
+        // Active Hub hosts from live menu-bar summary
+        for host in hubHosts {
+            candidates.append(CommandPaletteItem(
+                id: "host:\(host.id)",
+                kind: .host,
+                title: host.label,
+                subtitle: host.isHealthy ? "\(host.runningAgents) running" : "Offline",
+                route: host.route
+            ))
+        }
+
+        // Strictly in-memory web-synced items (sessions, notes, agents)
+        if let activeID = serverStore.activeProfileID {
+            let webItems = commandPaletteState.visibleItems(forServerID: activeID.uuidString)
+            let existingIDs = Set(candidates.map(\.id))
+            for item in webItems where !existingIDs.contains(item.id) {
+                candidates.append(item)
+            }
+        }
+
+        return CommandPaletteFuzzyMatcher.rank(items: candidates, query: query).map(\.item)
+    }
+
+    // MARK: - Offline Capture Queue & Hints
+
+    public func refreshCaptureCounts() {
+        let counts = queueStore.scopedCounts(forActiveProfileID: serverStore.activeProfileID)
+        pendingCaptureCount = counts.activePending
+        failedCaptureCount = counts.activeFailed
+    }
+
+    public func flushOfflineCaptures(for profile: ServerProfile? = nil) async {
+        guard let targetProfile = profile ?? serverStore.activeProfile, !isFlushingCaptures else {
+            return
+        }
+        guard queueStore.pendingCount(forProfileID: targetProfile.id) > 0 else {
+            refreshCaptureCounts()
+            return
+        }
+        isFlushingCaptures = true
+        defer {
+            isFlushingCaptures = false
+            refreshCaptureCounts()
+        }
+        let captureTransport = URLSessionCaptureTransport(session: session, cookieProvider: cookieProvider)
+        let flusher = CaptureQueueFlusher(store: queueStore, transport: captureTransport)
+        let report = await flusher.flush(for: targetProfile)
+        if report.succeeded > 0 || report.deduplicated > 0 {
+            let synced = report.succeeded + report.deduplicated
+            lastFlushMessage = "Synced \(synced) queued \(synced == 1 ? "capture" : "captures")."
+        } else if report.pausedForAuth {
+            lastFlushMessage = "Sign in to sync pending captures."
+        } else if report.pausedForOffline {
+            lastFlushMessage = "Offline — pending captures will retry automatically."
+        }
+    }
+
+    public func refreshCaptureHints(for profile: ServerProfile) async {
+        guard let baseURL = profile.url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString),
+              let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+              !cookieHeader.isEmpty else {
+            return
+        }
+
+        var hints = hintsStore.load(forProfileID: profile.id) ?? SharedCaptureHints(profileID: profile.id)
+        let redirectGuard = SameOriginRedirectDelegate(originGuard: originGuard)
+
+        if profile.kind == .hub,
+           let hostReq = CaptureRequestBuilder.listHubHostsRequest(
+               baseURLString: profile.urlString,
+               cookieHeader: cookieHeader
+           ),
+           let (data, resp) = try? await session.data(for: hostReq, delegate: redirectGuard),
+           !redirectGuard.didBlockCrossOriginRedirect,
+           let http = resp as? HTTPURLResponse,
+           (200...299).contains(http.statusCode) {
+            struct HostsEnv: Decodable { let hosts: [SharedHostHint] }
+            if let parsed = try? JSONDecoder().decode(HostsEnv.self, from: data) {
+                hints.hosts = parsed.hosts.filter(\.enabled)
+            }
+        }
+
+        let hostIDs: [String?] = profile.kind == .hub
+            ? (hints.hosts.isEmpty ? [nil] : hints.hosts.map { Optional($0.id) })
+            : [nil]
+
+        for hostID in hostIDs.prefix(8) {
+            guard let vaultReq = CaptureRequestBuilder.listVaultsRequest(
+                baseURLString: profile.urlString,
+                hostID: hostID,
+                cookieHeader: cookieHeader
+            ),
+            let (data, resp) = try? await session.data(for: vaultReq, delegate: redirectGuard),
+            !redirectGuard.didBlockCrossOriginRedirect,
+            let http = resp as? HTTPURLResponse,
+            (200...299).contains(http.statusCode) else {
+                continue
+            }
+            struct VaultsEnv: Decodable { let vaults: [SharedVaultHint] }
+            if let parsed = try? JSONDecoder().decode(VaultsEnv.self, from: data) {
+                let key = hostID ?? SharedCaptureHints.defaultHostKey
+                hints.vaultsByHost[key] = parsed.vaults
+            }
+        }
+
+        hints.updatedAt = Date()
+        try? hintsStore.save(hints)
+    }
+
+    // MARK: - Global Hotkey Configuration
+
+    @discardableResult
+    public func updateHotkeyEnabled(_ enabled: Bool) -> Bool {
+        var next = hotkeyConfiguration
+        next.isEnabled = enabled
+        return applyHotkeyConfiguration(next, persist: true)
+    }
+
+    @discardableResult
+    public func updateHotkeyShortcut(rawInput: String, for action: MacHotkeyAction) -> Bool {
+        switch MacHotkeyShortcut.parse(rawInput) {
+        case .failure(let error):
+            hotkeyErrorMessage = error.localizedDescription
+            return false
+        case .success(let shortcut):
+            var next = hotkeyConfiguration
+            if let conflict = next.setShortcut(shortcut, for: action) {
+                hotkeyErrorMessage = conflict.localizedDescription
+                return false
+            }
+            return applyHotkeyConfiguration(next, persist: true)
+        }
+    }
+
+    public func resetHotkeysToDefaults() {
+        var defaults = MacHotkeyConfiguration.default
+        defaults.isEnabled = hotkeyConfiguration.isEnabled
+        _ = applyHotkeyConfiguration(defaults, persist: true)
+    }
+
+    @discardableResult
+    private func applyHotkeyConfiguration(_ config: MacHotkeyConfiguration, persist: Bool) -> Bool {
+        if let validationError = MacHotkeyValidator.validateAssignments(config.assignments) {
+            hotkeyErrorMessage = validationError.localizedDescription
+            return false
+        }
+        hotkeyConfiguration = config
+        if persist {
+            hotkeyConfigStore.save(config)
+        }
+        hotkeyErrorMessage = hotkeyManager.apply(configuration: config)
+        return hotkeyErrorMessage == nil
+    }
+
+    // MARK: - Explicit Shell Window Registry & Profile-Aware Navigation
+
+    func registerShellWindow(
+        id: UUID,
+        window: NSWindow,
+        profileID: UUID?,
+        isBreakout: Bool,
+        onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
+        onShowServerSwitcher: @escaping @MainActor () -> Void
+    ) {
+        pruneClosedShellWindows()
+        let existingSeq = registeredShellWindows[id]?.focusSequence ?? 0
+        let seq: UInt64
+        if existingSeq > 0 {
+            seq = existingSeq
+        } else {
+            focusClock &+= 1
+            seq = focusClock
+        }
+        registeredShellWindows[id] = RegisteredShellWindow(
+            id: id,
+            window: window,
+            profileID: profileID,
+            isBreakout: isBreakout,
+            focusSequence: seq,
+            onNavigate: onNavigate,
+            onShowServerSwitcher: onShowServerSwitcher
+        )
+        if !shellWindowOrder.contains(id) {
+            shellWindowOrder.append(id)
+        }
+    }
+
+    func updateShellWindow(id: UUID, profileID: UUID?, isBreakout: Bool) {
+        pruneClosedShellWindows()
+        guard var entry = registeredShellWindows[id] else { return }
+        entry.profileID = profileID
+        entry.isBreakout = isBreakout
+        registeredShellWindows[id] = entry
+    }
+
+    func markShellWindowFocused(id: UUID) {
+        pruneClosedShellWindows()
+        guard var entry = registeredShellWindows[id] else { return }
+        focusClock &+= 1
+        entry.focusSequence = focusClock
+        registeredShellWindows[id] = entry
+    }
+
+    func unregisterShellWindow(id: UUID) {
+        registeredShellWindows.removeValue(forKey: id)
+        shellWindowOrder.removeAll { $0 == id }
+    }
+
+    func consumePendingServerSwitcherPresentation() -> Bool {
+        guard pendingServerSwitcherPresentation else { return false }
+        pendingServerSwitcherPresentation = false
+        return true
+    }
+
+    private func pruneClosedShellWindows() {
+        let deadIDs = registeredShellWindows.compactMap { id, entry in
+            entry.window == nil ? id : nil
+        }
+        for id in deadIDs {
+            registeredShellWindows.removeValue(forKey: id)
+            shellWindowOrder.removeAll { $0 == id }
+        }
+    }
+
+    private static func isExcludedSystemOrMenuBarWindow(_ window: NSWindow) -> Bool {
+        if window.level != .normal {
+            return true
+        }
+        if window.identifier?.rawValue == "com_apple_SwiftUI_Settings_window" {
+            return true
+        }
+        let className = String(describing: type(of: window))
+        if className.contains("StatusBar") || className.contains("MenuBarExtra") {
+            return true
+        }
+        return false
+    }
+
+    private func shellWindowCandidates() -> [MacShellWindowCandidate] {
+        pruneClosedShellWindows()
+        return shellWindowOrder.compactMap { id -> MacShellWindowCandidate? in
+            guard let entry = registeredShellWindows[id],
+                  let window = entry.window else {
+                return nil
+            }
+            return MacShellWindowCandidate(
+                windowID: id,
+                profileID: entry.profileID,
+                isBreakout: entry.isBreakout,
+                isVisible: window.isVisible && !window.isMiniaturized,
+                canBecomeMain: window.canBecomeMain,
+                isPanel: window is NSPanel,
+                isSystemOrMenuBarWindow: Self.isExcludedSystemOrMenuBarWindow(window),
+                isKeyOrMain: window.isKeyWindow || window.isMainWindow,
+                focusSequence: entry.focusSequence
+            )
+        }
+    }
+
+    public func openMainWindow(request: WindowLaunchRequest? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let request {
+            openWindowAction?(request)
+            return
+        }
+
+        let activeProfile = serverStore.activeProfile
+        let decision = MacWindowRoutingPolicy.selectWindowForMainFocus(
+            candidates: shellWindowCandidates(),
+            activeProfileID: activeProfile?.id
+        )
+        switch decision {
+        case .reuseWindow(let windowID):
+            if let window = registeredShellWindows[windowID]?.window {
+                window.makeKeyAndOrderFront(nil)
+                markShellWindowFocused(id: windowID)
+                return
+            }
+        case .openNewWindow:
+            break
+        }
+
+        if let activeProfile {
+            openNewWindow(url: activeProfile.url, isBreakout: false, profileID: activeProfile.id)
+        } else {
+            openWindowAction?(nil)
+        }
+    }
+
+    public func openServerSwitcherInWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        let activeProfile = serverStore.activeProfile
+        let decision = MacWindowRoutingPolicy.selectWindowForMainFocus(
+            candidates: shellWindowCandidates(),
+            activeProfileID: activeProfile?.id
+        )
+        if case .reuseWindow(let windowID) = decision,
+           let entry = registeredShellWindows[windowID],
+           let window = entry.window {
+            window.makeKeyAndOrderFront(nil)
+            markShellWindowFocused(id: windowID)
+            entry.onShowServerSwitcher?()
+            return
+        }
+
+        pendingServerSwitcherPresentation = true
+        if let activeProfile {
+            openNewWindow(url: activeProfile.url, isBreakout: false, profileID: activeProfile.id)
+        } else {
+            openWindowAction?(nil)
+        }
+    }
+
+    public func openNewWindow(url: URL? = nil, isBreakout: Bool = false, profileID: UUID? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        let resolvedProfileID = profileID ?? serverStore.activeProfileID
+        if let url {
+            let req = WindowLaunchRequest(
+                profileID: resolvedProfileID,
+                urlString: url.absoluteString,
+                isBreakout: isBreakout
+            )
+            openWindowAction?(req)
+        } else if let targetProfile = resolvedProfileID.flatMap({ serverStore.profile(id: $0) }) ?? serverStore.activeProfile {
+            let req = WindowLaunchRequest(
+                profileID: targetProfile.id,
+                urlString: targetProfile.urlString,
+                isBreakout: isBreakout
+            )
+            openWindowAction?(req)
+        } else {
+            openWindowAction?(nil)
+        }
+    }
+
+    public func openRouteInWindow(
+        _ hashOrPath: String,
+        preferNewWindow: Bool,
+        forProfile explicitProfile: ServerProfile? = nil
+    ) {
+        guard let profile = explicitProfile ?? serverStore.activeProfile else {
+            openMainWindow()
+            return
+        }
+        let targetURL = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hashOrPath)
+            ?? profile.url
+        let isBreakoutRoute = targetURL.map(URLRoutingPolicy.isBreakoutOrMultiWindowURL) ?? false
+
+        let decision = MacWindowRoutingPolicy.selectWindowForRoute(
+            candidates: shellWindowCandidates(),
+            targetProfileID: profile.id,
+            preferNewWindow: preferNewWindow || isBreakoutRoute
+        )
+
+        if case .reuseWindow(let windowID) = decision,
+           let entry = registeredShellWindows[windowID],
+           let window = entry.window,
+           entry.profileID == profile.id {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            markShellWindowFocused(id: windowID)
+            if let normalized = DeepLinkRouter.normalizeHashRoute(hashOrPath) {
+                entry.onNavigate?(NativeNavigateEventPayload(route: normalized), targetURL, profile.id)
+            }
+            return
+        }
+
+        if let targetURL {
+            openNewWindow(
+                url: targetURL,
+                isBreakout: isBreakoutRoute,
+                profileID: profile.id
+            )
+        } else {
+            openMainWindow()
+        }
+    }
+
+    /// Clears `URLCache.shared` and WebKit's disk/memory/fetch caches while
+    /// preserving `HttpOnly` login cookies in `WKWebsiteDataStore.default()`.
+    public func clearWebCachePreservingCookies() async {
+        URLCache.shared.removeAllCachedResponses()
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeFetchCache,
+        ]
+        await WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast)
+    }
+
+    private func configureSharedURLCache() {
+        URLCache.shared = URLCache(
+            memoryCapacity: 16 * 1024 * 1024,
+            diskCapacity: 100 * 1024 * 1024,
+            diskPath: "PocketAgentMacURLCache"
+        )
+    }
+}
+#endif

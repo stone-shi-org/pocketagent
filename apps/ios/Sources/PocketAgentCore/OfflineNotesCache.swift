@@ -1064,6 +1064,13 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
     public var conflictActorLabel: String?
     public let createdAt: Date
     public var updatedAt: Date
+    /// Serialized origin (`scheme://host[:port]`) where this offline study edit was made.
+    public var originSerialized: String?
+    /// Non-secret display label of the originating server.
+    public var serverLabel: String?
+    /// Non-nil when the originating server was removed or changed to a different origin.
+    /// Detached updates are NEVER silently deleted and NEVER flushed to a different origin.
+    public var detachedFromServerReason: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -1084,6 +1091,9 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
         case conflictActorLabel
         case createdAt
         case updatedAt
+        case originSerialized
+        case serverLabel
+        case detachedFromServerReason
     }
 
     public init(
@@ -1104,7 +1114,10 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
         conflictServerVersion: String? = nil,
         conflictActorLabel: String? = nil,
         createdAt: Date = Date(),
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil,
+        originSerialized: String? = nil,
+        serverLabel: String? = nil,
+        detachedFromServerReason: String? = nil
     ) {
         self.id = id
         self.serverId = serverId.lowercased()
@@ -1124,6 +1137,9 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
         self.conflictActorLabel = conflictActorLabel
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+        self.originSerialized = originSerialized?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.serverLabel = serverLabel
+        self.detachedFromServerReason = detachedFromServerReason
     }
 
     /// Backward-compatible decoder defaulting `revision` to `1` for persisted queue
@@ -1150,6 +1166,13 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
         self.conflictActorLabel = try container.decodeIfPresent(String.self, forKey: .conflictActorLabel)
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        self.originSerialized = try container.decodeIfPresent(String.self, forKey: .originSerialized)?.lowercased()
+        self.serverLabel = try container.decodeIfPresent(String.self, forKey: .serverLabel)
+        self.detachedFromServerReason = try container.decodeIfPresent(String.self, forKey: .detachedFromServerReason)
+    }
+
+    public var isDetachedFromServer: Bool {
+        detachedFromServerReason != nil
     }
 
     public var noteKey: String {
@@ -1424,7 +1447,15 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         let items = loadEnvelopeLocked().items
         guard let serverID else { return items }
         let key = serverID.lowercased()
-        return items.filter { $0.serverId == key }
+        return items.filter { $0.serverId == key && !$0.isDetachedFromServer }
+    }
+
+    public func detachedItems() -> [QueuedMasteryUpdate] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadEnvelopeLocked().items
+            .filter(\.isDetachedFromServer)
+            .sorted { $0.createdAt < $1.createdAt }
     }
 
     /// Enqueues or coalesces a mastery/review update for `(serverId, hostId, vaultId, path)`.
@@ -1442,6 +1473,8 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         lastReviewed: String? = nil,
         nextReview: String? = nil,
         baseVersion: String? = nil,
+        originSerialized: String? = nil,
+        serverLabel: String? = nil,
         now: Date = Date()
     ) -> QueuedMasteryUpdate? {
         guard let cleanPath = OfflineNoteRequestValidator.normalizeMarkdownPath(path) else {
@@ -1459,7 +1492,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         var envelope = loadEnvelopeLocked()
         let noteKey = "\(normalizedServerID)|\(hostId ?? "")|\(vaultId)|\(cleanPath)"
 
-        if let existingIdx = envelope.items.firstIndex(where: { $0.noteKey == noteKey }) {
+        if let existingIdx = envelope.items.firstIndex(where: { $0.noteKey == noteKey && !$0.isDetachedFromServer }) {
             var updated = envelope.items[existingIdx]
             updated.noteTitle = noteTitle
             updated.mastery = max(OfflineNotesLimits.minMasteryLevel, min(OfflineNotesLimits.maxMasteryLevel, mastery))
@@ -1471,6 +1504,12 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
             }
             if updated.baseVersion == nil, let baseVersion {
                 updated.baseVersion = baseVersion
+            }
+            if updated.originSerialized == nil, let originSerialized {
+                updated.originSerialized = originSerialized.lowercased()
+            }
+            if updated.serverLabel == nil, let serverLabel {
+                updated.serverLabel = serverLabel
             }
             updated.revision += 1
             updated.status = .pending
@@ -1501,7 +1540,9 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
             revision: 1,
             status: .pending,
             createdAt: now,
-            updatedAt: now
+            updatedAt: now,
+            originSerialized: originSerialized,
+            serverLabel: serverLabel
         )
         envelope.items.append(item)
         try? saveEnvelopeLocked(envelope)
@@ -1545,13 +1586,47 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         }
     }
 
-    public func wipeServer(serverID: String) {
+    /// Detaches unsent study updates bound to `serverID` when the server's origin changes
+    /// or the server is deleted. Preserves unsent user study progress (never silently deleting
+    /// it) while guaranteeing detached updates can never flush to a different origin.
+    @discardableResult
+    public func detachItemsFromServer(
+        serverID: String,
+        previousProfileName: String,
+        previousOrigin: Origin?,
+        reason: String,
+        now: Date = Date()
+    ) -> Int {
         lock.lock()
         defer { lock.unlock() }
         let key = serverID.lowercased()
         var envelope = loadEnvelopeLocked()
+        var count = 0
+        for idx in envelope.items.indices where envelope.items[idx].serverId == key && !envelope.items[idx].isDetachedFromServer {
+            if envelope.items[idx].originSerialized == nil {
+                envelope.items[idx].originSerialized = previousOrigin?.serialized.lowercased()
+            }
+            if envelope.items[idx].serverLabel == nil {
+                envelope.items[idx].serverLabel = previousProfileName
+            }
+            envelope.items[idx].detachedFromServerReason = reason
+            envelope.items[idx].lastError = reason
+            envelope.items[idx].updatedAt = now
+            count += 1
+        }
+        if count > 0 {
+            try? saveEnvelopeLocked(envelope)
+        }
+        return count
+    }
+
+    /// Explicitly discards all detached study updates belonging to removed or URL-changed servers.
+    public func discardDetachedItems() {
+        lock.lock()
+        defer { lock.unlock() }
+        var envelope = loadEnvelopeLocked()
         let before = envelope.items.count
-        envelope.items.removeAll { $0.serverId == key }
+        envelope.items.removeAll(where: \.isDetachedFromServer)
         if envelope.items.count != before {
             if envelope.items.isEmpty {
                 try? fileManager.removeItem(at: queueFileURL)
@@ -1561,10 +1636,51 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         }
     }
 
-    public func wipeAll() {
+    /// Wipes study updates for `serverID`.
+    ///
+    /// By default (`includeDetached == false`), preserves items detached from a removed
+    /// or URL-changed server so logout (including right after an origin edit when the
+    /// new origin is not yet signed in) never silently destroys preserved user edits;
+    /// detached items are removed only via explicit `discardDetachedItems()`.
+    public func wipeServer(serverID: String, includeDetached: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
-        try? fileManager.removeItem(at: queueFileURL)
+        let key = serverID.lowercased()
+        var envelope = loadEnvelopeLocked()
+        let before = envelope.items.count
+        envelope.items.removeAll { item in
+            item.serverId == key && (includeDetached || !item.isDetachedFromServer)
+        }
+        if envelope.items.count != before {
+            if envelope.items.isEmpty {
+                try? fileManager.removeItem(at: queueFileURL)
+            } else {
+                try? saveEnvelopeLocked(envelope)
+            }
+        }
+    }
+
+    /// Wipes queued study updates across all servers.
+    ///
+    /// By default (`includeDetached == false`), preserves detached items belonging to
+    /// removed or URL-changed servers so toggling the offline cache OFF never silently
+    /// destroys preserved unsent edits; detached items are removed only via explicit
+    /// `discardDetachedItems()`.
+    public func wipeAll(includeDetached: Bool = false) {
+        lock.lock()
+        defer { lock.unlock() }
+        if includeDetached {
+            try? fileManager.removeItem(at: queueFileURL)
+            return
+        }
+        var envelope = loadEnvelopeLocked()
+        let before = envelope.items.count
+        envelope.items.removeAll { !$0.isDetachedFromServer }
+        if envelope.items.isEmpty {
+            try? fileManager.removeItem(at: queueFileURL)
+        } else if envelope.items.count != before {
+            try? saveEnvelopeLocked(envelope)
+        }
     }
 
     /// Flushes due queued mastery updates for `profile` via `transport`.
@@ -1610,11 +1726,24 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         var pausedForAuth = false
         var pausedForOffline = false
 
+        let targetOrigin = profile.origin?.serialized.lowercased()
         for candidateID in dueIDs {
             if Task.isCancelled { break }
             // Re-read the latest queued snapshot right before sending so we send the
-            // freshest revision (and skip items wiped/removed while an earlier item ran).
+            // freshest revision (and skip items wiped/removed/detached while an earlier item ran).
             guard let sentItem = currentDueItem(id: candidateID, serverID: serverID) else {
+                continue
+            }
+            if let boundOrigin = sentItem.originSerialized,
+               let targetOrigin,
+               boundOrigin != targetOrigin {
+                _ = detachItemsFromServer(
+                    serverID: serverID,
+                    previousProfileName: sentItem.serverLabel ?? boundOrigin,
+                    previousOrigin: Origin(urlString: boundOrigin),
+                    reason: "Belongs to \(sentItem.serverLabel ?? boundOrigin) (\(boundOrigin)) — server URL changed. Discard explicitly when no longer needed.",
+                    now: now
+                )
                 continue
             }
             let sentRevision = sentItem.revision
@@ -1732,7 +1861,9 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return loadEnvelopeLocked().items.filter {
-            $0.serverId == serverID && ($0.status == .pending || $0.status == .failedRetryable)
+            $0.serverId == serverID
+                && !$0.isDetachedFromServer
+                && ($0.status == .pending || $0.status == .failedRetryable)
         }.count
     }
 
@@ -1740,6 +1871,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let item = loadEnvelopeLocked().items.first(where: { $0.id == id && $0.serverId == serverID }),
+              !item.isDetachedFromServer,
               item.status == .pending || item.status == .failedRetryable else {
             return nil
         }

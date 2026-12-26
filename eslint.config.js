@@ -78,6 +78,7 @@ export default tseslint.config(
       'apps/hub/scripts/**',
       'apps/extension/scripts/**',
       'apps/extension/vite.config.ts',
+      'apps/ios/scripts/**/*.mjs',
       'scripts/**',
       '*.config.js',
       '*.config.ts',

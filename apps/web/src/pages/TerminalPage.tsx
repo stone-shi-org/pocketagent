@@ -32,7 +32,7 @@ import {
   isMissingAdoptTargetError,
   RecreateShellDialog,
 } from '../components/RecreateShellDialog.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { useVisualViewportBox } from '../hooks/useVisualViewportBox.js';
 import { computeCursorScrollTop } from '../terminal/viewport.js';
 import {
@@ -46,10 +46,18 @@ import {
 } from '../agent/window-title.js';
 import {
   acquireNativeKeepAwake,
+  consumePendingDiffAskAgent,
   isNativeApp,
   nativeBridge,
+  peekPendingDiffAskAgent,
   resolveNativeTerminalSequence,
+  subscribeDiffAskAgent,
 } from '../native-bridge.js';
+import {
+  deliverTerminalDiffPrompt,
+  type TerminalDiffPromptNotice,
+} from '../agent/terminal-diff-prompt.js';
+import { copyText } from '../agent/clipboard.js';
 
 interface Props {
   sessionId: string;
@@ -95,6 +103,7 @@ export function TerminalPage({
 }: Props): JSX.Element {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   const [coarse] = useState(
     () =>
       typeof window !== 'undefined' &&
@@ -173,6 +182,9 @@ export function TerminalPage({
   const [stopping, setStopping] = useState(false);
   const [reattaching, setReattaching] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
+  const [trackpadEnabled, setTrackpadEnabled] = useState(false);
+  const [undeliveredDiffPrompt, setUndeliveredDiffPrompt] =
+    useState<TerminalDiffPromptNotice | null>(null);
   const [recreatePrompt, setRecreatePrompt] = useState<{
     sessionName: string;
     cwd: string;
@@ -221,8 +233,15 @@ export function TerminalPage({
       }
       const seq = resolveNativeTerminalSequence(detail);
       if (seq && connRef.current) {
+        const isTouchSource = detail.source === 'macro' || detail.source === 'trackpad';
+        const wasFocused = Boolean(
+          term?.textarea && typeof document !== 'undefined' && document.activeElement === term.textarea,
+        );
         connRef.current.sendInput(seq);
-        term?.focus();
+        // Touch macros and trackpad slides should not raise the soft keyboard if dismissed.
+        if (!isTouchSource || wasFocused) {
+          term?.focus();
+        }
         event.preventDefault();
       }
     });
@@ -242,6 +261,7 @@ export function TerminalPage({
     fitRef.current = bundle.fit;
 
     setNotice(null);
+    setUndeliveredDiffPrompt(null);
     truncatedFromSeqRef.current = null;
 
     // Plain closure variable, not a ref: every handler below is recreated
@@ -544,6 +564,17 @@ export function TerminalPage({
     return acquireNativeKeepAwake();
   }, [keepAwake, active, keepAwakeAlive, connection]);
 
+  // PA-362: Opt-in native Touch Trackpad Mode — enabled strictly while this
+  // PTY terminal is active & connected, always reset on unmount/disconnect.
+  useEffect(() => {
+    if (!nativeBridge.capabilities.terminalControls) return;
+    const shouldEnable = trackpadEnabled && active && keepAwakeAlive && connection === 'connected';
+    nativeBridge.setTerminalTrackpadMode({ enabled: shouldEnable });
+    return () => {
+      nativeBridge.setTerminalTrackpadMode({ enabled: false });
+    };
+  }, [trackpadEnabled, active, keepAwakeAlive, connection]);
+
   // ---- Responsive sizing ---------------------------------------------------
   const applyFit = useCallback((force = false) => {
     const fit = fitRef.current;
@@ -608,6 +639,62 @@ export function TerminalPage({
       window.visualViewport?.removeEventListener('resize', schedule);
     };
   }, [applyFit]);
+
+  // PA-362: Deliver "Ask Agent about this line" diff references into this PTY
+  // terminal via safe bracketed paste (`\x1b[200~ ... \x1b[201~`, zero newlines
+  // or control characters — NEVER auto-submits). If the session is exited, never
+  // send input or claim success; surface an explicit Copy fallback notice.
+  const deliverPendingDiffPrompt = useCallback(
+    (incoming?: ReturnType<typeof peekPendingDiffAskAgent>) => {
+      if (!nativeBridge.capabilities.diffViewer) return;
+      const candidate = incoming ?? peekPendingDiffAskAgent(sessionId, hubHostId);
+      const aliveNow = !isTerminalStatus(status);
+      deliverTerminalDiffPrompt({
+        sessionId,
+        hubHostId,
+        active,
+        alive: aliveNow,
+        connection,
+        canSendInput: connRef.current !== null,
+        candidate,
+        consumePending: () => consumePendingDiffAskAgent(sessionId, hubHostId),
+        sendInput: (bracketedPaste) => {
+          const term = termRef.current;
+          const wasFocused = Boolean(
+            term?.textarea &&
+              typeof document !== 'undefined' &&
+              document.activeElement === term.textarea,
+          );
+          connRef.current?.sendInput(bracketedPaste);
+          if (wasFocused) {
+            term?.focus();
+          }
+        },
+        onInserted: ({ location }) => {
+          setUndeliveredDiffPrompt(null);
+          setNotice(`Inserted diff reference (${location}) into terminal input (not sent).`);
+          nativeBridge.haptic('success');
+          nativeBridge.showToast({
+            kind: 'success',
+            message: 'Inserted into terminal (not sent)',
+          });
+        },
+        onUnavailable: (info) => {
+          setUndeliveredDiffPrompt(info);
+          nativeBridge.haptic('warning');
+        },
+      });
+    },
+    [sessionId, hubHostId, active, status, connection],
+  );
+
+  useEffect(() => {
+    if (!nativeBridge.capabilities.diffViewer) return;
+    deliverPendingDiffPrompt();
+    return subscribeDiffAskAgent((detail) => {
+      deliverPendingDiffPrompt(detail);
+    });
+  }, [deliverPendingDiffPrompt]);
 
   // PA-350: Native iOS/iPadOS terminal pinch-to-zoom (`pocketagent:terminal-zoom`).
   // Steps xterm.js font size in discrete 1 pt increments, persists via
@@ -831,6 +918,44 @@ export function TerminalPage({
           <ConnectionBadge state={connection} />
           <StatusBadge status={status} />
         </div>
+        {isNativeApp() && nativeBridge.capabilities.terminalControls && alive && (
+          <button
+            type="button"
+            className={`icon-btn${trackpadEnabled ? ' active' : ''}`}
+            aria-pressed={trackpadEnabled}
+            aria-label={trackpadEnabled ? 'Disable touch trackpad mode' : 'Enable touch trackpad mode'}
+            title={
+              trackpadEnabled
+                ? 'Touch Trackpad active: slide to send cursor/scroll keys'
+                : 'Enable one-finger Touch Trackpad cursor & scroll mode'
+            }
+            onClick={() => {
+              nativeBridge.haptic('selection');
+              setTrackpadEnabled((v) => !v);
+            }}
+          >
+            {trackpadEnabled ? 'Pad ON' : 'Pad'}
+          </button>
+        )}
+        {isNativeApp() && nativeBridge.capabilities.diffViewer && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Open native Git Diff viewer"
+            title="Review working-tree Git Diff"
+            onClick={() => {
+              nativeBridge.haptic('light');
+              nativeBridge.openDiffViewer({
+                sessionId,
+                ...(hubHostId ? { hostId: hubHostId } : {}),
+                kind: 'session',
+                transport: 'terminal',
+              });
+            }}
+          >
+            Diff
+          </button>
+        )}
         {isNativeApp() && alive && (
           <button
             type="button"
@@ -870,6 +995,40 @@ export function TerminalPage({
       />
 
       {fatal && <div className="notice">{fatal}</div>}
+
+      {!fatal && undeliveredDiffPrompt && (
+        <div className="notice exited" role="status">
+          <span>{undeliveredDiffPrompt.reason}</span>{' '}
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() => {
+              void copyText(undeliveredDiffPrompt.text).then((copied) => {
+                if (copied) {
+                  setUndeliveredDiffPrompt(null);
+                  setNotice(`Copied diff reference (${undeliveredDiffPrompt.location}) to clipboard.`);
+                  nativeBridge.haptic('success');
+                  nativeBridge.showToast({
+                    kind: 'clipboard',
+                    message: 'Copied diff reference',
+                  });
+                } else {
+                  setNotice('Could not access clipboard.');
+                }
+              });
+            }}
+          >
+            Copy reference
+          </button>{' '}
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() => setUndeliveredDiffPrompt(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {!fatal && notice && (
         <div

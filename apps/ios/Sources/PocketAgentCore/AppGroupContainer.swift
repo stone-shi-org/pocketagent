@@ -134,6 +134,10 @@ public struct AppGroupPaths: Equatable, Hashable, Sendable {
         rootURL.appendingPathComponent("capture-hints.json", isDirectory: false)
     }
 
+    public var entityCacheURL: URL {
+        rootURL.appendingPathComponent("entity-cache.json", isDirectory: false)
+    }
+
     public func ensureDirectoriesExist(fileManager: FileManager = .default) throws {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: captureQueueDirectoryURL, withIntermediateDirectories: true)
@@ -243,11 +247,24 @@ public struct SharedServerSnapshot: Codable, Equatable, Sendable {
     public let version: Int
     public let profiles: [ServerProfile]
     public let activeProfileID: UUID?
+    /// Non-secret profile IDs that have an mTLS client certificate configured in the main
+    /// app's Keychain (used by Share Extension to emit a clear "open PocketAgent to send"
+    /// message if the client identity is not accessible from the extension process).
+    public let mtlsProfileIDs: Set<UUID>
     public let updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case profiles
+        case activeProfileID
+        case mtlsProfileIDs
+        case updatedAt
+    }
 
     public init(
         profiles: [ServerProfile],
         activeProfileID: UUID?,
+        mtlsProfileIDs: Set<UUID> = [],
         updatedAt: Date = Date()
     ) {
         self.version = Self.currentVersion
@@ -257,12 +274,35 @@ public struct SharedServerSnapshot: Codable, Equatable, Sendable {
         } else {
             self.activeProfileID = profiles.first?.id
         }
+        let validIDs = Set(profiles.map(\.id))
+        self.mtlsProfileIDs = mtlsProfileIDs.intersection(validIDs)
         self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
+        let decodedProfiles = try container.decode([ServerProfile].self, forKey: .profiles)
+        self.profiles = decodedProfiles
+        let decodedActive = try container.decodeIfPresent(UUID.self, forKey: .activeProfileID)
+        if let decodedActive, decodedProfiles.contains(where: { $0.id == decodedActive }) {
+            self.activeProfileID = decodedActive
+        } else {
+            self.activeProfileID = decodedProfiles.first?.id
+        }
+        let validIDs = Set(decodedProfiles.map(\.id))
+        let decodedMTLS = try container.decodeIfPresent(Set<UUID>.self, forKey: .mtlsProfileIDs) ?? []
+        self.mtlsProfileIDs = decodedMTLS.intersection(validIDs)
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     public var activeProfile: ServerProfile? {
         guard let activeProfileID else { return nil }
         return profiles.first { $0.id == activeProfileID }
+    }
+
+    public func hasMTLSIdentity(forProfileID profileID: UUID) -> Bool {
+        mtlsProfileIDs.contains(profileID)
     }
 }
 

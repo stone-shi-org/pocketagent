@@ -14,6 +14,10 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
     @ObservedObject private var spokenCues = SpokenCueService.shared
     @ObservedObject private var handoffManager = HandoffManager.shared
+    @ObservedObject private var meetingRecorder = LongFormAudioRecorder.shared
+    #if PAID_RELEASE
+    @ObservedObject private var iCloudSync = ICloudProfileSyncManager.shared
+    #endif
     public let windowProfile: ServerProfile?
     public let currentURL: URL?
     public let onReload: () -> Void
@@ -23,11 +27,15 @@ public struct ServerSwitcherView: View {
     public let onOpenCommandPalette: (() -> Void)?
     public let onOpenOfflineReader: (() -> Void)?
     public let onOpenDiagnostics: (() -> Void)?
+    public let onOpenMeetingRecorder: (() -> Void)?
+    public let fastPathRouter: FastPathRouter?
 
     @State private var copiedURL = false
     @State private var isClearingWebCache = false
     @State private var webCacheCleared = false
     @State private var editMode: EditMode = .inactive
+    @State private var confirmDiscardDetachedCaptures = false
+    @State private var confirmDiscardDetachedStudyUpdates = false
 
     public init(
         store: ServerStore,
@@ -40,7 +48,9 @@ public struct ServerSwitcherView: View {
         onDismiss: @escaping () -> Void,
         onOpenCommandPalette: (() -> Void)? = nil,
         onOpenOfflineReader: (() -> Void)? = nil,
-        onOpenDiagnostics: (() -> Void)? = nil
+        onOpenDiagnostics: (() -> Void)? = nil,
+        onOpenMeetingRecorder: (() -> Void)? = nil,
+        fastPathRouter: FastPathRouter? = nil
     ) {
         self.store = store
         self.appLock = appLock
@@ -53,6 +63,8 @@ public struct ServerSwitcherView: View {
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenOfflineReader = onOpenOfflineReader
         self.onOpenDiagnostics = onOpenDiagnostics
+        self.onOpenMeetingRecorder = onOpenMeetingRecorder
+        self.fastPathRouter = fastPathRouter
     }
 
     /// Profile currently displayed by the hosting window (pinned iPad window server, or
@@ -132,6 +144,40 @@ public struct ServerSwitcherView: View {
                         .disabled(appLock.isLocked || isClearingWebCache)
                         .accessibilityIdentifier("switcher.clearWebCacheButton")
 
+                        if let onOpenMeetingRecorder {
+                            let pendingMeetings = meetingRecorder.pendingUploadCount(forProfileID: scopedProfile?.id)
+                                + meetingRecorder.detachedSessions().count
+                            Button {
+                                guard AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked) else {
+                                    return
+                                }
+                                onOpenMeetingRecorder()
+                            } label: {
+                                HStack {
+                                    Label(
+                                        "Meeting Recorder",
+                                        systemImage: meetingRecorder.isRecording ? "record.circle.fill" : "mic.badge.plus"
+                                    )
+                                    .foregroundStyle(meetingRecorder.isRecording ? PocketTheme.danger : PocketTheme.text)
+                                    Spacer()
+                                    if meetingRecorder.isRecording {
+                                        Text(meetingRecorder.formattedElapsedTotal)
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(PocketTheme.danger)
+                                    } else if pendingMeetings > 0 {
+                                        Text("\(pendingMeetings) pending")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(PocketTheme.accent)
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.meetingRecorderButton")
+                        }
+
                         if let onOpenDiagnostics {
                             Button {
                                 guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) else {
@@ -173,34 +219,17 @@ public struct ServerSwitcherView: View {
                         let previousActiveID = store.activeProfileID
                         var removedProfiles: [ServerProfile] = []
                         for index in offsets where store.profiles.indices.contains(index) {
-                            let removed = store.profiles[index]
-                            removedProfiles.append(removed)
-                            RemotePushManager.shared.unregister(from: removed)
-                            LiveActivityManager.shared.handleServerDeleted(removed)
-                            sharedCoordinator.handleServerDeleted(removed)
-                            spotlightManager.handleServerDeleted(removed)
-                            CommandPaletteStore.shared.handleServerDeleted(removed)
-                            offlineNotesStore.handleServerDeleted(removed)
-                            handoffManager.handleServerDeleted(removed)
-                            DiagnosticsHealthTracker.shared.remove(for: removed.id)
-                            if removed.id == previousActiveID {
-                                PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
-                            }
+                            removedProfiles.append(store.profiles[index])
                         }
                         store.delete(atOffsets: offsets)
                         let remaining = store.profiles
                         for removed in removedProfiles {
-                            keepAwake.handleServerDeleted(
-                                profileID: removed.id,
-                                wasActiveProfile: removed.id == previousActiveID,
-                                remainingProfilesEmpty: remaining.isEmpty
+                            ServerProfileLifecycleCleanup.shared.handleServerDeleted(
+                                removed,
+                                remainingProfiles: remaining,
+                                wasActive: removed.id == previousActiveID
                             )
-                            Task {
-                                await WebCacheManager.shared.evictCache(
-                                    for: removed,
-                                    remainingProfiles: remaining
-                                )
-                            }
+                            ICloudProfileSyncManager.shared.recordProfileDeleted(id: removed.id)
                         }
                         if store.activeProfile == nil {
                             onDismiss()
@@ -222,10 +251,11 @@ public struct ServerSwitcherView: View {
                 let _ = (
                     sharedCoordinator.pendingCaptureCount,
                     sharedCoordinator.failedCaptureCount,
-                    sharedCoordinator.otherServersCaptureCount
+                    sharedCoordinator.otherServersCaptureCount,
+                    sharedCoordinator.detachedCaptureCount
                 )
                 let captureCounts = sharedCoordinator.captureQueueCounts(for: scopedProfile?.id)
-                if captureCounts.activeTotal > 0 || captureCounts.otherServersTotal > 0 {
+                if captureCounts.activeTotal > 0 || captureCounts.otherServersTotal > 0 || captureCounts.detachedCount > 0 {
                     Section("Offline Captures") {
                         if captureCounts.activeTotal > 0 {
                             HStack {
@@ -282,7 +312,38 @@ public struct ServerSwitcherView: View {
                             .foregroundStyle(PocketTheme.textDim)
                             .accessibilityIdentifier("switcher.otherServersCapturesNote")
                         }
+
+                        if captureCounts.detachedCount > 0 {
+                            let detachedOrigin = sharedCoordinator.detachedCaptureItems.first?.serverLabel
+                                ?? sharedCoordinator.detachedCaptureItems.first?.originSerialized
+                                ?? "a previous server"
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(
+                                    "\(captureCounts.detachedCount) unsent capture\(captureCounts.detachedCount == 1 ? "" : "s") belong to \(detachedOrigin) (server removed or URL changed; never sent to a different server)."
+                                )
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.textDim)
+                                Button(role: .destructive) {
+                                    confirmDiscardDetachedCaptures = true
+                                } label: {
+                                    Label("Discard Previous Server Captures", systemImage: "trash")
+                                }
+                                .disabled(appLock.isLocked)
+                                .accessibilityIdentifier("switcher.discardDetachedCapturesButton")
+                            }
+                        }
                     }
+                }
+
+                if let fastPathRouter {
+                    ServerSwitcherFastPathSection(
+                        router: fastPathRouter,
+                        isLocked: appLock.isLocked,
+                        onReturnToNativeHome: {
+                            fastPathRouter.returnToNativeHome()
+                            onDismiss()
+                        }
+                    )
                 }
 
                 Section {
@@ -417,6 +478,27 @@ public struct ServerSwitcherView: View {
                             .accessibilityIdentifier("switcher.clearOfflineNotesButton")
                         }
                     }
+
+                    if !offlineNotesStore.detachedStudyUpdates.isEmpty {
+                        let count = offlineNotesStore.detachedStudyUpdates.count
+                        let oldServer = offlineNotesStore.detachedStudyUpdates.first?.serverLabel
+                            ?? offlineNotesStore.detachedStudyUpdates.first?.originSerialized
+                            ?? "a previous server"
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(
+                                "\(count) unsent study update\(count == 1 ? "" : "s") belong to \(oldServer) (server removed or URL changed; never sent to a different server)."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            Button(role: .destructive) {
+                                confirmDiscardDetachedStudyUpdates = true
+                            } label: {
+                                Label("Discard Previous Server Study Updates", systemImage: "trash")
+                            }
+                            .disabled(appLock.isLocked)
+                            .accessibilityIdentifier("switcher.discardDetachedStudyUpdatesButton")
+                        }
+                    }
                 } header: {
                     Text("Offline Reader")
                 } footer: {
@@ -464,6 +546,62 @@ public struct ServerSwitcherView: View {
                 } footer: {
                     Text("On-device only (never synced to iCloud). Indexes only saved server names, recent note titles, and project/workspace names — never note bodies, transcripts, prompts, or secrets. Turning this off wipes all indexed items immediately.")
                 }
+
+                #if PAID_RELEASE
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { iCloudSync.isEnabled },
+                        set: { newValue in
+                            iCloudSync.setEnabled(newValue, isLocked: appLock.isLocked)
+                        }
+                    )) {
+                        Label("Sync Server List & Macros via iCloud", systemImage: "icloud")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("switcher.iCloudSyncToggle")
+
+                    if iCloudSync.isEnabled {
+                        HStack {
+                            Label(
+                                iCloudSync.isSyncing ? "Syncing…" : "Sync Now",
+                                systemImage: "arrow.triangle.2.circlepath.icloud"
+                            )
+                            .foregroundStyle(PocketTheme.accent)
+                            Spacer()
+                            if iCloudSync.isSyncing {
+                                ProgressView().controlSize(.small)
+                            } else if let syncedAt = iCloudSync.lastSyncedAt {
+                                Text(syncedAt, style: .relative)
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !appLock.isLocked, !iCloudSync.isSyncing else { return }
+                            iCloudSync.syncNow(isLocked: appLock.isLocked)
+                        }
+                        .accessibilityIdentifier("switcher.iCloudSyncNowButton")
+
+                        if let error = iCloudSync.lastErrorMessage {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.danger)
+                        }
+                        if let warning = iCloudSync.lastWarningMessage {
+                            Text(warning)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.warn)
+                        }
+                    }
+                } header: {
+                    Text("iCloud Sync")
+                } footer: {
+                    Text("Off by default. Syncs strictly non-secret saved server URLs, display labels, and custom terminal command macros across your Apple devices via iCloud Key-Value Storage. Cookies, session IDs, tokens, APNs tokens, mTLS client certificates, Spotlight indexes, notes, transcripts, and offline captures NEVER leave this device.")
+                }
+                #endif
 
                 Section {
                     Toggle(isOn: Binding(
@@ -520,6 +658,44 @@ public struct ServerSwitcherView: View {
                         .accessibilityIdentifier("switcher.doneButton")
                 }
             }
+            .confirmationDialog(
+                "Discard \(sharedCoordinator.detachedCaptureCount) previous-server capture\(sharedCoordinator.detachedCaptureCount == 1 ? "" : "s")?",
+                isPresented: $confirmDiscardDetachedCaptures,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Captures", role: .destructive) {
+                    sharedCoordinator.discardDetachedCaptures()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                let count = sharedCoordinator.detachedCaptureCount
+                let oldServer = sharedCoordinator.detachedCaptureItems.first?.serverLabel
+                    ?? sharedCoordinator.detachedCaptureItems.first?.originSerialized
+                    ?? "a previous server"
+                Text("Permanently deletes \(count) unsent capture\(count == 1 ? "" : "s") and any staged attachments belonging to \(oldServer). This cannot be undone.")
+            }
+            .confirmationDialog(
+                "Discard \(offlineNotesStore.detachedStudyUpdates.count) previous-server study update\(offlineNotesStore.detachedStudyUpdates.count == 1 ? "" : "s")?",
+                isPresented: $confirmDiscardDetachedStudyUpdates,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Study Updates", role: .destructive) {
+                    offlineNotesStore.discardDetachedStudyUpdates()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                let count = offlineNotesStore.detachedStudyUpdates.count
+                let oldServer = offlineNotesStore.detachedStudyUpdates.first?.serverLabel
+                    ?? offlineNotesStore.detachedStudyUpdates.first?.originSerialized
+                    ?? "a previous server"
+                Text("Permanently deletes \(count) unsent study update\(count == 1 ? "" : "s") belonging to \(oldServer). This cannot be undone.")
+            }
+            .onChange(of: appLock.isLocked) { _, locked in
+                if locked {
+                    confirmDiscardDetachedCaptures = false
+                    confirmDiscardDetachedStudyUpdates = false
+                }
+            }
         }
     }
 
@@ -549,6 +725,13 @@ public struct ServerSwitcherView: View {
                                     .padding(.vertical, 2)
                                     .background(PocketTheme.elevated, in: Capsule())
                                     .foregroundStyle(PocketTheme.textDim)
+                            }
+
+                            if ClientIdentityStore.shared.metadata(forProfileID: profile.id) != nil {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(PocketTheme.ok)
+                                    .accessibilityLabel("mTLS client certificate configured")
                             }
                         }
                         HStack(spacing: 6) {
@@ -587,30 +770,14 @@ public struct ServerSwitcherView: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 let wasActive = profile.id == store.activeProfileID
-                RemotePushManager.shared.unregister(from: profile)
-                LiveActivityManager.shared.handleServerDeleted(profile)
-                sharedCoordinator.handleServerDeleted(profile)
-                spotlightManager.handleServerDeleted(profile)
-                CommandPaletteStore.shared.handleServerDeleted(profile)
-                offlineNotesStore.handleServerDeleted(profile)
-                handoffManager.handleServerDeleted(profile)
-                DiagnosticsHealthTracker.shared.remove(for: profile.id)
-                if wasActive {
-                    PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
-                }
                 store.delete(id: profile.id)
                 let remaining = store.profiles
-                keepAwake.handleServerDeleted(
-                    profileID: profile.id,
-                    wasActiveProfile: wasActive,
-                    remainingProfilesEmpty: remaining.isEmpty
+                ServerProfileLifecycleCleanup.shared.handleServerDeleted(
+                    profile,
+                    remainingProfiles: remaining,
+                    wasActive: wasActive
                 )
-                Task {
-                    await WebCacheManager.shared.evictCache(
-                        for: profile,
-                        remainingProfiles: remaining
-                    )
-                }
+                ICloudProfileSyncManager.shared.recordProfileDeleted(id: profile.id)
                 if store.activeProfile == nil {
                     onDismiss()
                 }
@@ -646,6 +813,45 @@ public struct ServerSwitcherView: View {
             webCacheCleared = true
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             webCacheCleared = false
+        }
+    }
+}
+
+private struct ServerSwitcherFastPathSection: View {
+    @ObservedObject var router: FastPathRouter
+    let isLocked: Bool
+    let onReturnToNativeHome: () -> Void
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { router.isFastPathEnabled },
+                set: { newValue in
+                    router.setFastPathEnabled(newValue)
+                }
+            )) {
+                Label("Native Fast-Path Home & Chat", systemImage: "bolt.horizontal.circle")
+                    .foregroundStyle(PocketTheme.text)
+            }
+            .tint(PocketTheme.accent)
+            .disabled(isLocked)
+            .accessibilityIdentifier("switcher.fastPathToggle")
+
+            if router.canReturnToNativeHome {
+                Button {
+                    onReturnToNativeHome()
+                } label: {
+                    Label("Return to Native Home", systemImage: "rectangle.grid.1x2")
+                        .foregroundStyle(PocketTheme.accent)
+                        .font(.body.weight(.medium))
+                }
+                .disabled(isLocked)
+                .accessibilityIdentifier("switcher.returnToNativeHomeButton")
+            }
+        } header: {
+            Text("Native Fast-Path")
+        } footer: {
+            Text("Opt-in. Launches directly into a pure SwiftUI Home/Fleet browser and 120 Hz streaming Chat while pre-warming the full WebView silently in the background for terminals, Notes, Ink, and /code/. Chat transcripts stay strictly in memory and clear on lock, logout, or server switch.")
         }
     }
 }

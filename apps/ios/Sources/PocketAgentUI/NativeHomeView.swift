@@ -1,0 +1,1251 @@
+#if canImport(UIKit)
+import PocketAgentCore
+import SwiftUI
+import UIKit
+
+/// Pure SwiftUI `NavigationSplitView` Home / Fleet & Sessions browser (PA-361).
+///
+/// Renders immediately on cold launch (zero WebView wait) with a persistent sidebar
+/// on iPad and native push stack on iPhone. Tapping structured coding sessions or
+/// Pocket Agent chats opens `NativeChatView` inline; tapping PTY terminals, Notes
+/// vaults, or "Full View" transitions instantaneously into the silently pre-warmed
+/// `WKWebView`.
+public struct NativeHomeView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @ObservedObject public var profileStore: ServerStore
+    @ObservedObject public var appLock: AppLockManager
+    @ObservedObject public var router: FastPathRouter
+    @ObservedObject public var homeStore: NativeHomeStore
+    @ObservedObject public var chatStore: NativeChatStore
+
+    public let profile: ServerProfile
+    public let isMultiWindowSupported: Bool
+    public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
+    public let onOpenInNewWindow: (String) -> Void
+    public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenServerSwitcher: () -> Void
+    public let onOpenQuickCapture: (String?) -> Void
+    public let onOpenAttentionInbox: () -> Void
+    public let onOpenCommandPalette: () -> Void
+    public let onOpenVoiceMode: () -> Void
+
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var sessionPendingStop: FleetSessionItem?
+    @State private var expandedProjectIDs: Set<String> = []
+    @State private var expandedApprovalIDs: Set<String> = []
+
+    public init(
+        profileStore: ServerStore,
+        appLock: AppLockManager,
+        router: FastPathRouter,
+        homeStore: NativeHomeStore,
+        chatStore: NativeChatStore,
+        profile: ServerProfile,
+        isMultiWindowSupported: Bool,
+        onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
+        onOpenInNewWindow: @escaping (String) -> Void,
+        onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenServerSwitcher: @escaping () -> Void,
+        onOpenQuickCapture: @escaping (String?) -> Void,
+        onOpenAttentionInbox: @escaping () -> Void,
+        onOpenCommandPalette: @escaping () -> Void,
+        onOpenVoiceMode: @escaping () -> Void
+    ) {
+        self.profileStore = profileStore
+        self.appLock = appLock
+        self.router = router
+        self.homeStore = homeStore
+        self.chatStore = chatStore
+        self.profile = profile
+        self.isMultiWindowSupported = isMultiWindowSupported
+        self.onOpenWebRoute = onOpenWebRoute
+        self.onOpenInNewWindow = onOpenInNewWindow
+        self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenQuickCapture = onOpenQuickCapture
+        self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenVoiceMode = onOpenVoiceMode
+    }
+
+    private var selectionBinding: Binding<FastPathTargetSelection?> {
+        Binding(
+            get: { appLock.isLocked ? nil : router.selectedTarget },
+            set: { newValue in
+                router.selectNativeTarget(newValue)
+            }
+        )
+    }
+
+    public var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebarList
+        } detail: {
+            detailColumn
+        }
+        .navigationSplitViewStyle(.balanced)
+        .tint(PocketTheme.accent)
+        .preferredColorScheme(.light)
+        .accessibilityIdentifier("nativeHome.splitView")
+        .confirmationDialog(
+            "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
+            isPresented: Binding(
+                get: { sessionPendingStop != nil && !appLock.isLocked },
+                set: { if !$0 { sessionPendingStop = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = sessionPendingStop {
+                Button("Stop Session", role: .destructive) {
+                    sessionPendingStop = nil
+                    HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                    Task {
+                        _ = await homeStore.stopSession(target, profile: profile)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                sessionPendingStop = nil
+            }
+        } message: {
+            Text("The running process will be terminated. Conversation history stays saved.")
+        }
+        .task(id: profile.id) {
+            guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
+                homeStore.clearAll()
+                return
+            }
+            await homeStore.refresh(for: profile)
+        }
+        .onChange(of: appLock.isLocked) { _, locked in
+            if locked {
+                sessionPendingStop = nil
+                expandedApprovalIDs.removeAll()
+            }
+        }
+    }
+
+    // MARK: - Sidebar
+
+    private var sidebarList: some View {
+        List(selection: selectionBinding) {
+            if let error = homeStore.errorMessage, !homeStore.requiresWebLogin {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(PocketTheme.warn)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(PocketTheme.text)
+                            Button("Open Full Web View") {
+                                onOpenWebRoute(
+                                    FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
+                                    .fullWebView
+                                )
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .accessibilityIdentifier("nativeHome.errorBanner")
+            }
+
+            if !homeStore.filteredPendingApprovals.isEmpty {
+                pendingApprovalsSection
+            }
+
+            if profile.kind == .hub && !homeStore.filteredHosts.isEmpty {
+                hostsSection
+            }
+
+            if !homeStore.filteredSessions.isEmpty || !homeStore.filteredShells.isEmpty {
+                codingSessionsSection
+            }
+
+            if !homeStore.filteredPlannerChats.isEmpty {
+                pocketAgentsSection
+            }
+
+            if !homeStore.filteredVaults.isEmpty {
+                notesVaultsSection
+            }
+
+            if !homeStore.filteredProjects.isEmpty {
+                projectsSection
+            }
+
+            if homeStore.hasLoadedOnce && homeStore.isEffectivelyEmpty && homeStore.errorMessage == nil {
+                Section {
+                    emptyStateCard
+                }
+                .listRowBackground(Color.clear)
+            } else if !homeStore.hasLoadedOnce && homeStore.isLoading {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading fleet & sessions…")
+                            .font(.subheadline)
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 28)
+                }
+                .listRowBackground(Color.clear)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(PocketTheme.elevated)
+        .refreshable {
+            guard !appLock.isLocked else { return }
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            await homeStore.refresh(for: profile)
+        }
+        .searchable(
+            text: $homeStore.searchQuery,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "Search hosts, agents, chats, projects"
+        )
+        .navigationTitle(profile.name)
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenServerSwitcher()
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body.weight(.semibold))
+                }
+                .accessibilityLabel("Server Switcher and Settings")
+                .accessibilityIdentifier("nativeHome.switcherButton")
+            }
+
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenQuickCapture(homeStore.selectedHostID)
+                } label: {
+                    Image(systemName: "plus.circle")
+                }
+                .accessibilityLabel("Quick Capture")
+                .accessibilityIdentifier("nativeHome.quickCaptureButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenAttentionInbox()
+                } label: {
+                    Image(systemName: homeStore.pendingApprovals.isEmpty ? "tray" : "tray.full.fill")
+                        .foregroundStyle(homeStore.pendingApprovals.isEmpty ? PocketTheme.accent : PocketTheme.warn)
+                }
+                .accessibilityLabel("Attention Inbox")
+                .accessibilityIdentifier("nativeHome.inboxButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenWebRoute(
+                        FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
+                        .fullWebView
+                    )
+                } label: {
+                    Label("Full Web", systemImage: "safari")
+                        .labelStyle(.iconOnly)
+                }
+                .accessibilityLabel("Open Full Web View")
+                .accessibilityIdentifier("nativeHome.fullWebButton")
+            }
+        }
+        .accessibilityIdentifier("nativeHome.list")
+    }
+
+    // MARK: - Sections
+
+    private var pendingApprovalsSection: some View {
+        Section {
+            ForEach(homeStore.filteredPendingApprovals) { item in
+                approvalRow(item)
+            }
+        } header: {
+            Label("Pending Approvals (\(homeStore.filteredPendingApprovals.count))", systemImage: "exclamationmark.shield.fill")
+                .foregroundStyle(PocketTheme.warn)
+                .accessibilityIdentifier("nativeHome.section.approvals")
+        }
+    }
+
+    private func approvalRow(_ item: FleetPendingApprovalItem) -> some View {
+        let isBusy = homeStore.inFlightActionIDs.contains(item.id)
+        let isExpanded = expandedApprovalIDs.contains(item.id)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                router.selectNativeTarget(item.nativeChatTarget)
+            } label: {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(PocketTheme.warn)
+                        .frame(width: 9, height: 9)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(item.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.textDim)
+                            if let host = item.hostLabel {
+                                Text("· \(host)")
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+                            if let toolName = item.toolName, !toolName.isEmpty {
+                                Text(toolName)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(PocketTheme.text)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                        }
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PocketTheme.textDim)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let preview = item.inputPreview, !preview.isEmpty {
+                let needsToggle = preview.count > 140 || preview.contains("\n")
+                VStack(alignment: .leading, spacing: 4) {
+                    if isExpanded || !needsToggle {
+                        ScrollView(.vertical) {
+                            Text(preview)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(PocketTheme.text)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: needsToggle ? 180 : 96)
+                        .padding(6)
+                        .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    } else {
+                        Text(preview)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(3)
+                            .padding(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+
+                    if needsToggle {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if isExpanded {
+                                    expandedApprovalIDs.remove(item.id)
+                                } else {
+                                    expandedApprovalIDs.insert(item.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                Text(isExpanded ? "Hide full command" : "Show full command")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(PocketTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nativeHome.approval.toggleFull.\(item.sessionID)")
+                    }
+                }
+            } else if item.isPreviewLoaded {
+                Text("No tool arguments")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(PocketTheme.textDim)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+
+            if item.isInputTruncated {
+                Text("Command truncated (>16 KB) — inspect in Full View before allowing.")
+                    .font(.caption2)
+                    .foregroundStyle(PocketTheme.warn)
+                    .accessibilityIdentifier("nativeHome.approval.truncatedNotice.\(item.sessionID)")
+            } else if !item.isPreviewLoaded && item.canDecideDirectly && !item.hasQuestions {
+                Text("Open chat or Full View to inspect command before allowing.")
+                    .font(.caption2)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .accessibilityIdentifier("nativeHome.approval.unloadedNotice.\(item.sessionID)")
+            }
+
+            HStack(spacing: 8) {
+                if !item.canDecideDirectly || item.hasQuestions {
+                    Button {
+                        onOpenWebRoute(item.route, .fullWebView)
+                    } label: {
+                        Label("Review in Full View", systemImage: "arrow.up.right.square")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("nativeHome.approval.openFullView.\(item.sessionID)")
+                } else if !item.allowsInlineApproval {
+                    // Input not loaded or truncated beyond 16 KB: strictly disable Allow
+                    // and offer only Deny + Full View so no command is approved unseen.
+                    Button(role: .destructive) {
+                        HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                        Task {
+                            _ = await homeStore.resolveApproval(
+                                itemID: item.id,
+                                allow: false,
+                                explicitUserAction: true,
+                                profile: profile
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                            Text("Deny")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(PocketTheme.danger)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.danger.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || appLock.isLocked)
+                    .accessibilityIdentifier("nativeHome.approval.deny.\(item.sessionID)")
+
+                    Button {
+                        onOpenWebRoute(item.route, .fullWebView)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption2.weight(.bold))
+                            Text("Full View")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nativeHome.approval.openFullView.\(item.sessionID)")
+                } else {
+                    Button {
+                        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                        Task {
+                            let outcome = await homeStore.resolveApproval(
+                                itemID: item.id,
+                                allow: true,
+                                explicitUserAction: true,
+                                profile: profile
+                            )
+                            if case .requiresInApp(let route) = outcome {
+                                onOpenWebRoute(route, .fullWebView)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark")
+                                .font(.caption2.weight(.bold))
+                            Text("Allow")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.ok, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || appLock.isLocked)
+                    .accessibilityIdentifier("nativeHome.approval.allow.\(item.sessionID)")
+
+                    Button(role: .destructive) {
+                        HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                        Task {
+                            _ = await homeStore.resolveApproval(
+                                itemID: item.id,
+                                allow: false,
+                                explicitUserAction: true,
+                                profile: profile
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                            Text("Deny")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(PocketTheme.danger)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.danger.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || appLock.isLocked)
+                    .accessibilityIdentifier("nativeHome.approval.deny.\(item.sessionID)")
+                }
+                Spacer()
+                if isBusy {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var hostsSection: some View {
+        Section {
+            ForEach(homeStore.filteredHosts) { host in
+                let isSelected = host.id == homeStore.selectedHostID
+                Button {
+                    guard host.enabled else { return }
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    Task {
+                        await homeStore.selectHost(host.id, profile: profile)
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(host.online ? PocketTheme.ok : PocketTheme.borderStrong)
+                            .frame(width: 9, height: 9)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(host.label)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(host.enabled ? PocketTheme.text : PocketTheme.textDim)
+                                if host.isDefault {
+                                    Text("Default")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(PocketTheme.elevated, in: Capsule())
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                Text(host.online ? "Online" : (host.error ?? "Offline"))
+                                    .font(.caption)
+                                    .foregroundStyle(host.online ? PocketTheme.ok : PocketTheme.textDim)
+                                if let ver = host.version {
+                                    Text("· v\(ver)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                                if host.runningCount > 0 {
+                                    Text("· \(host.runningCount) running")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(PocketTheme.accent)
+                                }
+                            }
+                        }
+                        Spacer()
+                        if host.pendingApprovalsCount > 0 {
+                            Text("\(host.pendingApprovalsCount)")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(PocketTheme.warn, in: Capsule())
+                        }
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(PocketTheme.accent)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!host.enabled)
+                .accessibilityIdentifier("nativeHome.host.\(host.id)")
+            }
+        } header: {
+            Text("Hosts")
+                .accessibilityIdentifier("nativeHome.section.hosts")
+        }
+    }
+
+    private var codingSessionsSection: some View {
+        Section {
+            ForEach(homeStore.filteredSessions) { session in
+                codingSessionRow(session)
+            }
+            ForEach(homeStore.filteredShells) { shell in
+                terminalShellRow(shell)
+            }
+        } header: {
+            HStack {
+                Text("Coding Agents & Sessions")
+                if let hostLabel = homeStore.selectedHostLabel, profile.kind == .hub {
+                    Text("· \(hostLabel)")
+                        .foregroundStyle(PocketTheme.textDim)
+                }
+            }
+            .accessibilityIdentifier("nativeHome.section.sessions")
+        }
+    }
+
+    @ViewBuilder
+    private func codingSessionRow(_ session: FleetSessionItem) -> some View {
+        let isSelected = session.nativeChatTarget != nil && router.selectedTarget == session.nativeChatTarget
+        let primaryColor: Color = isSelected ? .white : PocketTheme.text
+        let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
+        let pinColor: Color = isSelected ? .white : PocketTheme.accent
+
+        let rowBody = HStack(spacing: 10) {
+            sessionStatusDot(
+                isLive: session.isLive,
+                isBusy: session.isBusy,
+                awaitingApproval: session.awaitingApproval,
+                unread: session.unread
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    if session.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(pinColor)
+                    }
+                    Text(session.displayTitle)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(primaryColor)
+                        .lineLimit(1)
+                }
+                HStack(spacing: 6) {
+                    Text(session.agentDisplayName)
+                        .font(.caption)
+                        .foregroundStyle(secondaryColor)
+                    if !session.workspaceLabel.isEmpty {
+                        Text("· \(session.workspaceLabel)")
+                            .font(.caption)
+                            .foregroundStyle(secondaryColor)
+                            .lineLimit(1)
+                    }
+                    if session.skipPermissionsEnabled {
+                        Text("Auto-approve")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isSelected ? .white : PocketTheme.warn)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if let model = session.model, !model.isEmpty {
+                Text(model)
+                    .font(.caption2)
+                    .foregroundStyle(secondaryColor)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+
+        if let target = session.nativeChatTarget {
+            NavigationLink(value: target) {
+                rowBody
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    Task { await homeStore.togglePinSession(session, profile: profile) }
+                } label: {
+                    Label(session.pinned ? "Unpin" : "Pin", systemImage: session.pinned ? "pin.slash" : "pin")
+                }
+                .tint(PocketTheme.accent)
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if session.isLive {
+                    Button(role: .destructive) {
+                        sessionPendingStop = session
+                    } label: {
+                        Label("Stop", systemImage: "stop.circle")
+                    }
+                }
+                Button {
+                    onOpenWebRoute(session.hashRoute, .terminal)
+                } label: {
+                    Label("Terminal", systemImage: "terminal")
+                }
+                .tint(.indigo)
+            }
+            .contextMenu {
+                Button {
+                    router.selectNativeTarget(target)
+                } label: {
+                    Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
+                }
+                Button {
+                    onOpenWebRoute(session.hashRoute, .fullWebView)
+                } label: {
+                    Label("Open Full Web View", systemImage: "safari")
+                }
+                if isMultiWindowSupported {
+                    Button {
+                        onOpenInNewWindow(session.hashRoute)
+                    } label: {
+                        Label("Open in New iPad Window", systemImage: "rectangle.badge.plus")
+                    }
+                }
+                if let diffReq = session.diffViewerRequest {
+                    Button {
+                        onOpenDiffViewer(diffReq)
+                    } label: {
+                        Label("View Diff", systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+                Divider()
+                Button {
+                    Task { await homeStore.togglePinSession(session, profile: profile) }
+                } label: {
+                    Label(session.pinned ? "Unpin" : "Pin", systemImage: session.pinned ? "pin.slash" : "pin")
+                }
+                if session.isLive {
+                    Button(role: .destructive) {
+                        sessionPendingStop = session
+                    } label: {
+                        Label("Stop Session…", systemImage: "stop.circle")
+                    }
+                }
+            }
+            .accessibilityIdentifier("nativeHome.session.\(session.sessionID)")
+        } else {
+            terminalShellRow(session)
+        }
+    }
+
+    private func terminalShellRow(_ shell: FleetSessionItem) -> some View {
+        Button {
+            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+            onOpenWebRoute(shell.hashRoute, .terminal)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "terminal.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(shell.isLive ? PocketTheme.ok : PocketTheme.textDim)
+                    .frame(width: 18)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        if shell.pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.caption2)
+                                .foregroundStyle(PocketTheme.accent)
+                        }
+                        Text(shell.displayTitle)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(1)
+                    }
+                    Text(shell.workspaceLabel.isEmpty ? "Terminal (WebView)" : "\(shell.workspaceLabel) · Terminal")
+                        .font(.caption)
+                        .foregroundStyle(PocketTheme.textDim)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "arrow.up.right.square")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                Task { await homeStore.togglePinSession(shell, profile: profile) }
+            } label: {
+                Label(shell.pinned ? "Unpin" : "Pin", systemImage: shell.pinned ? "pin.slash" : "pin")
+            }
+            .tint(PocketTheme.accent)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if shell.isLive {
+                Button(role: .destructive) {
+                    sessionPendingStop = shell
+                } label: {
+                    Label("Stop", systemImage: "stop.circle")
+                }
+            }
+            Button {
+                onOpenWebRoute(shell.hashRoute, .terminal)
+            } label: {
+                Label("Open in Terminal", systemImage: "terminal")
+            }
+            .tint(.indigo)
+        }
+        .contextMenu {
+            Button {
+                onOpenWebRoute(shell.hashRoute, .terminal)
+            } label: {
+                Label("Open Full Web View", systemImage: "terminal")
+            }
+            if isMultiWindowSupported {
+                Button {
+                    onOpenInNewWindow(shell.hashRoute)
+                } label: {
+                    Label("Open in New iPad Window", systemImage: "rectangle.badge.plus")
+                }
+            }
+            if let diffReq = shell.diffViewerRequest {
+                Button {
+                    onOpenDiffViewer(diffReq)
+                } label: {
+                    Label("View Diff", systemImage: "doc.text.magnifyingglass")
+                }
+            }
+            if shell.isLive {
+                Button(role: .destructive) {
+                    sessionPendingStop = shell
+                } label: {
+                    Label("Stop Session…", systemImage: "stop.circle")
+                }
+            }
+        }
+        .accessibilityIdentifier("nativeHome.terminal.\(shell.sessionID)")
+    }
+
+    private var pocketAgentsSection: some View {
+        Section {
+            ForEach(homeStore.filteredPlannerChats) { chat in
+                let isSelected = router.selectedTarget == chat.nativeChatTarget
+                let primaryColor: Color = isSelected ? .white : PocketTheme.text
+                let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
+                let pinColor: Color = isSelected ? .white : PocketTheme.accent
+
+                NavigationLink(value: chat.nativeChatTarget) {
+                    HStack(spacing: 10) {
+                        plannerStatusDot(
+                            isBusy: chat.isBusy,
+                            awaitingApproval: chat.awaitingApproval,
+                            unread: chat.unread
+                        )
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                if chat.pinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(pinColor)
+                                }
+                                Text(chat.displayTitle)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(primaryColor)
+                                    .lineLimit(1)
+                            }
+                            HStack(spacing: 6) {
+                                Text(chat.workspaceName)
+                                    .font(.caption)
+                                    .foregroundStyle(secondaryColor)
+                                if chat.skipToolApprovalsEnabled {
+                                    Text("Auto-approve")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(isSelected ? .white : PocketTheme.warn)
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+                }
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    Button {
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        Task { await homeStore.togglePinPlannerChat(chat, profile: profile) }
+                    } label: {
+                        Label(chat.pinned ? "Unpin" : "Pin", systemImage: chat.pinned ? "pin.slash" : "pin")
+                    }
+                    .tint(PocketTheme.accent)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button {
+                        onOpenWebRoute(chat.hashRoute, .fullWebView)
+                    } label: {
+                        Label("Full View", systemImage: "safari")
+                    }
+                    .tint(.indigo)
+                }
+                .contextMenu {
+                    Button {
+                        router.selectNativeTarget(chat.nativeChatTarget)
+                    } label: {
+                        Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
+                    }
+                    Button {
+                        onOpenWebRoute(chat.hashRoute, .fullWebView)
+                    } label: {
+                        Label("Open Full Web View", systemImage: "safari")
+                    }
+                    if isMultiWindowSupported {
+                        Button {
+                            onOpenInNewWindow(chat.hashRoute)
+                        } label: {
+                            Label("Open in New iPad Window", systemImage: "rectangle.badge.plus")
+                        }
+                    }
+                    if let diffReq = chat.diffViewerRequest {
+                        Button {
+                            onOpenDiffViewer(diffReq)
+                        } label: {
+                            Label("View Artifacts", systemImage: "doc.richtext")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        Task { await homeStore.togglePinPlannerChat(chat, profile: profile) }
+                    } label: {
+                        Label(chat.pinned ? "Unpin" : "Pin", systemImage: chat.pinned ? "pin.slash" : "pin")
+                    }
+                }
+                .accessibilityIdentifier("nativeHome.planner.\(chat.chatID)")
+            }
+        } header: {
+            Text("Pocket Agents")
+                .accessibilityIdentifier("nativeHome.section.pocketAgents")
+        }
+    }
+
+    private var notesVaultsSection: some View {
+        Section {
+            ForEach(homeStore.filteredVaults) { vault in
+                Button {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    onOpenWebRoute(vault.hashRoute, .notes)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "book.closed.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(PocketTheme.accent)
+                            .frame(width: 18)
+                        Text(vault.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("Notes")
+                            .font(.caption2)
+                            .foregroundStyle(PocketTheme.textDim)
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        onOpenWebRoute(vault.hashRoute, .notes)
+                    } label: {
+                        Label("Open in Pre-Warmed WebView", systemImage: "book.closed")
+                    }
+                    if isMultiWindowSupported {
+                        Button {
+                            onOpenInNewWindow(vault.hashRoute)
+                        } label: {
+                            Label("Open in New iPad Window", systemImage: "rectangle.badge.plus")
+                        }
+                    }
+                }
+                .accessibilityIdentifier("nativeHome.vault.\(vault.vaultID)")
+            }
+        } header: {
+            Text("Notes Vaults")
+                .accessibilityIdentifier("nativeHome.section.vaults")
+        }
+    }
+
+    private var projectsSection: some View {
+        Section {
+            ForEach(homeStore.filteredProjects) { project in
+                projectRow(project)
+            }
+        } header: {
+            Text("Projects")
+                .accessibilityIdentifier("nativeHome.section.projects")
+        }
+    }
+
+    private func projectRow(_ project: FleetProjectItem) -> some View {
+        let isExpanded = expandedProjectIDs.contains(project.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                if project.chats.isEmpty {
+                    onOpenWebRoute(project.composeHashRoute, .compose)
+                } else if isExpanded {
+                    expandedProjectIDs.remove(project.id)
+                } else {
+                    expandedProjectIDs.insert(project.id)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: project.isGitRepo ? "folder.badge.gearshape" : "folder.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(PocketTheme.accent)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(project.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if let branch = project.gitBranch, !branch.isEmpty {
+                                Label(branch, systemImage: "arrow.triangle.branch")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(gitStatusColor(project.gitStatus))
+                                    .lineLimit(1)
+                            } else {
+                                Text(project.workspaceLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(PocketTheme.textDim)
+                                    .lineLimit(1)
+                            }
+                            if project.liveChatCount > 0 {
+                                Text("· \(project.liveChatCount) live")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(PocketTheme.ok)
+                            }
+                        }
+                    }
+                    Spacer()
+                    if !project.chats.isEmpty {
+                        Text("\(project.chats.count)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(PocketTheme.textDim)
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    onOpenWebRoute(project.composeHashRoute, .compose)
+                } label: {
+                    Label("New Session in Web View", systemImage: "plus.bubble")
+                }
+                if isMultiWindowSupported {
+                    Button {
+                        onOpenInNewWindow(project.composeHashRoute)
+                    } label: {
+                        Label("Open in New iPad Window", systemImage: "rectangle.badge.plus")
+                    }
+                }
+            }
+
+            if isExpanded {
+                ForEach(project.chats.prefix(8)) { chatRef in
+                    if let target = chatRef.nativeChatTarget {
+                        NavigationLink(value: target) {
+                            projectChatSubrow(chatRef)
+                        }
+                        .padding(.leading, 22)
+                    } else {
+                        Button {
+                            onOpenWebRoute(chatRef.hashRoute, .terminal)
+                        } label: {
+                            projectChatSubrow(chatRef)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 22)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityIdentifier("nativeHome.project.\(project.name)")
+    }
+
+    private func projectChatSubrow(_ ref: FleetProjectChatRef) -> some View {
+        HStack(spacing: 8) {
+            sessionStatusDot(
+                isLive: ref.isLive,
+                isBusy: ref.isBusy,
+                awaitingApproval: ref.awaitingApproval,
+                unread: ref.unread
+            )
+            VStack(alignment: .leading, spacing: 1) {
+                Text(ref.title)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(PocketTheme.text)
+                    .lineLimit(1)
+                Text(ref.agentDisplayName)
+                    .font(.caption2)
+                    .foregroundStyle(PocketTheme.textDim)
+            }
+            Spacer()
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Detail Column
+
+    @ViewBuilder
+    private var detailColumn: some View {
+        if let target = router.selectedTarget, !appLock.isLocked {
+            NativeChatView(
+                chatStore: chatStore,
+                appLock: appLock,
+                profile: profile,
+                target: target,
+                onOpenFullWebView: { hashRoute in
+                    onOpenWebRoute(hashRoute, .fullWebView)
+                },
+                onOpenDiffViewer: { diffReq in
+                    onOpenDiffViewer(diffReq)
+                },
+                onOpenVoiceMode: onOpenVoiceMode
+            )
+            .id(target.id)
+        } else {
+            detailPlaceholder
+        }
+    }
+
+    private var detailPlaceholder: some View {
+        VStack(spacing: 16) {
+            PocketAgentBrandMark(size: 56)
+
+            VStack(spacing: 6) {
+                Text(profile.name)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(PocketTheme.text)
+                Text("Select a Pocket Agent chat or coding session from the sidebar, or jump straight into Full Web View for terminals, Notes, Ink, and /code/.")
+                    .font(.subheadline)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    onOpenQuickCapture(homeStore.selectedHostID)
+                } label: {
+                    Label("Quick Capture", systemImage: "plus.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PocketTheme.accent)
+
+                Button {
+                    onOpenWebRoute(
+                        FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
+                        .fullWebView
+                    )
+                } label: {
+                    Label("Full Web View", systemImage: "safari")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+            }
+
+            if router.warmupState == .ready {
+                Label("Full WebView pre-warmed and ready", systemImage: "bolt.fill")
+                    .font(.caption2)
+                    .foregroundStyle(PocketTheme.ok)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(PocketTheme.background)
+        .accessibilityIdentifier("nativeHome.detailPlaceholder")
+    }
+
+    private var emptyStateCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: homeStore.searchQuery.isEmpty ? "tray" : "magnifyingglass")
+                .font(.title2)
+                .foregroundStyle(PocketTheme.textDim)
+            Text(homeStore.searchQuery.isEmpty ? "No sessions or chats yet" : "No matches for \"\(homeStore.searchQuery)\"")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PocketTheme.text)
+            if homeStore.searchQuery.isEmpty {
+                Button("Open Full Web View") {
+                    onOpenWebRoute(
+                        FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
+                        .fullWebView
+                    )
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+    }
+
+    // MARK: - Status Dots
+
+    private func sessionStatusDot(
+        isLive: Bool,
+        isBusy: Bool,
+        awaitingApproval: Bool,
+        unread: Bool
+    ) -> some View {
+        let color: Color
+        if !isLive {
+            color = PocketTheme.borderStrong
+        } else if awaitingApproval {
+            color = PocketTheme.warn
+        } else if isBusy {
+            color = PocketTheme.accent
+        } else if unread {
+            color = PocketTheme.ok
+        } else {
+            color = Color(red: 0xD9 / 255.0, green: 0xA3 / 255.0, blue: 0x00 / 255.0)
+        }
+        return Circle()
+            .fill(color)
+            .frame(width: 9, height: 9)
+    }
+
+    private func plannerStatusDot(
+        isBusy: Bool,
+        awaitingApproval: Bool,
+        unread: Bool
+    ) -> some View {
+        let color: Color
+        if awaitingApproval {
+            color = PocketTheme.warn
+        } else if isBusy {
+            color = PocketTheme.accent
+        } else if unread {
+            color = PocketTheme.ok
+        } else {
+            color = PocketTheme.borderStrong
+        }
+        return Circle()
+            .fill(color)
+            .frame(width: 9, height: 9)
+    }
+
+    private func gitStatusColor(_ status: String?) -> Color {
+        switch status {
+        case "dirty": return PocketTheme.warn
+        case "unpushed": return PocketTheme.accent
+        case "clean": return PocketTheme.ok
+        default: return PocketTheme.textDim
+        }
+    }
+}
+#endif
