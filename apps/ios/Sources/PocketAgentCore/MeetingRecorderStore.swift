@@ -402,6 +402,15 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
     public var interruptionCount: Int
     public var hitDurationCap: Bool
     public var hitDiskCap: Bool
+    /// Normalized origin (`scheme://host[:port]`) where this recording was started,
+    /// preventing uploads to a different origin if the profile's URL is later edited.
+    public var originSerialized: String?
+    /// Non-secret display label of the server where this recording was started.
+    public var serverLabel: String?
+    /// Non-nil when the originating server was removed or changed to a different origin.
+    /// Audio segments remain intact on disk until explicit user Export/Discard; automatic
+    /// and manual uploads to mismatched servers are strictly refused.
+    public var detachedFromServerReason: String?
 
     public init(
         id: UUID = UUID(),
@@ -428,7 +437,10 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         lastError: String? = nil,
         interruptionCount: Int = 0,
         hitDurationCap: Bool = false,
-        hitDiskCap: Bool = false
+        hitDiskCap: Bool = false,
+        originSerialized: String? = nil,
+        serverLabel: String? = nil,
+        detachedFromServerReason: String? = nil
     ) {
         self.id = id
         self.profileID = profileID
@@ -457,6 +469,9 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         self.interruptionCount = max(0, interruptionCount)
         self.hitDurationCap = hitDurationCap
         self.hitDiskCap = hitDiskCap
+        self.originSerialized = originSerialized?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.serverLabel = Self.cleanOptionalLabel(serverLabel)
+        self.detachedFromServerReason = detachedFromServerReason
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -465,6 +480,7 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         case captureID, plannedRawNotePath, savedNotePath, savedCapturePartCount
         case followUpChatID, followUpSent, state, chunks, createdAt, updatedAt
         case endedAt, lastError, interruptionCount, hitDurationCap, hitDiskCap
+        case originSerialized, serverLabel, detachedFromServerReason
     }
 
     public init(from decoder: Decoder) throws {
@@ -494,6 +510,13 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         self.interruptionCount = try c.decode(Int.self, forKey: .interruptionCount)
         self.hitDurationCap = try c.decode(Bool.self, forKey: .hitDurationCap)
         self.hitDiskCap = try c.decode(Bool.self, forKey: .hitDiskCap)
+        self.originSerialized = try c.decodeIfPresent(String.self, forKey: .originSerialized)?.lowercased()
+        self.serverLabel = try c.decodeIfPresent(String.self, forKey: .serverLabel)
+        self.detachedFromServerReason = try c.decodeIfPresent(String.self, forKey: .detachedFromServerReason)
+    }
+
+    public var isDetachedFromServer: Bool {
+        detachedFromServerReason != nil
     }
 
     public var totalDurationSeconds: TimeInterval {
@@ -1113,12 +1136,32 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         return manifest.sessions.first { $0.state.isActiveSession }
     }
 
-    public func pendingUploadSessions(forProfileID profileID: UUID) -> [MeetingRecordingSession] {
+    public func pendingUploadSessions(
+        forProfileID profileID: UUID,
+        origin: Origin? = nil
+    ) -> [MeetingRecordingSession] {
         lock.lock()
         defer { lock.unlock() }
-        return manifest.sessions.filter {
-            $0.profileID == profileID && ($0.state == .pendingUpload || $0.state == .failed)
+        let expectedOrigin = origin?.serialized.lowercased()
+        return manifest.sessions.filter { session in
+            guard session.profileID == profileID,
+                  !session.isDetachedFromServer,
+                  session.state == .pendingUpload || session.state == .failed else {
+                return false
+            }
+            if let expectedOrigin,
+               let boundOrigin = session.originSerialized,
+               boundOrigin != expectedOrigin {
+                return false
+            }
+            return true
         }
+    }
+
+    public func detachedSessions() -> [MeetingRecordingSession] {
+        lock.lock()
+        defer { lock.unlock() }
+        return manifest.sessions.filter { $0.isDetachedFromServer && !$0.state.isActiveSession }
     }
 
     public func totalStagedDiskBytes() -> Int64 {
@@ -1361,6 +1404,8 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         triggerFollowUpAgent: Bool = false,
         followUpWorkspaceID: String? = nil,
         followUpPrompt: String = MeetingRecorderLimits.defaultFollowUpPrompt,
+        originSerialized: String? = nil,
+        serverLabel: String? = nil,
         isLocked: Bool,
         now: Date = Date()
     ) throws -> (session: MeetingRecordingSession, chunk: MeetingAudioChunk, fileURL: URL) {
@@ -1413,7 +1458,9 @@ public final class MeetingRecorderStore: @unchecked Sendable {
             state: .recording,
             chunks: [chunk],
             createdAt: now,
-            updatedAt: now
+            updatedAt: now,
+            originSerialized: originSerialized,
+            serverLabel: serverLabel
         )
 
         manifest.sessions.insert(session, at: 0)
@@ -1976,7 +2023,44 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         return existed
     }
 
-    /// Removes all non-active pending/failed recordings belonging to `profileID` (e.g. server deleted).
+    /// Detaches all non-completed recordings (both active and pending/failed) bound to
+    /// `profileID` when the server's origin changes or the server is deleted.
+    ///
+    /// Data-safety invariant ("meeting audio is kept until confirmed upload or explicit
+    /// user discard"): NEVER stops an active recording and NEVER deletes any audio files.
+    /// Detached recordings refuse upload to any mismatched server/origin and remain visible
+    /// in the UI with Export Audio and explicit user Discard controls.
+    @discardableResult
+    public func detachSessionsFromServer(
+        forProfileID profileID: UUID,
+        previousProfileName: String,
+        previousOrigin: Origin?,
+        reason: String,
+        now: Date = Date()
+    ) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var detachedCount = 0
+        for idx in manifest.sessions.indices where manifest.sessions[idx].profileID == profileID && manifest.sessions[idx].state != .completed && !manifest.sessions[idx].isDetachedFromServer {
+            if manifest.sessions[idx].originSerialized == nil {
+                manifest.sessions[idx].originSerialized = previousOrigin?.serialized.lowercased()
+            }
+            if manifest.sessions[idx].serverLabel == nil {
+                manifest.sessions[idx].serverLabel = previousProfileName
+            }
+            manifest.sessions[idx].detachedFromServerReason = reason
+            manifest.sessions[idx].lastError = reason
+            manifest.sessions[idx].updatedAt = now
+            detachedCount += 1
+        }
+        if detachedCount > 0 {
+            try? persistManifestLocked(now: now)
+        }
+        return detachedCount
+    }
+
+    /// Removes all non-active pending/failed recordings belonging to `profileID`.
     public func discardNonActiveSessions(forProfileID profileID: UUID, now: Date = Date()) {
         lock.lock()
         defer { lock.unlock() }
@@ -2469,8 +2553,15 @@ public struct MeetingRecorderUploader: Sendable {
         guard let existingSession = store.session(id: sessionID) else {
             throw MeetingRecorderError.sessionNotFound
         }
-        guard existingSession.profileID == profile.id else {
-            // Never leak meeting audio recorded for Server A to Server B; keep pending.
+        guard existingSession.profileID == profile.id,
+              !existingSession.isDetachedFromServer else {
+            // Never leak meeting audio recorded for Server A (or a removed/URL-changed
+            // server) to Server B; keep audio intact until explicit Export or Discard.
+            throw MeetingRecorderError.serverProfileMismatch
+        }
+        if let boundOrigin = existingSession.originSerialized,
+           let targetOrigin = profile.origin?.serialized.lowercased(),
+           boundOrigin != targetOrigin {
             throw MeetingRecorderError.serverProfileMismatch
         }
         guard let baseURL = profile.url,

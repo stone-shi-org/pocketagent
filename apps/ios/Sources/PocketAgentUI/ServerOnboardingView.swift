@@ -1281,24 +1281,20 @@ public struct ServerOnboardingView: View {
                     kind: probedKind == .unknown ? existing.kind : probedKind,
                     lastVersion: probedVersion ?? existing.lastVersion
                 )
-                if existing.origin != saved.origin || existing.urlString != saved.urlString {
-                    // Origin-aware cleanup: preserves a replacement `.p12` already
-                    // imported for `saved.origin` before tapping Save, while revoking
-                    // any stale cert bound to `existing.origin` and clearing old cookies,
-                    // push registration, capture queue, offline notes, and web cache.
+                if ServerLifecycleCleanupPolicy.classifyEdit(previous: existing, updated: saved) == .originChanged {
+                    // Real origin change (`scheme`, `host`, or `port` changed): revokes stale
+                    // mTLS cert (preserving a replacement cert already imported for `saved.origin`),
+                    // old cookies, push registration, and read-only caches while DETACHING (never
+                    // silently deleting) unsent captures, meeting recordings, and study updates.
                     ServerProfileLifecycleCleanup.shared.handleServerOriginChanged(
                         previous: existing,
                         updated: saved,
                         remainingProfiles: store.profiles,
                         wasActive: wasActive
                     )
-                } else {
-                    ClientIdentityStore.shared.handleServerOriginChanged(
-                        profileID: existing.id,
-                        oldOrigin: existing.origin,
-                        newOrigin: saved.origin
-                    )
                 }
+                // Same-origin edits (display name, kind, or path-only URL edits) revoke
+                // and discard NOTHING per `ServerLifecycleCleanupPolicy`.
             }
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,

@@ -144,6 +144,7 @@ public struct ServerSwitcherView: View {
 
                         if let onOpenMeetingRecorder {
                             let pendingMeetings = meetingRecorder.pendingUploadCount(forProfileID: scopedProfile?.id)
+                                + meetingRecorder.detachedSessions().count
                             Button {
                                 guard AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked) else {
                                     return
@@ -248,10 +249,11 @@ public struct ServerSwitcherView: View {
                 let _ = (
                     sharedCoordinator.pendingCaptureCount,
                     sharedCoordinator.failedCaptureCount,
-                    sharedCoordinator.otherServersCaptureCount
+                    sharedCoordinator.otherServersCaptureCount,
+                    sharedCoordinator.detachedCaptureCount
                 )
                 let captureCounts = sharedCoordinator.captureQueueCounts(for: scopedProfile?.id)
-                if captureCounts.activeTotal > 0 || captureCounts.otherServersTotal > 0 {
+                if captureCounts.activeTotal > 0 || captureCounts.otherServersTotal > 0 || captureCounts.detachedCount > 0 {
                     Section("Offline Captures") {
                         if captureCounts.activeTotal > 0 {
                             HStack {
@@ -307,6 +309,25 @@ public struct ServerSwitcherView: View {
                             .font(.caption)
                             .foregroundStyle(PocketTheme.textDim)
                             .accessibilityIdentifier("switcher.otherServersCapturesNote")
+                        }
+
+                        if captureCounts.detachedCount > 0 {
+                            let detachedOrigin = sharedCoordinator.detachedCaptureItems.first?.serverLabel
+                                ?? sharedCoordinator.detachedCaptureItems.first?.originSerialized
+                                ?? "a previous server"
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(
+                                    "\(captureCounts.detachedCount) unsent capture\(captureCounts.detachedCount == 1 ? "" : "s") belong to \(detachedOrigin) (server removed or URL changed; never sent to a different server)."
+                                )
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.textDim)
+                                Button(role: .destructive) {
+                                    sharedCoordinator.discardDetachedCaptures()
+                                } label: {
+                                    Label("Discard Previous Server Captures", systemImage: "trash")
+                                }
+                                .accessibilityIdentifier("switcher.discardDetachedCapturesButton")
+                            }
                         }
                     }
                 }
@@ -452,6 +473,27 @@ public struct ServerSwitcherView: View {
                             }
                             .disabled(appLock.isLocked)
                             .accessibilityIdentifier("switcher.clearOfflineNotesButton")
+                        }
+                    }
+
+                    if !offlineNotesStore.detachedStudyUpdates.isEmpty {
+                        let count = offlineNotesStore.detachedStudyUpdates.count
+                        let oldServer = offlineNotesStore.detachedStudyUpdates.first?.serverLabel
+                            ?? offlineNotesStore.detachedStudyUpdates.first?.originSerialized
+                            ?? "a previous server"
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(
+                                "\(count) unsent study update\(count == 1 ? "" : "s") belong to \(oldServer) (server removed or URL changed; never sent to a different server)."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            Button(role: .destructive) {
+                                offlineNotesStore.discardDetachedStudyUpdates()
+                            } label: {
+                                Label("Discard Previous Server Study Updates", systemImage: "trash")
+                            }
+                            .disabled(appLock.isLocked)
+                            .accessibilityIdentifier("switcher.discardDetachedStudyUpdatesButton")
                         }
                     }
                 } header: {

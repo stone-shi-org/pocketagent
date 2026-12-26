@@ -67,8 +67,191 @@ private struct PersistedServerState: Codable {
     var activeProfileID: UUID?
 }
 
-/// Describes a saved server profile whose normalized URL/origin changed during an
-/// iCloud merge or remote sync update.
+/// Classification of a server profile mutation used by `ServerLifecycleCleanupPolicy`
+/// to decide what credentials/caches must be revoked while protecting unsent user data.
+public enum ServerProfileMutationKind: Equatable, Hashable, Sendable {
+    /// Same normalized origin (`scheme`, `host`, `port`) — covers display-name renames,
+    /// kind updates, path-only URL edits, and same-URL iCloud ID reconciliation.
+    /// Must revoke and discard NOTHING.
+    case sameOriginMetadataOrPathEdit
+    /// Normalized origin (`scheme`, `host`, or `port`) changed locally or via iCloud sync.
+    case originChanged
+    /// Profile truly removed (deleted locally or via iCloud tombstone; URL no longer
+    /// present in the saved server list).
+    case deleted
+}
+
+/// Deterministic, Foundation-only cleanup plan for server edits and deletions.
+///
+/// Data-safety invariants (PA-365 Round 2):
+/// - Same-origin edits (label rename, kind change, path-only URL edit, or same-URL
+///   iCloud ID reconciliation) revoke and discard NOTHING.
+/// - Real origin changes and true deletions immediately revoke credentials and
+///   read-only caches (mTLS identity, mirrored session cookies, APNs push registration,
+///   Live Activities, cached offline note bodies, hints, entity cache, Spotlight,
+///   Command Palette, Handoff, Diagnostics, widget snapshot, WebKit cache).
+/// - Unsent user data (queued offline captures, active or pending meeting audio
+///   recordings, and queued Knowledge Studio study updates) is NEVER silently deleted:
+///   instead it is detached and bound to its original server label & origin so it can
+///   never auto-flush to a different origin and stays visible for Export / explicit Discard.
+public struct ServerCleanupPlan: Equatable, Hashable, Sendable {
+    public let mutation: ServerProfileMutationKind
+    public let revokeMTLSIdentity: Bool
+    public let clearMirroredCookies: Bool
+    public let unregisterPushAndLiveActivities: Bool
+    public let clearReadOnlyCaches: Bool
+    public let silentlyDeleteUnsentCaptures: Bool
+    public let silentlyDeleteMeetingRecordings: Bool
+    public let silentlyDeleteUnsentStudyUpdates: Bool
+    public let detachUnsentDataToPreviousOrigin: Bool
+
+    public init(
+        mutation: ServerProfileMutationKind,
+        revokeMTLSIdentity: Bool,
+        clearMirroredCookies: Bool,
+        unregisterPushAndLiveActivities: Bool,
+        clearReadOnlyCaches: Bool,
+        silentlyDeleteUnsentCaptures: Bool,
+        silentlyDeleteMeetingRecordings: Bool,
+        silentlyDeleteUnsentStudyUpdates: Bool,
+        detachUnsentDataToPreviousOrigin: Bool
+    ) {
+        self.mutation = mutation
+        self.revokeMTLSIdentity = revokeMTLSIdentity
+        self.clearMirroredCookies = clearMirroredCookies
+        self.unregisterPushAndLiveActivities = unregisterPushAndLiveActivities
+        self.clearReadOnlyCaches = clearReadOnlyCaches
+        self.silentlyDeleteUnsentCaptures = silentlyDeleteUnsentCaptures
+        self.silentlyDeleteMeetingRecordings = silentlyDeleteMeetingRecordings
+        self.silentlyDeleteUnsentStudyUpdates = silentlyDeleteUnsentStudyUpdates
+        self.detachUnsentDataToPreviousOrigin = detachUnsentDataToPreviousOrigin
+    }
+
+    public var hasAnyAction: Bool {
+        revokeMTLSIdentity
+            || clearMirroredCookies
+            || unregisterPushAndLiveActivities
+            || clearReadOnlyCaches
+            || silentlyDeleteUnsentCaptures
+            || silentlyDeleteMeetingRecordings
+            || silentlyDeleteUnsentStudyUpdates
+            || detachUnsentDataToPreviousOrigin
+    }
+}
+
+/// Pure Foundation decision policy for server profile edits, iCloud merge
+/// reconciliation, and deletions.
+public enum ServerLifecycleCleanupPolicy {
+    /// Classifies an update to an existing profile (`previous` -> `updated`).
+    ///
+    /// Strictly compares normalized origins (`scheme`, `host`, `port`): a path-only
+    /// edit or label/kind rename with the same origin returns `.sameOriginMetadataOrPathEdit`
+    /// and revokes/discards nothing.
+    public static func classifyEdit(
+        previous: ServerProfile,
+        updated: ServerProfile
+    ) -> ServerProfileMutationKind {
+        guard previous.origin != updated.origin else {
+            return .sameOriginMetadataOrPathEdit
+        }
+        return .originChanged
+    }
+
+    /// Returns `true` when an incoming remote profile with a different ID represents
+    /// the exact same server URL (normalized origin + path) as an existing local profile
+    /// and should therefore be treated as a rename keeping the local profile ID rather
+    /// than a delete + add.
+    public static func isSameURLIDReconciliation(
+        local: ServerProfile,
+        incoming: ServerProfile
+    ) -> Bool {
+        local.id != incoming.id
+            && local.origin == incoming.origin
+            && local.urlString == incoming.urlString
+    }
+
+    public static func plan(for mutation: ServerProfileMutationKind) -> ServerCleanupPlan {
+        switch mutation {
+        case .sameOriginMetadataOrPathEdit:
+            return ServerCleanupPlan(
+                mutation: .sameOriginMetadataOrPathEdit,
+                revokeMTLSIdentity: false,
+                clearMirroredCookies: false,
+                unregisterPushAndLiveActivities: false,
+                clearReadOnlyCaches: false,
+                silentlyDeleteUnsentCaptures: false,
+                silentlyDeleteMeetingRecordings: false,
+                silentlyDeleteUnsentStudyUpdates: false,
+                detachUnsentDataToPreviousOrigin: false
+            )
+        case .originChanged:
+            return ServerCleanupPlan(
+                mutation: .originChanged,
+                revokeMTLSIdentity: true,
+                clearMirroredCookies: true,
+                unregisterPushAndLiveActivities: true,
+                clearReadOnlyCaches: true,
+                silentlyDeleteUnsentCaptures: false,
+                silentlyDeleteMeetingRecordings: false,
+                silentlyDeleteUnsentStudyUpdates: false,
+                detachUnsentDataToPreviousOrigin: true
+            )
+        case .deleted:
+            return ServerCleanupPlan(
+                mutation: .deleted,
+                revokeMTLSIdentity: true,
+                clearMirroredCookies: true,
+                unregisterPushAndLiveActivities: true,
+                clearReadOnlyCaches: true,
+                silentlyDeleteUnsentCaptures: false,
+                silentlyDeleteMeetingRecordings: false,
+                silentlyDeleteUnsentStudyUpdates: false,
+                detachUnsentDataToPreviousOrigin: true
+            )
+        }
+    }
+
+    public static func planForEdit(
+        previous: ServerProfile,
+        updated: ServerProfile
+    ) -> ServerCleanupPlan {
+        plan(for: classifyEdit(previous: previous, updated: updated))
+    }
+
+    public static func detachedServerReason(
+        previousProfile: ServerProfile,
+        mutation: ServerProfileMutationKind
+    ) -> String {
+        let originText = previousProfile.origin?.serialized ?? previousProfile.urlString
+        let label = previousProfile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverDesc = label.isEmpty || label == originText ? originText : "\(label) (\(originText))"
+        switch mutation {
+        case .originChanged:
+            return "Belongs to \(serverDesc) — server URL changed. Export or discard."
+        case .deleted:
+            return "Belongs to \(serverDesc) — server was removed. Export or discard."
+        case .sameOriginMetadataOrPathEdit:
+            return ""
+        }
+    }
+}
+
+/// Records a same-URL profile reconciliation where a winning remote profile ID
+/// was mapped onto the existing local profile ID to preserve all ID-keyed local state.
+public struct ServerProfileIDRebinding: Equatable, Hashable, Sendable {
+    public let localID: UUID
+    public let remoteID: UUID
+    public let urlString: String
+
+    public init(localID: UUID, remoteID: UUID, urlString: String) {
+        self.localID = localID
+        self.remoteID = remoteID
+        self.urlString = urlString
+    }
+}
+
+/// Describes a saved server profile whose normalized origin (`scheme`, `host`, or `port`)
+/// changed during an iCloud merge or remote sync update.
 public struct ServerProfileOriginChange: Equatable, Sendable {
     public let previous: ServerProfile
     public let updated: ServerProfile
@@ -83,23 +266,32 @@ public struct ServerProfileOriginChange: Equatable, Sendable {
     public var newOrigin: Origin? { updated.origin }
 }
 
-/// Deterministic diff computed when `ServerStore.applyMergedProfiles(_:)` replaces
-/// the local profile list so lifecycle cleanup runs for every removed profile
-/// (including same-URL ID replacements) and every origin-changed profile.
+/// Deterministic diff computed when `ServerStore.applyMergedProfiles(_:)` reconciles
+/// the local profile list with a synced snapshot.
+///
+/// - `reboundProfiles`: Same-URL (exact normalized origin + path) profiles whose remote
+///   ID differed from the local ID; treated as a rename keeping the local ID with ZERO
+///   delete/origin-change cleanup.
+/// - `removedProfiles`: Truly deleted profiles whose URL is no longer present.
+/// - `originChangedProfiles`: Surviving profiles whose normalized origin (`scheme`/`host`/`port`)
+///   changed; path-only or label-only edits produce ZERO lifecycle cleanup.
 public struct ServerProfileMergeDiff: Equatable, Sendable {
     public let removedProfiles: [ServerProfile]
     public let originChangedProfiles: [ServerProfileOriginChange]
+    public let reboundProfiles: [ServerProfileIDRebinding]
     public let previousActiveProfileID: UUID?
     public let remainingProfiles: [ServerProfile]
 
     public init(
         removedProfiles: [ServerProfile] = [],
         originChangedProfiles: [ServerProfileOriginChange] = [],
+        reboundProfiles: [ServerProfileIDRebinding] = [],
         previousActiveProfileID: UUID? = nil,
         remainingProfiles: [ServerProfile] = []
     ) {
         self.removedProfiles = removedProfiles
         self.originChangedProfiles = originChangedProfiles
+        self.reboundProfiles = reboundProfiles
         self.previousActiveProfileID = previousActiveProfileID
         self.remainingProfiles = remainingProfiles
     }
@@ -327,10 +519,16 @@ public final class ServerStore: ObservableObject {
     }
 
     /// Replaces the saved list with a deterministically merged profile array (e.g. from
-    /// opt-in `PaidRelease` iCloud KVS sync) while preserving device-local metadata
-    /// (`lastVersion`, `lastConnectedAt`, and `activeProfileID` when still present and
-    /// same-origin) and running lifecycle cleanup for every removed profile (including
-    /// changed profile IDs) and every origin-changed profile.
+    /// opt-in `PaidRelease` iCloud KVS sync) while:
+    /// - Treating same-URL (exact normalized origin + path) remote ID differences as a
+    ///   rename that **keeps the local profile ID**, preserving all ID-keyed local state
+    ///   (mTLS certificate, cookies, queued captures, offline notes, study queue, active
+    ///   & pending meeting recordings) with ZERO delete cleanup.
+    /// - Preserving device-local metadata (`lastVersion`, `lastConnectedAt`, `createdAt`,
+    ///   `activeProfileID`) whenever the profile's normalized origin is unchanged (including
+    ///   path-only or label-only edits).
+    /// - Running lifecycle cleanup strictly for true removals (URL no longer present) and
+    ///   real origin changes (`scheme`, `host`, or `port` changed).
     @discardableResult
     public func applyMergedProfiles(
         _ merged: [ServerProfile],
@@ -341,29 +539,78 @@ public final class ServerStore: ObservableObject {
         let existingByID = Dictionary(uniqueKeysWithValues: oldProfiles.map { ($0.id, $0) })
         let existingByURL = Dictionary(uniqueKeysWithValues: oldProfiles.map { ($0.urlString, $0) })
 
-        var next: [ServerProfile] = []
-        var seenURLs: Set<String> = []
-        var seenIDs: Set<UUID> = []
+        // First deduplicate incoming profiles by ID and URL so we know exact IDs present.
+        var dedupedIncoming: [ServerProfile] = []
+        var incomingSeenIDs: Set<UUID> = []
+        var incomingSeenURLs: Set<String> = []
         for incoming in merged {
-            guard !seenIDs.contains(incoming.id),
-                  !seenURLs.contains(incoming.urlString) else {
+            guard !incomingSeenIDs.contains(incoming.id),
+                  !incomingSeenURLs.contains(incoming.urlString) else {
                 continue
             }
-            var resolved = incoming
-            if let local = existingByID[incoming.id] ?? existingByURL[incoming.urlString],
-               local.origin == incoming.origin && local.urlString == incoming.urlString {
-                if resolved.lastVersion == nil {
-                    resolved.lastVersion = local.lastVersion
+            incomingSeenIDs.insert(incoming.id)
+            incomingSeenURLs.insert(incoming.urlString)
+            dedupedIncoming.append(incoming)
+        }
+
+        var next: [ServerProfile] = []
+        var reboundProfiles: [ServerProfileIDRebinding] = []
+        var emittedIDs: Set<UUID> = []
+
+        for incoming in dedupedIncoming {
+            var resolved: ServerProfile
+            if let localByID = existingByID[incoming.id] {
+                resolved = incoming
+                if localByID.origin == incoming.origin {
+                    if resolved.lastVersion == nil {
+                        resolved.lastVersion = localByID.lastVersion
+                    }
+                    if resolved.lastConnectedAt == nil {
+                        resolved.lastConnectedAt = localByID.lastConnectedAt
+                    }
+                    if resolved.kind == .unknown && localByID.kind != .unknown {
+                        resolved.kind = localByID.kind
+                    }
                 }
-                if resolved.lastConnectedAt == nil {
-                    resolved.lastConnectedAt = local.lastConnectedAt
+            } else if let localSameURL = existingByURL[incoming.urlString],
+                      !incomingSeenIDs.contains(localSameURL.id),
+                      !emittedIDs.contains(localSameURL.id),
+                      ServerLifecycleCleanupPolicy.isSameURLIDReconciliation(
+                          local: localSameURL,
+                          incoming: incoming
+                      ) {
+                // Same normalized URL (origin + path), different remote ID (e.g. both
+                // devices configured the same server before enabling iCloud sync):
+                // keep the local profile ID and map the winning remote metadata onto it
+                // so ZERO ID-keyed local state (mTLS cert, cookies, captures, recordings,
+                // offline notes) is deleted or broken.
+                var rebound = localSameURL
+                rebound.name = incoming.name
+                rebound.urlString = incoming.urlString
+                if incoming.kind != .unknown {
+                    rebound.kind = incoming.kind
                 }
-                if resolved.kind == .unknown && local.kind != .unknown {
-                    resolved.kind = local.kind
+                if let incomingVersion = incoming.lastVersion {
+                    rebound.lastVersion = incomingVersion
                 }
+                if let incomingConnected = incoming.lastConnectedAt {
+                    rebound.lastConnectedAt = incomingConnected
+                }
+                rebound.updatedAtEpochMs = max(localSameURL.updatedAtEpochMs, incoming.updatedAtEpochMs)
+                resolved = rebound
+                reboundProfiles.append(
+                    ServerProfileIDRebinding(
+                        localID: localSameURL.id,
+                        remoteID: incoming.id,
+                        urlString: incoming.urlString
+                    )
+                )
+            } else {
+                resolved = incoming
             }
-            seenIDs.insert(resolved.id)
-            seenURLs.insert(resolved.urlString)
+
+            guard !emittedIDs.contains(resolved.id) else { continue }
+            emittedIDs.insert(resolved.id)
             next.append(resolved)
         }
 
@@ -372,15 +619,13 @@ public final class ServerStore: ObservableObject {
         var originChangedProfiles: [ServerProfileOriginChange] = []
         for old in oldProfiles {
             if let updated = nextByID[old.id] {
-                if old.origin != updated.origin || old.urlString != updated.urlString {
+                if ServerLifecycleCleanupPolicy.classifyEdit(previous: old, updated: updated) == .originChanged {
                     originChangedProfiles.append(
                         ServerProfileOriginChange(previous: old, updated: updated)
                     )
                 }
             } else {
-                // Covers both remote deletions and same-URL ID replacements so orphaned
-                // ID-keyed local state (mTLS metadata, capture queue, offline notes,
-                // hints, Spotlight, push, cookies) is always cleaned up.
+                // Truly removed: profile ID is gone and was not reconciled to a same-URL profile.
                 removedProfiles.append(old)
             }
         }
@@ -400,6 +645,7 @@ public final class ServerStore: ObservableObject {
         let diff = ServerProfileMergeDiff(
             removedProfiles: removedProfiles,
             originChangedProfiles: originChangedProfiles,
+            reboundProfiles: reboundProfiles,
             previousActiveProfileID: oldActiveID,
             remainingProfiles: next
         )

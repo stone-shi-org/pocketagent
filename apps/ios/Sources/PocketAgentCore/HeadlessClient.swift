@@ -1276,7 +1276,9 @@ public struct HeadlessClient: Sendable {
             vaultID: vaultID,
             destination: destination.captureDestination,
             urlString: urlString,
-            text: text
+            text: text,
+            originSerialized: profile.origin?.serialized,
+            serverLabel: profile.name
         )
         switch queueStore.enqueue(draft, now: now) {
         case .enqueued(let item):

@@ -453,10 +453,10 @@ final class ICloudProfileSyncTests: XCTestCase {
         }
     }
 
-    // MARK: - Synced Profile Cleanup Diff (Deletions, Origin Changes, ID Changes)
+    // MARK: - Synced Profile Cleanup Diff, Same-URL ID Reconciliation & Unsent Data Preservation
 
     @MainActor
-    func testApplyMergedProfilesRunsCleanupForDeletionsOriginChangesAndChangedProfileIDs() throws {
+    func testApplyMergedProfilesReconcilesSameURLIDAsRenameAndRunsCleanupOnlyForTrueRemovalsAndOriginChanges() throws {
         @MainActor
         final class RecordingCleanupHandler: ServerProfileCleanupHandling {
             struct DeletedEvent: Equatable {
@@ -523,11 +523,13 @@ final class ICloudProfileSyncTests: XCTestCase {
         let store = ServerStore(persistence: InMemoryServerStorePersistence())
         store.cleanupHandler = recorder
 
-        // Seed 4 local profiles covering all 4 merge cases:
-        // 1. pDeleted: remotely deleted (active)
-        // 2. pOriginChanged: same ID, URL changed remotely
-        // 3. pIDReplaced: same URL, superseded by another device's profile ID
-        // 4. pRenamedOnly: same ID, same URL, display name changed only
+        // Seed 5 local profiles covering all 5 merge cases:
+        // 1. pDeleted: truly removed remotely (active) -> delete cleanup runs
+        // 2. pOriginChanged: same ID, normalized origin changed remotely -> origin-change cleanup runs
+        // 3. pSameURLDifferentID: same exact URL, remote device had a different winning ID ->
+        //    treated as RENAME keeping local ID with ZERO delete cleanup (preserves mTLS cert & state!)
+        // 4. pPathOnlyEdit: same ID, same origin, path changed -> ZERO cleanup
+        // 5. pRenamedOnly: same ID, same URL, display name changed -> ZERO cleanup
         let pDeleted = try store.add(
             name: "Deleted Hub",
             urlString: "https://deleted.example.com",
@@ -542,11 +544,18 @@ final class ICloudProfileSyncTests: XCTestCase {
             lastVersion: "2.0.0",
             select: false
         )
-        let pIDReplaced = try store.add(
-            name: "Deduped Hub",
+        let pSameURLDifferentID = try store.add(
+            name: "Shared Hub (iPhone)",
             urlString: "https://shared.example.com",
             kind: .hub,
             lastVersion: "3.0.0",
+            select: false
+        )
+        let pPathOnlyEdit = try store.add(
+            name: "Path Server",
+            urlString: "https://path.example.com",
+            kind: .standalone,
+            lastVersion: "3.5.0",
             select: false
         )
         let pRenamedOnly = try store.add(
@@ -564,7 +573,7 @@ final class ICloudProfileSyncTests: XCTestCase {
             }
         }
 
-        let replacementID = UUID()
+        let remoteWinningID = UUID()
         let mergedIncoming: [ServerProfile] = [
             try ServerProfile(
                 id: pOriginChanged.id,
@@ -574,10 +583,17 @@ final class ICloudProfileSyncTests: XCTestCase {
                 updatedAtEpochMs: 20_000
             ),
             try ServerProfile(
-                id: replacementID,
-                name: "Deduped Hub (iPad)",
+                id: remoteWinningID,
+                name: "Shared Hub (iPad)",
                 urlString: "https://shared.example.com",
                 kind: .hub,
+                updatedAtEpochMs: 20_000
+            ),
+            try ServerProfile(
+                id: pPathOnlyEdit.id,
+                name: "Path Server",
+                urlString: "https://path.example.com/pocketagent",
+                kind: .standalone,
                 updatedAtEpochMs: 20_000
             ),
             try ServerProfile(
@@ -592,32 +608,373 @@ final class ICloudProfileSyncTests: XCTestCase {
         let diff = store.applyMergedProfiles(mergedIncoming)
         XCTAssertTrue(diff.hasLifecycleChanges)
 
-        // Both the deleted profile AND the ID-replaced profile must invoke delete cleanup.
-        XCTAssertEqual(Set(recorder.deletedEvents.map(\.profileID)), Set([pDeleted.id, pIDReplaced.id]))
-        let deletedActiveEvent = try XCTUnwrap(recorder.deletedEvents.first { $0.profileID == pDeleted.id })
-        XCTAssertTrue(deletedActiveEvent.wasActive)
-        let idReplacedEvent = try XCTUnwrap(recorder.deletedEvents.first { $0.profileID == pIDReplaced.id })
-        XCTAssertFalse(idReplacedEvent.wasActive)
+        // 1. ONLY the truly removed profile (`pDeleted`) triggers delete cleanup.
+        XCTAssertEqual(recorder.deletedEvents.map(\.profileID), [pDeleted.id])
+        XCTAssertTrue(recorder.deletedEvents[0].wasActive)
+        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pDeleted.id))
 
-        // The origin-changed profile must invoke origin-change cleanup and NOT keep old lastVersion.
+        // 2. ONLY the real origin-changed profile (`pOriginChanged`) triggers origin-change cleanup.
         XCTAssertEqual(recorder.originChangedEvents.count, 1)
         XCTAssertEqual(recorder.originChangedEvents[0].profileID, pOriginChanged.id)
         XCTAssertEqual(recorder.originChangedEvents[0].oldURL, "https://old-host.example.com")
         XCTAssertEqual(recorder.originChangedEvents[0].newURL, "https://new-host.example.com")
+        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pOriginChanged.id))
         XCTAssertNil(
             store.profile(id: pOriginChanged.id)?.lastVersion,
             "Device-local lastVersion from old origin must not carry over to a different origin"
         )
 
-        // Rename-only profile must NOT trigger cleanup and keeps both its mTLS identity and local metadata.
-        XCTAssertTrue(mtlsStore.hasIdentity(forProfileID: pRenamedOnly.id))
-        XCTAssertEqual(store.profile(id: pRenamedOnly.id)?.lastVersion, "4.0.0")
-        XCTAssertEqual(store.profile(id: pRenamedOnly.id)?.name, "Renamed Server v2")
+        // 3. Same-URL different-ID merge (`pSameURLDifferentID`) keeps local ID, applies
+        //    remote label rename, runs ZERO delete cleanup, and preserves mTLS identity & local metadata!
+        XCTAssertEqual(diff.reboundProfiles, [
+            ServerProfileIDRebinding(
+                localID: pSameURLDifferentID.id,
+                remoteID: remoteWinningID,
+                urlString: "https://shared.example.com"
+            ),
+        ])
+        XCTAssertNotNil(store.profile(id: pSameURLDifferentID.id))
+        XCTAssertNil(store.profile(id: remoteWinningID))
+        XCTAssertEqual(store.profile(id: pSameURLDifferentID.id)?.name, "Shared Hub (iPad)")
+        XCTAssertEqual(store.profile(id: pSameURLDifferentID.id)?.lastVersion, "3.0.0")
+        XCTAssertTrue(
+            mtlsStore.hasIdentity(forProfileID: pSameURLDifferentID.id),
+            "Same-URL iCloud ID reconciliation must NEVER revoke the user's mTLS certificate"
+        )
 
-        // Deleted, origin-changed, and ID-replaced profiles all had their mTLS identities revoked.
-        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pDeleted.id))
-        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pOriginChanged.id))
-        XCTAssertFalse(mtlsStore.hasIdentity(forProfileID: pIDReplaced.id))
+        // 4. Same-origin path-only edit triggers ZERO cleanup and keeps mTLS cert & local metadata.
+        XCTAssertTrue(mtlsStore.hasIdentity(forProfileID: pPathOnlyEdit.id))
+        XCTAssertEqual(store.profile(id: pPathOnlyEdit.id)?.urlString, "https://path.example.com/pocketagent")
+        XCTAssertEqual(store.profile(id: pPathOnlyEdit.id)?.lastVersion, "3.5.0")
+
+        // 5. Display-name-only rename triggers ZERO cleanup and keeps mTLS cert & local metadata.
+        XCTAssertTrue(mtlsStore.hasIdentity(forProfileID: pRenamedOnly.id))
+        XCTAssertEqual(store.profile(id: pRenamedOnly.id)?.name, "Renamed Server v2")
+        XCTAssertEqual(store.profile(id: pRenamedOnly.id)?.lastVersion, "4.0.0")
+    }
+
+    @MainActor
+    func testTwoDeviceEnablingICloudOnSameServerKeepsLocalIDAndStillPropagatesLaterEditsAndDeletes() throws {
+        let (defaultsA, suiteA) = makeIsolatedDefaults()
+        let (defaultsB, suiteB) = makeIsolatedDefaults()
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+
+        let sharedKVS = InMemoryICloudKeyValueStore()
+        let engineA = ICloudProfileSyncEngine(defaults: defaultsA, kvs: sharedKVS, allowCloudBinding: true)
+        let engineB = ICloudProfileSyncEngine(defaults: defaultsB, kvs: sharedKVS, allowCloudBinding: true)
+        XCTAssertTrue(engineA.setEnabled(true, isLocked: false))
+        XCTAssertTrue(engineB.setEnabled(true, isLocked: false))
+
+        @MainActor
+        final class CountingCleanup: ServerProfileCleanupHandling {
+            var deletedIDs: [UUID] = []
+            var originChangedIDs: [UUID] = []
+            func handleServerDeleted(_ profile: ServerProfile, remainingProfiles: [ServerProfile], wasActive: Bool) {
+                deletedIDs.append(profile.id)
+            }
+            func handleServerOriginChanged(previous: ServerProfile, updated: ServerProfile, remainingProfiles: [ServerProfile], wasActive: Bool) {
+                originChangedIDs.append(updated.id)
+            }
+        }
+
+        let cleanupA = CountingCleanup()
+        let storeA = ServerStore(persistence: InMemoryServerStorePersistence())
+        storeA.cleanupHandler = cleanupA
+        let storeB = ServerStore(persistence: InMemoryServerStorePersistence())
+
+        // Both devices independently added the same server BEFORE turning on iCloud sync.
+        let localA = try storeA.add(name: "Hub (iPhone)", urlString: "https://hub.example.com", kind: .hub, lastVersion: "1.5.0")
+        let localB = try storeB.add(name: "Hub (iPad)", urlString: "https://hub.example.com", kind: .hub, lastVersion: "1.5.0")
+        XCTAssertNotEqual(localA.id, localB.id)
+
+        // Device B has a newer timestamp and pushes first.
+        _ = try storeB.update(id: localB.id, name: "Hub Primary", urlString: "https://hub.example.com", kind: .hub)
+        _ = try engineB.sync(localProfiles: storeB.profiles, localMacros: [], isLocked: false, nowEpochMs: 10_000)
+
+        // Device A enables iCloud sync and merges:
+        // MUST keep localA.id, adopt name "Hub Primary", and run ZERO delete cleanup!
+        let syncA1 = try engineA.sync(localProfiles: storeA.profiles, localMacros: [], isLocked: false, nowEpochMs: 11_000)
+        let diffA1 = storeA.applyMergedProfiles(syncA1.mergedProfiles)
+        XCTAssertTrue(cleanupA.deletedIDs.isEmpty)
+        XCTAssertTrue(cleanupA.originChangedIDs.isEmpty)
+        XCTAssertFalse(diffA1.hasLifecycleChanges)
+        XCTAssertEqual(storeA.profiles.map(\.id), [localA.id])
+        XCTAssertEqual(storeA.profile(id: localA.id)?.name, "Hub Primary")
+        XCTAssertEqual(storeA.profile(id: localA.id)?.lastVersion, "1.5.0")
+
+        // Device B later edits the server's URL to a new origin and pushes.
+        _ = try storeB.update(id: localB.id, name: "Hub Primary", urlString: "https://hub-v2.example.com", kind: .hub)
+        _ = try engineB.sync(localProfiles: storeB.profiles, localMacros: [], isLocked: false, nowEpochMs: 20_000)
+
+        // Device A syncs: canonical alias maps remote localB.id back to localA.id ->
+        // detected as origin change on localA.id (NOT delete + add)!
+        let syncA2 = try engineA.sync(localProfiles: storeA.profiles, localMacros: [], isLocked: false, nowEpochMs: 21_000)
+        storeA.applyMergedProfiles(syncA2.mergedProfiles)
+        XCTAssertTrue(cleanupA.deletedIDs.isEmpty)
+        XCTAssertEqual(cleanupA.originChangedIDs, [localA.id])
+        XCTAssertEqual(storeA.profile(id: localA.id)?.urlString, "https://hub-v2.example.com")
+
+        // Device B later deletes the server -> tombstone propagates to Device A as a true removal!
+        let deletedAt = Int64(Date().timeIntervalSince1970 * 1000) + 60_000
+        storeB.delete(id: localB.id)
+        engineB.recordProfileDeleted(id: localB.id, atEpochMs: deletedAt)
+        _ = try engineB.sync(localProfiles: storeB.profiles, localMacros: [], isLocked: false, nowEpochMs: deletedAt + 1_000)
+
+        let syncA3 = try engineA.sync(localProfiles: storeA.profiles, localMacros: [], isLocked: false, nowEpochMs: deletedAt + 2_000)
+        storeA.applyMergedProfiles(syncA3.mergedProfiles)
+        XCTAssertEqual(cleanupA.deletedIDs, [localA.id])
+        XCTAssertTrue(storeA.profiles.isEmpty)
+    }
+
+    func testServerLifecycleCleanupPolicyNeverSilentlyDeletesUnsentUserData() throws {
+        let base = try ServerProfile(name: "Home Hub", urlString: "https://hub.example.com:8443")
+        let renamed = try ServerProfile(id: base.id, name: "Renamed Hub", urlString: "https://hub.example.com:8443")
+        let pathEdited = try ServerProfile(id: base.id, name: "Home Hub", urlString: "https://hub.example.com:8443/subpath")
+        let hostChanged = try ServerProfile(id: base.id, name: "Home Hub", urlString: "https://other.example.com:8443")
+        let portChanged = try ServerProfile(id: base.id, name: "Home Hub", urlString: "https://hub.example.com:9443")
+        let downgraded = try ServerProfile(id: base.id, name: "Home Hub", urlString: "http://hub.example.com:8443")
+
+        // Label rename and path-only edits share the same origin -> revoke and discard NOTHING.
+        for sameOriginProfile in [renamed, pathEdited] {
+            XCTAssertEqual(
+                ServerLifecycleCleanupPolicy.classifyEdit(previous: base, updated: sameOriginProfile),
+                .sameOriginMetadataOrPathEdit
+            )
+            let plan = ServerLifecycleCleanupPolicy.planForEdit(previous: base, updated: sameOriginProfile)
+            XCTAssertFalse(plan.hasAnyAction)
+            XCTAssertFalse(plan.revokeMTLSIdentity)
+            XCTAssertFalse(plan.clearMirroredCookies)
+            XCTAssertFalse(plan.unregisterPushAndLiveActivities)
+            XCTAssertFalse(plan.clearReadOnlyCaches)
+            XCTAssertFalse(plan.silentlyDeleteUnsentCaptures)
+            XCTAssertFalse(plan.silentlyDeleteMeetingRecordings)
+            XCTAssertFalse(plan.silentlyDeleteUnsentStudyUpdates)
+            XCTAssertFalse(plan.detachUnsentDataToPreviousOrigin)
+        }
+
+        // Real origin changes (host, port, scheme) and true deletions revoke credentials/caches
+        // while NEVER silently deleting unsent captures, meeting recordings, or study updates.
+        for originChangedProfile in [hostChanged, portChanged, downgraded] {
+            XCTAssertEqual(
+                ServerLifecycleCleanupPolicy.classifyEdit(previous: base, updated: originChangedProfile),
+                .originChanged
+            )
+            let plan = ServerLifecycleCleanupPolicy.planForEdit(previous: base, updated: originChangedProfile)
+            XCTAssertTrue(plan.revokeMTLSIdentity)
+            XCTAssertTrue(plan.clearMirroredCookies)
+            XCTAssertTrue(plan.unregisterPushAndLiveActivities)
+            XCTAssertTrue(plan.clearReadOnlyCaches)
+            XCTAssertFalse(plan.silentlyDeleteUnsentCaptures)
+            XCTAssertFalse(plan.silentlyDeleteMeetingRecordings)
+            XCTAssertFalse(plan.silentlyDeleteUnsentStudyUpdates)
+            XCTAssertTrue(plan.detachUnsentDataToPreviousOrigin)
+        }
+
+        let deletePlan = ServerLifecycleCleanupPolicy.plan(for: .deleted)
+        XCTAssertTrue(deletePlan.revokeMTLSIdentity)
+        XCTAssertTrue(deletePlan.clearMirroredCookies)
+        XCTAssertTrue(deletePlan.unregisterPushAndLiveActivities)
+        XCTAssertTrue(deletePlan.clearReadOnlyCaches)
+        XCTAssertFalse(deletePlan.silentlyDeleteUnsentCaptures)
+        XCTAssertFalse(deletePlan.silentlyDeleteMeetingRecordings)
+        XCTAssertFalse(deletePlan.silentlyDeleteUnsentStudyUpdates)
+        XCTAssertTrue(deletePlan.detachUnsentDataToPreviousOrigin)
+    }
+
+    func testOriginChangeAndDeletionDetachUnsentCapturesRecordingsAndStudyUpdatesWithoutDeletionOrCrossOriginLeak() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pa365-unsent-preserve-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let oldProfile = try ServerProfile(name: "Old Hub", urlString: "https://old.example.com")
+        let newProfile = try ServerProfile(id: oldProfile.id, name: "Old Hub", urlString: "https://new.example.com")
+
+        // 1. Seed queued offline capture.
+        let captureStore = OfflineCaptureQueueStore(paths: AppGroupPaths(rootURL: tempRoot.appendingPathComponent("group", isDirectory: true)))
+        let enqueued = captureStore.enqueue(
+            CaptureDraft(
+                profileID: oldProfile.id,
+                vaultID: "vault-1",
+                destination: .dailyNote,
+                text: "Important unsent note",
+                originSerialized: oldProfile.origin?.serialized,
+                serverLabel: oldProfile.name
+            )
+        )
+        guard case .enqueued(let captureItem) = enqueued else {
+            return XCTFail("Expected capture enqueue")
+        }
+
+        // 2. Seed BOTH a finalized pending meeting recording AND an active in-progress recording.
+        let meetingStore = MeetingRecorderStore(
+            stagingDirectoryURL: tempRoot.appendingPathComponent("meetings", isDirectory: true)
+        )
+        let pendingBegun = try meetingStore.beginSession(
+            profileID: oldProfile.id,
+            vaultID: "vault-1",
+            title: "Design Review",
+            originSerialized: oldProfile.origin?.serialized,
+            serverLabel: oldProfile.name,
+            isLocked: false
+        )
+        try Data(repeating: 0x55, count: 1024).write(to: pendingBegun.fileURL)
+        _ = try meetingStore.stopSession(
+            sessionID: pendingBegun.session.id,
+            activeChunkID: pendingBegun.chunk.id,
+            elapsedChunkSeconds: 12
+        )
+
+        let activeBegun = try meetingStore.beginSession(
+            profileID: oldProfile.id,
+            vaultID: "vault-1",
+            title: "Live Lecture",
+            originSerialized: oldProfile.origin?.serialized,
+            serverLabel: oldProfile.name,
+            isLocked: false
+        )
+        try Data(repeating: 0x66, count: 2048).write(to: activeBegun.fileURL)
+
+        // 3. Seed unsent Knowledge Studio study mastery update.
+        let studyQueue = OfflineStudySyncQueue(
+            rootDirectoryURL: tempRoot.appendingPathComponent("study-queue", isDirectory: true)
+        )
+        _ = studyQueue.enqueue(
+            serverId: oldProfile.id.uuidString.lowercased(),
+            vaultId: "vault-1",
+            path: "notes/lesson.md",
+            noteTitle: "Lesson 1",
+            mastery: 3,
+            originSerialized: oldProfile.origin?.serialized,
+            serverLabel: oldProfile.name
+        )
+
+        // Execute origin-change detachment (as invoked by local edit or iCloud merge).
+        let reason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: oldProfile,
+            mutation: .originChanged
+        )
+        XCTAssertTrue(reason.contains("Old Hub"))
+        XCTAssertTrue(reason.contains("https://old.example.com"))
+
+        XCTAssertEqual(
+            captureStore.detachItemsFromServer(
+                forProfileID: oldProfile.id,
+                previousProfileName: oldProfile.name,
+                previousOrigin: oldProfile.origin,
+                reason: reason
+            ),
+            1
+        )
+        XCTAssertEqual(
+            meetingStore.detachSessionsFromServer(
+                forProfileID: oldProfile.id,
+                previousProfileName: oldProfile.name,
+                previousOrigin: oldProfile.origin,
+                reason: reason
+            ),
+            2
+        )
+        XCTAssertEqual(
+            studyQueue.detachItemsFromServer(
+                serverID: oldProfile.id.uuidString.lowercased(),
+                previousProfileName: oldProfile.name,
+                previousOrigin: oldProfile.origin,
+                reason: reason
+            ),
+            1
+        )
+
+        // Verify captures: preserved, detached, NEVER flushed to `newProfile`.
+        XCTAssertEqual(captureStore.allItems().count, 1)
+        XCTAssertEqual(captureStore.detachedItems().map(\.id), [captureItem.id])
+        XCTAssertTrue(captureStore.dueItems(forProfileID: newProfile.id).isEmpty)
+        XCTAssertEqual(captureStore.scopedCounts(forActiveProfileID: newProfile.id).detachedCount, 1)
+
+        final class NeverDeliverCaptureTransport: CaptureTransport, @unchecked Sendable {
+            var deliveredCount = 0
+            func deliver(item: QueuedCaptureItem, profile: ServerProfile, store: OfflineCaptureQueueStore) async -> CaptureDeliveryResult {
+                deliveredCount += 1
+                return .succeeded
+            }
+        }
+        let captureTransport = NeverDeliverCaptureTransport()
+        let flushReport = await CaptureQueueFlusher(store: captureStore, transport: captureTransport).flush(for: newProfile)
+        XCTAssertEqual(flushReport.attempted, 0)
+        XCTAssertEqual(captureTransport.deliveredCount, 0)
+
+        // Verify meeting recordings: BOTH pending and active audio files remain intact on disk,
+        // active recording was NOT aborted, and upload to `newProfile` is strictly refused!
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingBegun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeBegun.fileURL.path))
+        XCTAssertEqual(meetingStore.activeSession()?.id, activeBegun.session.id)
+        XCTAssertEqual(meetingStore.detachedSessions().map(\.id), [pendingBegun.session.id])
+        XCTAssertTrue(meetingStore.pendingUploadSessions(forProfileID: newProfile.id, origin: newProfile.origin).isEmpty)
+
+        struct DummyCookieProvider: SessionCookieProvider {
+            func cookieHeader(for url: URL) async -> String? { "pocketagent_sid=test" }
+        }
+        struct UnusedTransport: HeadlessHTTPTransport {
+            func data(for request: URLRequest, originGuard: OriginGuard) async throws -> (Data, HTTPURLResponse) {
+                XCTFail("Upload must never hit network for a detached/origin-mismatched recording")
+                throw URLError(.cancelled)
+            }
+            func streamSSE(
+                for request: URLRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: @Sendable (String) -> Bool
+            ) async throws -> HTTPURLResponse {
+                XCTFail("Upload must never stream SSE for a detached/origin-mismatched recording")
+                throw URLError(.cancelled)
+            }
+        }
+        struct UnusedTranscoder: MeetingAudioTranscoder {
+            func decodeToPCM16Mono16kHz(fileURL: URL) async throws -> (pcmData: Data, durationMs: Int) {
+                XCTFail("Transcoder must never run for a detached/origin-mismatched recording")
+                return (Data(), 0)
+            }
+        }
+        let uploader = MeetingRecorderUploader(
+            store: meetingStore,
+            transport: UnusedTransport(),
+            cookieProvider: DummyCookieProvider(),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: UnusedTranscoder()
+        )
+        do {
+            _ = try await uploader.upload(sessionID: pendingBegun.session.id, profile: newProfile)
+            XCTFail("Expected serverProfileMismatch for detached recording")
+        } catch {
+            XCTAssertEqual(error as? MeetingRecorderError, .serverProfileMismatch)
+        }
+
+        // Verify study updates: preserved, detached, NEVER flushed to `newProfile`.
+        XCTAssertEqual(studyQueue.detachedItems().count, 1)
+        XCTAssertTrue(studyQueue.allItems(forServerID: newProfile.id.uuidString.lowercased()).isEmpty)
+
+        final class NeverSyncStudyTransport: StudyMasteryTransport, @unchecked Sendable {
+            var syncedCount = 0
+            func sync(update: QueuedMasteryUpdate, profile: ServerProfile) async -> StudyMasterySyncOutcome {
+                syncedCount += 1
+                return .succeeded(newVersion: "v2", mastery: update.mastery, lastReviewed: nil, nextReview: nil)
+            }
+        }
+        let studyTransport = NeverSyncStudyTransport()
+        let studyFlush = await studyQueue.flush(for: newProfile, transport: studyTransport)
+        XCTAssertEqual(studyFlush.attempted, 0)
+        XCTAssertEqual(studyTransport.syncedCount, 0)
+
+        // Explicit user discard removes detached items cleanly.
+        captureStore.discardDetachedItems()
+        XCTAssertTrue(captureStore.detachedItems().isEmpty)
+        XCTAssertTrue(meetingStore.discardSession(id: pendingBegun.session.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingBegun.fileURL.path))
+        studyQueue.discardDetachedItems()
+        XCTAssertTrue(studyQueue.detachedItems().isEmpty)
     }
 
     // MARK: - Macro Ordering, Reset Tombstones & Unified Secret Filter (PA-365 Round 1)

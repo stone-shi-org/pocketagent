@@ -638,7 +638,9 @@ public struct OfflineReaderView: View {
             hostID: note.hostId,
             vaultID: note.vaultId,
             destination: .dailyNote,
-            text: formatted
+            text: formatted,
+            originSerialized: profile.origin?.serialized,
+            serverLabel: profile.name
         )
         let result = sharedCoordinator.queueStore.enqueue(draft)
         sharedCoordinator.refreshPendingCounts()

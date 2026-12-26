@@ -500,7 +500,9 @@ public final class NativeQuickCaptureViewModel: ObservableObject {
                 urlString: plan.urlString,
                 text: plan.bodyText,
                 title: plan.title,
-                attachments: queuedAttachments
+                attachments: queuedAttachments,
+                originSerialized: profile.origin?.serialized,
+                serverLabel: profile.name
             )
             switch coordinator.queueStore.enqueue(draft) {
             case .enqueued:

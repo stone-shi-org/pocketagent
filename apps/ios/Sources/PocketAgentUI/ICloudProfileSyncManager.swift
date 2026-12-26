@@ -47,32 +47,44 @@ public final class ServerProfileLifecycleCleanup: ServerProfileCleanupHandling {
         remainingProfiles: [ServerProfile],
         wasActive: Bool
     ) {
+        let plan = ServerLifecycleCleanupPolicy.planForEdit(previous: previous, updated: updated)
+        guard plan.hasAnyAction else {
+            // Same-origin edits (label rename, kind change, path-only edit) revoke
+            // and discard nothing.
+            return
+        }
         // Origin-aware mTLS revocation: revokes any identity bound to the old origin
         // while preserving a replacement identity already imported for `updated.origin`.
-        ClientIdentityStore.shared.handleServerOriginChanged(
-            profileID: previous.id,
-            oldOrigin: previous.origin,
-            newOrigin: updated.origin
-        )
-        RemotePushManager.shared.unregister(from: previous)
-        LiveActivityManager.shared.handleServerDeleted(previous)
+        if plan.revokeMTLSIdentity {
+            ClientIdentityStore.shared.handleServerOriginChanged(
+                profileID: previous.id,
+                oldOrigin: previous.origin,
+                newOrigin: updated.origin
+            )
+        }
+        if plan.unregisterPushAndLiveActivities {
+            RemotePushManager.shared.unregister(from: previous)
+            LiveActivityManager.shared.handleServerDeleted(previous)
+        }
         SharedContainerCoordinator.shared.handleServerOriginChanged(
             previous: previous,
             updated: updated
         )
-        SpotlightIndexManager.shared.handleServerDeleted(previous)
-        CommandPaletteStore.shared.handleServerDeleted(previous)
-        OfflineNotesStore.shared.handleServerDeleted(previous)
-        HandoffManager.shared.handleServerDeleted(previous)
-        DiagnosticsHealthTracker.shared.remove(for: previous.id)
-        if wasActive {
-            PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
-        }
-        Task {
-            await WebCacheManager.shared.evictCache(
-                for: previous,
-                remainingProfiles: remainingProfiles
-            )
+        if plan.clearReadOnlyCaches {
+            SpotlightIndexManager.shared.handleServerDeleted(previous)
+            CommandPaletteStore.shared.handleServerDeleted(previous)
+            OfflineNotesStore.shared.handleServerOriginChanged(previous: previous, updated: updated)
+            HandoffManager.shared.handleServerDeleted(previous)
+            DiagnosticsHealthTracker.shared.remove(for: previous.id)
+            if wasActive {
+                PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
+            }
+            Task {
+                await WebCacheManager.shared.evictCache(
+                    for: previous,
+                    remainingProfiles: remainingProfiles
+                )
+            }
         }
     }
 }

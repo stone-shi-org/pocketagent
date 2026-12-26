@@ -721,8 +721,14 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     preserving explicit macro drag order via independent `sortOrder`/`orderUpdatedAtEpochMs` LWW and recording tombstones
     for removed custom macros on `resetToDefaults()`) live unguarded in `PocketAgentCore` (macOS 14+ & `x86sim`
     unit-testable), while `UbiquitousICloudKeyValueStore`, external-change observation, `ServerProfileLifecycleCleanup`
-    (cleaning up mTLS identities, mirrored cookies, offline notes, capture queue, hints, Spotlight, push, and WebKit
-    cache for every synced deletion, URL/origin change, and deduplicated profile-ID replacement), and the opt-in
+    (cleaning up credentials and read-only caches via `ServerLifecycleCleanupPolicy` on true deletions and real origin
+    changes: revoking stale mTLS identities, mirrored cookies, APNs push registration, Live Activities, cached note
+    bodies, hints, entity cache, Spotlight, Command Palette, Handoff, Diagnostics, and WebKit cache, while treating
+    same-URL iCloud ID reconciliation as a non-destructive rename that preserves the local profile ID via device-local
+    canonical ID aliasing, treating same-origin label/path edits as strict no-ops, and **never silently deleting**
+    unsent offline captures, active/pending meeting audio recordings, or queued Knowledge Studio study updates —
+    detaching them to their original server label & origin so they can never flush to a different origin and stay
+    available for Export Audio / explicit user Discard), and the opt-in
     **Sync Server List & Macros via iCloud** toggle in `ServerSwitcherView` (strictly OFF by default, disabled while
     App Lock is active) are compiled strictly under `#if PAID_RELEASE`. Syncs ONLY normalized `ServerProfile` URLs +
     display labels/kinds and validated `TerminalMacroStore` snippets — cookies, session IDs, tokens, APNs tokens,

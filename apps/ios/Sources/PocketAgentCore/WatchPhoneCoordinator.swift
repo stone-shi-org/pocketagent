@@ -1167,7 +1167,9 @@ public actor WatchPhoneCoordinator {
             hostID: resolved.hostID,
             vaultID: vaultID,
             destination: request.destination.captureDestination,
-            text: cleanText
+            text: cleanText,
+            originSerialized: profile.origin?.serialized,
+            serverLabel: profile.name
         )
 
         switch queueStore.enqueue(draft, now: now) {

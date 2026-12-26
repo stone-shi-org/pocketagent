@@ -60,6 +60,10 @@ public struct MeetingRecorderView: View {
         recorder.sessions(forProfileID: profile?.id)
     }
 
+    private var detachedSessions: [MeetingRecordingSession] {
+        recorder.detachedSessions()
+    }
+
     private var selectedVaultName: String? {
         availableVaults.first(where: { $0.id == selectedVaultID })?.name
     }
@@ -73,6 +77,9 @@ public struct MeetingRecorderView: View {
                 }
                 if !pendingSessions.isEmpty {
                     pendingRecordingsSection
+                }
+                if !detachedSessions.isEmpty {
+                    detachedRecordingsSection
                 }
                 privacyFooterSection
             }
@@ -556,6 +563,85 @@ public struct MeetingRecorderView: View {
                 .disabled(isUploading || appLock.isLocked)
                 .accessibilityLabel("Delete \(session.title)")
                 .accessibilityIdentifier("meetingRecorder.deleteButton.\(session.id.uuidString)")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Detached Recordings (Previous / Removed Servers)
+
+    private var detachedRecordingsSection: some View {
+        Section {
+            ForEach(detachedSessions) { session in
+                detachedSessionRow(session)
+            }
+        } header: {
+            Text("Previous Server Recordings (\(detachedSessions.count))")
+        } footer: {
+            Text("These recordings belong to a removed server or a server whose URL origin changed. They are never uploaded to a different server — export the audio or delete explicitly.")
+        }
+    }
+
+    private func detachedSessionRow(_ session: MeetingRecordingSession) -> some View {
+        let sizeMB = Double(session.totalByteCount) / (1024.0 * 1024.0)
+        let originLabel = session.serverLabel ?? session.originSerialized ?? "Previous server"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                        .lineLimit(1)
+
+                    Text(
+                        "\(MeetingTranscriptStitcher.formatHumanDuration(session.totalDurationSeconds)) · \(session.chunks.count) segment\(session.chunks.count == 1 ? "" : "s") · \(String(format: "%.1f", sizeMB)) MB"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                }
+                Spacer()
+                Text(originLabel)
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(PocketTheme.warn.opacity(0.15), in: Capsule())
+                    .foregroundStyle(PocketTheme.warn)
+                    .lineLimit(1)
+            }
+
+            if let reason = session.detachedFromServerReason {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    let urls = recorder.exportableChunkURLs(for: session.id, isLocked: appLock.isLocked)
+                    if !urls.isEmpty {
+                        exportItemURLs = urls
+                    }
+                } label: {
+                    Label("Export Audio", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .disabled(appLock.isLocked)
+                .accessibilityIdentifier("meetingRecorder.detachedExportButton.\(session.id.uuidString)")
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    confirmDeleteSession = session
+                } label: {
+                    Label("Discard", systemImage: "trash")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .disabled(appLock.isLocked)
+                .accessibilityIdentifier("meetingRecorder.detachedDeleteButton.\(session.id.uuidString)")
             }
         }
         .padding(.vertical, 4)

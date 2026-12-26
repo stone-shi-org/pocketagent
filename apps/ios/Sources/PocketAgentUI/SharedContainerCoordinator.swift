@@ -48,6 +48,9 @@ public final class SharedContainerCoordinator: ObservableObject {
     @Published public private(set) var failedCaptureCount: Int = 0
     /// Queued/failed offline captures belonging to other (non-active) saved servers.
     @Published public private(set) var otherServersCaptureCount: Int = 0
+    /// Unsent captures detached from a removed or URL-changed server (never silently deleted).
+    @Published public private(set) var detachedCaptureCount: Int = 0
+    @Published public private(set) var detachedCaptureItems: [QueuedCaptureItem] = []
     @Published public private(set) var isFlushingCaptures = false
     @Published public private(set) var lastFlushMessage: String?
 
@@ -162,7 +165,18 @@ public final class SharedContainerCoordinator: ObservableObject {
         entityRefreshGeneration &+= 1
         clearSessionCookie(for: profile)
         ClientIdentityStore.shared.handleServerDeleted(profile)
-        queueStore.removeAll(forProfileID: profile.id)
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: profile,
+            mutation: .deleted
+        )
+        // Preserve unsent captures and active/pending meeting recordings detached to
+        // the removed server's origin until explicit user Export or Discard.
+        _ = queueStore.detachItemsFromServer(
+            forProfileID: profile.id,
+            previousProfileName: profile.name,
+            previousOrigin: profile.origin,
+            reason: detachReason
+        )
         hintsStore.remove(forProfileID: profile.id)
         entityCacheStore.clear(forProfileID: profile.id)
         lastHintsRefresh.removeValue(forKey: profile.id)
@@ -181,20 +195,33 @@ public final class SharedContainerCoordinator: ObservableObject {
         )
     }
 
-    /// Cleans up origin-scoped local state (mirrored cookies, queued captures,
-    /// cached hints/entities, pending meetings, widget snapshot) when a profile's
-    /// URL changes to a different origin. Caller handles origin-aware mTLS
-    /// revocation via `ClientIdentityStore.handleServerOriginChanged`.
+    /// Cleans up origin-scoped credentials and read-only caches (mirrored cookies,
+    /// hints, entity cache, widget snapshot) when a profile's normalized origin
+    /// changes, while DETACHING (never silently deleting) unsent captures and active
+    /// or pending meeting recordings so they can never be sent to the new origin and
+    /// stay available for Export or explicit user Discard.
     public func handleServerOriginChanged(previous: ServerProfile, updated: ServerProfile) {
+        guard ServerLifecycleCleanupPolicy.classifyEdit(previous: previous, updated: updated) == .originChanged else {
+            return
+        }
         widgetSummaryGeneration &+= 1
         entityRefreshGeneration &+= 1
         clearSessionCookie(for: previous)
-        queueStore.removeAll(forProfileID: previous.id)
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: previous,
+            mutation: .originChanged
+        )
+        _ = queueStore.detachItemsFromServer(
+            forProfileID: previous.id,
+            previousProfileName: previous.name,
+            previousOrigin: previous.origin,
+            reason: detachReason
+        )
         hintsStore.remove(forProfileID: previous.id)
         entityCacheStore.clear(forProfileID: previous.id)
         lastHintsRefresh.removeValue(forKey: previous.id)
         lastEntityRefresh.removeValue(forKey: previous.id)
-        LongFormAudioRecorder.shared.handleServerDeleted(previous)
+        LongFormAudioRecorder.shared.handleServerOriginChanged(previous: previous, updated: updated)
         if widgetSnapshotStore.load()?.profileID == previous.id {
             widgetSnapshotStore.clear()
             widgetThrottleStore.clear()
@@ -205,6 +232,12 @@ public final class SharedContainerCoordinator: ObservableObject {
             previous,
             remainingActiveProfile: updated
         )
+    }
+
+    /// Explicitly discards all detached captures belonging to removed or URL-changed servers.
+    public func discardDetachedCaptures() {
+        queueStore.discardDetachedItems()
+        refreshPendingCounts()
     }
 
     /// Computes live active-server vs other-servers capture counts for `profileID`.
@@ -222,6 +255,8 @@ public final class SharedContainerCoordinator: ObservableObject {
         pendingCaptureCount = scoped.activePending
         failedCaptureCount = scoped.activeFailed
         otherServersCaptureCount = scoped.otherServersTotal
+        detachedCaptureCount = scoped.detachedCount
+        detachedCaptureItems = queueStore.detachedItems()
         if let indexErr = queueStore.lastIndexError {
             lastFlushMessage = indexErr
         }

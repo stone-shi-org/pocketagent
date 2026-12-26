@@ -280,13 +280,23 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
     public func pendingUploadCount(forProfileID profileID: UUID?) -> Int {
         guard let profileID else { return 0 }
         return sessions.filter {
-            $0.profileID == profileID && ($0.state == .pendingUpload || $0.state == .failed)
+            $0.profileID == profileID
+                && !$0.isDetachedFromServer
+                && ($0.state == .pendingUpload || $0.state == .failed)
         }.count
     }
 
     public func sessions(forProfileID profileID: UUID?) -> [MeetingRecordingSession] {
         guard let profileID else { return [] }
-        return sessions.filter { $0.profileID == profileID && !$0.state.isActiveSession }
+        return sessions.filter {
+            $0.profileID == profileID && !$0.isDetachedFromServer && !$0.state.isActiveSession
+        }
+    }
+
+    /// Pending recordings detached from a removed or URL-changed server (never silently
+    /// deleted; surfaced with Export Audio and explicit user Discard controls).
+    public func detachedSessions() -> [MeetingRecordingSession] {
+        sessions.filter { $0.isDetachedFromServer && !$0.state.isActiveSession }
     }
 
     public var formattedElapsedTotal: String {
@@ -357,6 +367,8 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
                 triggerFollowUpAgent: triggerFollowUpAgent,
                 followUpWorkspaceID: followUpWorkspaceID,
                 followUpPrompt: followUpPrompt,
+                originSerialized: profile.origin?.serialized,
+                serverLabel: profile.name,
                 isLocked: isLocked
             )
         } catch {
@@ -515,12 +527,16 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         }
 
         ProtectedDataRuntimeTracker.shared.syncFromApplication()
-        if autoUpload
+        if let detachedReason = finalized.detachedFromServerReason {
+            lastStatusMessage = detachedReason
+        } else if autoUpload
             && !isLocked
             && !lockChecker.isLockedForHeadlessExecution()
             && protectedDataChecker.isProtectedDataAvailable() {
             let targetProfile = profile ?? activeProfileProvider?()
-            if let targetProfile, targetProfile.id == finalized.profileID {
+            let originMatches = finalized.originSerialized == nil
+                || targetProfile?.origin?.serialized.lowercased() == finalized.originSerialized
+            if let targetProfile, targetProfile.id == finalized.profileID, originMatches {
                 await uploadSession(id: finalized.id, profile: targetProfile, isLocked: isLocked)
             } else {
                 lastStatusMessage = "Saved \(finalized.chunks.count) segment\(finalized.chunks.count == 1 ? "" : "s") — switch back to the recording's server to upload."
@@ -628,7 +644,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
               protectedDataChecker.isProtectedDataAvailable() else {
             return
         }
-        let pending = store.pendingUploadSessions(forProfileID: profile.id)
+        let pending = store.pendingUploadSessions(forProfileID: profile.id, origin: profile.origin)
             .sorted { $0.createdAt < $1.createdAt }
         for session in pending {
             guard !lockChecker.isLockedForHeadlessExecution(),
@@ -658,11 +674,41 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         }
     }
 
+    /// Detaches active and pending recordings bound to `profile` when that server is
+    /// deleted. Preserves the epic invariant ("meeting audio is kept until confirmed
+    /// upload or explicit user discard"): NEVER stops an active recording and NEVER
+    /// deletes audio files silently.
     public func handleServerDeleted(_ profile: ServerProfile) {
-        if activeSession?.profileID == profile.id {
-            discardActiveRecording()
+        let reason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: profile,
+            mutation: .deleted
+        )
+        _ = store.detachSessionsFromServer(
+            forProfileID: profile.id,
+            previousProfileName: profile.name,
+            previousOrigin: profile.origin,
+            reason: reason
+        )
+        refreshSessionsFromStore()
+    }
+
+    /// Detaches active and pending recordings bound to `previous` when that server's
+    /// normalized origin changes so audio can never be uploaded to `updated`'s new
+    /// origin while staying available for Export Audio or explicit user Discard.
+    public func handleServerOriginChanged(previous: ServerProfile, updated: ServerProfile) {
+        guard ServerLifecycleCleanupPolicy.classifyEdit(previous: previous, updated: updated) == .originChanged else {
+            return
         }
-        store.discardNonActiveSessions(forProfileID: profile.id)
+        let reason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: previous,
+            mutation: .originChanged
+        )
+        _ = store.detachSessionsFromServer(
+            forProfileID: previous.id,
+            previousProfileName: previous.name,
+            previousOrigin: previous.origin,
+            reason: reason
+        )
         refreshSessionsFromStore()
     }
 

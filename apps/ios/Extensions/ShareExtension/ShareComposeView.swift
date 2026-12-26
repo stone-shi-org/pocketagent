@@ -316,7 +316,9 @@ final class ShareComposeViewModel: ObservableObject {
                 urlString: payload.urlString,
                 text: bodyText,
                 title: titleText,
-                attachments: queuedAttachments
+                attachments: queuedAttachments,
+                originSerialized: profile.origin?.serialized,
+                serverLabel: profile.name
             )
             switch queueStore.enqueue(draft) {
             case .enqueued:

@@ -6,6 +6,7 @@ public enum ICloudSyncConfig {
     public static let schemaVersion = 1
     public static let enabledDefaultsKey = "com.shifamily.pocketagent.icloudSync.enabled.v1"
     public static let tombstonesDefaultsKey = "com.shifamily.pocketagent.icloudSync.tombstones.v1"
+    public static let profileAliasesDefaultsKey = "com.shifamily.pocketagent.icloudSync.profileAliases.v1"
     public static let kvsPayloadKey = "com.shifamily.pocketagent.sync.payload.v1"
 
     /// Tombstones older than 30 days are pruned deterministically during merge.
@@ -977,6 +978,7 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
     private let defaults: UserDefaults
     private let enabledKey: String
     private let tombstonesKey: String
+    private let profileAliasesKey: String
     private let kvs: (any ICloudKeyValueStoring)?
     public let allowCloudBinding: Bool
 
@@ -984,12 +986,14 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
         defaults: UserDefaults = .standard,
         enabledKey: String = ICloudSyncConfig.enabledDefaultsKey,
         tombstonesKey: String = ICloudSyncConfig.tombstonesDefaultsKey,
+        profileAliasesKey: String = ICloudSyncConfig.profileAliasesDefaultsKey,
         kvs: (any ICloudKeyValueStoring)? = nil,
         allowCloudBinding: Bool = ICloudProfileSyncEngine.isSupportedOnCurrentBuild
     ) {
         self.defaults = defaults
         self.enabledKey = enabledKey
         self.tombstonesKey = tombstonesKey
+        self.profileAliasesKey = profileAliasesKey
         self.allowCloudBinding = allowCloudBinding
         if let kvs {
             self.kvs = kvs
@@ -1031,10 +1035,18 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
     ) {
         lock.lock()
         defer { lock.unlock() }
+        var aliases = loadProfileAliasesLocked()
+        var tombstonesToRecord = [SyncTombstone(id: id.uuidString.lowercased(), deletedAtEpochMs: nowEpochMs)]
+        if let canonicalID = aliases.removeValue(forKey: id) {
+            tombstonesToRecord.append(
+                SyncTombstone(id: canonicalID.uuidString.lowercased(), deletedAtEpochMs: nowEpochMs)
+            )
+            saveProfileAliasesLocked(aliases)
+        }
         var ledger = loadTombstonesLocked()
         ledger.profileTombstones = ICloudSyncMerger.mergeAndPruneTombstones(
             local: ledger.profileTombstones,
-            remote: [SyncTombstone(id: id.uuidString.lowercased(), deletedAtEpochMs: nowEpochMs)],
+            remote: tombstonesToRecord,
             nowEpochMs: nowEpochMs,
             caseInsensitiveID: true
         )
@@ -1085,12 +1097,28 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
         }
 
         let ledger = loadTombstones()
+        lock.lock()
+        var aliases = loadProfileAliasesLocked()
+        lock.unlock()
 
         var syncedLocalProfiles: [SyncedServerProfileRecord] = []
         var warnings: [String] = []
         for profile in localProfiles {
+            // Translate any locally preserved profile ID to its canonical iCloud sync ID
+            // so future renames, URL edits, and deletion tombstones match across devices
+            // without ever wiping or migrating local ID-keyed state (mTLS cert, cookies,
+            // captures, offline notes, meeting recordings).
+            let canonicalID = aliases[profile.id] ?? profile.id
             do {
-                syncedLocalProfiles.append(try SyncedServerProfileRecord(profile: profile))
+                syncedLocalProfiles.append(
+                    try SyncedServerProfileRecord(
+                        id: canonicalID,
+                        name: profile.name,
+                        urlString: profile.urlString,
+                        kind: profile.kind,
+                        updatedAtEpochMs: profile.updatedAtEpochMs
+                    )
+                )
             } catch {
                 warnings.append("Skipped syncing server \"\(profile.urlString)\": \(error.localizedDescription)")
             }
@@ -1143,14 +1171,72 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
         kvs.set(serialized, forKey: ICloudSyncConfig.kvsPayloadKey)
         _ = kvs.synchronize()
 
+        // Reconcile canonical KVS profile IDs back to existing local profile IDs so
+        // same-URL deduplication acts as a non-destructive rename on the local device.
+        let localByID = Dictionary(uniqueKeysWithValues: localProfiles.map { ($0.id, $0) })
+        let localByURL = Dictionary(uniqueKeysWithValues: localProfiles.map { ($0.urlString, $0) })
+        let mergedCanonicalIDs = Set(merged.profiles.map(\.id))
+
+        var localIDByCanonical: [UUID: UUID] = [:]
+        for (localID, canonicalID) in aliases where localByID[localID] != nil {
+            localIDByCanonical[canonicalID] = localID
+        }
+
+        var nextAliases: [UUID: UUID] = [:]
+        var profilesOut: [ServerProfile] = []
+        var usedLocalIDs: Set<UUID> = []
+
+        for record in merged.profiles {
+            guard var profile = try? record.toServerProfile() else { continue }
+            if let existingLocalID = localIDByCanonical[record.id],
+               !usedLocalIDs.contains(existingLocalID) {
+                if let rebound = try? ServerProfile(
+                    id: existingLocalID,
+                    name: profile.name,
+                    urlString: profile.urlString,
+                    kind: profile.kind,
+                    lastVersion: nil,
+                    lastConnectedAt: nil,
+                    createdAt: profile.createdAt,
+                    updatedAtEpochMs: profile.updatedAtEpochMs
+                ) {
+                    profile = rebound
+                    if existingLocalID != record.id {
+                        nextAliases[existingLocalID] = record.id
+                    }
+                }
+            } else if localByID[record.id] == nil,
+                      let localSameURL = localByURL[record.urlString],
+                      !mergedCanonicalIDs.contains(localSameURL.id),
+                      !usedLocalIDs.contains(localSameURL.id),
+                      localSameURL.origin == profile.origin,
+                      localSameURL.urlString == profile.urlString {
+                if let rebound = try? ServerProfile(
+                    id: localSameURL.id,
+                    name: profile.name,
+                    urlString: profile.urlString,
+                    kind: profile.kind,
+                    lastVersion: nil,
+                    lastConnectedAt: nil,
+                    createdAt: localSameURL.createdAt,
+                    updatedAtEpochMs: profile.updatedAtEpochMs
+                ) {
+                    profile = rebound
+                    nextAliases[localSameURL.id] = record.id
+                }
+            }
+            usedLocalIDs.insert(profile.id)
+            profilesOut.append(profile)
+        }
+
         lock.lock()
         saveTombstonesLocked(ICloudSyncTombstoneLedger(
             profileTombstones: merged.profileTombstones,
             macroTombstones: merged.macroTombstones
         ))
+        saveProfileAliasesLocked(nextAliases)
         lock.unlock()
 
-        let profilesOut = merged.profiles.compactMap { try? $0.toServerProfile() }
         let macrosOut = merged.macros.map { $0.toTerminalMacro() }
 
         return ICloudSyncResult(
@@ -1175,6 +1261,33 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
     private func saveTombstonesLocked(_ ledger: ICloudSyncTombstoneLedger) {
         if let encoded = try? JSONEncoder().encode(ledger) {
             defaults.set(encoded, forKey: tombstonesKey)
+        }
+    }
+
+    private func loadProfileAliasesLocked() -> [UUID: UUID] {
+        guard let data = defaults.data(forKey: profileAliasesKey),
+              let raw = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        var out: [UUID: UUID] = [:]
+        for (k, v) in raw {
+            if let localID = UUID(uuidString: k), let canonicalID = UUID(uuidString: v) {
+                out[localID] = canonicalID
+            }
+        }
+        return out
+    }
+
+    private func saveProfileAliasesLocked(_ aliases: [UUID: UUID]) {
+        if aliases.isEmpty {
+            defaults.removeObject(forKey: profileAliasesKey)
+            return
+        }
+        let raw = Dictionary(uniqueKeysWithValues: aliases.map {
+            ($0.key.uuidString.lowercased(), $0.value.uuidString.lowercased())
+        })
+        if let encoded = try? JSONEncoder().encode(raw) {
+            defaults.set(encoded, forKey: profileAliasesKey)
         }
     }
 }
