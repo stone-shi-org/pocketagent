@@ -76,8 +76,9 @@ public final class OfflineNotesStore: ObservableObject {
 
     /// Toggles the opt-in "Cache Recent Notes Offline" setting.
     ///
-    /// - Turning OFF immediately wipes all cached notes and queued study updates across
-    ///   all servers from disk.
+    /// - Turning OFF immediately wipes all cached notes and active-server queued study
+    ///   updates from disk while preserving any detached study updates belonging to a
+    ///   removed or URL-changed server until explicit user discard.
     /// - Turning ON while unlocked triggers an `OriginGuard`-checked web resync event so
     ///   the currently open Markdown note (and Knowledge Studio lesson metadata) caches immediately.
     public func setEnabled(
@@ -89,7 +90,8 @@ public final class OfflineNotesStore: ObservableObject {
         cache.setEnabled(enabled)
         isEnabled = cache.isEnabled
         if !enabled {
-            studyQueue.wipeAll()
+            studyQueue.wipeAll(includeDetached: false)
+            detachedStudyUpdates = studyQueue.detachedItems()
             lastStudySyncMessage = nil
             cachedNotes = []
             stats = OfflineNotesCacheStats()
@@ -136,13 +138,16 @@ public final class OfflineNotesStore: ObservableObject {
         refresh(for: profile)
     }
 
-    /// Immediately wipes cached notes and queued study updates for a logged-out server.
+    /// Immediately wipes cached notes and active-session study updates for a logged-out
+    /// server while preserving any detached study updates belonging to an older origin
+    /// (for example right after an origin edit when the new origin is not yet signed in).
     public func handleLogout(for profile: ServerProfile?) {
         guard let profile else { return }
         let serverID = profile.id.uuidString.lowercased()
         loggedOutServerIDs.insert(serverID)
         cache.wipeServer(serverID: serverID)
-        studyQueue.wipeServer(serverID: serverID)
+        studyQueue.wipeServer(serverID: serverID, includeDetached: false)
+        detachedStudyUpdates = studyQueue.detachedItems()
         if activeServerID == serverID {
             cachedNotes = []
             stats = OfflineNotesCacheStats()

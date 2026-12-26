@@ -474,7 +474,19 @@ public final class MacAppState: ObservableObject {
         if let origin = profile.origin {
             keychain.delete(for: origin)
         }
-        queueStore.removeAll(forProfileID: id)
+        ClientIdentityStore.shared.handleServerDeleted(profile)
+        // Follow ServerLifecycleCleanupPolicy: keep unsent captures detached to the
+        // removed server's origin rather than silently deleting them on server delete.
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: profile,
+            mutation: .deleted
+        )
+        _ = queueStore.detachItemsFromServer(
+            forProfileID: id,
+            previousProfileName: profile.name,
+            previousOrigin: profile.origin,
+            reason: detachReason
+        )
         hintsStore.remove(forProfileID: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()

@@ -1636,13 +1636,21 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         }
     }
 
-    public func wipeServer(serverID: String) {
+    /// Wipes study updates for `serverID`.
+    ///
+    /// By default (`includeDetached == false`), preserves items detached from a removed
+    /// or URL-changed server so logout (including right after an origin edit when the
+    /// new origin is not yet signed in) never silently destroys preserved user edits;
+    /// detached items are removed only via explicit `discardDetachedItems()`.
+    public func wipeServer(serverID: String, includeDetached: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         let key = serverID.lowercased()
         var envelope = loadEnvelopeLocked()
         let before = envelope.items.count
-        envelope.items.removeAll { $0.serverId == key }
+        envelope.items.removeAll { item in
+            item.serverId == key && (includeDetached || !item.isDetachedFromServer)
+        }
         if envelope.items.count != before {
             if envelope.items.isEmpty {
                 try? fileManager.removeItem(at: queueFileURL)
@@ -1652,10 +1660,27 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         }
     }
 
-    public func wipeAll() {
+    /// Wipes queued study updates across all servers.
+    ///
+    /// By default (`includeDetached == false`), preserves detached items belonging to
+    /// removed or URL-changed servers so toggling the offline cache OFF never silently
+    /// destroys preserved unsent edits; detached items are removed only via explicit
+    /// `discardDetachedItems()`.
+    public func wipeAll(includeDetached: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
-        try? fileManager.removeItem(at: queueFileURL)
+        if includeDetached {
+            try? fileManager.removeItem(at: queueFileURL)
+            return
+        }
+        var envelope = loadEnvelopeLocked()
+        let before = envelope.items.count
+        envelope.items.removeAll { !$0.isDetachedFromServer }
+        if envelope.items.isEmpty {
+            try? fileManager.removeItem(at: queueFileURL)
+        } else if envelope.items.count != before {
+            try? saveEnvelopeLocked(envelope)
+        }
     }
 
     /// Flushes due queued mastery updates for `profile` via `transport`.
@@ -1716,7 +1741,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
                     serverID: serverID,
                     previousProfileName: sentItem.serverLabel ?? boundOrigin,
                     previousOrigin: Origin(urlString: boundOrigin),
-                    reason: "Belongs to \(sentItem.serverLabel ?? boundOrigin) (\(boundOrigin)) — server URL changed. Discard or restore original URL.",
+                    reason: "Belongs to \(sentItem.serverLabel ?? boundOrigin) (\(boundOrigin)) — server URL changed. Discard explicitly when no longer needed.",
                     now: now
                 )
                 continue

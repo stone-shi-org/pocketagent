@@ -968,13 +968,19 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
         }
     }
 
-    public func removeAll(forProfileID profileID: UUID) {
+    /// Removes queued captures for `profileID`.
+    ///
+    /// By default (`includeDetached == false`), skips detached items belonging to a
+    /// previous origin so active-server bulk clears (such as Diagnostics "Discard Active
+    /// Captures") never delete preserved previous-server items or their attachment files;
+    /// detached items are removed only via explicit `discardDetachedItems()`.
+    public func removeAll(forProfileID profileID: UUID, includeDetached: Bool = false) {
         _ = try? withLockedQueue {
             var index = try loadIndexLocked()
             var kept: [QueuedCaptureItem] = []
             var changed = false
             for item in index.items {
-                if item.profileID == profileID {
+                if item.profileID == profileID && (includeDetached || !item.isDetachedFromServer) {
                     deleteAttachmentFilesLocked(for: item)
                     changed = true
                 } else {
@@ -1196,7 +1202,7 @@ public struct CaptureQueueFlusher: Sendable {
                     forProfileID: candidate.profileID,
                     previousProfileName: candidate.serverLabel ?? boundOrigin,
                     previousOrigin: Origin(urlString: boundOrigin),
-                    reason: "Belongs to \(candidate.serverLabel ?? boundOrigin) (\(boundOrigin)) — server URL changed. Discard or restore original URL.",
+                    reason: "Belongs to \(candidate.serverLabel ?? boundOrigin) (\(boundOrigin)) — server URL changed. Discard explicitly when no longer needed.",
                     now: now
                 )
                 continue

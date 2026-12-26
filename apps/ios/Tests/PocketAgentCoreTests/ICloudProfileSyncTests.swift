@@ -1,6 +1,9 @@
 import Foundation
 import XCTest
 @testable import PocketAgentCore
+#if canImport(UIKit)
+@testable import PocketAgentUI
+#endif
 
 final class ICloudProfileSyncTests: XCTestCase {
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
@@ -975,6 +978,234 @@ final class ICloudProfileSyncTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: pendingBegun.fileURL.path))
         studyQueue.discardDetachedItems()
         XCTAssertTrue(studyQueue.detachedItems().isEmpty)
+    }
+
+    // MARK: - Round 3: Detached Items Survive Logout, Toggle-Off & Active-Server Bulk Clear
+
+    @MainActor
+    func testLogoutAndOfflineCacheToggleOffPreserveDetachedStudyUpdatesUntilExplicitDiscard() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pa365-round3-study-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let oldProfile = try ServerProfile(name: "Old Hub", urlString: "https://old.example.com")
+        let newProfile = try ServerProfile(id: oldProfile.id, name: "Old Hub", urlString: "https://new.example.com")
+        let otherProfile = try ServerProfile(name: "Other Server", urlString: "https://other.example.com")
+
+        let serverA = oldProfile.id.uuidString.lowercased()
+        let serverB = otherProfile.id.uuidString.lowercased()
+
+        // 1. Core `OfflineStudySyncQueue` check (runs on both iOS and macOS).
+        let studyQueue = OfflineStudySyncQueue(rootDirectoryURL: tempRoot.appendingPathComponent("core-study", isDirectory: true))
+        let detachedItem = try XCTUnwrap(
+            studyQueue.enqueue(
+                serverId: serverA,
+                vaultId: "vault-1",
+                path: "notes/detached-lesson.md",
+                noteTitle: "Detached Lesson",
+                mastery: 4,
+                originSerialized: oldProfile.origin?.serialized,
+                serverLabel: oldProfile.name
+            )
+        )
+        let reason = ServerLifecycleCleanupPolicy.detachedServerReason(previousProfile: oldProfile, mutation: .originChanged)
+        XCTAssertEqual(
+            studyQueue.detachItemsFromServer(
+                serverID: serverA,
+                previousProfileName: oldProfile.name,
+                previousOrigin: oldProfile.origin,
+                reason: reason
+            ),
+            1
+        )
+        // Also enqueue a fresh active update for the same profile ID (new origin) and another server.
+        _ = try XCTUnwrap(
+            studyQueue.enqueue(
+                serverId: serverA,
+                vaultId: "vault-1",
+                path: "notes/new-origin-lesson.md",
+                noteTitle: "New Origin Lesson",
+                mastery: 2,
+                originSerialized: newProfile.origin?.serialized,
+                serverLabel: newProfile.name
+            )
+        )
+        _ = try XCTUnwrap(
+            studyQueue.enqueue(
+                serverId: serverB,
+                vaultId: "vault-2",
+                path: "notes/other-lesson.md",
+                noteTitle: "Other Lesson",
+                mastery: 1,
+                originSerialized: otherProfile.origin?.serialized,
+                serverLabel: otherProfile.name
+            )
+        )
+
+        // Logout (`wipeServer`) removes active items for serverA, NOT detached items!
+        studyQueue.wipeServer(serverID: serverA)
+        XCTAssertTrue(studyQueue.allItems(forServerID: serverA).isEmpty)
+        XCTAssertEqual(studyQueue.detachedItems().map(\.id), [detachedItem.id])
+        XCTAssertEqual(studyQueue.allItems(forServerID: serverB).count, 1)
+
+        // Turning offline cache OFF (`wipeAll`) removes active items across all servers, NOT detached items!
+        studyQueue.wipeAll()
+        XCTAssertTrue(studyQueue.allItems(forServerID: serverB).isEmpty)
+        XCTAssertEqual(studyQueue.detachedItems().map(\.id), [detachedItem.id])
+
+        // Explicit confirmed discard removes detached items.
+        studyQueue.discardDetachedItems()
+        XCTAssertTrue(studyQueue.detachedItems().isEmpty)
+
+        // 2. End-to-end `OfflineNotesStore` lifecycle check on iOS:
+        //    detach on origin change -> immediate `handleLogout` -> `setEnabled(false)` -> explicit discard.
+        #if canImport(UIKit)
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let uiCache = OfflineNotesCache(
+            rootDirectoryURL: tempRoot.appendingPathComponent("ui-cache", isDirectory: true),
+            defaults: defaults
+        )
+        let uiQueue = OfflineStudySyncQueue(
+            rootDirectoryURL: tempRoot.appendingPathComponent("ui-study", isDirectory: true)
+        )
+        let notesStore = OfflineNotesStore(cache: uiCache, studyQueue: uiQueue)
+        notesStore.setEnabled(true, activeProfile: oldProfile, isLocked: false)
+        _ = uiQueue.enqueue(
+            serverId: serverA,
+            vaultId: "vault-1",
+            path: "notes/ui-lesson.md",
+            noteTitle: "UI Lesson",
+            mastery: 3,
+            originSerialized: oldProfile.origin?.serialized,
+            serverLabel: oldProfile.name
+        )
+
+        // Origin change detaches the study update.
+        notesStore.handleServerOriginChanged(previous: oldProfile, updated: newProfile)
+        XCTAssertEqual(notesStore.detachedStudyUpdates.count, 1)
+
+        // New origin isn't signed in yet -> WebView emits `setAuthenticated(false)` -> `handleLogout`.
+        notesStore.handleLogout(for: newProfile)
+        XCTAssertEqual(
+            notesStore.detachedStudyUpdates.count,
+            1,
+            "Signing out right after a URL origin change must NOT wipe detached study updates"
+        )
+        XCTAssertEqual(uiQueue.detachedItems().count, 1)
+
+        // Turning "Cache Recent Notes Offline" OFF must also preserve detached study updates.
+        notesStore.setEnabled(false, activeProfile: newProfile, isLocked: false)
+        XCTAssertEqual(
+            notesStore.detachedStudyUpdates.count,
+            1,
+            "Toggling offline notes cache OFF must NOT wipe detached study updates"
+        )
+        XCTAssertEqual(uiQueue.detachedItems().count, 1)
+
+        // Only explicit discard removes them.
+        notesStore.discardDetachedStudyUpdates()
+        XCTAssertTrue(notesStore.detachedStudyUpdates.isEmpty)
+        XCTAssertTrue(uiQueue.detachedItems().isEmpty)
+        #endif
+    }
+
+    func testCaptureQueueRemoveAllForProfilePreservesDetachedCapturesAndAttachments() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pa365-round3-capture-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let oldProfile = try ServerProfile(name: "Old Hub", urlString: "https://old.example.com")
+        let newProfile = try ServerProfile(id: oldProfile.id, name: "Old Hub", urlString: "https://new.example.com")
+        let captureStore = OfflineCaptureQueueStore(
+            paths: AppGroupPaths(rootURL: tempRoot.appendingPathComponent("group", isDirectory: true))
+        )
+
+        // 1. Enqueue capture with attachment on old origin, then detach it on origin change.
+        let detachedEnqueue = captureStore.enqueue(
+            CaptureDraft(
+                profileID: oldProfile.id,
+                vaultID: "vault-1",
+                destination: .dailyNote,
+                text: "Preserved old capture",
+                attachments: [
+                    CaptureAttachmentPayload(
+                        fileName: "old-photo.jpg",
+                        mimeType: "image/jpeg",
+                        data: Data(repeating: 0x11, count: 256)
+                    ),
+                ],
+                originSerialized: oldProfile.origin?.serialized,
+                serverLabel: oldProfile.name
+            )
+        )
+        guard case .enqueued(let detachedItem) = detachedEnqueue else {
+            return XCTFail("Expected detached capture enqueue")
+        }
+        let detachedAttachmentURL = captureStore.attachmentURL(for: try XCTUnwrap(detachedItem.attachments.first))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: detachedAttachmentURL.path))
+
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: oldProfile,
+            mutation: .originChanged
+        )
+        XCTAssertEqual(
+            captureStore.detachItemsFromServer(
+                forProfileID: oldProfile.id,
+                previousProfileName: oldProfile.name,
+                previousOrigin: oldProfile.origin,
+                reason: detachReason
+            ),
+            1
+        )
+
+        // 2. Enqueue a new active capture with attachment for the SAME profile ID (new origin).
+        let activeEnqueue = captureStore.enqueue(
+            CaptureDraft(
+                profileID: newProfile.id,
+                vaultID: "vault-1",
+                destination: .dailyNote,
+                text: "Active new-origin capture",
+                attachments: [
+                    CaptureAttachmentPayload(
+                        fileName: "new-photo.jpg",
+                        mimeType: "image/jpeg",
+                        data: Data(repeating: 0x22, count: 256)
+                    ),
+                ],
+                originSerialized: newProfile.origin?.serialized,
+                serverLabel: newProfile.name
+            )
+        )
+        guard case .enqueued(let activeItem) = activeEnqueue else {
+            return XCTFail("Expected active capture enqueue")
+        }
+        let activeAttachmentURL = captureStore.attachmentURL(for: try XCTUnwrap(activeItem.attachments.first))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeAttachmentURL.path))
+
+        // 3. Diagnostics "Discard All Captures for Active Server" (`removeAll(forProfileID:)`)
+        //    must delete ONLY the active capture and its attachment, preserving the detached
+        //    capture AND its attachment file intact!
+        captureStore.removeAll(forProfileID: newProfile.id)
+        XCTAssertTrue(captureStore.items(forProfileID: newProfile.id).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: activeAttachmentURL.path))
+
+        XCTAssertEqual(captureStore.detachedItems().map(\.id), [detachedItem.id])
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: detachedAttachmentURL.path),
+            "Detached capture attachment file must survive active-server removeAll(forProfileID:)"
+        )
+
+        // Orphan pruning must also recognize the detached item's attachment as still referenced.
+        XCTAssertEqual(captureStore.pruneOrphanedAttachmentFiles(gracePeriodSeconds: 0), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: detachedAttachmentURL.path))
+
+        // 4. Explicit confirmed discard removes the detached capture and its attachment file.
+        captureStore.discardDetachedItems()
+        XCTAssertTrue(captureStore.detachedItems().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: detachedAttachmentURL.path))
     }
 
     // MARK: - Macro Ordering, Reset Tombstones & Unified Secret Filter (PA-365 Round 1)

@@ -34,6 +34,8 @@ public struct ServerSwitcherView: View {
     @State private var isClearingWebCache = false
     @State private var webCacheCleared = false
     @State private var editMode: EditMode = .inactive
+    @State private var confirmDiscardDetachedCaptures = false
+    @State private var confirmDiscardDetachedStudyUpdates = false
 
     public init(
         store: ServerStore,
@@ -322,10 +324,11 @@ public struct ServerSwitcherView: View {
                                 .font(.caption)
                                 .foregroundStyle(PocketTheme.textDim)
                                 Button(role: .destructive) {
-                                    sharedCoordinator.discardDetachedCaptures()
+                                    confirmDiscardDetachedCaptures = true
                                 } label: {
                                     Label("Discard Previous Server Captures", systemImage: "trash")
                                 }
+                                .disabled(appLock.isLocked)
                                 .accessibilityIdentifier("switcher.discardDetachedCapturesButton")
                             }
                         }
@@ -488,7 +491,7 @@ public struct ServerSwitcherView: View {
                             .font(.caption)
                             .foregroundStyle(PocketTheme.textDim)
                             Button(role: .destructive) {
-                                offlineNotesStore.discardDetachedStudyUpdates()
+                                confirmDiscardDetachedStudyUpdates = true
                             } label: {
                                 Label("Discard Previous Server Study Updates", systemImage: "trash")
                             }
@@ -653,6 +656,44 @@ public struct ServerSwitcherView: View {
                     Button("Done", action: onDismiss)
                         .fontWeight(.semibold)
                         .accessibilityIdentifier("switcher.doneButton")
+                }
+            }
+            .confirmationDialog(
+                "Discard \(sharedCoordinator.detachedCaptureCount) previous-server capture\(sharedCoordinator.detachedCaptureCount == 1 ? "" : "s")?",
+                isPresented: $confirmDiscardDetachedCaptures,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Captures", role: .destructive) {
+                    sharedCoordinator.discardDetachedCaptures()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                let count = sharedCoordinator.detachedCaptureCount
+                let oldServer = sharedCoordinator.detachedCaptureItems.first?.serverLabel
+                    ?? sharedCoordinator.detachedCaptureItems.first?.originSerialized
+                    ?? "a previous server"
+                Text("Permanently deletes \(count) unsent capture\(count == 1 ? "" : "s") and any staged attachments belonging to \(oldServer). This cannot be undone.")
+            }
+            .confirmationDialog(
+                "Discard \(offlineNotesStore.detachedStudyUpdates.count) previous-server study update\(offlineNotesStore.detachedStudyUpdates.count == 1 ? "" : "s")?",
+                isPresented: $confirmDiscardDetachedStudyUpdates,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Study Updates", role: .destructive) {
+                    offlineNotesStore.discardDetachedStudyUpdates()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                let count = offlineNotesStore.detachedStudyUpdates.count
+                let oldServer = offlineNotesStore.detachedStudyUpdates.first?.serverLabel
+                    ?? offlineNotesStore.detachedStudyUpdates.first?.originSerialized
+                    ?? "a previous server"
+                Text("Permanently deletes \(count) unsent study update\(count == 1 ? "" : "s") belonging to \(oldServer). This cannot be undone.")
+            }
+            .onChange(of: appLock.isLocked) { _, locked in
+                if locked {
+                    confirmDiscardDetachedCaptures = false
+                    confirmDiscardDetachedStudyUpdates = false
                 }
             }
         }
