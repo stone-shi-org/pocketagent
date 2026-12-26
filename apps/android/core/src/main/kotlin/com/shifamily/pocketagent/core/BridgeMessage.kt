@@ -87,6 +87,20 @@ data class BridgeCapabilities(
             supportsNativeInk = supportsNativeInk,
             supportsLiveActivities = supportsLiveActivities,
         ).copy(haptics = supportsHaptics)
+
+        /** Capabilities active in Android Phase 3C (PA-375): adds Material 3 adaptive chrome (`nativeChrome = true`). */
+        fun forAndroidPhase3C(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase3B(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+        ).copy(nativeChrome = supportsNativeChrome)
     }
 }
 
@@ -181,6 +195,10 @@ enum class BridgeMessageKind(val wireType: String) {
     SET_WINDOW_TITLE("setWindowTitle"),
     SET_KEEP_AWAKE("setKeepAwake"),
     SHOW_TOAST("showToast"),
+    SYNC_NAV_STATE("syncNavState"),
+    SHOW_APPROVAL_BANNER("showApprovalBanner"),
+    DISMISS_APPROVAL_BANNER("dismissApprovalBanner"),
+    SYNC_VOICE_STATE("syncVoiceState"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -245,6 +263,22 @@ sealed class BridgeMessage {
 
     data class ShowToast(val payload: NativeToastPayload) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.SHOW_TOAST
+    }
+
+    data class SyncNavState(val payload: NavStateSyncPayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_NAV_STATE
+    }
+
+    data class ShowApprovalBanner(val payload: ApprovalBannerPayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SHOW_APPROVAL_BANNER
+    }
+
+    data class DismissApprovalBanner(val payload: DismissApprovalBannerPayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.DISMISS_APPROVAL_BANNER
+    }
+
+    data class SyncVoiceState(val payload: VoiceStateSyncPayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_VOICE_STATE
     }
 }
 
@@ -667,6 +701,50 @@ object BridgeMessageDecoder {
                 BridgeDecodeResult.Success(
                     BridgeMessage.Notify(NativeNotificationPayload(title, body, safeUrl, tag, kind)),
                 )
+            }
+
+            BridgeMessageKind.SYNC_NAV_STATE.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SyncNavState(NativeChromeValidator.decodeSyncNavState(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SHOW_APPROVAL_BANNER.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.ShowApprovalBanner(
+                            NativeChromeValidator.decodeShowApprovalBanner(obj, originGuard),
+                        ),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.DISMISS_APPROVAL_BANNER.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.DismissApprovalBanner(
+                            NativeChromeValidator.decodeDismissApprovalBanner(obj),
+                        ),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SYNC_VOICE_STATE.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SyncVoiceState(NativeChromeValidator.decodeSyncVoiceState(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
             }
 
             else -> BridgeDecodeResult.Failure(BridgeMessageError.UnknownMessageType(type))

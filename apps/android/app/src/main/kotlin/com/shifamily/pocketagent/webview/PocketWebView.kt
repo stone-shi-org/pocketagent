@@ -56,6 +56,9 @@ import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.LocalNetworkClassifier
+import com.shifamily.pocketagent.core.NativeChromeActionKind
+import com.shifamily.pocketagent.core.NativeChromeActionPayload
+import com.shifamily.pocketagent.core.NativeChromeActionSource
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeKeyEventPayload
@@ -144,6 +147,7 @@ class PocketWebViewController(
     private var initialPaintCeilingRunnable: Runnable? = null
     private var revealRequestSeq: Long = 0L
     private var excludeEdgeSystemGestures: Boolean = false
+    private var nativeDockInsetVisible: Boolean = false
     private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         applySystemGestureExclusionRects()
     }
@@ -466,6 +470,82 @@ class PocketWebViewController(
     }
 
     /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-chrome-action` `CustomEvent`
+     * to the active main frame for Bottom Dock / Navigation Rail taps, Quick Capture,
+     * Approval Banner Open/Allow/Deny, Voice HUD / MediaSession controls, and Live Status Pill.
+     *
+     * Interactive UI actions are strictly refused while App Lock is active; only remote
+     * Bluetooth voice silence/stop actions (`VOICE_STOP` / `VOICE_MUTE`) are permitted if
+     * an active voice lease existed before locking.
+     */
+    fun dispatchNativeChromeAction(payload: NativeChromeActionPayload): Boolean {
+        if (isDestroyed) return false
+        val allowWhileLocked = payload.source == NativeChromeActionSource.REMOTE_COMMAND &&
+            (payload.action == NativeChromeActionKind.VOICE_STOP ||
+                payload.action == NativeChromeActionKind.VOICE_MUTE)
+        if (isLockedProvider() && !allowWhileLocked) {
+            return false
+        }
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+
+        val detailJson = payload.toJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-chrome-action', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Syncs `html.android-native[data-native-dock='visible']` on the active allowed main frame
+     * strictly while the floating compact Bottom Dock overlays the WebView bottom edge.
+     */
+    fun syncNativeDockVisibilityAttribute(visible: Boolean) {
+        nativeDockInsetVisible = visible
+        if (isDestroyed) return
+        val guard = activeOriginGuard ?: return
+        val currentUrl = webView.url ?: return
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return
+        val effectiveVisible = visible && !isCodePath(currentUrl)
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = if (effectiveVisible) {
+            """
+                (function() {
+                  try {
+                    if (window !== window.top || window.location.origin !== $expectedOrigin) return;
+                    if (document.documentElement) {
+                      document.documentElement.setAttribute('data-native-dock', 'visible');
+                    }
+                  } catch (_) {}
+                })();
+            """.trimIndent()
+        } else {
+            """
+                (function() {
+                  try {
+                    if (window !== window.top || window.location.origin !== $expectedOrigin) return;
+                    if (document.documentElement) {
+                      document.documentElement.removeAttribute('data-native-dock');
+                    }
+                  } catch (_) {}
+                })();
+            """.trimIndent()
+        }
+        webView.evaluateJavascript(js, null)
+    }
+
+    /**
      * Dispatches an `OriginGuard`-checked `pocketagent:native-ink-result` `CustomEvent`
      * to the active main frame carrying an in-memory PNG + normalized vector JSON payload
      * (or cancellation reason).
@@ -708,11 +788,12 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase3B(
+            capabilities = BridgeCapabilities.forAndroidPhase3C(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
                 supportsHaptics = true,
+                supportsNativeChrome = true,
             ),
         )
 
@@ -769,6 +850,12 @@ class PocketWebViewController(
 
                             else -> Unit
                         }
+                        onBridgeMessage(decodedMessage)
+                    } else if (action == AppLockAction.DEFER_UNTIL_UNLOCKED &&
+                        decodedMessage is BridgeMessage.ShowApprovalBanner
+                    ) {
+                        // Forward to NativeChromeStore so it enters `deferredQueue` strictly in memory
+                        // without showing UI or triggering haptics until App Lock unlocks.
                         onBridgeMessage(decodedMessage)
                     } else if (decodedMessage is BridgeMessage.OpenNativeInkSheet) {
                         // Resolve the caller's pending Promise cleanly without ever opening the sheet under App Lock.
@@ -911,6 +998,9 @@ class PocketWebViewController(
             if (url != null && guard != null && guard.isSameOriginNavigation(url)) {
                 if (isCodePath(url)) {
                     applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
+                    syncNativeDockVisibilityAttribute(false)
+                } else {
+                    syncNativeDockVisibilityAttribute(nativeDockInsetVisible)
                 }
                 syncLiveLayout(activeLayoutProfile, activeSupportsNativeInk, guard)
             } else {
@@ -934,6 +1024,7 @@ class PocketWebViewController(
             if (profile != null && shellState.loadError == null && url != null && guard != null && guard.isSameOriginNavigation(url)) {
                 shellState.hasLoadedOnce = true
                 syncLiveLayout(activeLayoutProfile, activeSupportsNativeInk, guard)
+                syncNativeDockVisibilityAttribute(nativeDockInsetVisible)
                 onVisitedUrl(profile.id, url)
                 onDidFinishLoad(profile.id, System.currentTimeMillis())
                 scheduleAssetPrefetchIfEligible()

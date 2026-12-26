@@ -3771,4 +3771,185 @@ describe('native-bridge (PA-335)', () => {
     expect(css).toMatch(/@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*html\.android-native\s+\.promptbar/);
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*html\.android-native\[data-native-nav-direction\]::view-transition-old\(root\)/);
   });
+
+  it('supports Android Phase 3C nativeChrome bridge (syncNavState, approval banners, syncVoiceState) with strict origin & allowlist guards (PA-375)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const runAndroidScript = (opts: {
+      platform: 'android' | 'android-tablet';
+      locationOrigin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+      nativeChrome?: boolean;
+    }) => {
+      const posted: Array<Record<string, unknown>> = [];
+      const classes = new Set<string>();
+      const attrs = new Map<string, string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+            remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+            contains: (c: string) => classes.has(c),
+          },
+          setAttribute: (k: string, v: string) => attrs.set(k, v),
+          removeAttribute: (k: string) => attrs.delete(k),
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        location: { origin: opts.locationOrigin, hash: '' },
+        __pocketAgentAndroidChannel: {
+          postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+        },
+      });
+      const config = {
+        platform: opts.platform,
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        serverId: 'srv-android-3c',
+        posture: opts.platform === 'android-tablet' ? 'tablet' : 'phone',
+        capabilities: {
+          localNotify: true,
+          multiWindow: opts.platform === 'android-tablet',
+          audioSession: true,
+          liveActivities: true,
+          haptics: true,
+          nativeChrome: opts.nativeChrome ?? true,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, attrs, posted };
+    };
+
+    const phone = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      nativeChrome: true,
+    });
+    (globalThis as unknown as { window: unknown }).window = phone.sandboxWin;
+    expect(nativeBridge.capabilities.nativeChrome).toBe(true);
+
+    nativeBridge.syncNavState({
+      routeKind: 'notes',
+      isHub: true,
+      activeTab: 'notes',
+      pendingApprovals: 3,
+      runningAgents: 2,
+      showDock: true,
+    });
+    nativeBridge.showApprovalBanner({
+      approvalId: 'req-123',
+      sessionId: 'sess-456',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '#/h/dev01/s/sess-456',
+    });
+    // Invalid approval ID or bad agentKind dropped silently
+    nativeBridge.showApprovalBanner({
+      approvalId: '../bad',
+      sessionId: 'sess-456',
+      agentKind: 'coding',
+      url: '#/s/sess-456',
+    });
+    nativeBridge.dismissApprovalBanner({ approvalId: 'req-123' });
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0.42,
+      phase: 'listening',
+    });
+    // Active without mode dropped silently
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: null,
+      muted: false,
+      level: 0.5,
+    });
+    nativeBridge.syncVoiceState({
+      active: false,
+      mode: null,
+      muted: false,
+      level: 0,
+    });
+
+    expect(phone.posted).toEqual([
+      {
+        type: 'syncNavState',
+        routeKind: 'notes',
+        isHub: true,
+        activeTab: 'notes',
+        pendingApprovals: 3,
+        runningAgents: 2,
+        showDock: true,
+      },
+      {
+        type: 'showApprovalBanner',
+        approvalId: 'req-123',
+        sessionId: 'sess-456',
+        hostId: 'dev01',
+        agentKind: 'coding',
+        url: '#/h/dev01/s/sess-456',
+      },
+      {
+        type: 'dismissApprovalBanner',
+        approvalId: 'req-123',
+      },
+      {
+        type: 'syncVoiceState',
+        active: true,
+        mode: 'gemini-live',
+        muted: false,
+        level: 0.42,
+        phase: 'listening',
+      },
+      {
+        type: 'syncVoiceState',
+        active: false,
+        mode: null,
+        muted: false,
+        level: 0,
+      },
+    ]);
+
+    // Disabled nativeChrome capability suppresses all 4 chrome calls
+    const disabled = runAndroidScript({
+      platform: 'android-tablet',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      nativeChrome: false,
+    });
+    disabled.sandboxWin.__pocketAgentNative?.syncNavState?.({
+      routeKind: 'home',
+      isHub: false,
+      activeTab: 'home',
+      pendingApprovals: 0,
+      runningAgents: 0,
+      showDock: true,
+    });
+    disabled.sandboxWin.__pocketAgentNative?.showApprovalBanner?.({
+      approvalId: 'a1',
+      sessionId: 's1',
+      agentKind: 'coding',
+      url: '#/s/s1',
+    });
+    disabled.sandboxWin.__pocketAgentNative?.dismissApprovalBanner?.({ approvalId: 'a1' });
+    disabled.sandboxWin.__pocketAgentNative?.syncVoiceState?.({
+      active: true,
+      mode: 'ptt',
+      muted: false,
+      level: 0.3,
+    });
+    expect(disabled.posted).toEqual([]);
+  });
 });

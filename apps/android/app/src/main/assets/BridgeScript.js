@@ -100,6 +100,36 @@
   const THEME_SURFACES = new Set(['light', 'dark', 'terminal']);
   const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
   const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+  const NAV_ROUTE_KINDS = new Set([
+    'home',
+    'agents',
+    'notes',
+    'hub',
+    'chat',
+    'terminal',
+    'notes-breakout',
+    'ink-breakout',
+    'other',
+  ]);
+  const DOCK_TABS = new Set(['home', 'agents', 'notes', 'hub']);
+  const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
+  const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
+  const VOICE_PHASES = new Set([
+    'idle',
+    'connecting',
+    'listening',
+    'thinking',
+    'speaking',
+    'reconnecting',
+  ]);
+  const VOICE_TURN_EVENTS = new Set([
+    'speech-start',
+    'turn-complete',
+    'pending-approval',
+    'clear-captions',
+  ]);
+  const VOICE_CAPTION_ROLES = new Set(['user', 'assistant']);
+  const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
   const pendingInkRequests = new Map();
@@ -381,6 +411,119 @@
         surface: input.surface,
         backgroundHex: input.backgroundHex.toLowerCase(),
       });
+    },
+    syncNavState: function syncNavState(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      if (typeof input.routeKind !== 'string' || !NAV_ROUTE_KINDS.has(input.routeKind)) return;
+      if (!isOnAllowedMainFrame()) return;
+      const pendingApprovals =
+        typeof input.pendingApprovals === 'number' && Number.isFinite(input.pendingApprovals)
+          ? Math.max(0, Math.min(999, Math.trunc(input.pendingApprovals)))
+          : 0;
+      const runningAgents =
+        typeof input.runningAgents === 'number' && Number.isFinite(input.runningAgents)
+          ? Math.max(0, Math.min(999, Math.trunc(input.runningAgents)))
+          : 0;
+      const payload = {
+        type: 'syncNavState',
+        routeKind: input.routeKind,
+        isHub: Boolean(input.isHub),
+        pendingApprovals,
+        runningAgents,
+        showDock: Boolean(input.showDock),
+      };
+      if (typeof input.activeTab === 'string' && DOCK_TABS.has(input.activeTab)) {
+        payload.activeTab = input.activeTab;
+      } else {
+        payload.activeTab = null;
+      }
+      post(payload);
+    },
+    showApprovalBanner: function showApprovalBanner(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      if (!isOnAllowedMainFrame()) return;
+      const approvalId = typeof input.approvalId === 'string' ? input.approvalId.trim() : '';
+      const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+      const url = typeof input.url === 'string' ? input.url.trim() : '';
+      if (!OPAQUE_ID_RE.test(approvalId) || !OPAQUE_ID_RE.test(sessionId)) return;
+      if (typeof input.agentKind !== 'string' || !APPROVAL_AGENT_KINDS.has(input.agentKind)) return;
+      if (!url || url.length > 512) return;
+      const payload = {
+        type: 'showApprovalBanner',
+        approvalId,
+        sessionId,
+        agentKind: input.agentKind,
+        url,
+      };
+      if (typeof input.hostId === 'string') {
+        const trimmedHost = input.hostId.trim();
+        if (trimmedHost.length > 0) {
+          if (!OPAQUE_ID_RE.test(trimmedHost)) return;
+          payload.hostId = trimmedHost;
+        }
+      }
+      post(payload);
+    },
+    dismissApprovalBanner: function dismissApprovalBanner(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      if (!isOnAllowedMainFrame()) return;
+      const approvalId = typeof input.approvalId === 'string' ? input.approvalId.trim() : '';
+      if (!OPAQUE_ID_RE.test(approvalId)) return;
+      post({
+        type: 'dismissApprovalBanner',
+        approvalId,
+      });
+    },
+    syncVoiceState: function syncVoiceState(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      if (!isOnAllowedMainFrame()) return;
+      const active = Boolean(input.active);
+      const rawMode =
+        typeof input.mode === 'string' && VOICE_MODES.has(input.mode) ? input.mode : null;
+      if (active && !rawMode) return;
+      const rawLevel =
+        typeof input.level === 'number' && Number.isFinite(input.level) ? input.level : 0;
+      const level = Math.max(0, Math.min(1, rawLevel));
+      const payload = {
+        type: 'syncVoiceState',
+        active,
+        mode: rawMode,
+        muted: Boolean(input.muted),
+        level,
+      };
+      if (typeof input.playbackLevel === 'number' && Number.isFinite(input.playbackLevel)) {
+        payload.playbackLevel = Math.max(0, Math.min(1, input.playbackLevel));
+      }
+      if (typeof input.phase === 'string' && VOICE_PHASES.has(input.phase)) {
+        payload.phase = input.phase;
+      }
+      if (typeof input.turnEvent === 'string' && VOICE_TURN_EVENTS.has(input.turnEvent)) {
+        payload.turnEvent = input.turnEvent;
+      }
+      if (input.caption && typeof input.caption === 'object') {
+        const role = input.caption.role;
+        const rawText = input.caption.text;
+        if (
+          typeof role === 'string' &&
+          VOICE_CAPTION_ROLES.has(role) &&
+          typeof rawText === 'string'
+        ) {
+          const collapsed = rawText.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+          const text = truncateSafeUnicode(collapsed, 280).trim();
+          const captionObj = { role, text };
+          if (typeof input.caption.isFinal === 'boolean') {
+            captionObj.isFinal = input.caption.isFinal;
+          }
+          if (typeof input.caption.turnId === 'string') {
+            const turnId = input.caption.turnId.trim();
+            if (turnId && turnId.length <= 64 && OPAQUE_ID_RE.test(turnId)) {
+              captionObj.turnId = turnId;
+            }
+          }
+          payload.caption = captionObj;
+        }
+      }
+      post(payload);
     },
     showToast: function showToast(input) {
       if (!input || typeof input !== 'object') return;

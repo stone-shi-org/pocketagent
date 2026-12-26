@@ -7,18 +7,31 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -47,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -69,6 +83,9 @@ import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.NativeApprovalBannerDecision
+import com.shifamily.pocketagent.core.NativeDockStateMachine
+import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
 import com.shifamily.pocketagent.core.NativeInkRequest
@@ -96,6 +113,12 @@ import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.security.AppLockManager
+import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
+import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
+import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
+import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
+import com.shifamily.pocketagent.ui.chrome.NativeNavigationRail
+import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
@@ -173,6 +196,35 @@ fun RootShellScreen(
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
+
+    val chromeStore = remember(windowInstanceId) {
+        NativeChromeStore(
+            initialLayoutMode = NativeDockStateMachine.resolveLayoutMode(layoutProfile),
+            initialLargeScreen = layoutProfile.supportsMultiWindow,
+            isPresentedAsSheet = false,
+            initialLocked = appLockManager.isLocked,
+            onDockInsetVisibilityChanged = { visible ->
+                webControllerRef?.syncNativeDockVisibilityAttribute(visible)
+            },
+            onVoiceNowPlayingChanged = { snapshot ->
+                audioFocusManager.updateNowPlaying(windowInstanceId, snapshot)
+            },
+            onWarningHaptic = {
+                hapticsManager.trigger(
+                    style = NativeHapticStyle.WARNING,
+                    isLocked = appLockManager.isLocked,
+                    view = webControllerRef?.webView,
+                )
+            },
+        )
+    }
+
+    // Track IME soft keyboard visibility before `.imePadding()` consumes the window insets.
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val navBarsBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val imeVisibleHeightDp = with(density) { (imeBottomPx - navBarsBottomPx).coerceAtLeast(0).toDp() }
+    val isSoftKeyboardOpen = NativeDockStateMachine.isSoftKeyboardOpen(imeVisibleHeightDp.value)
 
     val latestLayoutProfile by rememberUpdatedState(layoutProfile)
     val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
@@ -481,6 +533,7 @@ fun RootShellScreen(
             onBridgeMessage = { message ->
                 when (message) {
                     is BridgeMessage.SetAuthenticated -> {
+                        chromeStore.setAuthenticated(message.authenticated)
                         nativePushCoordinator.setAuthenticated(
                             authenticated = message.authenticated,
                             profile = latestActiveProfile,
@@ -496,6 +549,22 @@ fun RootShellScreen(
                         if (!message.authenticated) {
                             liveUpdateNotificationManager.clearAll()
                         }
+                    }
+
+                    is BridgeMessage.SyncNavState -> {
+                        chromeStore.applyNavState(message.payload)
+                    }
+
+                    is BridgeMessage.ShowApprovalBanner -> {
+                        chromeStore.applyShowApprovalBanner(message.payload)
+                    }
+
+                    is BridgeMessage.DismissApprovalBanner -> {
+                        chromeStore.applyDismissApprovalBanner(message.payload)
+                    }
+
+                    is BridgeMessage.SyncVoiceState -> {
+                        chromeStore.applyVoiceState(message.payload)
                     }
 
                     is BridgeMessage.SyncLiveActivity -> {
@@ -552,6 +621,7 @@ fun RootShellScreen(
                             instanceId = windowInstanceId,
                             active = message.active,
                         )
+                        chromeStore.applyAudioLease(message.active)
                     }
 
                     is BridgeMessage.Notify -> {
@@ -624,6 +694,15 @@ fun RootShellScreen(
     DisposableEffect(controller) {
         webControllerRef = controller
         onControllerReady(controller)
+        audioFocusManager.registerRemoteCommandHandler(windowInstanceId) { command ->
+            val action = chromeStore.voice.actionForRemoteCommand(
+                command = command,
+                isLocked = appLockManager.isLocked,
+            )
+            if (action != null) {
+                webControllerRef?.dispatchNativeChromeAction(action)
+            }
+        }
         onActivityHooksReady(
             ShellActivityHooks(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
@@ -640,10 +719,24 @@ fun RootShellScreen(
         onDispose {
             onActivityHooksReady(null)
             onControllerReady(null)
+            audioFocusManager.unregisterRemoteCommandHandler(windowInstanceId)
             audioFocusManager.releaseInstance(windowInstanceId)
+            chromeStore.resetStateOnLogoutOrServerSwitch()
             downloadManager.cancelAllAndClear()
             controller.destroy()
         }
+    }
+
+    LaunchedEffect(layoutProfile) {
+        chromeStore.setLayoutProfile(layoutProfile)
+    }
+
+    LaunchedEffect(isSoftKeyboardOpen) {
+        chromeStore.setKeyboardVisible(isSoftKeyboardOpen)
+    }
+
+    LaunchedEffect(shellState.loadError) {
+        chromeStore.setHasLoadError(shellState.loadError != null)
     }
 
     // Incoming intent deep links or notification taps
@@ -660,6 +753,7 @@ fun RootShellScreen(
         if (activeInkRequest != null) {
             activeInkRequest = null
         }
+        chromeStore.resetStateOnLogoutOrServerSwitch()
         liveUpdateNotificationManager.clearAll()
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
         captureQueueCoordinator.onActiveProfileChanged(activeProfile)
@@ -669,6 +763,7 @@ fun RootShellScreen(
     // Keep live WebView state cleanly refreshed when a lock-screen/notification Allow/Deny resolves.
     LaunchedEffect(nativePushCoordinator) {
         nativePushCoordinator.approvalResolvedEvents.collect { resolved ->
+            resolved.approvalId?.let { chromeStore.dismissApprovalById(it) }
             val currentOrigin = latestActiveProfile?.origin?.serialized
             if (!appLockManager.isLocked &&
                 resolved.originSerialized != null &&
@@ -685,6 +780,7 @@ fun RootShellScreen(
     // Dismiss overlays, release audio/downloads & prompt unlock when locked; drain deferred events when unlocked.
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
+        chromeStore.setLocked(appLockState.isLocked)
         if (appLockState.isLocked) {
             val openInk = activeInkRequest
             activeInkRequest = null
@@ -699,6 +795,7 @@ fun RootShellScreen(
             pendingSafSource = null
             shellState.isTerminalFocused = false
             audioFocusManager.releaseAll()
+            chromeStore.applyAudioLease(false)
             downloadManager.cancelAllAndClear()
             if (!didAutoPromptUnlock) {
                 didAutoPromptUnlock = true
@@ -828,159 +925,358 @@ fun RootShellScreen(
             val barSubFg = if (isDarkChrome) PocketColors.ConsoleText.copy(alpha = 0.72f) else PocketColors.TextDim
             val barBorder = if (isDarkChrome) Color.White.copy(alpha = 0.12f) else PocketColors.Border
 
-            Column(
+            val triggerChromeHaptic: (NativeHapticStyle) -> Unit = { style ->
+                hapticsManager.trigger(
+                    style = style,
+                    isLocked = appLockManager.isLocked,
+                    view = webControllerRef?.webView,
+                )
+            }
+            val handleDockTabTap: (com.shifamily.pocketagent.core.NativeDockTab) -> Unit = { tab ->
+                chromeStore.dock.actionForTabTap(tab)?.let { action ->
+                    controller.dispatchNativeChromeAction(action)
+                }
+            }
+            val handleDockInboxTap: () -> Unit = {
+                chromeStore.dock.inboxTargetHashRoute()?.let { routeHash ->
+                    dispatchResolvedRoute(
+                        hashRoute = routeHash,
+                        action = DeepLinkAction.OPEN_INBOX,
+                        prefersAdjacentWindow = false,
+                    )
+                }
+            }
+            val handleDockVoiceTap: () -> Unit = {
+                if (chromeStore.isVoiceHudVisible) {
+                    chromeStore.setVoiceExpanded(!chromeStore.isVoiceExpanded)
+                } else {
+                    chromeStore.dock.actionForVoiceTap()?.let { action ->
+                        controller.dispatchNativeChromeAction(action)
+                    }
+                }
+            }
+            val handleDockQuickCaptureTap: () -> Unit = {
+                chromeStore.dock.actionForQuickCapture()?.let { action ->
+                    controller.dispatchNativeChromeAction(action)
+                }
+            }
+            val handleDockSwitcherTap: () -> Unit = {
+                if (!appLockManager.isLocked) {
+                    showingSwitcher = true
+                }
+            }
+            val handleLiveStatusPillOpenAgents: () -> Unit = {
+                val action = chromeStore.livePill.actionForTapOpenAgents()
+                if (action != null) {
+                    val targetHash = action.url ?: chromeStore.livePill.agentsTargetHashRoute
+                    var launchedAdjacent = false
+                    if (latestLayoutProfile.supportsMultiWindow) {
+                        val fullUrl = DeepLinkRouter.buildUrl(activeProfile.urlString, targetHash)
+                        val guard = webControllerRef?.currentOriginGuard
+                            ?: OriginGuard.fromUrlString(activeProfile.urlString)
+                        if (fullUrl != null) {
+                            launchedAdjacent = MultiWindowLauncher.launchAdjacentWindow(
+                                activity = activity,
+                                request = WindowLaunchRequest(
+                                    profileId = activeProfile.id,
+                                    urlString = fullUrl,
+                                    isBreakout = false,
+                                ),
+                                originGuard = guard,
+                                isLocked = appLockManager.isLocked,
+                            )
+                        }
+                    }
+                    if (!launchedAdjacent) {
+                        controller.dispatchNativeChromeAction(action)
+                    }
+                }
+            }
+
+            Row(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .imePadding(),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(36.dp)
-                        .clickable(enabled = !appLockState.isLocked) {
-                            if (!appLockManager.isLocked) {
-                                showingSwitcher = true
-                            }
-                        }
-                        .padding(horizontal = 14.dp)
-                        .testTag("shell.serverSwitcherButton")
-                        .semantics { contentDescription = "Open Server Switcher" },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                // Expanded screens (tablet / unfolded fold): persistent Material 3 NavigationRail
+                AnimatedVisibility(
+                    visible = chromeStore.dock.isNavigationRailVisible && !hasNativeModal,
+                    enter = if (reducedMotion) EnterTransition.None else expandHorizontally() + fadeIn(),
+                    exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally() + fadeOut(),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .background(
-                                    if (shellState.loadError != null) PocketColors.Danger else PocketColors.Ok,
-                                    CircleShape,
-                                ),
-                        )
-                        Text(
-                            text = activeProfile.name,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = barFg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = barSubFg,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (appLockState.isEnabled) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = "App Lock enabled",
-                                tint = barSubFg,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        Text(
-                            text = activeProfile.kind.displayName,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = barSubFg,
-                            maxLines = 1,
-                        )
-                    }
+                    NativeNavigationRail(
+                        state = chromeStore.dock,
+                        isDarkSurface = isDarkChrome,
+                        isVoiceActive = chromeStore.isVoiceHudVisible,
+                        onSelectTab = handleDockTabTap,
+                        onOpenInbox = handleDockInboxTap,
+                        onTriggerVoice = handleDockVoiceTap,
+                        onOpenServerSwitcher = handleDockSwitcherTap,
+                        onQuickCapture = handleDockQuickCaptureTap,
+                        onHaptic = triggerChromeHaptic,
+                    )
                 }
-                HorizontalDivider(color = barBorder)
 
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxHeight(),
                 ) {
-                    PocketWebViewHost(
-                        controller = controller,
-                        profile = activeProfile,
-                        layoutProfile = layoutProfile,
-                        reloadToken = reloadToken,
-                        supportsNativeInk = supportsNativeInk,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    if (!appLockState.isLocked && shellState.loadError == null) {
-                        LaunchSkeletonOverlay(
-                            visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
-                                hasActiveProfile = true,
-                                isLocked = appLockState.isLocked,
-                                hasLoadError = shellState.loadError != null,
-                                hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
-                            ),
-                            isSplitLayout = layoutProfile.supportsMultiWindow,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-
-                    if (shellState.isLoading && shellState.hasFinishedInitialPaint && !appLockState.isLocked) {
-                        LinearProgressIndicator(
-                            progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
-                            color = PocketColors.Accent,
-                            trackColor = Color.Transparent,
+                    if (chromeStore.dock.shouldShowTopServerBar) {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(2.dp)
-                                .align(Alignment.TopCenter),
-                        )
-                    }
-
-                    val loadError = shellState.loadError
-                    if (loadError != null && !appLockState.isLocked) {
-                        ConnectionBanner(
-                            failure = loadError,
-                            serverName = activeProfile.name,
-                            serverUrl = if (shellState.hasLoadedOnce) {
-                                shellState.currentUrl ?: activeProfile.urlString
-                            } else {
-                                activeProfile.urlString
-                            },
-                            onRetry = {
-                                if (!appLockManager.isLocked) {
-                                    reloadToken += 1
+                                .height(36.dp)
+                                .clickable(enabled = !appLockState.isLocked) {
+                                    if (!appLockManager.isLocked) {
+                                        showingSwitcher = true
+                                    }
                                 }
-                            },
-                            onSwitchServer = {
-                                if (!appLockManager.isLocked) {
-                                    showingSwitcher = true
+                                .padding(horizontal = 14.dp)
+                                .testTag("shell.serverSwitcherButton")
+                                .semantics { contentDescription = "Open Server Switcher" },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .background(
+                                            if (shellState.loadError != null) PocketColors.Danger else PocketColors.Ok,
+                                            CircleShape,
+                                        ),
+                                )
+                                Text(
+                                    text = activeProfile.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = barFg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = barSubFg,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (appLockState.isEnabled) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "App Lock enabled",
+                                        tint = barSubFg,
+                                        modifier = Modifier.size(14.dp),
+                                    )
                                 }
-                            },
-                        )
+                                Text(
+                                    text = activeProfile.kind.displayName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = barSubFg,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = barBorder)
                     }
 
-                    val activeBanner = downloadBanner
-                    if (activeBanner != null && !appLockState.isLocked) {
-                        DownloadBanner(
-                            state = activeBanner,
-                            onSaveAsSaf = { completed ->
-                                pendingSafSource = completed
-                                safCreateDocLauncher.launch(completed.filename to completed.mimeType)
-                            },
-                            onDismiss = { downloadManager.dismissBanner() },
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        )
-                    }
-
-                    if (!appLockState.isLocked) {
-                        PredictiveBackEdgeIndicator(
-                            state = predictiveBackProgress,
-                            reducedMotion = reducedMotion,
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        PocketWebViewHost(
+                            controller = controller,
+                            profile = activeProfile,
+                            layoutProfile = layoutProfile,
+                            reloadToken = reloadToken,
+                            supportsNativeInk = supportsNativeInk,
                             modifier = Modifier.fillMaxSize(),
                         )
+
+                        if (!appLockState.isLocked && shellState.loadError == null) {
+                            LaunchSkeletonOverlay(
+                                visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
+                                    hasActiveProfile = true,
+                                    isLocked = appLockState.isLocked,
+                                    hasLoadError = shellState.loadError != null,
+                                    hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
+                                ),
+                                isSplitLayout = layoutProfile.supportsMultiWindow,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        if (shellState.isLoading && shellState.hasFinishedInitialPaint && !appLockState.isLocked) {
+                            LinearProgressIndicator(
+                                progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
+                                color = PocketColors.Accent,
+                                trackColor = Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp)
+                                    .align(Alignment.TopCenter),
+                            )
+                        }
+
+                        val loadError = shellState.loadError
+                        if (loadError != null && !appLockState.isLocked) {
+                            ConnectionBanner(
+                                failure = loadError,
+                                serverName = activeProfile.name,
+                                serverUrl = if (shellState.hasLoadedOnce) {
+                                    shellState.currentUrl ?: activeProfile.urlString
+                                } else {
+                                    activeProfile.urlString
+                                },
+                                onRetry = {
+                                    if (!appLockManager.isLocked) {
+                                        reloadToken += 1
+                                    }
+                                },
+                                onSwitchServer = {
+                                    if (!appLockManager.isLocked) {
+                                        showingSwitcher = true
+                                    }
+                                },
+                            )
+                        }
+
+                        // Top native chrome overlays: ApprovalBanner + VoiceHUD (hidden under lock/error)
+                        if (!appLockState.isLocked && loadError == null && !hasNativeModal) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                AnimatedVisibility(
+                                    visible = chromeStore.currentApprovalBanner != null,
+                                    enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),
+                                    exit = if (reducedMotion) ExitTransition.None else slideOutVertically { -it } + fadeOut(),
+                                ) {
+                                    val banner = chromeStore.currentApprovalBanner
+                                    if (banner != null) {
+                                        ApprovalBanner(
+                                            banner = banner,
+                                            additionalQueuedCount = chromeStore.additionalApprovalCount,
+                                            isLocked = appLockState.isLocked,
+                                            isDarkSurface = isDarkChrome,
+                                            onOpen = {
+                                                chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.OPEN)
+                                                    ?.let { controller.dispatchNativeChromeAction(it) }
+                                            },
+                                            onAllow = {
+                                                chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.ALLOW)
+                                                    ?.let { controller.dispatchNativeChromeAction(it) }
+                                            },
+                                            onDeny = {
+                                                chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.DENY)
+                                                    ?.let { controller.dispatchNativeChromeAction(it) }
+                                            },
+                                            onHideLocally = { chromeStore.dismissCurrentApprovalLocally() },
+                                            onHaptic = triggerChromeHaptic,
+                                        )
+                                    }
+                                }
+
+                                AnimatedVisibility(
+                                    visible = chromeStore.isVoiceHudVisible,
+                                    enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),
+                                    exit = if (reducedMotion) ExitTransition.None else slideOutVertically { -it } + fadeOut(),
+                                ) {
+                                    VoiceHUD(
+                                        voice = chromeStore.voice.voice,
+                                        isExpanded = chromeStore.isVoiceExpanded,
+                                        isLocked = appLockState.isLocked,
+                                        isDarkSurface = isDarkChrome,
+                                        reducedMotion = reducedMotion,
+                                        audioOutputRouteLabel = audioFocusManager.currentOutputRouteLabel,
+                                        onToggleMute = {
+                                            chromeStore.voice.actionForHudToggleMute(isLocked = appLockManager.isLocked)
+                                                ?.let { controller.dispatchNativeChromeAction(it) }
+                                        },
+                                        onStop = {
+                                            chromeStore.voice.actionForHudStop(isLocked = appLockManager.isLocked)
+                                                ?.let { controller.dispatchNativeChromeAction(it) }
+                                        },
+                                        onToggleExpanded = {
+                                            chromeStore.setVoiceExpanded(!chromeStore.isVoiceExpanded)
+                                        },
+                                        onHaptic = triggerChromeHaptic,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Tablet / Foldable Breakout LiveStatusPill
+                        if (chromeStore.livePill.isVisible && !hasNativeModal) {
+                            LiveStatusPill(
+                                state = chromeStore.livePill,
+                                isDarkSurface = isDarkChrome,
+                                onOpenAgents = handleLiveStatusPillOpenAgents,
+                                onToggleCollapsed = {
+                                    chromeStore.setLivePillCollapsed(!chromeStore.livePill.isCollapsed)
+                                },
+                                onHaptic = triggerChromeHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        // Compact floating Material 3 Bottom Dock (pixel / closed fold / narrow split-screen)
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = chromeStore.dock.isBottomDockVisible && !hasNativeModal,
+                            enter = if (reducedMotion) EnterTransition.None else slideInVertically { it } + fadeIn(),
+                            exit = if (reducedMotion) ExitTransition.None else slideOutVertically { it } + fadeOut(),
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        ) {
+                            NativeBottomDock(
+                                state = chromeStore.dock,
+                                isDarkSurface = isDarkChrome,
+                                isVoiceActive = chromeStore.isVoiceHudVisible,
+                                onSelectTab = handleDockTabTap,
+                                onOpenInbox = handleDockInboxTap,
+                                onTriggerVoice = handleDockVoiceTap,
+                                onOpenServerSwitcher = handleDockSwitcherTap,
+                                onQuickCapture = handleDockQuickCaptureTap,
+                                onHaptic = triggerChromeHaptic,
+                            )
+                        }
+
+                        val activeBanner = downloadBanner
+                        if (activeBanner != null && !appLockState.isLocked) {
+                            DownloadBanner(
+                                state = activeBanner,
+                                onSaveAsSaf = { completed ->
+                                    pendingSafSource = completed
+                                    safCreateDocLauncher.launch(completed.filename to completed.mimeType)
+                                },
+                                onDismiss = { downloadManager.dismissBanner() },
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = if (chromeStore.dock.isBottomDockVisible) 76.dp else 0.dp),
+                            )
+                        }
+
+                        if (!appLockState.isLocked) {
+                            PredictiveBackEdgeIndicator(
+                                state = predictiveBackProgress,
+                                reducedMotion = reducedMotion,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
                 }
             }

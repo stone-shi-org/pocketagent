@@ -149,7 +149,13 @@ object AppLockPolicy {
             is BridgeMessage.SetThemeSurface,
             is BridgeMessage.SetWindowTitle,
             is BridgeMessage.EndLiveActivity,
+            is BridgeMessage.SyncNavState,
+            is BridgeMessage.DismissApprovalBanner,
+            is BridgeMessage.SyncVoiceState,
             -> AppLockAction.ALLOW
+
+            is BridgeMessage.ShowApprovalBanner,
+            -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
             is BridgeMessage.OpenWindow,
             BridgeMessage.OpenServerSwitcher,
@@ -163,6 +169,66 @@ object AppLockPolicy {
 
     fun allows(bridgeMessage: BridgeMessage, isLocked: Boolean): Boolean =
         evaluate(bridgeMessage, isLocked) == AppLockAction.ALLOW
+
+    /**
+     * Gating rule for interactive native chrome UI actions (dock/rail taps, approval
+     * banner Open/Allow/Deny, Voice HUD buttons, Live Status Pill tap).
+     *
+     * Every interactive chrome action — especially approval Allow/Deny — is strictly
+     * denied while App Lock is active (never deferred, never auto-executed).
+     */
+    fun evaluate(chromeAction: NativeChromeActionKind, isLocked: Boolean): AppLockAction {
+        if (!isLocked) return AppLockAction.ALLOW
+        return when (chromeAction) {
+            NativeChromeActionKind.DOCK_TAB,
+            NativeChromeActionKind.QUICK_CAPTURE,
+            NativeChromeActionKind.APPROVAL_OPEN,
+            NativeChromeActionKind.APPROVAL_ALLOW,
+            NativeChromeActionKind.APPROVAL_DENY,
+            NativeChromeActionKind.VOICE_TOGGLE_MUTE,
+            NativeChromeActionKind.VOICE_MUTE,
+            NativeChromeActionKind.VOICE_UNMUTE,
+            NativeChromeActionKind.VOICE_STOP,
+            NativeChromeActionKind.VOICE_INTERRUPT,
+            NativeChromeActionKind.VOICE_PTT_TOGGLE,
+            NativeChromeActionKind.VOICE_START,
+            NativeChromeActionKind.VOICE_MODE_CLOSE,
+            NativeChromeActionKind.STATUS_PILL_OPEN_AGENTS,
+            -> AppLockAction.DENY
+        }
+    }
+
+    fun allows(chromeAction: NativeChromeActionKind, isLocked: Boolean): Boolean =
+        evaluate(chromeAction, isLocked) == AppLockAction.ALLOW
+
+    /**
+     * Resolves hardware Bluetooth earbud / Lock Screen `MediaSession` controls strictly
+     * while an active voice lease is held.
+     *
+     * - Without an active lease, every command is refused (`null`).
+     * - When App Lock is OFF (`isLocked == false`), all 4 commands work hands-free.
+     * - While App Lock IS active (`isLocked == true`), only silencing/stopping (`STOP`,
+     *   `PAUSE`, or `TOGGLE_PLAY_PAUSE` when currently unmuted) is allowed; unmuting
+     *   (`PLAY` or `TOGGLE_PLAY_PAUSE` while muted) is strictly denied.
+     */
+    fun resolveRemoteVoiceCommand(
+        command: NativeRemoteMediaCommand,
+        isLocked: Boolean,
+        isMuted: Boolean,
+        hasActiveAudioLease: Boolean,
+    ): NativeChromeActionKind? {
+        if (!hasActiveAudioLease) return null
+        return when (command) {
+            NativeRemoteMediaCommand.STOP -> NativeChromeActionKind.VOICE_STOP
+            NativeRemoteMediaCommand.PAUSE -> NativeChromeActionKind.VOICE_MUTE
+            NativeRemoteMediaCommand.PLAY -> if (isLocked) null else NativeChromeActionKind.VOICE_UNMUTE
+            NativeRemoteMediaCommand.TOGGLE_PLAY_PAUSE -> when {
+                !isLocked -> NativeChromeActionKind.VOICE_TOGGLE_MUTE
+                isMuted -> null
+                else -> NativeChromeActionKind.VOICE_MUTE
+            }
+        }
+    }
 
     /** Both enabling and disabling App Lock require fresh device-owner authentication. */
     fun authenticationRequirement(

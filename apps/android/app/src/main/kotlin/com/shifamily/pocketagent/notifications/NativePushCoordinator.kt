@@ -60,6 +60,7 @@ data class ApprovalResolvedEvent(
     val originSerialized: String?,
     val allow: Boolean,
     val notificationId: Int,
+    val approvalId: String? = null,
 )
 
 /**
@@ -413,6 +414,7 @@ class NativePushCoordinator(
                     originSerialized = result.targetOrigin?.serialized ?: payload.origin?.serialized,
                     allow = allow,
                     notificationId = notificationId,
+                    approvalId = payload.approvalId,
                 ),
             )
             return result

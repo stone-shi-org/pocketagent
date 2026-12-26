@@ -13,8 +13,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,9 +69,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.BridgeMessage
+import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.NativeApprovalBannerDecision
+import com.shifamily.pocketagent.core.NativeDockStateMachine
+import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
 import com.shifamily.pocketagent.core.NativeInkRequest
@@ -83,6 +94,10 @@ import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
+import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
+import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
+import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
+import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.screens.ConnectionBanner
 import com.shifamily.pocketagent.ui.screens.DownloadBanner
@@ -284,6 +299,25 @@ private fun BreakoutShellScreen(
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
 
+    val chromeStore = remember(windowInstanceId) {
+        NativeChromeStore(
+            initialLayoutMode = NativeDockStateMachine.resolveLayoutMode(layoutProfile),
+            initialLargeScreen = layoutProfile.supportsMultiWindow,
+            isPresentedAsSheet = true,
+            initialLocked = app.appLockManager.isLocked,
+            onVoiceNowPlayingChanged = { snapshot ->
+                app.audioFocusManager.updateNowPlaying(windowInstanceId, snapshot)
+            },
+            onWarningHaptic = {
+                app.hapticsManager.trigger(
+                    style = NativeHapticStyle.WARNING,
+                    isLocked = app.appLockManager.isLocked,
+                    view = webControllerRef?.webView,
+                )
+            },
+        )
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -388,8 +422,29 @@ private fun BreakoutShellScreen(
             },
             onBridgeMessage = { message ->
                 when (message) {
+                    is BridgeMessage.SetAuthenticated -> {
+                        chromeStore.setAuthenticated(message.authenticated)
+                    }
+
+                    is BridgeMessage.SyncNavState -> {
+                        chromeStore.applyNavState(message.payload)
+                    }
+
+                    is BridgeMessage.ShowApprovalBanner -> {
+                        chromeStore.applyShowApprovalBanner(message.payload)
+                    }
+
+                    is BridgeMessage.DismissApprovalBanner -> {
+                        chromeStore.applyDismissApprovalBanner(message.payload)
+                    }
+
+                    is BridgeMessage.SyncVoiceState -> {
+                        chromeStore.applyVoiceState(message.payload)
+                    }
+
                     is BridgeMessage.SetAudioActive -> {
                         app.audioFocusManager.setWebVoiceActive(windowInstanceId, message.active)
+                        chromeStore.applyAudioLease(message.active)
                     }
 
                     is BridgeMessage.SyncLiveActivity -> {
@@ -507,6 +562,15 @@ private fun BreakoutShellScreen(
     DisposableEffect(controller) {
         webControllerRef = controller
         onControllerReady(controller)
+        app.audioFocusManager.registerRemoteCommandHandler(windowInstanceId) { command ->
+            val action = chromeStore.voice.actionForRemoteCommand(
+                command = command,
+                isLocked = app.appLockManager.isLocked,
+            )
+            if (action != null) {
+                webControllerRef?.dispatchNativeChromeAction(action)
+            }
+        }
         onActivityHooksReady(
             ShellActivityHooks(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
@@ -518,14 +582,31 @@ private fun BreakoutShellScreen(
         onDispose {
             onActivityHooksReady(null)
             onControllerReady(null)
+            app.audioFocusManager.unregisterRemoteCommandHandler(windowInstanceId)
             app.audioFocusManager.releaseInstance(windowInstanceId)
+            chromeStore.resetStateOnLogoutOrServerSwitch()
             downloadManager.cancelAllAndClear()
             controller.destroy()
         }
     }
 
+    LaunchedEffect(layoutProfile) {
+        chromeStore.setLayoutProfile(layoutProfile)
+    }
+
+    LaunchedEffect(shellState.loadError) {
+        chromeStore.setHasLoadError(shellState.loadError != null)
+    }
+
+    LaunchedEffect(app.nativePushCoordinator) {
+        app.nativePushCoordinator.approvalResolvedEvents.collect { resolved ->
+            resolved.approvalId?.let { chromeStore.dismissApprovalById(it) }
+        }
+    }
+
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
+        chromeStore.setLocked(appLockState.isLocked)
         if (appLockState.isLocked) {
             val openInk = activeInkRequest
             activeInkRequest = null
@@ -537,6 +618,7 @@ private fun BreakoutShellScreen(
             pendingSafSource = null
             shellState.isTerminalFocused = false
             app.audioFocusManager.releaseAll()
+            chromeStore.applyAudioLease(false)
             downloadManager.cancelAllAndClear()
         }
     }
@@ -749,6 +831,121 @@ private fun BreakoutShellScreen(
                             }
                         },
                         onSwitchServer = onCloseWindow,
+                    )
+                }
+
+                val triggerChromeHaptic: (NativeHapticStyle) -> Unit = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                }
+
+                if (!appLockState.isLocked && loadError == null && activeInkRequest == null) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AnimatedVisibility(
+                            visible = chromeStore.currentApprovalBanner != null,
+                            enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),
+                            exit = if (reducedMotion) ExitTransition.None else slideOutVertically { -it } + fadeOut(),
+                        ) {
+                            val banner = chromeStore.currentApprovalBanner
+                            if (banner != null) {
+                                ApprovalBanner(
+                                    banner = banner,
+                                    additionalQueuedCount = chromeStore.additionalApprovalCount,
+                                    isLocked = appLockState.isLocked,
+                                    isDarkSurface = isDarkChrome,
+                                    onOpen = {
+                                        chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.OPEN)
+                                            ?.let { controller.dispatchNativeChromeAction(it) }
+                                    },
+                                    onAllow = {
+                                        chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.ALLOW)
+                                            ?.let { controller.dispatchNativeChromeAction(it) }
+                                    },
+                                    onDeny = {
+                                        chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.DENY)
+                                            ?.let { controller.dispatchNativeChromeAction(it) }
+                                    },
+                                    onHideLocally = { chromeStore.dismissCurrentApprovalLocally() },
+                                    onHaptic = triggerChromeHaptic,
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = chromeStore.isVoiceHudVisible,
+                            enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),
+                            exit = if (reducedMotion) ExitTransition.None else slideOutVertically { -it } + fadeOut(),
+                        ) {
+                            VoiceHUD(
+                                voice = chromeStore.voice.voice,
+                                isExpanded = chromeStore.isVoiceExpanded,
+                                isLocked = appLockState.isLocked,
+                                isDarkSurface = isDarkChrome,
+                                reducedMotion = reducedMotion,
+                                audioOutputRouteLabel = app.audioFocusManager.currentOutputRouteLabel,
+                                onToggleMute = {
+                                    chromeStore.voice.actionForHudToggleMute(isLocked = app.appLockManager.isLocked)
+                                        ?.let { controller.dispatchNativeChromeAction(it) }
+                                },
+                                onStop = {
+                                    chromeStore.voice.actionForHudStop(isLocked = app.appLockManager.isLocked)
+                                        ?.let { controller.dispatchNativeChromeAction(it) }
+                                },
+                                onToggleExpanded = {
+                                    chromeStore.setVoiceExpanded(!chromeStore.isVoiceExpanded)
+                                },
+                                onHaptic = triggerChromeHaptic,
+                            )
+                        }
+                    }
+                }
+
+                // Tablet / Foldable Breakout LiveStatusPill
+                if (chromeStore.livePill.isVisible && activeInkRequest == null) {
+                    LiveStatusPill(
+                        state = chromeStore.livePill,
+                        isDarkSurface = isDarkChrome,
+                        onOpenAgents = {
+                            val action = chromeStore.livePill.actionForTapOpenAgents()
+                            if (action != null) {
+                                val targetHash = action.url ?: chromeStore.livePill.agentsTargetHashRoute
+                                var launchedAdjacent = false
+                                if (latestLayoutProfile.supportsMultiWindow) {
+                                    val fullUrl = DeepLinkRouter.buildUrl(profile.urlString, targetHash)
+                                    val guard = webControllerRef?.currentOriginGuard
+                                        ?: OriginGuard.fromUrlString(profile.urlString)
+                                    if (fullUrl != null) {
+                                        launchedAdjacent = MultiWindowLauncher.launchAdjacentWindow(
+                                            activity = activity,
+                                            request = WindowLaunchRequest(
+                                                profileId = profile.id,
+                                                urlString = fullUrl,
+                                                isBreakout = false,
+                                            ),
+                                            originGuard = guard,
+                                            isLocked = app.appLockManager.isLocked,
+                                        )
+                                    }
+                                }
+                                if (!launchedAdjacent) {
+                                    controller.dispatchNativeChromeAction(action)
+                                }
+                            }
+                        },
+                        onToggleCollapsed = {
+                            chromeStore.setLivePillCollapsed(!chromeStore.livePill.isCollapsed)
+                        },
+                        onHaptic = triggerChromeHaptic,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
 
