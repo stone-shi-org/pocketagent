@@ -158,8 +158,44 @@ public enum WidgetReachability: String, Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Counts-only snapshot rendered by Home Screen & Lock Screen widgets and cached
-/// in `widget-summary.json`. Never stores prompts, titles, paths, logs, or secrets.
+/// Counts-only CI build summary extracted from `GET /api/ci/agent-builds` or
+/// `GET /api/hub/ci/agent-builds`. Strips all repo names, branches, build keys,
+/// and chat titles so zero private strings ever reach widgets or App Group files.
+public struct WidgetCIBuildCounts: Codable, Equatable, Hashable, Sendable {
+    public static let zero = WidgetCIBuildCounts(running: 0, passed: 0, failed: 0)
+
+    public let running: Int
+    public let passed: Int
+    public let failed: Int
+
+    public init(running: Int = 0, passed: Int = 0, failed: Int = 0) {
+        self.running = max(0, running)
+        self.passed = max(0, passed)
+        self.failed = max(0, failed)
+    }
+
+    public static func fromStates(_ states: [String]) -> WidgetCIBuildCounts {
+        var running = 0
+        var passed = 0
+        var failed = 0
+        for rawState in states {
+            switch rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "running", "waiting", "queued":
+                running += 1
+            case "passed":
+                passed += 1
+            case "failed":
+                failed += 1
+            default:
+                break
+            }
+        }
+        return WidgetCIBuildCounts(running: running, passed: passed, failed: failed)
+    }
+}
+
+/// Counts-only snapshot rendered by Home Screen, Lock Screen, and StandBy widgets
+/// and cached in `widget-summary.json`. Never stores prompts, titles, paths, logs, or secrets.
 public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
     public let profileID: UUID?
     public let serverName: String
@@ -173,6 +209,9 @@ public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
     public let queuedCount: Int
     public let onlineHosts: Int
     public let totalHosts: Int
+    public let ciRunningCount: Int
+    public let ciPassedCount: Int
+    public let ciFailedCount: Int
     public let fetchedAt: Date
     /// Short, fixed/sanitized non-sensitive error label (e.g. `"Offline"`, `"Redirect blocked"`,
     /// `"Server error (502)"`), never containing response bodies, URLs, prompts, or secrets.
@@ -191,6 +230,9 @@ public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
         queuedCount: Int = 0,
         onlineHosts: Int = 0,
         totalHosts: Int = 0,
+        ciRunningCount: Int = 0,
+        ciPassedCount: Int = 0,
+        ciFailedCount: Int = 0,
         fetchedAt: Date = Date(),
         lastErrorMessage: String? = nil
     ) {
@@ -206,8 +248,54 @@ public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
         self.queuedCount = max(0, queuedCount)
         self.onlineHosts = max(0, onlineHosts)
         self.totalHosts = max(0, totalHosts)
+        self.ciRunningCount = max(0, ciRunningCount)
+        self.ciPassedCount = max(0, ciPassedCount)
+        self.ciFailedCount = max(0, ciFailedCount)
         self.fetchedAt = fetchedAt
         self.lastErrorMessage = WidgetSummaryMapper.sanitizeErrorMessage(lastErrorMessage)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case profileID
+        case serverName
+        case serverKind
+        case reachability
+        case pendingApprovals
+        case activeAgents
+        case activeCodingAgents
+        case activePocketAgents
+        case unreadCount
+        case queuedCount
+        case onlineHosts
+        case totalHosts
+        case ciRunningCount
+        case ciPassedCount
+        case ciFailedCount
+        case fetchedAt
+        case lastErrorMessage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.profileID = try c.decodeIfPresent(UUID.self, forKey: .profileID)
+        self.serverName = try c.decode(String.self, forKey: .serverName)
+        self.serverKind = try c.decode(ServerKind.self, forKey: .serverKind)
+        self.reachability = try c.decode(WidgetReachability.self, forKey: .reachability)
+        self.pendingApprovals = max(0, try c.decode(Int.self, forKey: .pendingApprovals))
+        self.activeAgents = max(0, try c.decode(Int.self, forKey: .activeAgents))
+        self.activeCodingAgents = max(0, try c.decode(Int.self, forKey: .activeCodingAgents))
+        self.activePocketAgents = max(0, try c.decode(Int.self, forKey: .activePocketAgents))
+        self.unreadCount = max(0, try c.decode(Int.self, forKey: .unreadCount))
+        self.queuedCount = max(0, try c.decode(Int.self, forKey: .queuedCount))
+        self.onlineHosts = max(0, try c.decode(Int.self, forKey: .onlineHosts))
+        self.totalHosts = max(0, try c.decode(Int.self, forKey: .totalHosts))
+        self.ciRunningCount = max(0, try c.decodeIfPresent(Int.self, forKey: .ciRunningCount) ?? 0)
+        self.ciPassedCount = max(0, try c.decodeIfPresent(Int.self, forKey: .ciPassedCount) ?? 0)
+        self.ciFailedCount = max(0, try c.decodeIfPresent(Int.self, forKey: .ciFailedCount) ?? 0)
+        self.fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
+        self.lastErrorMessage = WidgetSummaryMapper.sanitizeErrorMessage(
+            try c.decodeIfPresent(String.self, forKey: .lastErrorMessage)
+        )
     }
 
     public func isStale(at now: Date = Date(), maxAgeSeconds: TimeInterval = 900) -> Bool {
@@ -216,6 +304,10 @@ public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
 
     public var hasAttention: Bool {
         pendingApprovals > 0
+    }
+
+    public var hasCIFailure: Bool {
+        ciFailedCount > 0
     }
 }
 
@@ -230,9 +322,19 @@ public enum WidgetSummaryMapper {
         }
     }
 
+    public static func ciEndpointPath(for kind: ServerKind) -> String {
+        switch kind {
+        case .hub:
+            return "/api/hub/ci/agent-builds"
+        case .standalone, .unknown:
+            return "/api/ci/agent-builds"
+        }
+    }
+
     public static func fromStandalone(
         _ dto: AgentStatusSummaryDTO,
         profile: ServerProfile,
+        ciCounts: WidgetCIBuildCounts = .zero,
         fetchedAt: Date = Date()
     ) -> WidgetSummarySnapshot {
         WidgetSummarySnapshot(
@@ -248,6 +350,9 @@ public enum WidgetSummaryMapper {
             queuedCount: dto.queued,
             onlineHosts: 1,
             totalHosts: 1,
+            ciRunningCount: ciCounts.running,
+            ciPassedCount: ciCounts.passed,
+            ciFailedCount: ciCounts.failed,
             fetchedAt: fetchedAt
         )
     }
@@ -255,6 +360,7 @@ public enum WidgetSummaryMapper {
     public static func fromHub(
         _ dto: HubAgentSummaryResponseDTO,
         profile: ServerProfile,
+        ciCounts: WidgetCIBuildCounts = .zero,
         fetchedAt: Date = Date()
     ) -> WidgetSummarySnapshot {
         let total = dto.hosts.count
@@ -273,6 +379,9 @@ public enum WidgetSummaryMapper {
             queuedCount: dto.totals.queued,
             onlineHosts: healthy,
             totalHosts: total,
+            ciRunningCount: ciCounts.running,
+            ciPassedCount: ciCounts.passed,
+            ciFailedCount: ciCounts.failed,
             fetchedAt: fetchedAt
         )
     }
@@ -307,6 +416,9 @@ public enum WidgetSummaryMapper {
             queuedCount: sameProfile?.queuedCount ?? 0,
             onlineHosts: 0,
             totalHosts: sameProfile?.totalHosts ?? (profile.kind == .hub ? 0 : 1),
+            ciRunningCount: sameProfile?.ciRunningCount ?? 0,
+            ciPassedCount: sameProfile?.ciPassedCount ?? 0,
+            ciFailedCount: sameProfile?.ciFailedCount ?? 0,
             fetchedAt: sameProfile?.fetchedAt ?? fetchedAt,
             lastErrorMessage: errorMessage ?? "Offline"
         )
@@ -359,6 +471,9 @@ public enum WidgetSummaryMapper {
             queuedCount: 0,
             onlineHosts: 1,
             totalHosts: 1,
+            ciRunningCount: 0,
+            ciPassedCount: 2,
+            ciFailedCount: 0,
             fetchedAt: now
         )
     }
@@ -459,7 +574,26 @@ public struct WidgetSummaryClient: Sendable {
     }
 
     public static func makeRequest(for profile: ServerProfile, cookieHeader: String) -> URLRequest? {
-        let path = WidgetSummaryMapper.endpointPath(for: profile.kind)
+        makeGETRequest(
+            for: profile,
+            path: WidgetSummaryMapper.endpointPath(for: profile.kind),
+            cookieHeader: cookieHeader
+        )
+    }
+
+    public static func makeCIRequest(for profile: ServerProfile, cookieHeader: String) -> URLRequest? {
+        makeGETRequest(
+            for: profile,
+            path: WidgetSummaryMapper.ciEndpointPath(for: profile.kind),
+            cookieHeader: cookieHeader
+        )
+    }
+
+    private static func makeGETRequest(
+        for profile: ServerProfile,
+        path: String,
+        cookieHeader: String
+    ) -> URLRequest? {
         guard let normalized = try? ServerURLNormalizer.normalize(profile.urlString),
               let originGuard = OriginGuard(allowedURLString: normalized),
               let url = URL(string: "\(normalized)\(path)"),
@@ -477,14 +611,21 @@ public struct WidgetSummaryClient: Sendable {
     public func fetchSummary(
         for profile: ServerProfile,
         previous: WidgetSummarySnapshot? = nil,
+        includeCIStatus: Bool = false,
         now: Date = Date()
     ) async -> WidgetSummarySnapshot {
-        await fetchSummaryOutcome(for: profile, previous: previous, now: now).snapshot
+        await fetchSummaryOutcome(
+            for: profile,
+            previous: previous,
+            includeCIStatus: includeCIStatus,
+            now: now
+        ).snapshot
     }
 
     public func fetchSummaryOutcome(
         for profile: ServerProfile,
         previous: WidgetSummarySnapshot? = nil,
+        includeCIStatus: Bool = false,
         now: Date = Date()
     ) async -> WidgetSummaryFetchOutcome {
         guard let baseURL = profile.url,
@@ -544,15 +685,21 @@ public struct WidgetSummaryClient: Sendable {
             let decoder = JSONDecoder()
             if profile.kind == .hub {
                 if let hubDTO = try? decoder.decode(HubAgentSummaryResponseDTO.self, from: data) {
+                    let ciCounts = includeCIStatus
+                        ? await fetchCIBuildCountsBestEffort(for: profile, originGuard: originGuard, cookieHeader: cookieHeader)
+                        : .zero
                     return WidgetSummaryFetchOutcome(
-                        snapshot: WidgetSummaryMapper.fromHub(hubDTO, profile: profile, fetchedAt: now),
+                        snapshot: WidgetSummaryMapper.fromHub(hubDTO, profile: profile, ciCounts: ciCounts, fetchedAt: now),
                         failureReason: nil,
                         didAttemptNetwork: true
                     )
                 }
             } else if let standaloneDTO = try? decoder.decode(AgentStatusSummaryDTO.self, from: data) {
+                let ciCounts = includeCIStatus
+                    ? await fetchCIBuildCountsBestEffort(for: profile, originGuard: originGuard, cookieHeader: cookieHeader)
+                    : .zero
                 return WidgetSummaryFetchOutcome(
-                    snapshot: WidgetSummaryMapper.fromStandalone(standaloneDTO, profile: profile, fetchedAt: now),
+                    snapshot: WidgetSummaryMapper.fromStandalone(standaloneDTO, profile: profile, ciCounts: ciCounts, fetchedAt: now),
                     failureReason: nil,
                     didAttemptNetwork: true
                 )
@@ -589,6 +736,33 @@ public struct WidgetSummaryClient: Sendable {
                 failureReason: .networkUnavailable,
                 didAttemptNetwork: true
             )
+        }
+    }
+
+    private func fetchCIBuildCountsBestEffort(
+        for profile: ServerProfile,
+        originGuard: OriginGuard,
+        cookieHeader: String
+    ) async -> WidgetCIBuildCounts {
+        struct CIBuildItemStateOnlyDTO: Decodable {
+            let state: String
+        }
+        struct CIBuildsEnvelopeDTO: Decodable {
+            let items: [CIBuildItemStateOnlyDTO]
+        }
+
+        guard let request = Self.makeCIRequest(for: profile, cookieHeader: cookieHeader) else {
+            return .zero
+        }
+        do {
+            let (data, http) = try await transport.data(for: request, originGuard: originGuard)
+            guard (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(CIBuildsEnvelopeDTO.self, from: data) else {
+                return .zero
+            }
+            return WidgetCIBuildCounts.fromStates(decoded.items.map(\.state))
+        } catch {
+            return .zero
         }
     }
 }

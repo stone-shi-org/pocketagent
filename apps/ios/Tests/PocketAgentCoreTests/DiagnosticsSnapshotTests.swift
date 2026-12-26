@@ -1,0 +1,320 @@
+import Foundation
+import XCTest
+@testable import PocketAgentCore
+
+final class DiagnosticsSnapshotTests: XCTestCase {
+    private let fullApnsToken = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+    func testFormattedSanitizedReportIncludesAllRequiredSectionsAndValues() {
+        let capturedAt = Date(timeIntervalSince1970: 1_766_700_000)
+        let checkedAt = Date(timeIntervalSince1970: 1_766_699_950)
+        let syncedAt = Date(timeIntervalSince1970: 1_766_699_000)
+        let prefetchedAt = Date(timeIntervalSince1970: 1_766_699_500)
+
+        let snapshot = DiagnosticsSnapshot(
+            connectivity: DiagnosticsConnectivitySnapshot(
+                // Deliberately include userinfo, path, query secret, and fragment to verify origin-only stripping.
+                serverOrigin: "https://admin:supersecret@hub.example.com:8788/api/sessions?token=pah_leakme#/s/private-note",
+                serverMode: .hub,
+                lastHealthLatencyMs: 38,
+                lastHealthCheckedAt: checkedAt,
+                lastHealthStatus: .healthy,
+                serverVersion: "0.4.2",
+                appVersion: "0.1.0",
+                networkState: DiagnosticsNetworkState.from(isOnline: true, interfaceType: .vpn),
+                reconnectCount: 3
+            ),
+            cache: DiagnosticsCacheSnapshot(
+                urlCacheMemoryUsageBytes: 1_572_864,
+                urlCacheMemoryCapacityBytes: 16 * 1024 * 1024,
+                urlCacheDiskUsageBytes: 12_582_912,
+                urlCacheDiskCapacityBytes: 100 * 1024 * 1024,
+                urlCacheHitCount: 19,
+                assetPrefetchStatus: .completed(
+                    warmedCount: 14,
+                    cacheHitCount: 9,
+                    failedCount: 0,
+                    finishedAt: prefetchedAt
+                ),
+                pendingCaptureCount: 2,
+                failedCaptureCount: 1,
+                offlineNotesEnabled: true,
+                offlineNotesCount: 7,
+                offlineNotesBytes: 98_304
+            ),
+            push: DiagnosticsPushSnapshot(
+                buildTier: .paidRelease,
+                notificationAuthorization: .authorized,
+                apnsState: .registered,
+                apnsRawOrPrefixedToken: fullApnsToken,
+                apnsLastSyncedAt: syncedAt,
+                activeLiveActivityCount: 2
+            ),
+            capabilities: DiagnosticsCapabilitiesSnapshot(
+                haptics: true,
+                pencilKit: true,
+                documentScanner: true,
+                liveTextScanner: true,
+                quickLook: true
+            ),
+            capturedAt: capturedAt
+        )
+
+        XCTAssertEqual(snapshot.connectivity.serverOrigin, "https://hub.example.com:8788")
+        XCTAssertEqual(snapshot.push.apnsTokenPrefix, "00112233…")
+
+        let report = snapshot.formattedSanitizedReport()
+
+        XCTAssertTrue(report.contains("[Connectivity & Server]"))
+        XCTAssertTrue(report.contains("Server Origin: https://hub.example.com:8788"))
+        XCTAssertTrue(report.contains("Server Mode: PocketAgent Hub"))
+        XCTAssertTrue(report.contains("Last /health Latency: 38 ms"))
+        XCTAssertTrue(report.contains("Server Version: 0.4.2"))
+        XCTAssertTrue(report.contains("App Version: 0.1.0"))
+        XCTAssertTrue(report.contains("Network State: VPN/Tailscale"))
+        XCTAssertTrue(report.contains("Reconnect Counter: 3"))
+
+        XCTAssertTrue(report.contains("[Cache & Offline]"))
+        XCTAssertTrue(report.contains("URLCache Memory: 1.5 MB / 16.0 MB"))
+        XCTAssertTrue(report.contains("URLCache Disk: 12.0 MB / 100.0 MB"))
+        XCTAssertTrue(report.contains("URLCache Hits: 19"))
+        XCTAssertTrue(report.contains("Asset Prefetcher: Warmed 14 (9 cached, 0 failed)"))
+        XCTAssertTrue(report.contains("Offline Capture Queue: 2 pending, 1 failed"))
+        XCTAssertTrue(report.contains("Offline Notes Cache: Enabled (7 notes, 96.0 KB)"))
+
+        XCTAssertTrue(report.contains("[Push & Capabilities]"))
+        XCTAssertTrue(report.contains("Build Tier: PaidRelease"))
+        XCTAssertTrue(report.contains("Notifications: Authorized"))
+        XCTAssertTrue(report.contains("APNs Registration: Registered"))
+        XCTAssertTrue(report.contains("APNs Token Prefix: 00112233…"))
+        XCTAssertTrue(report.contains("Active Live Activities: 2"))
+        XCTAssertTrue(report.contains("Capabilities: haptics=on, pencilKit=on, documentScanner=on, liveTextScanner=on, quickLook=on"))
+
+        // Verify stripped URL credentials/paths/queries and full APNs token NEVER appear.
+        XCTAssertFalse(report.contains("admin"))
+        XCTAssertFalse(report.contains("supersecret"))
+        XCTAssertFalse(report.contains("pah_leakme"))
+        XCTAssertFalse(report.contains("private-note"))
+        XCTAssertFalse(report.contains(fullApnsToken))
+        XCTAssertFalse(report.contains("445566778899aabb"))
+        XCTAssertFalse(DiagnosticsSanitizer.containsSensitivePattern(report))
+    }
+
+    func testRedactsAllSecretTokensCookiesAuthorizationHeadersAndUserContent() {
+        let fakeCookie = "pocketagent_sid=s3cr3tCook1eValu3XYZ1234567890"
+        let fakeHubCookie = "pocketagent_hub_sid=hubCook1eSecret987654321"
+        let fakeAuthHeader = "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        let fakeHostCred = "pah_0123456789abcdef0123456789abcdef"
+        let fakeMcpToken = "pam_99887766554433221100ffeeddccbbaa"
+        let fakeNoteBody = "# Confidential Architecture Note\nSecret roadmap body"
+        let fakeChatBody = "Please run rm -rf /tmp/secret && cat ~/.ssh/id_rsa"
+
+        // Attempt to smuggle secrets into every string-accepting field of DiagnosticsSnapshot.
+        let dirtyInputs: [(label: String, snapshot: DiagnosticsSnapshot, forbidden: [String])] = [
+            (
+                "rawCookieAndAuthHeaderInStatusAndVersion",
+                DiagnosticsSnapshot(
+                    connectivity: DiagnosticsConnectivitySnapshot(
+                        serverOrigin: "https://user:pass123@pa.example.com/notes/secret.md?cookie=\(fakeCookie)",
+                        serverMode: .standalone,
+                        lastHealthStatus: .failed(fakeAuthHeader),
+                        serverVersion: fakeHostCred,
+                        appVersion: fakeCookie,
+                        networkState: .wifi,
+                        reconnectCount: 1
+                    ),
+                    cache: DiagnosticsCacheSnapshot(),
+                    push: DiagnosticsPushSnapshot(
+                        buildTier: .freeDev,
+                        notificationAuthorization: .denied,
+                        apnsState: .failed("Cookie: \(fakeHubCookie)"),
+                        apnsRawOrPrefixedToken: fakeMcpToken,
+                        activeLiveActivityCount: 0
+                    ),
+                    capabilities: DiagnosticsCapabilitiesSnapshot()
+                ),
+                [
+                    "pass123",
+                    "secret.md",
+                    fakeCookie,
+                    fakeHubCookie,
+                    fakeAuthHeader,
+                    "Bearer",
+                    "Authorization",
+                    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                    fakeHostCred,
+                    fakeMcpToken,
+                    "pocketagent_sid",
+                    "pocketagent_hub_sid",
+                ]
+            ),
+            (
+                "rawApnsTokenAndUserContentInErrorReasons",
+                DiagnosticsSnapshot(
+                    connectivity: DiagnosticsConnectivitySnapshot(
+                        serverOrigin: "http://192.168.1.50:8787",
+                        serverMode: .standalone,
+                        lastHealthStatus: .failed("token=\(fullApnsToken) \(fakeNoteBody)"),
+                        serverVersion: "0.1.0",
+                        appVersion: "0.1.0",
+                        networkState: .cellular,
+                        reconnectCount: 0
+                    ),
+                    cache: DiagnosticsCacheSnapshot(),
+                    push: DiagnosticsPushSnapshot(
+                        buildTier: .paidRelease,
+                        notificationAuthorization: .authorized,
+                        apnsState: .failed("password=hunter2 \(fakeChatBody)"),
+                        apnsRawOrPrefixedToken: fullApnsToken,
+                        activeLiveActivityCount: 1
+                    ),
+                    capabilities: DiagnosticsCapabilitiesSnapshot()
+                ),
+                [
+                    fullApnsToken,
+                    "445566778899aabbccddeeff",
+                    "Confidential Architecture Note",
+                    "Secret roadmap body",
+                    "hunter2",
+                    "rm -rf",
+                    "id_rsa",
+                ]
+            ),
+        ]
+
+        for entry in dirtyInputs {
+            let report = entry.snapshot.formattedSanitizedReport()
+            for secret in entry.forbidden {
+                XCTAssertFalse(
+                    report.contains(secret),
+                    "Case '\(entry.label)' leaked forbidden substring '\(secret)' in report:\n\(report)"
+                )
+            }
+            XCTAssertFalse(
+                DiagnosticsSanitizer.containsSensitivePattern(report),
+                "Case '\(entry.label)' still matched sensitive pattern in report:\n\(report)"
+            )
+        }
+
+        // Direct post-hoc scrubber verification for raw headers, cookies, PEMs, and credential prefixes.
+        let syntheticDirtyReport = """
+        PocketAgent Diagnostics (Sanitized)
+        Header: Authorization: Bearer super-secret-jwt-value
+        Cookie: pocketagent_sid=abc123456789
+        Set-Cookie: pocketagent_hub_sid=xyz987654321; HttpOnly
+        Token: \(fullApnsToken)
+        Cred: pah_secretvalue1234567890
+        Key: -----BEGIN PRIVATE KEY-----
+        Safe Line: App Version: 0.1.0
+        """
+        let scrubbed = DiagnosticsSanitizer.scrubReportText(syntheticDirtyReport)
+        XCTAssertTrue(scrubbed.contains("Safe Line: App Version: 0.1.0"))
+        XCTAssertFalse(scrubbed.contains("super-secret-jwt-value"))
+        XCTAssertFalse(scrubbed.contains("pocketagent_sid"))
+        XCTAssertFalse(scrubbed.contains("pocketagent_hub_sid"))
+        XCTAssertFalse(scrubbed.contains(fullApnsToken))
+        XCTAssertFalse(scrubbed.contains("pah_secretvalue"))
+        XCTAssertFalse(scrubbed.contains("BEGIN PRIVATE KEY"))
+        XCTAssertFalse(DiagnosticsSanitizer.containsSensitivePattern(scrubbed))
+    }
+
+    func testSanitizerOriginOnlyAndTokenPrefixValidation() {
+        // Origin-only stripping
+        XCTAssertEqual(
+            DiagnosticsSanitizer.originOnly("https://HUB.EXAMPLE.COM:443/api/notes/secret?a=1#frag"),
+            "https://hub.example.com"
+        )
+        XCTAssertEqual(
+            DiagnosticsSanitizer.originOnly("http://100.64.0.10:8787/h/homesrv/s/123"),
+            "http://100.64.0.10:8787"
+        )
+        XCTAssertEqual(
+            DiagnosticsSanitizer.originOnly("http://192.168.1.5:80/foo"),
+            "http://192.168.1.5"
+        )
+        XCTAssertNil(DiagnosticsSanitizer.originOnly("javascript:alert(1)"))
+        XCTAssertNil(DiagnosticsSanitizer.originOnly("file:///etc/passwd"))
+        XCTAssertNil(DiagnosticsSanitizer.originOnly(nil))
+
+        // APNs token prefix only — accepts valid hex tokens or already-redacted 8-hex prefix, rejects secrets.
+        XCTAssertEqual(
+            DiagnosticsSanitizer.redactedTokenPrefix(fullApnsToken.uppercased()),
+            "00112233…"
+        )
+        XCTAssertEqual(
+            DiagnosticsSanitizer.redactedTokenPrefix("a1b2c3d4…"),
+            "a1b2c3d4…"
+        )
+        XCTAssertEqual(
+            DiagnosticsSanitizer.redactedTokenPrefix("A1B2C3D4..."),
+            "a1b2c3d4…"
+        )
+        XCTAssertNil(DiagnosticsSanitizer.redactedTokenPrefix("pah_0123456789abcdef0123456789abcdef"))
+        XCTAssertNil(DiagnosticsSanitizer.redactedTokenPrefix("pocketagent_sid=deadbeef"))
+        XCTAssertNil(DiagnosticsSanitizer.redactedTokenPrefix("short"))
+        XCTAssertNil(DiagnosticsSanitizer.redactedTokenPrefix("001122334455…")) // too long for prefix
+
+        // Network state mapping covers Wi-Fi, Cellular, VPN/Tailscale, Wired, Other, and Offline.
+        XCTAssertEqual(DiagnosticsNetworkState.from(isOnline: true, interfaceType: .wifi), .wifi)
+        XCTAssertEqual(DiagnosticsNetworkState.from(isOnline: true, interfaceType: .cellular), .cellular)
+        XCTAssertEqual(DiagnosticsNetworkState.from(isOnline: true, interfaceType: .vpn), .vpnTailscale)
+        XCTAssertEqual(DiagnosticsNetworkState.from(isOnline: true, interfaceType: .wired), .wired)
+        XCTAssertEqual(DiagnosticsNetworkState.from(isOnline: true, interfaceType: .other), .other)
+        XCTAssertEqual(DiagnosticsNetworkState.from(isOnline: false, interfaceType: .wifi), .offline)
+        XCTAssertEqual(DiagnosticsNetworkState.from(isOnline: true, interfaceType: .none), .offline)
+    }
+
+    func testBuildTierAndHealthProbeLatencyAndNativePushLastRegisteredTimestamp() async throws {
+        // FreeDev / SwiftPM debug maps to `.freeDev` (or `.freeRelease` in release SwiftPM).
+        #if PAID_RELEASE
+        XCTAssertEqual(BuildTier.current, .paidRelease)
+        XCTAssertTrue(BuildTier.current.supportsPaidCapabilities)
+        #elseif DEBUG
+        XCTAssertEqual(BuildTier.current, .freeDev)
+        XCTAssertFalse(BuildTier.current.supportsPaidCapabilities)
+        #else
+        XCTAssertEqual(BuildTier.current, .freeRelease)
+        XCTAssertFalse(BuildTier.current.supportsPaidCapabilities)
+        #endif
+
+        // HealthProbeClient records non-negative latencyMs.
+        struct InstantTransport: HTTPTransport {
+            func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                if url.path == "/health" {
+                    let body = #"{"status":"ok","version":"0.5.0","protocol":{"min":1,"max":3},"uptimeSeconds":12}"#
+                    return (
+                        Data(body.utf8),
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    )
+                }
+                return (
+                    Data("{}".utf8),
+                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                )
+            }
+        }
+        let probe = try await HealthProbeClient(transport: InstantTransport())
+            .probe(rawURLString: "https://pa.example.com")
+            .get()
+        XCTAssertNotNil(probe.latencyMs)
+        XCTAssertGreaterThanOrEqual(probe.latencyMs ?? -1, 0)
+
+        // NativePushRegistrationState records lastRegisteredAt and decodes legacy JSON without it.
+        var pushState = NativePushRegistrationState()
+        let syncTime = Date(timeIntervalSince1970: 1_766_700_000)
+        pushState.recordRegistration(
+            serverURL: "https://pa.example.com",
+            deviceToken: fullApnsToken,
+            at: syncTime
+        )
+        XCTAssertEqual(pushState.lastRegisteredAt, syncTime)
+
+        let legacyJSON = """
+        {"registeredServerURL":"https://pa.example.com","registeredDeviceToken":"\(fullApnsToken)","serverIDsByURL":{},"pendingUnregisters":[]}
+        """
+        let decodedLegacy = try JSONDecoder().decode(NativePushRegistrationState.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.lastRegisteredAt)
+        XCTAssertEqual(decodedLegacy.registeredServerURL, "https://pa.example.com")
+    }
+}

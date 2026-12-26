@@ -233,6 +233,7 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   injection. `HomeQuickActions` registers all 4 App Icon shortcuts (`native-capture`, `voice-mode`, `inbox`,
   `scan-document`) routed through `DeepLinkRouter` with App Lock deferral.
 - Handoff, Live Text OCR, iPad polish & FreeDev PiP mini-monitor (PA-358, `FreeDev` + `PaidRelease`): opt-in `HandoffManager` (`com.shifamily.pocketagent.view-route`, generic titles, `OriginGuard`-validated incoming routes, invalidated on lock/logout/disconnect), `#if canImport(VisionKit)` `openLiveTextScanner` → `pocketagent:native-live-text-result` (in-memory, denied while locked), `.pocketPointerEffect` + `ExternalDisplayLayout` scaling, and `#if canImport(AVKit)` `PiPStatusMonitor` (generic status-only canvas, torn down when idle/locked/logged out). See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
+- On-device Diagnostics & StandBy desk widget (PA-359): `DiagnosticsView` / `DiagnosticsSnapshot` (`ServerSwitcherView` → **Diagnostics**, `FreeDev` + `PaidRelease`, denied while locked, origin-only/8-hex APNs prefix/scrubbed summary — zero secrets or user content) and `PaidRelease`-only `PocketAgentStandByWidget` / `StandByWidgetModel` (Night Mode red-tint aware, counts-only `WidgetSummary` + CI counts, `RefreshPocketAgentSummaryIntent`, `pocketagent://inbox` & `pocketagent://agents`). See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
 
 ## Architecture
 

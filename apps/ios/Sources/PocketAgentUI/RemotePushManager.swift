@@ -190,6 +190,34 @@ public final class RemotePushManager: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Strictly redacted 8-hex-character APNs device token prefix for Diagnostics (`a1b2c3d4…`).
+    /// Never exposes the full APNs device token.
+    public var redactedTokenPrefix: String? {
+        DiagnosticsSanitizer.redactedTokenPrefix(deviceTokenHex)
+    }
+
+    /// Timestamp of the last successful APNs token sync with the active server (non-secret).
+    public var lastSyncedAt: Date? {
+        state.lastRegisteredAt
+    }
+
+    /// Sanitized APNs registration state for the Diagnostics sheet.
+    public var diagnosticsAPNsState: DiagnosticsAPNsState {
+        guard NativePushConfig.isApnsBuildEnabled else {
+            return .unavailableInBuildTier
+        }
+        if let err = lastRegistrationError, !err.isEmpty {
+            return .failed(DiagnosticsSanitizer.sanitizeShortReason(err))
+        }
+        if isRegisteredWithServer {
+            return .registered
+        }
+        if deviceTokenHex != nil {
+            return .tokenPendingSync
+        }
+        return .unregistered
+    }
+
     /// Requests user notification permission (once, when undetermined) and asks UIKit
     /// for an APNs device token on `PaidRelease` device builds.
     public func requestAuthorizationAndRegister() {

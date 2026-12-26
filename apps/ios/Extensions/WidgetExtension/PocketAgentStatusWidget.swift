@@ -96,11 +96,13 @@ struct RefreshPocketAgentSummaryIntent: AppIntent {
         let container = AppGroupContainerResolver.resolve()
         let coordinator = WidgetSummaryRefreshCoordinator(
             paths: container.paths,
-            cookieProvider: SharedSessionKeychain.shared
+            cookieProvider: SharedSessionKeychain.shared,
+            includeCIStatus: true
         )
         let outcome = await coordinator.refreshManual()
         if outcome.shouldReloadTimelines {
             WidgetCenter.shared.reloadTimelines(ofKind: PocketAgentStatusWidget.kind)
+            WidgetCenter.shared.reloadTimelines(ofKind: PocketAgentStandByWidget.kind)
         }
         return .result()
     }
@@ -183,7 +185,8 @@ struct PocketAgentSummaryProvider: AppIntentTimelineProvider {
         let now = Date()
         let coordinator = WidgetSummaryRefreshCoordinator(
             paths: container.paths,
-            cookieProvider: keychain
+            cookieProvider: keychain,
+            includeCIStatus: true
         )
         let snapshot = await coordinator.refreshForTimeline(now: now)
         let entry = PocketAgentStatusEntry(

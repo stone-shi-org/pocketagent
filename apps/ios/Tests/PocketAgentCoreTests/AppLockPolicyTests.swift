@@ -752,4 +752,11 @@ final class AppLockPolicyTests: XCTestCase {
         pip.setLocked(false)
         XCTAssertFalse(pip.shouldRunPiP)
     }
+
+    func testDiagnosticsSheetPresentationStrictlyDeniedWhileLocked() {
+        XCTAssertTrue(AppLockPolicy.allowsDiagnosticsPresentation(isLocked: false))
+        XCTAssertFalse(AppLockPolicy.allowsDiagnosticsPresentation(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.shouldPromotePendingSheet(isLocked: false, hasPendingSheet: true))
+        XCTAssertFalse(AppLockPolicy.shouldPromotePendingSheet(isLocked: true, hasPendingSheet: true))
+    }
 }

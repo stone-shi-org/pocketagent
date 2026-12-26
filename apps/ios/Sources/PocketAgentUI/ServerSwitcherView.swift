@@ -21,6 +21,7 @@ public struct ServerSwitcherView: View {
     public let onDismiss: () -> Void
     public let onOpenCommandPalette: (() -> Void)?
     public let onOpenOfflineReader: (() -> Void)?
+    public let onOpenDiagnostics: (() -> Void)?
 
     @State private var copiedURL = false
     @State private var isClearingWebCache = false
@@ -36,7 +37,8 @@ public struct ServerSwitcherView: View {
         onEditServer: @escaping (ServerProfile) -> Void,
         onDismiss: @escaping () -> Void,
         onOpenCommandPalette: (() -> Void)? = nil,
-        onOpenOfflineReader: (() -> Void)? = nil
+        onOpenOfflineReader: (() -> Void)? = nil,
+        onOpenDiagnostics: (() -> Void)? = nil
     ) {
         self.store = store
         self.appLock = appLock
@@ -47,6 +49,7 @@ public struct ServerSwitcherView: View {
         self.onDismiss = onDismiss
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenOfflineReader = onOpenOfflineReader
+        self.onOpenDiagnostics = onOpenDiagnostics
     }
 
     private var urlToCopy: String? {
@@ -119,6 +122,26 @@ public struct ServerSwitcherView: View {
                         .disabled(appLock.isLocked || isClearingWebCache)
                         .accessibilityIdentifier("switcher.clearWebCacheButton")
 
+                        if let onOpenDiagnostics {
+                            Button {
+                                guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) else {
+                                    return
+                                }
+                                onOpenDiagnostics()
+                            } label: {
+                                HStack {
+                                    Label("Diagnostics", systemImage: "waveform.path.ecg")
+                                        .foregroundStyle(PocketTheme.text)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.diagnosticsButton")
+                        }
+
                         if let urlToCopy {
                             Text(urlToCopy)
                                 .font(.caption.monospaced())
@@ -149,6 +172,7 @@ public struct ServerSwitcherView: View {
                             CommandPaletteStore.shared.handleServerDeleted(removed)
                             offlineNotesStore.handleServerDeleted(removed)
                             handoffManager.handleServerDeleted(removed)
+                            DiagnosticsHealthTracker.shared.remove(for: removed.id)
                             if removed.id == previousActiveID {
                                 PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
                             }
@@ -543,6 +567,7 @@ public struct ServerSwitcherView: View {
                 CommandPaletteStore.shared.handleServerDeleted(profile)
                 offlineNotesStore.handleServerDeleted(profile)
                 handoffManager.handleServerDeleted(profile)
+                DiagnosticsHealthTracker.shared.remove(for: profile.id)
                 if wasActive {
                     PiPStatusMonitor.shared.resetOnServerSwitchOrDelete()
                 }

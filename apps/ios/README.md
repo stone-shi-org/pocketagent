@@ -24,8 +24,8 @@ apps/ios/
 │   └── Assets.xcassets/          # AccentColor (#0a66ff) and 1024x1024 opaque AppIcon
 ├── Extensions/                   # Wired only into `PocketAgentPaid` (PaidRelease); excluded from Package.swift
 │   ├── ShareExtension/           # com.shifamily.pocketagent.share (capture, offline queue, PrivacyInfo.xcprivacy)
-│   └── WidgetExtension/          # com.shifamily.pocketagent.widgets (interactive widgets, iOS 18 controls,
-│                                 #   Live Activities, PrivacyInfo.xcprivacy)
+│   └── WidgetExtension/          # com.shifamily.pocketagent.widgets (interactive widgets, StandBy desk monitor,
+│                                 #   iOS 18 controls, Live Activities, PrivacyInfo.xcprivacy)
 ├── WatchApp/                     # PA-354 (PaidRelease only; excluded from Package.swift & FreeDev)
 │   ├── PocketAgentWatchApp.swift # com.shifamily.pocketagent.watchkitapp (watchOS 10+, pure SwiftUI, zero WebView)
 │   ├── WatchSessionManager.swift # Watch-side WCSession client & counts-only complication store updater
@@ -47,9 +47,10 @@ apps/ios/
 │   │                             #   HeadlessClient, QuickLook, CommandPalette, DropPayload, OfflineNotesCache,
 │   │                             #   WatchCompanion, WatchPhoneCoordinator, VoiceMode, SpokenCuePolicy,
 │   │                             #   OnDeviceSpeechPolicy, AttentionInbox, QRPairing, HomeQuickActions,
-│   │                             #   HandoffManager, PiPStatusPolicy, ExternalDisplayLayout
+│   │                             #   HandoffManager, PiPStatusPolicy, ExternalDisplayLayout,
+│   │                             #   DiagnosticsSnapshot, StandByWidgetModel
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
-│   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView,
+│   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
 │   │   │                         #   VoiceModeView, SpokenCueService, OnDeviceSpeechRecognizer,
 │   │   │                         #   AttentionInboxStore, AttentionInboxView, QRPairingScannerView,
@@ -76,7 +77,8 @@ apps/ios/
                                   #   WidgetAndLiveActivityTests, WidgetInteractivityTests,
                                   #   WatchCompanionTests, VoiceModeTests, SpokenCuePolicyTests,
                                   #   OnDeviceSpeechPolicyTests, AttentionInboxTests, QRPairingTests,
-                                  #   HomeQuickActionsTests, HandoffManagerTests, ...)
+                                  #   HomeQuickActionsTests, HandoffManagerTests,
+                                  #   DiagnosticsSnapshotTests, StandByWidgetModelTests, ...)
 ```
 
 ### Key shell behaviors
@@ -161,6 +163,13 @@ apps/ios/
   - **VisionKit Live Text camera OCR (`LiveTextScanner.swift`, `LiveTextScannerView.swift`, `apps/web/src/agent/live-text-scanner.ts`):** Guarded with `#if canImport(VisionKit)` using `DataScannerViewController` (`isSupported && isAvailable`; reuses `NSCameraUsageDescription`, zero paid entitlements). Exposes `capabilities.liveTextScanner` and `openLiveTextScanner({ requestId, mode: 'text' | 'barcode' | 'all' })` with live tap-to-capture and **Capture All** controls; delivers sanitized text strictly in memory over `OriginGuard`-verified `pocketagent:native-live-text-result` (never written to disk, denied/dismissed while App Lock is active, strict no-op in regular browsers). Wired into `PromptBox` (`AttachButton` menu + standalone button when `!canAttach`) and `NotesQuickCaptureSheet`.
   - **iPad trackpad pointer effects & external display polish (`Theme.swift`, `ExternalDisplayLayout.swift`, `DownloadHandler.swift`, `WebUIDelegate.swift`):** Adds `.pocketPointerEffect(.lift / .highlight)` across interactive SwiftUI glass controls (`NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, `VoiceModeView`, `LiveStatusPillView`, `CommandPaletteView`, `AttentionInboxView`, and the floating `...` control) and adaptive `ExternalDisplayLayout` metrics so Stage Manager and wide external-display windows avoid cramped fixed-width overlays and anchor sheets and `UIActivityViewController` popovers cleanly inside safe bounds.
   - **FreeDev PiP floating mini-monitor (`PiPStatusPolicy.swift`, `PiPStatusMonitor.swift`, `LiveStatusPillView.swift`, `AudioSessionManager.swift`):** Guarded `#if canImport(AVKit)` (zero paid entitlements; `FreeDev` + `PaidRelease` compatible). Opt-in toggle on the iPad `LiveStatusPillView` and Agents headers (`capabilities.pipStatusMonitor`, `setPiPMonitor`, `syncPiPStatus`) renders a 480×160 in-memory status canvas into `AVSampleBufferDisplayLayer` + `AVPictureInPictureController.ContentSource` displaying strictly fixed generic labels (`"Coding Agent · Running 1m 20s"`, `"Approval Needed"`, `"CI Build · Running/Failed/Passed"`) — never capturing screen or terminal content. Tears down immediately when idle, when App Lock engages, on logout, or on server switch/delete; `AudioSessionManager.setPiPPlaybackLease` uses `.playback` + `.mixWithOthers` only when no voice/mic lease is held so voice sessions always take priority.
+- **On-device Diagnostics & Network Inspector sheet (`FreeDev` + `PaidRelease`) and iOS StandBy desk monitor widget (`PaidRelease`, PA-359):**
+  - **Diagnostics & Network Inspector (`DiagnosticsSnapshot.swift`, `DiagnosticsView.swift`, `ServerSwitcherView.swift`):** Accessible from `ServerSwitcherView` → **Diagnostics** (`AppLockPolicy.allowsDiagnosticsPresentation` denies opening and dismisses immediately while App Lock is active). Displays four strictly sanitized sections with zero secrets, cookies, raw tokens, `Authorization` headers, terminal logs, transcripts, or note content:
+    - **Connectivity & Server:** origin-only active server URL (`DiagnosticsSanitizer.originOnly`), Hub vs standalone mode, live `/health` probe status & round-trip latency (`HealthProbeSuccess.latencyMs`), server vs app version, live `NWPathMonitor` state (`Wi-Fi` / `Cellular` / `VPN/Tailscale` / `Wired` / `Offline`), and interface-switch/recovery reconnect counter (`NetworkPathObserver.reconnectCount`).
+    - **Cache & Offline:** `URLCache.shared` memory/disk usage + hit count (`WebCacheManager.urlCacheHitCount`), `AssetPrefetcher` last run status, pending/failed `OfflineCaptureQueueStore` count with **Retry Now** and confirmation-gated **Discard**, and `OfflineNotesCache` note count & byte size with **Clear Cache**.
+    - **Push & Capabilities:** active `BuildTier` (`FreeDev` / `FreeRelease` / `PaidRelease`), `UNUserNotificationCenter` authorization status, APNs registration state with strictly an 8-hex-character prefix (`a1b2c3d4…`) + last-synced timestamp (never the full device token), active Live Activity count (`LiveActivityManager.activeActivityCount`), and enabled native capabilities (`haptics`, `pencilKit`, `documentScanner`, `liveTextScanner`, `quickLook`).
+    - **Copy Sanitized Summary:** one-tap copy of a deterministic, defense-in-depth scrubbed plain-text bug-triage report (`DiagnosticsSnapshot.formattedSanitizedReport()` + `DiagnosticsSanitizer.scrubReportText`).
+  - **iOS StandBy Desk Monitor Widget (`StandByWidgetModel.swift`, `Extensions/WidgetExtension/PocketAgentStandByWidget.swift`, `PaidRelease` only):** Registered in `PocketAgentWidgetBundle` alongside `PocketAgentStatusWidget` (keeping `Package.swift` and `FreeDev` completely unaffected). High-contrast, oversized-typography `systemSmall` and `systemMedium` layouts inspect `@Environment(\.showsWidgetContainerBackground)` and `@Environment(\.widgetRenderingMode)` to drop opaque card slabs, emphasize border strokes, apply `.widgetAccentable(...)` to hero urgency cues, and pair distinct SF Symbols with fixed uppercase badges so StandBy Night Mode's monochrome red tint remains immediately legible. Maps counts-only `WidgetSummarySnapshot` (extended with backward-compatible counts-only CI build totals from existing `/api/ci/agent-builds` / `/api/hub/ci/agent-builds` endpoints, discarding all repo/branch/title strings) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked` states with zero private strings, reuses PA-353's `RefreshPocketAgentSummaryIntent` (reloading both status and StandBy timelines), and deep-links to `pocketagent://inbox` (approvals / CI failures) and `pocketagent://agents` (fleet overview).
 - **Native PencilKit ink latency spike (PA-336, iPad opt-in):** `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is guarded with `#if canImport(PencilKit)` (and requires zero paid entitlements, so `FreeDev` stays free Apple ID compatible). `capabilities.pencilKit` is `true` only on iPad when `PencilKit` is importable, exposing an experimental **Native Ink** entry in `InkNotebookView`'s floating action bar and a sketch button in `NotesQuickCaptureSheet` (hidden / strict no-op in regular browsers and on iPhone). On **Done**, the drawing is rasterized purely in memory to a high-DPI 8-bit sRGB PNG (base64, `data:image/png;base64,...` compatible with `APP_CSP`) plus optional normalized vector stroke JSON (coordinates, pressure, W3C `tiltX`/`tiltY` derived from `altitude`/`azimuth`, tool metadata, compatible with `InkNotebookStroke`) and returned over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings are **never** written to disk; **Cancel** (or dismissing/switching servers) discards the `PKDrawing` immediately without mutating the open note.
 - **App icon:** `Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png` is an opaque 1024×1024 icon generated from `apps/web/public/apple-touch-icon.png`'s `#0b0b0d` palette and matching `>_` prompt geometry (no alpha channel or pre-rounded corners, since iOS applies its own mask).
 
@@ -431,6 +440,19 @@ If distributing publicly on the App Store as a bring-your-own-server client:
             button plus clean popover/sheet anchoring; tap the PiP button on the iPad `LiveStatusPillView` or Agents
             header during an active coding run or CI build, switch to Safari to confirm the floating PiP mini-monitor
             renders only generic status/elapsed labels and tears down automatically when idle, locked, or logged out.
+      - [ ] On-device Diagnostics & iOS StandBy desk monitor widget (PA-359, physical device on `mbp`):
+            - (`FreeDev` / `PaidRelease` on physical iPhone & iPad): open `ServerSwitcherView` → **Diagnostics** over
+              Wi-Fi, Cellular, and Tailscale/VPN to verify live `NWPathMonitor` transitions increment the Reconnect
+              Counter, verify live `/health` round-trip latency, `URLCache` disk/hit counters, `OfflineCaptureQueueStore`
+              Retry Now & confirmation-gated Discard, `OfflineNotesCache` Clear Cache, and confirm **Copy Sanitized
+              Summary** pastes strictly redacted plain text with zero tokens, cookies, or user content (and that APNs
+              on `PaidRelease` displays only the 8-hex prefix + last-synced timestamp, never the full device token).
+            - (`PaidRelease` on physical iPhone): regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), build
+              `PocketAgentPaid`, add **PocketAgent StandBy** (`systemSmall` and `systemMedium`), dock the iPhone
+              sideways on a charger in iOS StandBy mode, and confirm high-contrast fleet active agent count, blocking
+              approval alert (color + icon), CI pass/fail badge, relative timestamp, `RefreshPocketAgentSummaryIntent`
+              tap, `pocketagent://inbox` / `pocketagent://agents` deep-linking, App Lock redaction (`.locked` hides all
+              counts), and legibility in StandBy **Night Mode** (red ambient tint with transparent card backgrounds).
 
 ---
 

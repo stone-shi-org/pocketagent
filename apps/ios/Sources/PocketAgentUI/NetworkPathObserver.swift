@@ -26,6 +26,8 @@ public final class NetworkPathObserver: ObservableObject {
     @Published public private(set) var isOnline: Bool = true
     @Published public private(set) var currentInterfaceType: NetworkInterfaceType = .other
     @Published public private(set) var latestEvent: NetworkChangeEventPayload?
+    /// Count of committed interface-switch and offline-recovery reconnect events observed.
+    @Published public private(set) var reconnectCount: Int = 0
 
     private let debounceNanoseconds: UInt64
     private var tracker: NetworkPathTransitionTracker
@@ -124,6 +126,7 @@ public final class NetworkPathObserver: ObservableObject {
         )
         isOnline = tracker.isOnline
         currentInterfaceType = tracker.currentInterfaceType
+        reconnectCount = tracker.generation
         KeepAwakeManager.shared.setNetworkConnected(tracker.isOnline)
 
         if let payload = transition.payload {

@@ -468,6 +468,31 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `"CI Build · Running/Failed/Passed"`). Never captures screen/terminal content; tears down immediately when idle,
     locked, logged out, or on server switch/delete; `AudioSessionManager.setPiPPlaybackLease` yields to any active
     voice/mic lease.
+- **On-device Diagnostics & Network Inspector sheet (`FreeDev` + `PaidRelease`) and iOS StandBy desk monitor widget (`PaidRelease`, PA-359):**
+  - **Diagnostics & Network Inspector (`DiagnosticsSnapshot.swift`, `DiagnosticsView.swift`, `ServerSwitcherView.swift`):**
+    `BuildTier` (`FreeDev` / `FreeRelease` / `PaidRelease`), `DiagnosticsSnapshot`, and `DiagnosticsSanitizer` live
+    Foundation-only in `PocketAgentCore`, surfaced from `ServerSwitcherView` → **Diagnostics** via `DiagnosticsView`
+    (strictly gated by `AppLockPolicy.allowsDiagnosticsPresentation`, dismissed on lock). Shows Connectivity & Server
+    (origin-only URL, Hub vs standalone, `/health` latency via `HealthProbeSuccess.latencyMs`, server vs app version,
+    live `NWPathMonitor` state `Wi-Fi`/`Cellular`/`VPN/Tailscale`/`Wired`/`Offline`, and `NetworkPathObserver.reconnectCount`),
+    Cache & Offline (`URLCache.shared` memory/disk + `WebCacheManager.urlCacheHitCount` & `lastPrefetchStatus`,
+    `OfflineCaptureQueueStore` counts with Retry Now & confirmation-gated Discard, `OfflineNotesCache` count & bytes
+    with Clear Cache), Push & Capabilities (`BuildTier`, `UNUserNotificationCenter` auth, APNs state with strictly
+    8-hex-char prefix + `lastRegisteredAt` timestamp — never full token, `LiveActivityManager.activeActivityCount`, and
+    `haptics`/`pencilKit`/`documentScanner`/`liveTextScanner`/`quickLook`), plus **Copy Sanitized Summary** passed
+    through `DiagnosticsSanitizer.scrubReportText` so zero tokens, cookies, `Authorization` headers, credentials, or
+    user content can appear.
+  - **iOS StandBy Desk Monitor Widget (`StandByWidgetModel.swift`, `Extensions/WidgetExtension/PocketAgentStandByWidget.swift`, `PaidRelease` only):**
+    High-contrast, oversized-typography `systemSmall` / `systemMedium` widget registered in `PocketAgentWidgetBundle`
+    (`com.shifamily.pocketagent.standby`; `Package.swift` / `FreeDev` unaffected). `StandByWidgetModel` (Foundation-only)
+    maps counts-only `WidgetSummarySnapshot` (extended with backward-compatible counts-only `ciRunningCount`,
+    `ciPassedCount`, `ciFailedCount` from existing `/api/ci/agent-builds` / `/api/hub/ci/agent-builds` endpoints,
+    discarding all private strings) onto `approval-needed` / `ci-failed` / `running` / `idle` / `offline` / `locked`
+    states with distinct SF Symbols + uppercase badges and `StandByRenderPolicy` adapting to
+    `@Environment(\.showsWidgetContainerBackground)` and `@Environment(\.widgetRenderingMode)` for StandBy Night Mode
+    red tint (transparent card fills, emphasized strokes, `.widgetAccentable` hero cues, zero private strings). Reuses
+    PA-353's `RefreshPocketAgentSummaryIntent` (reloading both status and StandBy timelines) and deep-links to
+    `pocketagent://inbox` and `pocketagent://agents`.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -498,6 +523,7 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   deferred until unlock (hidden/silent and never indexed/shown/applied while locked, cleared by `dismissApprovalBanner`,
   `setKeepAwake(false)`, logout, disable, server delete, or server switch; interactive Open/Allow/Deny actions,
   `CommandPaletteView`, `DropTargetController`, and `OfflineReaderView` are strictly denied/dismissed while locked);
+  `DiagnosticsView` is strictly denied and dismissed while locked via `AppLockPolicy.allowsDiagnosticsPresentation`;
   non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
   unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `syncPiPStatus`, `setPiPMonitor(false)`,

@@ -39,6 +39,8 @@ public struct RootShellView: View {
     @State private var showingCommandPalette = false
     @State private var showingOfflineReader = false
     @State private var pendingOpenOfflineReader = false
+    @State private var showingDiagnostics = false
+    @State private var pendingOpenDiagnostics = false
     @State private var showingNativeQuickCapture = false
     @State private var nativeQuickCaptureHostID: String?
     @State private var nativeQuickCaptureAutoScan = false
@@ -116,6 +118,17 @@ public struct RootShellView: View {
         Binding(
             get: { showingOfflineReader && !appLock.isLocked },
             set: { showingOfflineReader = appLock.isLocked ? false : $0 }
+        )
+    }
+
+    private var diagnosticsBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingDiagnostics && AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked)
+            },
+            set: {
+                showingDiagnostics = AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) ? $0 : false
+            }
         )
     }
 
@@ -360,9 +373,16 @@ public struct RootShellView: View {
             ) {
                 pendingOpenOfflineReader = false
                 showingOfflineReader = true
+            } else if AppLockPolicy.shouldPromotePendingSheet(
+                isLocked: appLock.isLocked,
+                hasPendingSheet: pendingOpenDiagnostics
+            ) {
+                pendingOpenDiagnostics = false
+                showingDiagnostics = true
             } else if appLock.isLocked {
                 pendingOnboardingMode = nil
                 pendingOpenOfflineReader = false
+                pendingOpenDiagnostics = false
             }
         }) {
             ServerSwitcherView(
@@ -398,6 +418,12 @@ public struct RootShellView: View {
                         pendingOpenOfflineReader = true
                         showingSwitcher = false
                     }
+                },
+                onOpenDiagnostics: {
+                    if AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appLock.isLocked) {
+                        pendingOpenDiagnostics = true
+                        showingSwitcher = false
+                    }
                 }
             )
             .presentationDetents([.medium, .large])
@@ -418,6 +444,19 @@ public struct RootShellView: View {
                     showingOfflineReader = false
                 }
             )
+        }
+        .sheet(isPresented: diagnosticsBinding) {
+            DiagnosticsView(
+                store: store,
+                appLock: appLock,
+                onDismiss: {
+                    showingDiagnostics = false
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(PocketTheme.elevated)
+            .preferredColorScheme(.light)
         }
         .sheet(item: onboardingSheetBinding) { mode in
             ServerOnboardingView(
@@ -1084,6 +1123,8 @@ public struct RootShellView: View {
         showingCommandPalette = false
         showingOfflineReader = false
         pendingOpenOfflineReader = false
+        showingDiagnostics = false
+        pendingOpenDiagnostics = false
         showingNativeQuickCapture = false
         nativeQuickCaptureHostID = nil
         nativeQuickCaptureAutoScan = false

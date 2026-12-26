@@ -226,6 +226,11 @@ public enum AppLockPolicy {
         allows(.modalPresentation, isLocked: isLocked)
     }
 
+    /// On-device Diagnostics & Network Inspector sheet may never open or copy summaries while App Lock is active.
+    public static func allowsDiagnosticsPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
     /// Evaluates App Lock disposition for a Home Screen app-icon Quick Action.
     /// Strictly deferred until unlock while App Lock is active.
     public static func evaluate(

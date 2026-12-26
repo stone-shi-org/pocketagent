@@ -205,6 +205,20 @@ public final class SharedContainerCoordinator: ObservableObject {
         refreshPendingCounts()
     }
 
+    /// Discards all pending and failed queued offline captures (for the given profile, or all
+    /// profiles when `profileID == nil`) after explicit user confirmation in Diagnostics.
+    public func discardAllCaptures(for profileID: UUID?) {
+        if let profileID {
+            queueStore.removeAll(forProfileID: profileID)
+        } else {
+            for item in queueStore.allItems() {
+                queueStore.remove(id: item.id)
+            }
+        }
+        lastFlushMessage = nil
+        refreshPendingCounts()
+    }
+
     public func markWidgetLocked(for profile: ServerProfile?) {
         widgetSummaryGeneration &+= 1
         widgetSnapshotStore.saveSafely(WidgetSummaryMapper.locked(profile: profile))
@@ -235,7 +249,11 @@ public final class SharedContainerCoordinator: ObservableObject {
         let startGeneration = widgetSummaryGeneration
         let client = WidgetSummaryClient(session: session, cookieProvider: webKitCookies)
         let previous = widgetSnapshotStore.load()
-        let snapshot = await client.fetchSummary(for: profile, previous: previous)
+        let snapshot = await client.fetchSummary(
+            for: profile,
+            previous: previous,
+            includeCIStatus: true
+        )
         guard widgetSummaryGeneration == startGeneration,
               !AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() else {
             if AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() {

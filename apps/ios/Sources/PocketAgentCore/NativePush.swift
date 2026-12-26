@@ -345,6 +345,8 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
 
     public var registeredServerURL: String?
     public var registeredDeviceToken: String?
+    /// Timestamp of the last successful APNs token sync with the server (non-secret).
+    public var lastRegisteredAt: Date?
     /// Maps normalized server URL -> opaque `serverId` from `GET /api/push/status`.
     public var serverIDsByURL: [String: String]
     /// Unregister requests awaiting retry after transient failure (offline / 5xx / 429).
@@ -353,11 +355,13 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
     public init(
         registeredServerURL: String? = nil,
         registeredDeviceToken: String? = nil,
+        lastRegisteredAt: Date? = nil,
         serverIDsByURL: [String: String] = [:],
         pendingUnregisters: [PendingNativePushUnregister] = []
     ) {
         self.registeredServerURL = registeredServerURL
         self.registeredDeviceToken = registeredDeviceToken
+        self.lastRegisteredAt = lastRegisteredAt
         self.serverIDsByURL = serverIDsByURL
         self.pendingUnregisters = pendingUnregisters
     }
@@ -373,12 +377,14 @@ public struct NativePushRegistrationState: Codable, Equatable, Sendable {
     public mutating func recordRegistration(
         serverURL: String,
         deviceToken: String,
-        serverID: String? = nil
+        serverID: String? = nil,
+        at now: Date = Date()
     ) {
         let normalized = Self.normalizeURL(serverURL)
         let lowerToken = deviceToken.lowercased()
         registeredServerURL = normalized
         registeredDeviceToken = lowerToken
+        lastRegisteredAt = now
         if let serverID, let valid = NotificationRoutingPayload.sanitizeOpaqueID(serverID) {
             serverIDsByURL[normalized] = valid
         }
