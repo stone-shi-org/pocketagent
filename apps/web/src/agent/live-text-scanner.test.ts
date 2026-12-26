@@ -39,6 +39,7 @@ describe('live-text-scanner helpers (PA-358)', () => {
       }),
     ).toBeNull();
 
+    expect(describeLiveTextScanError({ reason: 'denied' })).toMatch(/Camera access was denied/);
     expect(describeLiveTextScanError({ reason: 'failed' })).toMatch(/Could not finish/);
     expect(describeLiveTextScanError({ reason: 'user' })).toBeNull();
     expect(describeLiveTextScanError({ reason: 'locked' })).toBeNull();

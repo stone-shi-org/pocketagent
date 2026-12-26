@@ -449,11 +449,16 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     validated against saved `ServerStore` profiles via `OriginGuard` (never auto-connecting unknown URLs, deferred in
     `DeferredUnlockBuffer` while locked).
   - **VisionKit Live Text OCR (`LiveTextScanner.swift`, `LiveTextScannerView.swift`, `apps/web/src/agent/live-text-scanner.ts`):**
-    `#if canImport(VisionKit)` `DataScannerViewController` (`isSupported && isAvailable`, reusing
-    `NSCameraUsageDescription`, zero paid entitlements) exposes `capabilities.liveTextScanner` and
-    `openLiveTextScanner({ requestId, mode: 'text' | 'barcode' | 'all' })` (strict top-level allowlist). Delivers
-    sanitized text strictly in memory over `OriginGuard`-checked `pocketagent:native-live-text-result` into `PromptBox`
-    and `NotesQuickCaptureSheet` (denied/dismissed while locked, strict no-op in regular browsers).
+    `#if canImport(VisionKit)` `DataScannerViewController` (reusing `NSCameraUsageDescription`, zero paid
+    entitlements) advertises `capabilities.liveTextScanner` via `LiveTextScannerPolicy.shouldAdvertiseCapability`
+    whenever `DataScannerViewController.isSupported` and camera authorization is `.notDetermined` or `.authorized`
+    (hidden when `.denied`, `.restricted`, or unsupported). `openLiveTextScanner({ requestId, mode: 'text' | 'barcode' | 'all' })`
+    (strict top-level allowlist) requests `AVCaptureDevice.requestAccess(for: .video)` off-main when undetermined and
+    re-checks App Lock, request ID, busy state, permission outcome, and `isAvailable` via
+    `LiveTextScannerPolicy.evaluatePostAuthorization` before presenting (returning a requestId-correlated `denied` /
+    `unavailable` result if blocked). Delivers sanitized text strictly in memory over `OriginGuard`-checked
+    `pocketagent:native-live-text-result` into `PromptBox` and `NotesQuickCaptureSheet` (denied/dismissed while locked,
+    strict no-op in regular browsers).
   - **iPad trackpad pointer effects & external display scaling (`Theme.swift`, `ExternalDisplayLayout.swift`, `DownloadHandler.swift`, `WebUIDelegate.swift`):**
     Adds `.pocketPointerEffect(.lift / .highlight)` (`.contentShape(.hoverEffect, ...)` + `.hoverEffect(...)`) to
     interactive controls in `NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, `VoiceModeView`,

@@ -333,19 +333,24 @@ public struct PiPStatusStateMachine: Equatable, Sendable {
     public private(set) var isAuthenticated: Bool
     public private(set) var isLocked: Bool
     public private(set) var isOptedIn: Bool
+    /// `true` only after `AVPictureInPictureController` confirms PiP actually started
+    /// and cleared immediately on failure, stop, lock, logout, idle, or server switch.
+    public private(set) var isPresenting: Bool
 
     public init(
         status: PiPStatusSyncPayload = .idle,
         isSupported: Bool = true,
         isAuthenticated: Bool = false,
         isLocked: Bool = false,
-        isOptedIn: Bool = false
+        isOptedIn: Bool = false,
+        isPresenting: Bool = false
     ) {
         self.status = status
         self.isSupported = isSupported
         self.isAuthenticated = isAuthenticated
         self.isLocked = isLocked
         self.isOptedIn = isOptedIn
+        self.isPresenting = isPresenting
     }
 
     public var canStartPiP: Bool {
@@ -359,6 +364,11 @@ public struct PiPStatusStateMachine: Equatable, Sendable {
         isOptedIn && canStartPiP
     }
 
+    /// Effective active state exposed to UI after `AVPictureInPictureController` confirms start.
+    public var isEffectivelyActive: Bool {
+        shouldRunPiP && isPresenting
+    }
+
     public func displaySnapshot(nowEpochSec: Int) -> PiPStatusDisplaySnapshot? {
         guard shouldRunPiP else { return nil }
         return PiPStatusFormatter.snapshot(for: status, nowEpochSec: nowEpochSec)
@@ -370,20 +380,49 @@ public struct PiPStatusStateMachine: Equatable, Sendable {
     public mutating func setOptedIn(_ active: Bool) -> Bool {
         if !active {
             isOptedIn = false
+            isPresenting = false
             return false
         }
         guard canStartPiP else {
             isOptedIn = false
+            isPresenting = false
             return false
         }
         isOptedIn = true
         return true
     }
 
+    /// Records that `AVPictureInPictureController` confirmed PiP started.
+    /// Returns `false` if PiP is no longer permitted (e.g. locked or became idle mid-start)
+    /// so the caller tears down immediately.
+    @discardableResult
+    public mutating func markDidStart() -> Bool {
+        guard shouldRunPiP else {
+            isOptedIn = false
+            isPresenting = false
+            return false
+        }
+        isPresenting = true
+        return true
+    }
+
+    /// Records a failed PiP start (controller refused, not possible, or error delegate callback).
+    public mutating func markFailedToStart() {
+        isOptedIn = false
+        isPresenting = false
+    }
+
+    /// Records that system PiP stopped (user dismissed PiP or runtime stopped it).
+    public mutating func markDidStop() {
+        isOptedIn = false
+        isPresenting = false
+    }
+
     public mutating func setSupported(_ supported: Bool) {
         isSupported = supported
         if !supported {
             isOptedIn = false
+            isPresenting = false
         }
     }
 
@@ -393,6 +432,7 @@ public struct PiPStatusStateMachine: Equatable, Sendable {
         isLocked = locked
         if locked {
             isOptedIn = false
+            isPresenting = false
         }
     }
 
@@ -401,6 +441,7 @@ public struct PiPStatusStateMachine: Equatable, Sendable {
         if !authenticated {
             status = .idle
             isOptedIn = false
+            isPresenting = false
         }
     }
 
@@ -408,6 +449,7 @@ public struct PiPStatusStateMachine: Equatable, Sendable {
         status = payload
         if !payload.hasMonitorableActivity {
             isOptedIn = false
+            isPresenting = false
         }
     }
 
@@ -458,5 +500,6 @@ public struct PiPStatusStateMachine: Equatable, Sendable {
         status = .idle
         isAuthenticated = false
         isOptedIn = false
+        isPresenting = false
     }
 }

@@ -1461,6 +1461,165 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertTrue(script.contains(#"new CustomEvent("pocketagent:native-live-text-result""#))
         XCTAssertTrue(script.contains("window.location.origin"))
         XCTAssertTrue(script.contains("window !== window.top"))
+
+        // Denied cancellation payload correlates by requestId and encodes `"denied"`.
+        let deniedPayload = LiveTextScanResultPayload.cancelled(requestId: "lt_denied_1", reason: .denied)
+        let deniedScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-live-text-result",
+            payload: deniedPayload,
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(deniedScript.contains(#""requestId":"lt_denied_1""#))
+        XCTAssertTrue(deniedScript.contains(#""status":"cancelled""#))
+        XCTAssertTrue(deniedScript.contains(#""reason":"denied""#))
+    }
+
+    func testLiveTextCapabilityGatingAndPostAuthorizationRecheck() {
+        // Supported device advertises capability on fresh install (`.notDetermined`) and when `.authorized`,
+        // but hides it when camera permission is `.denied` or `.restricted`.
+        XCTAssertTrue(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .notDetermined
+            )
+        )
+        XCTAssertTrue(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .authorized
+            )
+        )
+        XCTAssertFalse(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .denied
+            )
+        )
+        XCTAssertFalse(
+            LiveTextScannerPolicy.shouldAdvertiseCapability(
+                isSupported: true,
+                authorizationStatus: .restricted
+            )
+        )
+
+        // Unsupported device never advertises capability regardless of camera authorization status.
+        for status in LiveTextCameraAuthorizationStatus.allCases {
+            XCTAssertFalse(
+                LiveTextScannerPolicy.shouldAdvertiseCapability(
+                    isSupported: false,
+                    authorizationStatus: status
+                ),
+                "Unsupported device must hide Live Text for status \(status)"
+            )
+        }
+
+        // Post-await re-check: happy path presents.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .present
+        )
+
+        // Torn-down controller or superseded/cleared request ID drops silently without double-notifying.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: true,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .dropStale
+        )
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: nil,
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .dropStale
+        )
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_other",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .dropStale
+        )
+
+        // App Lock activating mid-prompt denies presentation with `.locked`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: true,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .cancel(.locked)
+        )
+
+        // Another modal appearing mid-prompt cancels with `.busy`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: true,
+                cameraAccessGranted: true,
+                isScannerAvailable: true
+            ),
+            .cancel(.busy)
+        )
+
+        // Denying camera access at the prompt cancels cleanly with `.denied`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: false,
+                isScannerAvailable: false
+            ),
+            .cancel(.denied)
+        )
+
+        // Camera granted but DataScannerViewController still unavailable cancels with `.unavailable`.
+        XCTAssertEqual(
+            LiveTextScannerPolicy.evaluatePostAuthorization(
+                isTornDown: false,
+                activeRequestID: "lt_42",
+                expectedRequestID: "lt_42",
+                isLocked: false,
+                isBusyWithOtherModal: false,
+                cameraAccessGranted: true,
+                isScannerAvailable: false
+            ),
+            .cancel(.unavailable)
+        )
     }
 
     func testPiPStatusMonitorBridgeValidationAndPrivacyBoundedGenericLabels() throws {
@@ -1593,8 +1752,31 @@ final class BridgeMessageTests: XCTestCase {
         // Logout immediately stops and wipes PiP.
         state.applyStatus(PiPStatusSyncPayload(activeKind: .agent, phase: .running, pendingApprovals: 0, runningAgents: 1))
         XCTAssertTrue(state.setOptedIn(true))
+        XCTAssertFalse(state.isEffectivelyActive, "PiP must not report active before controller confirms start")
+        XCTAssertTrue(state.markDidStart())
+        XCTAssertTrue(state.isEffectivelyActive)
+
         state.setAuthenticated(false)
         XCTAssertFalse(state.shouldRunPiP)
+        XCTAssertFalse(state.isPresenting)
+        XCTAssertFalse(state.isEffectivelyActive)
         XCTAssertEqual(state.status, .idle)
+
+        // Failed PiP start resets opt-in and never reports active.
+        state.setAuthenticated(true)
+        state.applyStatus(PiPStatusSyncPayload(activeKind: .agent, phase: .running, pendingApprovals: 0, runningAgents: 1))
+        XCTAssertTrue(state.setOptedIn(true))
+        XCTAssertFalse(state.isEffectivelyActive)
+        state.markFailedToStart()
+        XCTAssertFalse(state.isOptedIn)
+        XCTAssertFalse(state.shouldRunPiP)
+        XCTAssertFalse(state.isPresenting)
+        XCTAssertFalse(state.isEffectivelyActive)
+
+        // Locking mid-start causes `markDidStart()` to return false so runtime tears down immediately.
+        XCTAssertTrue(state.setOptedIn(true))
+        state.setLocked(true)
+        XCTAssertFalse(state.markDidStart())
+        XCTAssertFalse(state.isEffectivelyActive)
     }
 }

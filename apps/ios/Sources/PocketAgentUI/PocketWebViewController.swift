@@ -218,6 +218,7 @@ public final class PocketWebViewController: UIViewController {
     private weak var presentedScannerController: UIViewController?
     private var activeLiveTextRequestID: String?
     private weak var presentedLiveTextController: UIViewController?
+    private var liveTextAuthorizationTask: Task<Void, Never>?
     private var activeQuickLookRequestID: String?
     private var activeQuickLookHandle: QuickLookPresentationHandle?
     private var isTerminalFocused = false
@@ -1523,9 +1524,18 @@ public final class PocketWebViewController: UIViewController {
             )
             return
         }
-        guard LiveTextScannerPresenter.isSupportedOnCurrentDevice else {
+        guard LiveTextScannerPresenter.isDeviceSupported else {
             NativeBridgeHandler.dispatchNativeLiveTextResult(
                 .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        let authStatus = LiveTextScannerPresenter.currentCameraAuthorizationStatus()
+        if authStatus == .denied || authStatus == .restricted {
+            NativeBridgeHandler.dispatchNativeLiveTextResult(
+                .cancelled(requestId: request.requestId, reason: .denied),
                 to: webView,
                 originGuard: originGuard
             )
@@ -1547,23 +1557,73 @@ public final class PocketWebViewController: UIViewController {
 
         let requestID = request.requestId
         activeLiveTextRequestID = requestID
-        presentedLiveTextController = LiveTextScannerPresenter.present(
-            request: request,
-            from: self
-        ) { [weak self] result in
+
+        if authStatus == .authorized {
+            presentAuthorizedLiveTextScanner(request, cameraAccessGranted: true)
+            return
+        }
+
+        // Fresh install (`.notDetermined`): request camera permission off-main, then
+        // re-check App Lock, request ID ownership, busy state, and VisionKit availability
+        // before presenting the viewfinder.
+        liveTextAuthorizationTask?.cancel()
+        liveTextAuthorizationTask = Task { @MainActor [weak self] in
+            let granted = await LiveTextScannerPresenter.requestCameraAccess()
             guard let self else { return }
-            guard self.activeLiveTextRequestID == requestID, !self.isTornDown else { return }
-            self.activeLiveTextRequestID = nil
-            self.presentedLiveTextController = nil
+            self.liveTextAuthorizationTask = nil
+            self.presentAuthorizedLiveTextScanner(request, cameraAccessGranted: granted)
+        }
+    }
+
+    private func presentAuthorizedLiveTextScanner(
+        _ request: LiveTextScanRequest,
+        cameraAccessGranted: Bool
+    ) {
+        let requestID = request.requestId
+        let decision = LiveTextScannerPolicy.evaluatePostAuthorization(
+            isTornDown: isTornDown,
+            activeRequestID: activeLiveTextRequestID,
+            expectedRequestID: requestID,
+            isLocked: isCurrentlyLocked,
+            isBusyWithOtherModal: activeScanRequestID != nil
+                || activeInkRequestID != nil
+                || activeQuickLookRequestID != nil
+                || presentedViewController != nil,
+            cameraAccessGranted: cameraAccessGranted,
+            isScannerAvailable: LiveTextScannerPresenter.isAvailableNow
+        )
+
+        switch decision {
+        case .dropStale:
+            return
+        case .cancel(let reason):
+            activeLiveTextRequestID = nil
             NativeBridgeHandler.dispatchNativeLiveTextResult(
-                result,
-                to: self.webView,
-                originGuard: self.originGuard
+                .cancelled(requestId: requestID, reason: reason),
+                to: webView,
+                originGuard: originGuard
             )
+        case .present:
+            presentedLiveTextController = LiveTextScannerPresenter.present(
+                request: request,
+                from: self
+            ) { [weak self] result in
+                guard let self else { return }
+                guard self.activeLiveTextRequestID == requestID, !self.isTornDown else { return }
+                self.activeLiveTextRequestID = nil
+                self.presentedLiveTextController = nil
+                NativeBridgeHandler.dispatchNativeLiveTextResult(
+                    result,
+                    to: self.webView,
+                    originGuard: self.originGuard
+                )
+            }
         }
     }
 
     private func dismissActiveLiveTextScanner(notifyReason: LiveTextScanCancelReason?) {
+        liveTextAuthorizationTask?.cancel()
+        liveTextAuthorizationTask = nil
         let requestID = activeLiveTextRequestID
         activeLiveTextRequestID = nil
         if let controller = presentedLiveTextController {

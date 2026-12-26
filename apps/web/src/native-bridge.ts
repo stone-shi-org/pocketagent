@@ -613,6 +613,7 @@ export type NativeLiveTextRecognizedKind = 'text' | 'barcode';
 export type NativeLiveTextCancelReason =
   | 'user'
   | 'empty'
+  | 'denied'
   | 'unavailable'
   | 'busy'
   | 'dismissed'

@@ -2865,6 +2865,20 @@ describe('native-bridge (PA-335)', () => {
     await expect(pending).resolves.toEqual(expectedDetail);
     expect(removeSpy).toHaveBeenCalledWith(NATIVE_LIVE_TEXT_RESULT_EVENT, expect.any(Function));
 
+    // RequestId-correlated camera-denied cancellation resolves cleanly and removes the listener.
+    const pendingDenied = installed.openLiveTextScanner!({
+      requestId: 'lt_denied_7',
+      mode: 'all',
+    });
+    const deniedDetail = {
+      requestId: 'lt_denied_7',
+      status: 'cancelled',
+      reason: 'denied',
+    };
+    win.dispatchEvent(new CustomEvent(NATIVE_LIVE_TEXT_RESULT_EVENT, { detail: deniedDetail }));
+    await expect(pendingDenied).resolves.toEqual(deniedDetail);
+    expect(removeSpy).toHaveBeenCalledTimes(2);
+
     // PiP bridge messages forward strictly allowlisted fields.
     installed.setPiPMonitor!(true);
     installed.syncPiPStatus!({
@@ -2877,7 +2891,7 @@ describe('native-bridge (PA-335)', () => {
       secret: 'dropped',
     } as unknown as Parameters<NonNullable<typeof installed.syncPiPStatus>>[0]);
 
-    expect(posted.slice(1)).toEqual([
+    expect(posted.slice(2)).toEqual([
       { type: 'setPiPMonitor', active: true },
       {
         type: 'syncPiPStatus',

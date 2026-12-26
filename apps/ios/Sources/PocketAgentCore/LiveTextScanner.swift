@@ -38,11 +38,83 @@ public struct LiveTextScanRequest: Codable, Equatable, Hashable, Sendable {
 public enum LiveTextScanCancelReason: String, Codable, Equatable, Hashable, Sendable {
     case user
     case empty
+    case denied
     case unavailable
     case busy
     case dismissed
     case locked
     case failed
+}
+
+/// Foundation-only projection of `AVAuthorizationStatus` for video capture,
+/// keeping `PocketAgentCore` extension-safe and unit-testable without `AVFoundation`.
+public enum LiveTextCameraAuthorizationStatus: String, Equatable, Hashable, Sendable, CaseIterable {
+    case notDetermined
+    case authorized
+    case denied
+    case restricted
+}
+
+/// Outcome of re-checking request ownership, App Lock, concurrent modal busy state,
+/// camera authorization, and VisionKit availability right before presenting the scanner
+/// (including after awaiting an async camera permission prompt).
+public enum LiveTextPostAuthorizationDecision: Equatable, Hashable, Sendable {
+    case present
+    case cancel(LiveTextScanCancelReason)
+    case dropStale
+}
+
+/// Pure Foundation-only capability gating and post-authorization presentation rules
+/// for VisionKit Live Text camera OCR (`PA-358`).
+public enum LiveTextScannerPolicy {
+    /// Returns whether `capabilities.liveTextScanner` should be advertised to the web bridge.
+    ///
+    /// On a fresh install camera authorization is `.notDetermined`, which causes
+    /// `DataScannerViewController.isAvailable` to be `false` until permission is requested.
+    /// Advertise the capability whenever the device supports `DataScannerViewController` and
+    /// camera access is `.notDetermined` or `.authorized`; hide it only when unsupported,
+    /// `.denied`, or `.restricted`.
+    public static func shouldAdvertiseCapability(
+        isSupported: Bool,
+        authorizationStatus: LiveTextCameraAuthorizationStatus
+    ) -> Bool {
+        guard isSupported else { return false }
+        switch authorizationStatus {
+        case .notDetermined, .authorized:
+            return true
+        case .denied, .restricted:
+            return false
+        }
+    }
+
+    /// Re-validates teardown state, request ID ownership, App Lock, busy state, camera
+    /// permission outcome, and VisionKit availability after awaiting camera authorization.
+    public static func evaluatePostAuthorization(
+        isTornDown: Bool,
+        activeRequestID: String?,
+        expectedRequestID: String,
+        isLocked: Bool,
+        isBusyWithOtherModal: Bool,
+        cameraAccessGranted: Bool,
+        isScannerAvailable: Bool
+    ) -> LiveTextPostAuthorizationDecision {
+        guard !isTornDown, activeRequestID == expectedRequestID else {
+            return .dropStale
+        }
+        guard AppLockPolicy.allowsLiveTextScanner(isLocked: isLocked) else {
+            return .cancel(.locked)
+        }
+        guard !isBusyWithOtherModal else {
+            return .cancel(.busy)
+        }
+        guard cameraAccessGranted else {
+            return .cancel(.denied)
+        }
+        guard isScannerAvailable else {
+            return .cancel(.unavailable)
+        }
+        return .present
+    }
 }
 
 /// Payload dispatched on `window` as `CustomEvent('pocketagent:native-live-text-result')`.

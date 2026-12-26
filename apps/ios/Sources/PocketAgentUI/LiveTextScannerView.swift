@@ -1,4 +1,7 @@
 #if canImport(UIKit)
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 import Foundation
 import ObjectiveC
 import PocketAgentCore
@@ -16,9 +19,76 @@ import VisionKit
 /// extracted text to disk, and compiles cleanly when `VisionKit` is unavailable.
 @MainActor
 public enum LiveTextScannerPresenter {
+    /// Whether this device's hardware/OS supports VisionKit `DataScannerViewController`,
+    /// independent of whether the user has answered the camera permission prompt yet.
+    public static var isDeviceSupported: Bool {
+        #if canImport(VisionKit)
+        return DataScannerViewController.isSupported
+        #else
+        return false
+        #endif
+    }
+
+    /// Projects the current `AVCaptureDevice` video authorization status into a
+    /// Foundation-only enum without requiring `@MainActor` isolation.
+    public nonisolated static func currentCameraAuthorizationStatus() -> LiveTextCameraAuthorizationStatus {
+        #if canImport(AVFoundation)
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .notDetermined:
+            return .notDetermined
+        case .authorized:
+            return .authorized
+        case .denied:
+            return .denied
+        case .restricted:
+            return .restricted
+        @unknown default:
+            return .denied
+        }
+        #else
+        return .denied
+        #endif
+    }
+
+    /// Advertises `capabilities.liveTextScanner` whenever `DataScannerViewController.isSupported`
+    /// is true and camera access is `.notDetermined` (fresh install) or `.authorized`.
+    /// Hidden when unsupported, `.denied`, or `.restricted`.
     public static var isSupportedOnCurrentDevice: Bool {
+        LiveTextScannerPolicy.shouldAdvertiseCapability(
+            isSupported: isDeviceSupported,
+            authorizationStatus: currentCameraAuthorizationStatus()
+        )
+    }
+
+    /// Whether VisionKit `DataScannerViewController` is currently ready to start scanning
+    /// (device supported AND camera available after authorization).
+    public static var isAvailableNow: Bool {
         #if canImport(VisionKit)
         return DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+        #else
+        return false
+        #endif
+    }
+
+    /// Requests video camera access from a `nonisolated` context so the completion handler
+    /// passed to `AVCaptureDevice.requestAccess(for: .video)` never inherits `@MainActor`
+    /// isolation in Swift 6 when AVFoundation invokes it on a background queue.
+    public nonisolated static func requestCameraAccess() async -> Bool {
+        #if canImport(AVFoundation)
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            return true
+        case .denied, .restricted:
+            return false
+        case .notDetermined:
+            return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                AVCaptureDevice.requestAccess(for: .video) { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+        @unknown default:
+            return false
+        }
         #else
         return false
         #endif
@@ -31,7 +101,7 @@ public enum LiveTextScannerPresenter {
         onComplete: @escaping @MainActor (LiveTextScanResultPayload) -> Void
     ) -> UIViewController? {
         #if canImport(VisionKit)
-        guard isSupportedOnCurrentDevice else {
+        guard isAvailableNow else {
             onComplete(.cancelled(requestId: request.requestId, reason: .unavailable))
             return nil
         }

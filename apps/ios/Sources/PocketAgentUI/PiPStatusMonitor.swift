@@ -236,6 +236,7 @@ public final class PiPStatusMonitor: NSObject, ObservableObject {
     #endif
 
     private var refreshTask: Task<Void, Never>?
+    private var startAttemptTask: Task<Void, Never>?
     private var frameIndex: Int64 = 0
     private var hasConfiguredController = false
 
@@ -279,9 +280,9 @@ public final class PiPStatusMonitor: NSObject, ObservableObject {
     /// User-initiated opt-in toggle from `LiveStatusPillView`, Agents header, or bridge.
     @discardableResult
     public func setOptedIn(_ active: Bool) -> Bool {
-        let shouldRun = stateMachine.setOptedIn(active)
+        _ = stateMachine.setOptedIn(active)
         reconcilePiP()
-        return shouldRun
+        return stateMachine.shouldRunPiP
     }
 
     public func toggle() {
@@ -351,32 +352,66 @@ public final class PiPStatusMonitor: NSObject, ObservableObject {
     private func startOrRefreshPiP() {
         #if canImport(AVKit)
         guard Self.isSupportedOnCurrentDevice else {
-            teardownPiPRuntime()
+            handleFailedStart()
             return
         }
         configureControllerIfNeeded()
+        guard let controller = pipController else {
+            handleFailedStart()
+            return
+        }
         AudioSessionManager.shared.setPiPPlaybackLease(true)
         renderCurrentFrame()
         startTickerIfNeeded()
 
-        if let controller = pipController, !controller.isPictureInPictureActive {
-            // Delay slightly so AVSampleBufferDisplayLayer digests the first sample buffer
-            // before AVPictureInPictureController checks layer readiness.
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 80_000_000)
-                guard let self, self.stateMachine.shouldRunPiP else { return }
-                self.renderCurrentFrame()
-                if let ctrl = self.pipController,
-                   !ctrl.isPictureInPictureActive,
-                   ctrl.isPictureInPicturePossible {
-                    ctrl.startPictureInPicture()
+        if !controller.isPictureInPictureActive, startAttemptTask == nil {
+            // Delay briefly so AVSampleBufferDisplayLayer digests the first sample buffer
+            // before AVPictureInPictureController reports `isPictureInPicturePossible`.
+            // If PiP still cannot start, tear down cleanly so `isActive` never reports a
+            // failed start as active.
+            startAttemptTask = Task { @MainActor [weak self] in
+                for delayNs in [UInt64(80_000_000), UInt64(160_000_000)] {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled, let self else { return }
+                    guard self.stateMachine.shouldRunPiP else {
+                        self.startAttemptTask = nil
+                        return
+                    }
+                    self.renderCurrentFrame()
+                    guard let ctrl = self.pipController else {
+                        self.startAttemptTask = nil
+                        self.handleFailedStart()
+                        return
+                    }
+                    if ctrl.isPictureInPictureActive {
+                        self.startAttemptTask = nil
+                        return
+                    }
+                    if ctrl.isPictureInPicturePossible {
+                        self.startAttemptTask = nil
+                        ctrl.startPictureInPicture()
+                        return
+                    }
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.startAttemptTask = nil
+                if self.pipController?.isPictureInPictureActive != true {
+                    self.handleFailedStart()
                 }
             }
         }
         #endif
     }
 
+    private func handleFailedStart() {
+        stateMachine.markFailedToStart()
+        teardownPiPRuntime()
+        syncPublishedFlags()
+    }
+
     private func teardownPiPRuntime() {
+        startAttemptTask?.cancel()
+        startAttemptTask = nil
         refreshTask?.cancel()
         refreshTask = nil
         currentSnapshot = nil
@@ -430,8 +465,7 @@ public final class PiPStatusMonitor: NSObject, ObservableObject {
     private func syncPublishedFlags() {
         canStart = stateMachine.canStartPiP
         #if canImport(AVKit)
-        let controllerActive = pipController?.isPictureInPictureActive ?? false
-        isActive = stateMachine.shouldRunPiP && (controllerActive || refreshTask != nil)
+        isActive = stateMachine.isEffectivelyActive
         #else
         isActive = false
         #endif
@@ -486,11 +520,14 @@ extension PiPStatusMonitor: AVPictureInPictureControllerDelegate {
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if !self.stateMachine.shouldRunPiP {
+            self.startAttemptTask?.cancel()
+            self.startAttemptTask = nil
+            guard self.stateMachine.markDidStart() else {
                 self.teardownPiPRuntime()
+                self.syncPublishedFlags()
                 return
             }
-            self.isActive = true
+            self.syncPublishedFlags()
             self.renderCurrentFrame()
         }
     }
@@ -500,7 +537,7 @@ extension PiPStatusMonitor: AVPictureInPictureControllerDelegate {
         failedToStartPictureInPictureWithError error: Error
     ) {
         Task { @MainActor [weak self] in
-            self?.stopImmediately()
+            self?.handleFailedStart()
         }
     }
 
@@ -509,7 +546,7 @@ extension PiPStatusMonitor: AVPictureInPictureControllerDelegate {
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = self.stateMachine.setOptedIn(false)
+            self.stateMachine.markDidStop()
             self.teardownPiPRuntime()
             self.syncPublishedFlags()
         }

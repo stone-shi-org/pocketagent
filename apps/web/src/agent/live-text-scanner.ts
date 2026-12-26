@@ -24,6 +24,8 @@ export function describeLiveTextScanError(
   result: Pick<NativeLiveTextCancelledResult, 'reason'>,
 ): string | null {
   switch (result.reason) {
+    case 'denied':
+      return 'Camera access was denied. Enable Camera access for PocketAgent in Settings to scan Live Text.';
     case 'failed':
       return 'Could not finish Live Text scan. Try again.';
     case 'user':
