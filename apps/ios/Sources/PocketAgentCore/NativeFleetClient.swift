@@ -88,6 +88,17 @@ public struct FleetPendingApprovalItem: Identifiable, Equatable, Hashable, Senda
     public let subtitle: String
     public let route: String
     public let pendingCount: Int
+    /// Optional tool name / display label surfaced directly on the Home approval row.
+    public let toolName: String?
+    /// Bounded command / tool input preview (up to `NativeChatProtocolConstants.maxApprovalInputChars`).
+    public let inputPreview: String?
+    /// True when the command/tool input was truncated beyond what can be shown inline;
+    /// strictly disables inline Allow and requires opening Full View (Deny stays available).
+    public let isInputTruncated: Bool
+    /// Total character count of the formatted input before truncation (if known).
+    public let inputTotalChars: Int?
+    /// True when this approval requires answering interactive questions in Full View.
+    public let hasQuestions: Bool
 
     public init(
         approvalID: String?,
@@ -98,7 +109,12 @@ public struct FleetPendingApprovalItem: Identifiable, Equatable, Hashable, Senda
         title: String,
         subtitle: String,
         route: String,
-        pendingCount: Int = 1
+        pendingCount: Int = 1,
+        toolName: String? = nil,
+        inputPreview: String? = nil,
+        isInputTruncated: Bool = false,
+        inputTotalChars: Int? = nil,
+        hasQuestions: Bool = false
     ) {
         self.id = "\(hostID ?? "local"):\(agentKind.rawValue):\(sessionID):\(approvalID ?? "prompt")"
         self.approvalID = approvalID
@@ -110,10 +126,21 @@ public struct FleetPendingApprovalItem: Identifiable, Equatable, Hashable, Senda
         self.subtitle = subtitle
         self.route = route
         self.pendingCount = max(1, pendingCount)
+        self.toolName = toolName
+        self.inputPreview = inputPreview
+        self.isInputTruncated = isInputTruncated
+        self.inputTotalChars = inputTotalChars
+        self.hasQuestions = hasQuestions
     }
 
     public var canDecideDirectly: Bool {
         approvalID != nil
+    }
+
+    /// True only when an inline Allow button is safe: approval is directly actionable,
+    /// has no multi-choice questions, and its command/tool input is NOT truncated.
+    public var allowsInlineApproval: Bool {
+        canDecideDirectly && !hasQuestions && !isInputTruncated
     }
 
     public var decisionTarget: ApprovalDecisionTarget? {
@@ -889,6 +916,9 @@ private struct FleetSessionsResponseDTO: Decodable {
         let lastActivityAt: Int64?
         let pendingApprovalsCount: Int?
         let pendingApprovalId: String?
+        let pendingApprovalToolName: String?
+        let pendingApprovalInputPreview: String?
+        let pendingApprovalInputTruncated: Bool?
         let unread: Bool?
         let skipPermissionsEnabled: Bool?
         let model: String?
@@ -910,6 +940,9 @@ private struct FleetPlannerChatsResponseDTO: Decodable {
         let busy: Bool?
         let awaitingApproval: Bool?
         let pendingApprovalId: String?
+        let pendingApprovalToolName: String?
+        let pendingApprovalInputPreview: String?
+        let pendingApprovalInputTruncated: Bool?
         let unread: Bool?
         let pinned: Bool?
     }
@@ -1148,6 +1181,10 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                 }
 
                 if pendingCount > 0 {
+                    let inlinePreview = NativeChatEventParser.formatApprovalInput(
+                        row.pendingApprovalInputPreview,
+                        maxChars: NativeChatProtocolConstants.maxApprovalInputChars
+                    )
                     pendingApprovals.append(FleetPendingApprovalItem(
                         approvalID: row.pendingApprovalId,
                         sessionID: row.id,
@@ -1157,7 +1194,11 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                         title: item.displayTitle,
                         subtitle: item.agentDisplayName,
                         route: item.hashRoute,
-                        pendingCount: pendingCount
+                        pendingCount: pendingCount,
+                        toolName: row.pendingApprovalToolName,
+                        inputPreview: inlinePreview.text,
+                        isInputTruncated: inlinePreview.isTruncated || (row.pendingApprovalInputTruncated == true),
+                        inputTotalChars: inlinePreview.totalChars
                     ))
                 }
             }
@@ -1215,6 +1256,10 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                 plannerChats.append(item)
 
                 if item.awaitingApproval {
+                    let inlinePreview = NativeChatEventParser.formatApprovalInput(
+                        row.pendingApprovalInputPreview,
+                        maxChars: NativeChatProtocolConstants.maxApprovalInputChars
+                    )
                     pendingApprovals.append(FleetPendingApprovalItem(
                         approvalID: row.pendingApprovalId,
                         sessionID: row.id,
@@ -1224,7 +1269,11 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                         title: item.displayTitle,
                         subtitle: item.workspaceName,
                         route: item.hashRoute,
-                        pendingCount: 1
+                        pendingCount: 1,
+                        toolName: row.pendingApprovalToolName,
+                        inputPreview: inlinePreview.text,
+                        isInputTruncated: inlinePreview.isTruncated || (row.pendingApprovalInputTruncated == true),
+                        inputTotalChars: inlinePreview.totalChars
                     ))
                 }
             }
@@ -1244,6 +1293,16 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                 pendingApprovals.append(contentsOf: siblingApprovals)
             }
         }
+
+        // Best-effort enrichment of Pocket Agent pending approvals from `/history`
+        // (capped to 5 items) so `NativeHomeView` displays tool name + bounded
+        // command/input preview and enforces the same "truncated => Allow disabled" rule.
+        pendingApprovals = await enrichPendingApprovalsWithToolPreview(
+            pendingApprovals,
+            baseURLString: normalized,
+            cookieHeader: cookieHeader,
+            originGuard: originGuard
+        )
 
         let mappedProjects = (projectsOutcome.dto?.projects ?? [])
             .filter { $0.hidden != true }
@@ -1588,6 +1647,80 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
             }
         }
         return found
+    }
+
+    /// Best-effort enrichment of Pocket Agent pending approvals (capped to 5 items)
+    /// via `GET [/h/<hostId>]/api/planner/chats/:id/history` so `NativeHomeView` can
+    /// render the tool name and bounded command/input preview — and disable Allow
+    /// whenever the input is truncated or has interactive questions.
+    private func enrichPendingApprovalsWithToolPreview(
+        _ items: [FleetPendingApprovalItem],
+        baseURLString: String,
+        cookieHeader: String,
+        originGuard: OriginGuard
+    ) async -> [FleetPendingApprovalItem] {
+        guard !items.isEmpty else { return items }
+        var enriched = items
+        var budget = 5
+        for idx in enriched.indices where budget > 0 {
+            let item = enriched[idx]
+            guard item.agentKind == .pocket,
+                  item.toolName == nil || item.inputPreview == nil else {
+                continue
+            }
+            budget -= 1
+            guard let histReq = NativeChatRequestBuilder.plannerHistoryRequest(
+                baseURLString: baseURLString,
+                hostID: item.hostID,
+                chatID: item.sessionID,
+                cookieHeader: cookieHeader
+            ),
+                  let (data, _) = try? await perform(histReq, originGuard: originGuard),
+                  let events = try? NativeChatEventParser.parseHistoryResponse(data: data),
+                  let matched = Self.findPendingApproval(in: events, approvalID: item.approvalID) else {
+                continue
+            }
+            enriched[idx] = FleetPendingApprovalItem(
+                approvalID: item.approvalID ?? matched.id,
+                sessionID: item.sessionID,
+                hostID: item.hostID,
+                hostLabel: item.hostLabel,
+                agentKind: item.agentKind,
+                title: item.title,
+                subtitle: item.subtitle,
+                route: item.route,
+                pendingCount: item.pendingCount,
+                toolName: matched.displayName ?? matched.toolName,
+                inputPreview: matched.inputSummary,
+                isInputTruncated: matched.isInputTruncated,
+                inputTotalChars: matched.inputTotalChars,
+                hasQuestions: matched.hasQuestions
+            )
+        }
+        return enriched
+    }
+
+    private static func findPendingApproval(
+        in events: [NativeChatEvent],
+        approvalID: String?
+    ) -> NativeChatApprovalRequest? {
+        var resolvedIDs: Set<String> = []
+        var pending: [NativeChatApprovalRequest] = []
+        for event in events {
+            switch event {
+            case .permissionRequest(let req):
+                pending.append(req)
+            case .permissionResolved(let id, _, _):
+                resolvedIDs.insert(id)
+            default:
+                break
+            }
+        }
+        let unresolved = pending.filter { !resolvedIDs.contains($0.id) }
+        if let approvalID, let exact = unresolved.last(where: { $0.id == approvalID }) {
+            return exact
+        }
+        return unresolved.last
     }
 
     private func collectPinnedIDs(

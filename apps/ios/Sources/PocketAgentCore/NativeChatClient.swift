@@ -7,7 +7,18 @@ public enum NativeChatProtocolConstants {
     public static let wsProtocolVersion = 21
     public static let wsCloseProtocolMismatch = 4001
     public static let wsCloseUnauthorized = 4003
+    /// Maximum incoming WebSocket message size for structured coding sessions.
+    /// The server replays history in a single `attached` frame whose `EventBuffer`
+    /// defaults to 16 MiB and is configurable up to 64 MiB (`OUTPUT_BUFFER_BYTES`
+    /// in `apps/server/src/config/index.ts`). Add 8 MiB headroom for the outer JSON
+    /// envelope, `SessionInfo`, and `pendingPermissions` so large sessions never
+    /// fail with `URLSessionWebSocketTask`'s 1 MiB default limit.
+    public static let wsMaxMessageBytes = 72 * 1024 * 1024
     public static let maxInputPreviewChars = 480
+    /// Maximum command/tool-input characters rendered inline inside an Approval Card
+    /// (16 KiB). Inputs longer than this are flagged `isInputTruncated = true`, which
+    /// strictly disables inline Allow / Allow Globally and offers only Deny + Full View.
+    public static let maxApprovalInputChars = 16_384
     public static let maxToolOutputPreviewChars = 4_000
 }
 
@@ -59,6 +70,13 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
     public let filePath: String?
     public let reason: String?
     public let inputSummary: String?
+    /// True when the command/tool input was truncated beyond `maxApprovalInputChars`
+    /// (or flagged truncated by the server). When true, inline Allow / Allow for Session /
+    /// Allow for Agent / Allow Globally MUST be disabled so a hidden tail is never
+    /// approved unseen; only Deny and Open Full View remain available.
+    public let isInputTruncated: Bool
+    /// Total character length of the formatted input before truncation (if known).
+    public let inputTotalChars: Int?
     public let canAllowForSession: Bool
     public let hasQuestions: Bool
     /// Pocket Agent remember scopes (`["workspace", "global"]`, `["workspace"]`, or `[]`).
@@ -72,6 +90,8 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
         filePath: String? = nil,
         reason: String? = nil,
         inputSummary: String? = nil,
+        isInputTruncated: Bool = false,
+        inputTotalChars: Int? = nil,
         canAllowForSession: Bool = false,
         hasQuestions: Bool = false,
         rememberScopes: [String] = []
@@ -83,9 +103,17 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
         self.filePath = filePath
         self.reason = reason
         self.inputSummary = inputSummary
+        self.isInputTruncated = isInputTruncated
+        self.inputTotalChars = inputTotalChars
         self.canAllowForSession = canAllowForSession
         self.hasQuestions = hasQuestions
         self.rememberScopes = rememberScopes
+    }
+
+    /// True only when the complete tool input is inspectable inline (not truncated
+    /// and not an interactive multi-question prompt). Never auto-approves.
+    public var allowsInlineApproval: Bool {
+        !hasQuestions && !isInputTruncated
     }
 }
 
@@ -265,7 +293,12 @@ public enum NativeChatEventParser {
             } else {
                 rememberScopes = ["workspace", "global"]
             }
-            let inputSummary = formatCompactJSON(raw["input"], maxChars: 240)
+            let formattedInput = Self.formatApprovalInput(
+                raw["input"],
+                maxChars: NativeChatProtocolConstants.maxApprovalInputChars
+            )
+            let serverMarkedTruncated = (raw["inputTruncated"] as? Bool == true)
+                || (raw["truncated"] as? Bool == true)
             return .permissionRequest(NativeChatApprovalRequest(
                 id: id,
                 toolName: toolName,
@@ -273,7 +306,9 @@ public enum NativeChatEventParser {
                 displayName: displayName,
                 filePath: filePath,
                 reason: reason,
-                inputSummary: inputSummary,
+                inputSummary: formattedInput.text,
+                isInputTruncated: formattedInput.isTruncated || serverMarkedTruncated,
+                inputTotalChars: formattedInput.totalChars,
                 canAllowForSession: canAllowForSession,
                 hasQuestions: hasQuestions,
                 rememberScopes: rememberScopes
@@ -336,6 +371,54 @@ public enum NativeChatEventParser {
         default:
             return .unknown(kind: kind)
         }
+    }
+
+    /// Formats an approval tool input up to `maxChars` (default 16 KiB) without
+    /// dropping any keys, returning an explicit `isTruncated` flag whenever the
+    /// rendered input exceeds `maxChars` so callers disable inline Allow actions.
+    public static func formatApprovalInput(
+        _ value: Any?,
+        maxChars: Int = NativeChatProtocolConstants.maxApprovalInputChars
+    ) -> (text: String?, isTruncated: Bool, totalChars: Int?) {
+        guard let value, !(value is NSNull) else {
+            return (nil, false, nil)
+        }
+        let fullText: String
+        if let rawString = value as? String {
+            fullText = rawString
+        } else if let dict = value as? [String: Any] {
+            guard !dict.isEmpty else { return (nil, false, nil) }
+            if dict.count == 1,
+               let singleCommand = (dict["command"] as? String) ?? (dict["cmd"] as? String) {
+                fullText = singleCommand
+            } else if JSONSerialization.isValidJSONObject(dict),
+                      let data = try? JSONSerialization.data(
+                          withJSONObject: dict,
+                          options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                      ),
+                      let str = String(data: data, encoding: .utf8) {
+                fullText = str
+            } else {
+                return (nil, false, nil)
+            }
+        } else if JSONSerialization.isValidJSONObject(value),
+                  let data = try? JSONSerialization.data(
+                      withJSONObject: value,
+                      options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                  ),
+                  let str = String(data: data, encoding: .utf8) {
+            fullText = str
+        } else {
+            return (nil, false, nil)
+        }
+
+        guard !fullText.isEmpty else { return (nil, false, nil) }
+        let total = fullText.count
+        let clampedLimit = max(1, maxChars)
+        if total > clampedLimit {
+            return (String(fullText.prefix(clampedLimit)) + "…", true, total)
+        }
+        return (fullText, false, total)
     }
 
     private static func formatCompactJSON(_ value: Any?, maxChars: Int) -> String? {
@@ -443,7 +526,8 @@ public enum NativeStructuredWSFrame: Equatable, Sendable {
         busy: Bool,
         epoch: String?,
         replayEvents: [SequencedNativeChatEvent],
-        pendingPermissions: [NativeChatApprovalRequest]
+        pendingPermissions: [NativeChatApprovalRequest],
+        replayTruncated: Bool = false
     )
     case agentEvent(seq: Int, event: NativeChatEvent)
     case status(status: String, busy: Bool?)
@@ -469,13 +553,16 @@ public enum NativeStructuredWSFrame: Equatable, Sendable {
             let epoch = session["epoch"] as? String
 
             var replayEvents: [SequencedNativeChatEvent] = []
-            if let agentReplay = raw["agentReplay"] as? [String: Any],
-               let rawEvents = agentReplay["events"] as? [[String: Any]] {
-                for entry in rawEvents {
-                    let seq = (entry["seq"] as? Int) ?? 0
-                    if let eventDict = entry["event"] as? [String: Any],
-                       let parsed = NativeChatEventParser.parse(dictionary: eventDict) {
-                        replayEvents.append(SequencedNativeChatEvent(seq: seq, event: parsed))
+            var replayTruncated = false
+            if let agentReplay = raw["agentReplay"] as? [String: Any] {
+                replayTruncated = (agentReplay["truncated"] as? Bool) ?? false
+                if let rawEvents = agentReplay["events"] as? [[String: Any]] {
+                    for entry in rawEvents {
+                        let seq = (entry["seq"] as? Int) ?? 0
+                        if let eventDict = entry["event"] as? [String: Any],
+                           let parsed = NativeChatEventParser.parse(dictionary: eventDict) {
+                            replayEvents.append(SequencedNativeChatEvent(seq: seq, event: parsed))
+                        }
                     }
                 }
             }
@@ -493,7 +580,8 @@ public enum NativeStructuredWSFrame: Equatable, Sendable {
                 busy: busy,
                 epoch: epoch,
                 replayEvents: replayEvents,
-                pendingPermissions: pending
+                pendingPermissions: pending,
+                replayTruncated: replayTruncated
             )
 
         case "agent_event":
@@ -939,8 +1027,13 @@ public protocol NativeChatService: Sendable {
 /// Origin-scoped, cookie-authenticated streaming chat client for both Pocket Agent
 /// chats (HTTP + SSE) and structured coding-agent sessions (HTTP history + WS `/api/ws?v=21`).
 public final class NativeChatClient: NativeChatService, @unchecked Sendable {
+    public typealias StructuredWebSocketTaskFactory = @Sendable (URLSession, URLRequest) -> URLSessionWebSocketTask
+
     private let transport: HeadlessHTTPTransport
     private let cookieProvider: SessionCookieProvider
+    public let webSocketMaxMessageBytes: Int
+    private let webSocketTaskFactory: StructuredWebSocketTaskFactory?
+    private let onWebSocketTaskCreated: (@Sendable (URLSessionWebSocketTask) -> Void)?
 
     public static func defaultStreamingTransport() -> URLSessionHeadlessTransport {
         let cfg = URLSessionConfiguration.ephemeral
@@ -952,12 +1045,31 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         return URLSessionHeadlessTransport(configuration: cfg)
     }
 
+    /// Creates a `URLSessionWebSocketTask` configured with `maximumMessageSize`
+    /// large enough to accept the server's largest single `attached` replay frame
+    /// (up to 64 MiB `OUTPUT_BUFFER_BYTES` + 8 MiB JSON/envelope headroom).
+    public static func makeConfiguredWebSocketTask(
+        session: URLSession,
+        request: URLRequest,
+        maximumMessageSize: Int = NativeChatProtocolConstants.wsMaxMessageBytes
+    ) -> URLSessionWebSocketTask {
+        let task = session.webSocketTask(with: request)
+        task.maximumMessageSize = max(maximumMessageSize, NativeChatProtocolConstants.wsMaxMessageBytes)
+        return task
+    }
+
     public init(
         transport: HeadlessHTTPTransport = NativeChatClient.defaultStreamingTransport(),
-        cookieProvider: SessionCookieProvider
+        cookieProvider: SessionCookieProvider,
+        webSocketMaxMessageBytes: Int = NativeChatProtocolConstants.wsMaxMessageBytes,
+        webSocketTaskFactory: StructuredWebSocketTaskFactory? = nil,
+        onWebSocketTaskCreated: (@Sendable (URLSessionWebSocketTask) -> Void)? = nil
     ) {
         self.transport = transport
         self.cookieProvider = cookieProvider
+        self.webSocketMaxMessageBytes = max(webSocketMaxMessageBytes, NativeChatProtocolConstants.wsMaxMessageBytes)
+        self.webSocketTaskFactory = webSocketTaskFactory
+        self.onWebSocketTaskCreated = onWebSocketTaskCreated
     }
 
     public func fetchHistory(
@@ -1158,6 +1270,9 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
             originGuard: originGuard,
             afterSeq: afterSeq,
             epoch: epoch,
+            maxMessageBytes: webSocketMaxMessageBytes,
+            taskFactory: webSocketTaskFactory,
+            onTaskCreated: onWebSocketTaskCreated,
             onFrame: onFrame,
             onClosed: onClosed
         )
@@ -1365,6 +1480,9 @@ private final class URLSessionStructuredSocket: NativeStructuredSessionSocket, @
         originGuard: OriginGuard,
         afterSeq: Int?,
         epoch: String?,
+        maxMessageBytes: Int = NativeChatProtocolConstants.wsMaxMessageBytes,
+        taskFactory: NativeChatClient.StructuredWebSocketTaskFactory? = nil,
+        onTaskCreated: (@Sendable (URLSessionWebSocketTask) -> Void)? = nil,
         onFrame: @escaping @Sendable (NativeStructuredWSFrame) -> Void,
         onClosed: @escaping @Sendable (NativeChatError?) -> Void
     ) {
@@ -1374,7 +1492,18 @@ private final class URLSessionStructuredSocket: NativeStructuredSessionSocket, @
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         let delegate = SameOriginRedirectDelegate(originGuard: originGuard)
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        self.task = session.webSocketTask(with: request)
+        let resolvedMax = max(maxMessageBytes, NativeChatProtocolConstants.wsMaxMessageBytes)
+        let wsTask = taskFactory?(self.session, request)
+            ?? NativeChatClient.makeConfiguredWebSocketTask(
+                session: self.session,
+                request: request,
+                maximumMessageSize: resolvedMax
+            )
+        if wsTask.maximumMessageSize < resolvedMax {
+            wsTask.maximumMessageSize = resolvedMax
+        }
+        self.task = wsTask
+        onTaskCreated?(wsTask)
         self.sessionID = sessionID
         self.afterSeq = afterSeq
         self.epoch = epoch

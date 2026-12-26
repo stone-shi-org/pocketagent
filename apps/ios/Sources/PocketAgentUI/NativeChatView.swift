@@ -28,6 +28,7 @@ public struct NativeChatView: View {
 
     @State private var expandedToolIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
+    @State private var expandedApprovalIDs: Set<String> = []
     @State private var copiedCodeBlockID: String?
     @State private var dictationBaseText: String = ""
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -124,14 +125,18 @@ public struct NativeChatView: View {
                             Circle()
                                 .fill(PocketTheme.accent)
                                 .frame(width: 6, height: 6)
+                        } else if chatStore.isReconnecting {
+                            Circle()
+                                .fill(PocketTheme.warn)
+                                .frame(width: 6, height: 6)
                         } else if chatStore.isConnectedStream {
                             Circle()
                                 .fill(PocketTheme.ok)
                                 .frame(width: 6, height: 6)
                         }
-                        Text(target.subtitle)
+                        Text(chatStore.isReconnecting ? "Reconnecting…" : target.subtitle)
                             .font(.caption2)
-                            .foregroundStyle(PocketTheme.textDim)
+                            .foregroundStyle(chatStore.isReconnecting ? PocketTheme.warn : PocketTheme.textDim)
                             .lineLimit(1)
                     }
                 }
@@ -190,6 +195,7 @@ public struct NativeChatView: View {
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 speechRecognizer.handleAppLock()
+                expandedApprovalIDs.removeAll()
                 showingPhotoPicker = false
                 showingCameraPicker = false
                 showingDocumentScanner = false
@@ -206,6 +212,8 @@ public struct NativeChatView: View {
         }
         .onDisappear {
             speechRecognizer.cancel()
+            expandedApprovalIDs.removeAll()
+            chatStore.disconnectStreamsForDisappear(targetID: target.id)
         }
         .photosPicker(
             isPresented: $showingPhotoPicker,
@@ -732,13 +740,74 @@ public struct NativeChatView: View {
                     .foregroundStyle(PocketTheme.textDim)
             }
             if let summary = approval.inputSummary, !summary.isEmpty {
-                Text(summary)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(PocketTheme.text)
-                    .lineLimit(3)
-                    .padding(7)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                let isExpanded = expandedApprovalIDs.contains(approval.id)
+                let needsToggle = summary.count > 160 || summary.contains("\n")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if isExpanded || !needsToggle {
+                        ScrollView(.vertical) {
+                            Text(summary)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(PocketTheme.text)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: needsToggle ? 240 : 120)
+                        .padding(7)
+                        .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else {
+                        Text(summary)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(3)
+                            .padding(7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    if needsToggle {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if isExpanded {
+                                    expandedApprovalIDs.remove(approval.id)
+                                } else {
+                                    expandedApprovalIDs.insert(approval.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                Text(isExpanded ? "Hide full command" : "Show full command")
+                                    .font(.caption2.weight(.semibold))
+                                if let total = approval.inputTotalChars {
+                                    Text("(\(total) chars)")
+                                        .font(.caption2)
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .foregroundStyle(PocketTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nativeChat.approval.toggleFull.\(approval.id)")
+                    }
+                }
+            }
+
+            if approval.isInputTruncated {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(PocketTheme.warn)
+                    let totalSuffix = approval.inputTotalChars.map { " (\($0) chars)" } ?? ""
+                    Text("Command input exceeds the inline preview limit\(totalSuffix) and is truncated here. Open Full View to inspect the complete command before allowing.")
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.text)
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PocketTheme.warn.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .accessibilityIdentifier("nativeChat.approval.truncatedNotice.\(approval.id)")
             }
 
             HStack(spacing: 8) {
@@ -747,6 +816,39 @@ public struct NativeChatView: View {
                         onOpenFullWebView(target.fullWebHashRoute)
                     } label: {
                         Label("Answer in Full View", systemImage: "arrow.up.right.square")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(PocketTheme.accent)
+                    .accessibilityIdentifier("nativeChat.approval.openFullView.\(approval.id)")
+                } else if !approval.allowsInlineApproval {
+                    // Input was truncated beyond what is shown inline: strictly disable
+                    // Allow / Always / Allow for Agent / Allow Globally and offer only
+                    // Deny + Open Full View so hidden command tails are never approved unseen.
+                    Button(role: .destructive) {
+                        Task {
+                            _ = await chatStore.resolveApproval(
+                                approvalID: approval.id,
+                                choice: .deny,
+                                explicitUserAction: true,
+                                profile: profile
+                            )
+                        }
+                    } label: {
+                        Label("Deny", systemImage: "xmark")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(PocketTheme.danger)
+                    .disabled(isBusy || appLock.isLocked)
+                    .accessibilityIdentifier("nativeChat.approval.deny.\(approval.id)")
+
+                    Button {
+                        onOpenFullWebView(target.fullWebHashRoute)
+                    } label: {
+                        Label("Full View", systemImage: "arrow.up.right.square")
                             .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.borderedProminent)
@@ -824,6 +926,7 @@ public struct NativeChatView: View {
                                 .foregroundStyle(PocketTheme.textDim)
                         }
                         .disabled(isBusy || appLock.isLocked)
+                        .accessibilityIdentifier("nativeChat.approval.moreScopes.\(approval.id)")
                     } else if target.isCodingSession && approval.canAllowForSession {
                         Button("Always") {
                             Task {
@@ -838,6 +941,7 @@ public struct NativeChatView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(isBusy || appLock.isLocked)
+                        .accessibilityIdentifier("nativeChat.approval.allowSession.\(approval.id)")
                     }
                 }
                 Spacer()

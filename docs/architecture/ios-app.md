@@ -634,7 +634,9 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `GET /api/hub/agents/summary`, `GET [/h/<hostId>]/api/projects`, `GET [/h/<hostId>]/api/sessions`,
     `GET [/h/<hostId>]/api/planner/chats`, `GET [/h/<hostId>]/api/notes/vaults`). Any HTTP `401` clears in-memory state
     and transitions cleanly into `WKWebView` login, returning to Native Home once `setAuthenticated(true)` fires. Renders
-    Pending Approvals (with explicit Allow/Deny buttons), Hosts (Hub online/offline & running counts), Coding Agents &
+    Pending Approvals (showing tool name, expandable bounded command/input preview up to 16 KiB enriched best-effort
+    from Pocket Agent `/history`, and explicit Allow/Deny buttons — strictly disabling Allow and offering Deny + Full
+    View whenever input is truncated), Hosts (Hub online/offline & running counts), Coding Agents &
     Sessions (plus live Shells), Pocket Agents, Notes Vaults, and Projects, with pull-to-refresh, instant local
     `.searchable`, swipe actions (Pin via `POST /api/chats/pin`, Stop with `.confirmationDialog` via
     `DELETE /api/sessions/:id`, Open in Terminal), and context menus (Open Native Chat, Open Full Web View, Open in New
@@ -643,13 +645,20 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     Supports both Pocket Agent chats (`GET /api/planner/chats/:id/history`, long-lived SSE `GET .../events`,
     `POST .../messages` SSE, busy fallback `POST .../queue`, `POST .../approvals/:approvalId`, `POST .../interrupt`) and
     live structured coding-agent sessions (`GET /api/sessions/:id/history`, `ws(s)://...[/h/<hostId>]/api/ws?v=21` via
-    `URLSessionWebSocketTask` with `Cookie` auth, no `Origin` header, `afterSeq`/`epoch` replay, close `4003` → 401
-    handoff, close `4001` → Full View notice, and `POST /api/sessions/:id/permissions/:requestId`). Uses deterministic
-    FIFO `AsyncStream` event folding with active-turn vs observer SSE deduplication so `text_delta` / `thinking_delta`
-    merge smoothly without token doubling. Renders selectable Markdown prose + syntax-tinted code blocks with 1-tap Copy
-    (+haptic), collapsible Thinking & Tool-Call pills, inline native Approval Cards strictly requiring explicit human
-    confirmation (never auto-approving, zero expiration timers; `AskUserQuestion` / HTTP `409` routes cleanly to Full
-    View), a floating `.pocketGlassSurface` composer (text, on-device dictation via `OnDeviceSpeechRecognizer` + Voice
+    `URLSessionWebSocketTask` configured with `maximumMessageSize = 72 MiB` to cover the server's max 64 MiB
+    `OUTPUT_BUFFER_BYTES` replay plus 8 MiB JSON/envelope headroom, `Cookie` auth, no `Origin` header, `afterSeq`/`epoch`
+    replay, close `4003` → 401 handoff, close `4001` → Full View notice, and `POST /api/sessions/:id/permissions/:requestId`).
+    Automatically re-establishes dropped streams with capped exponential backoff (`1s → 30s`) and immediately on scene
+    foreground or `NetworkPathObserver` recovery/switch — resuming structured sessions with `afterSeq`/`epoch` (clearing
+    stale timeline on epoch change or truncated replay) and refetching history then re-attaching SSE for Pocket Agent
+    chats — strictly gated by `AppLockPolicy` (never reconnecting while locked or after clear/logout/server switch/dismiss).
+    Uses deterministic FIFO `AsyncStream` event folding with active-turn vs observer SSE deduplication so `text_delta` /
+    `thinking_delta` merge smoothly without token doubling. Renders selectable Markdown prose + syntax-tinted code blocks
+    with 1-tap Copy (+haptic), collapsible Thinking & Tool-Call pills, inline native Approval Cards strictly requiring
+    explicit human confirmation (never auto-approving, zero expiration timers; expandable/scrollable command preview up
+    to 16 KiB with **Show full command** toggle; if truncated beyond 16 KiB or flagged truncated, strictly disables
+    Allow / Always / Allow for Agent / Allow Globally in both UI and `NativeChatStore` and offers only **Deny** +
+    **Full View**; `AskUserQuestion` / HTTP `409` routes cleanly to Full View), a floating `.pocketGlassSurface` composer (text, on-device dictation via `OnDeviceSpeechRecognizer` + Voice
     Mode, `PhotosPicker`, Camera, VisionKit `DocumentScannerView`, and `LiveTextScannerView` uploading via
     `POST [/h/<hostId>]/api/attachments`), a persistent **Full View** toolbar jump (`#/h/<hostId>/s/<id>` or
     `#/planner/<id>`), and **View Diff** / **View Artifacts** wired into PA-362 (`Ask Agent` pre-fills the native

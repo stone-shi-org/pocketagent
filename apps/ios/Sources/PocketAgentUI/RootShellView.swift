@@ -982,6 +982,7 @@ public struct RootShellView: View {
                 flushCookiesToken &+= 1
                 deferredUnlock.clear()
                 toastPresenter.dismiss()
+                nativeChatStore.handleSceneDidEnterBackground()
                 appLock.lockIfEnabled()
                 if appLock.isLocked {
                     dismissPresentedSwiftUISheets()
@@ -1015,6 +1016,9 @@ public struct RootShellView: View {
                 SharedContainerCoordinator.shared.refreshPendingCounts(forActiveProfileID: activeProfile?.id)
                 if let profile = activeProfile {
                     offlineNotesStore.refresh(for: profile)
+                    if fastPathRouter.shouldShowNativeSurface && !appLock.isLocked {
+                        nativeChatStore.handleSceneDidBecomeActive(profile: profile)
+                    }
                     Task { @MainActor in
                         await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
                         await SharedContainerCoordinator.shared.flushCaptureQueue(for: profile)
@@ -1029,6 +1033,22 @@ public struct RootShellView: View {
                 }
             @unknown default:
                 break
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NetworkPathObserver.networkDidChangeNotification)) { notification in
+            let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
+            let isOnline = payload?.online ?? NetworkPathObserver.shared.isOnline
+            guard !appLock.isLocked, fastPathRouter.shouldShowNativeSurface else {
+                if appLock.isLocked {
+                    nativeChatStore.handleNetworkPathChanged(isOnline: false, profile: nil)
+                }
+                return
+            }
+            nativeChatStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
+            if isOnline, let profile = activeProfile {
+                Task { @MainActor in
+                    await nativeHomeStore.refresh(for: profile)
+                }
             }
         }
         .task {

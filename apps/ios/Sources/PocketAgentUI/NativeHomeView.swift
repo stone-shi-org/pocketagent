@@ -33,6 +33,7 @@ public struct NativeHomeView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var sessionPendingStop: FleetSessionItem?
     @State private var expandedProjectIDs: Set<String> = []
+    @State private var expandedApprovalIDs: Set<String> = []
 
     public init(
         profileStore: ServerStore,
@@ -120,6 +121,7 @@ public struct NativeHomeView: View {
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 sessionPendingStop = nil
+                expandedApprovalIDs.removeAll()
             }
         }
     }
@@ -276,6 +278,7 @@ public struct NativeHomeView: View {
 
     private func approvalRow(_ item: FleetPendingApprovalItem) -> some View {
         let isBusy = homeStore.inFlightActionIDs.contains(item.id)
+        let isExpanded = expandedApprovalIDs.contains(item.id)
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
@@ -299,6 +302,14 @@ public struct NativeHomeView: View {
                                     .font(.caption)
                                     .foregroundStyle(PocketTheme.textDim)
                             }
+                            if let toolName = item.toolName, !toolName.isEmpty {
+                                Text(toolName)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(PocketTheme.text)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
                         }
                     }
                     Spacer()
@@ -310,8 +321,117 @@ public struct NativeHomeView: View {
             }
             .buttonStyle(.plain)
 
+            if let preview = item.inputPreview, !preview.isEmpty {
+                let needsToggle = preview.count > 140 || preview.contains("\n")
+                VStack(alignment: .leading, spacing: 4) {
+                    if isExpanded || !needsToggle {
+                        ScrollView(.vertical) {
+                            Text(preview)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(PocketTheme.text)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: needsToggle ? 180 : 96)
+                        .padding(6)
+                        .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    } else {
+                        Text(preview)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(3)
+                            .padding(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+
+                    if needsToggle {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if isExpanded {
+                                    expandedApprovalIDs.remove(item.id)
+                                } else {
+                                    expandedApprovalIDs.insert(item.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                Text(isExpanded ? "Hide full command" : "Show full command")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(PocketTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nativeHome.approval.toggleFull.\(item.sessionID)")
+                    }
+                }
+            }
+
+            if item.isInputTruncated {
+                Text("Command truncated (>16 KB) — inspect in Full View before allowing.")
+                    .font(.caption2)
+                    .foregroundStyle(PocketTheme.warn)
+                    .accessibilityIdentifier("nativeHome.approval.truncatedNotice.\(item.sessionID)")
+            }
+
             HStack(spacing: 8) {
-                if item.canDecideDirectly {
+                if !item.canDecideDirectly || item.hasQuestions {
+                    Button {
+                        onOpenWebRoute(item.route, .fullWebView)
+                    } label: {
+                        Label("Review in Full View", systemImage: "arrow.up.right.square")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("nativeHome.approval.openFullView.\(item.sessionID)")
+                } else if !item.allowsInlineApproval {
+                    // Truncated input: strictly disable Allow and offer only Deny + Full View.
+                    Button(role: .destructive) {
+                        HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                        Task {
+                            _ = await homeStore.resolveApproval(
+                                itemID: item.id,
+                                allow: false,
+                                explicitUserAction: true,
+                                profile: profile
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                            Text("Deny")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(PocketTheme.danger)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.danger.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || appLock.isLocked)
+                    .accessibilityIdentifier("nativeHome.approval.deny.\(item.sessionID)")
+
+                    Button {
+                        onOpenWebRoute(item.route, .fullWebView)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption2.weight(.bold))
+                            Text("Full View")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nativeHome.approval.openFullView.\(item.sessionID)")
+                } else {
                     Button {
                         HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                         Task {
@@ -366,15 +486,6 @@ public struct NativeHomeView: View {
                     .buttonStyle(.plain)
                     .disabled(isBusy || appLock.isLocked)
                     .accessibilityIdentifier("nativeHome.approval.deny.\(item.sessionID)")
-                } else {
-                    Button {
-                        onOpenWebRoute(item.route, .fullWebView)
-                    } label: {
-                        Label("Review in Full View", systemImage: "arrow.up.right.square")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
                 Spacer()
                 if isBusy {

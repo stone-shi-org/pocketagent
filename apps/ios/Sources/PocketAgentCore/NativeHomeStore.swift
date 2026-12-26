@@ -391,8 +391,14 @@ public final class NativeHomeStore: ObservableObject {
         guard let item = pendingApprovals.first(where: { $0.id == itemID }) else {
             return .notPending
         }
-        guard item.canDecideDirectly else {
-            return .requiresInApp(route: item.route)
+        if allow {
+            guard item.allowsInlineApproval else {
+                return .requiresInApp(route: item.route)
+            }
+        } else {
+            guard item.canDecideDirectly else {
+                return .requiresInApp(route: item.route)
+            }
         }
         guard !inFlightActionIDs.contains(itemID) else {
             return .failed("Approval decision already in progress.")

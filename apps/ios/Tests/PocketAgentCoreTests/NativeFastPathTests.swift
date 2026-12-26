@@ -675,17 +675,20 @@ final class NativeFastPathTests: XCTestCase {
         }
         """
         let frame = NativeStructuredWSFrame.parse(text: attachedJSON)
-        guard case .attached(let status, let busy, let epoch, let replay, let pending) = frame else {
+        guard case .attached(let status, let busy, let epoch, let replay, let pending, let replayTruncated) = frame else {
             return XCTFail("Expected .attached frame")
         }
         XCTAssertEqual(status, "running")
         XCTAssertTrue(busy)
         XCTAssertEqual(epoch, "ep-42")
         XCTAssertEqual(replay.count, 2)
+        XCTAssertFalse(replayTruncated)
         XCTAssertEqual(pending.count, 1)
         XCTAssertEqual(pending[0].id, "perm-55")
         XCTAssertTrue(pending[0].canAllowForSession)
         XCTAssertFalse(pending[0].hasQuestions)
+        XCTAssertFalse(pending[0].isInputTruncated)
+        XCTAssertTrue(pending[0].allowsInlineApproval)
     }
 
     func testNativeChatClient401HandoffOnHistoryAndSSE() async throws {
@@ -1009,4 +1012,626 @@ final class NativeFastPathTests: XCTestCase {
         XCTAssertEqual(mockService.mockSocket.sentPrompts.count, 1)
         XCTAssertEqual(mockService.mockSocket.sentPrompts[0].text, "Check build logs")
     }
+
+    // MARK: 6. Rework Round 1 — WS Max Message Size, Reconnect & Approval Truncation Safety
+
+    func testStructuredWebSocketConfiguresMaximumMessageSizeForLargeReplayFrames() async throws {
+        // Server OUTPUT_BUFFER_BYTES max is 64 MiB (`apps/server/src/config/index.ts`).
+        XCTAssertGreaterThanOrEqual(
+            NativeChatProtocolConstants.wsMaxMessageBytes,
+            64 * 1024 * 1024,
+            "wsMaxMessageBytes must cover the server's 64 MiB maximum replay buffer"
+        )
+        XCTAssertEqual(NativeChatProtocolConstants.wsMaxMessageBytes, 72 * 1024 * 1024)
+
+        // Direct factory helper raises maximumMessageSize far above URLSessionWebSocketTask's 1 MiB default.
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let req = URLRequest(url: URL(string: "wss://hub.example.com/api/ws?v=21")!)
+        let configuredTask = NativeChatClient.makeConfiguredWebSocketTask(session: session, request: req)
+        XCTAssertEqual(configuredTask.maximumMessageSize, NativeChatProtocolConstants.wsMaxMessageBytes)
+        configuredTask.cancel()
+
+        // Full NativeChatClient -> URLSessionStructuredSocket path configures the task before starting.
+        let box = LockedIntBox()
+        let client = NativeChatClient(
+            transport: MockFastPathHTTPTransport(),
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_sid=ok"),
+            onWebSocketTaskCreated: { task in
+                box.set(task.maximumMessageSize)
+            }
+        )
+        let profile = try Self.makeProfile(url: "https://hub.example.com", kind: .standalone)
+        let socket = try await client.connectStructuredSession(
+            profile: profile,
+            sessionID: "sess-big",
+            hostID: nil,
+            afterSeq: nil,
+            epoch: nil,
+            onFrame: { _ in },
+            onClosed: { _ in }
+        )
+        socket.close()
+        XCTAssertEqual(box.get(), NativeChatProtocolConstants.wsMaxMessageBytes)
+    }
+
+    func testReconnectBackoffPolicyDoublesAndCapsSafely() {
+        let policy = NativeChatReconnectBackoffPolicy(
+            baseDelayNs: 1_000_000_000,
+            maxDelayNs: 30_000_000_000
+        )
+        XCTAssertEqual(policy.delayNanoseconds(forAttempt: 1), 1_000_000_000)
+        XCTAssertEqual(policy.delayNanoseconds(forAttempt: 2), 2_000_000_000)
+        XCTAssertEqual(policy.delayNanoseconds(forAttempt: 3), 4_000_000_000)
+        XCTAssertEqual(policy.delayNanoseconds(forAttempt: 4), 8_000_000_000)
+        XCTAssertEqual(policy.delayNanoseconds(forAttempt: 5), 16_000_000_000)
+        XCTAssertEqual(policy.delayNanoseconds(forAttempt: 6), 30_000_000_000)
+        XCTAssertEqual(policy.delayNanoseconds(forAttempt: 100), 30_000_000_000)
+    }
+
+    @MainActor
+    func testStructuredSessionReconnectsAfterDropResumesAfterSeqAndResetsOnEpochChange() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let service = ReconnectableMockChatService()
+        let fastBackoff = NativeChatReconnectBackoffPolicy(
+            baseDelayNs: 15_000_000,
+            maxDelayNs: 60_000_000
+        )
+        let store = NativeChatStore(service: service, reconnectBackoff: fastBackoff)
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "sess-live",
+            hostID: nil,
+            title: "Build",
+            agentDisplayName: "Claude Code",
+            cwd: "/repo",
+            isLive: true
+        )
+
+        // Connection 1 attaches at epoch "ep-1" with seq 1..2.
+        service.enqueueConnectScript { _, _ in
+            (
+                .attached(
+                    status: "running",
+                    busy: false,
+                    epoch: "ep-1",
+                    replayEvents: [
+                        SequencedNativeChatEvent(seq: 1, event: .userPrompt(id: "u1", text: "First", attachmentNames: [])),
+                        SequencedNativeChatEvent(seq: 2, event: .text(id: "a1", text: "Hello", interim: false)),
+                    ],
+                    pendingPermissions: [],
+                    replayTruncated: false
+                ),
+                nil
+            )
+        }
+        // Connection 2 resumes same epoch with overlapping seq 2 (must dedupe) + new seq 3.
+        service.enqueueConnectScript { _, _ in
+            (
+                .attached(
+                    status: "running",
+                    busy: false,
+                    epoch: "ep-1",
+                    replayEvents: [
+                        SequencedNativeChatEvent(seq: 2, event: .text(id: "a1", text: "Hello", interim: false)),
+                        SequencedNativeChatEvent(seq: 3, event: .text(id: "a2", text: "After reconnect", interim: false)),
+                    ],
+                    pendingPermissions: [],
+                    replayTruncated: false
+                ),
+                nil
+            )
+        }
+        // Connection 3 comes back on a NEW epoch "ep-2" (server restart) -> must reset stale timeline!
+        service.enqueueConnectScript { _, _ in
+            (
+                .attached(
+                    status: "running",
+                    busy: false,
+                    epoch: "ep-2",
+                    replayEvents: [
+                        SequencedNativeChatEvent(seq: 1, event: .text(id: "a-fresh", text: "Fresh epoch", interim: false)),
+                    ],
+                    pendingPermissions: [],
+                    replayTruncated: true
+                ),
+                nil
+            )
+        }
+
+        await store.open(target: target, profile: profile)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(store.isConnectedStream)
+        XCTAssertEqual(store.timeline.count, 2)
+        XCTAssertEqual(service.connectCalls.count, 1)
+        XCTAssertNil(service.connectCalls[0].afterSeq)
+
+        // Simulate socket drop -> backoff triggers connection 2 with afterSeq=2, epoch="ep-1".
+        service.dropLatestSocket(error: .networkError("Connection reset"))
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertEqual(service.connectCalls.count, 2)
+        XCTAssertEqual(service.connectCalls[1].afterSeq, 2)
+        XCTAssertEqual(service.connectCalls[1].epoch, "ep-1")
+        XCTAssertTrue(store.isConnectedStream)
+        XCTAssertFalse(store.isReconnecting)
+        // Seq 2 was deduplicated; only u1, a1, a2 exist.
+        XCTAssertEqual(store.timeline.count, 3)
+
+        // Verify sending works again on the reconnected socket.
+        store.draftText = "Next step"
+        await store.sendDraft(profile: profile)
+        XCTAssertEqual(service.latestSocket?.sentPrompts.last?.text, "Next step")
+
+        // Drop again -> connection 3 arrives with epoch "ep-2", clearing stale "ep-1" timeline.
+        service.dropLatestSocket(error: .networkError("Server restarted"))
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertEqual(service.connectCalls.count, 3)
+        XCTAssertEqual(service.connectCalls[2].afterSeq, 3)
+        XCTAssertEqual(service.connectCalls[2].epoch, "ep-1")
+        XCTAssertTrue(store.isConnectedStream)
+        XCTAssertEqual(store.timeline.count, 1)
+        if case .message(let id, .assistant, let text, _, _, _) = store.timeline[0] {
+            XCTAssertEqual(id, "a-fresh")
+            XCTAssertEqual(text, "Fresh epoch")
+        } else {
+            XCTFail("Expected reset timeline containing only ep-2 message")
+        }
+    }
+
+    @MainActor
+    func testPlannerObserverReconnectRefetchesHistoryWithoutDuplicatesAndRecoversApproval() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let service = ReconnectableMockChatService()
+        let fastBackoff = NativeChatReconnectBackoffPolicy(
+            baseDelayNs: 15_000_000,
+            maxDelayNs: 60_000_000
+        )
+        let store = NativeChatStore(service: service, reconnectBackoff: fastBackoff)
+        let target = FastPathTargetSelection.plannerChat(
+            chatID: "chat-reconnect",
+            hostID: nil,
+            title: "Ops",
+            workspaceName: "Default"
+        )
+
+        let missedApproval = NativeChatApprovalRequest(
+            id: "ap-missed",
+            toolName: "exec_command",
+            title: "Deploy release",
+            inputSummary: "pnpm release"
+        )
+        service.setHistorySequence([
+            [
+                .userPrompt(id: "u1", text: "Ship it", attachmentNames: []),
+                .text(id: "a1", text: "Checking...", interim: false),
+                .turnComplete(isError: false, durationMs: 100, inputTokens: 10, outputTokens: 5, costUsd: nil, completedAtMs: nil),
+            ],
+            [
+                .userPrompt(id: "u1", text: "Ship it", attachmentNames: []),
+                .text(id: "a1", text: "Checking...", interim: false),
+                .turnComplete(isError: false, durationMs: 100, inputTokens: 10, outputTokens: 5, costUsd: nil, completedAtMs: nil),
+                .text(id: "a2", text: "Approval required.", interim: false),
+                .permissionRequest(missedApproval),
+            ],
+        ])
+        // First SSE observer fails with network error; second stays connected.
+        service.setSSEScript([.fail(.networkError("Wi-Fi dropped")), .hold])
+
+        await store.open(target: target, profile: profile)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // Should have fetched history twice (initial + reconnect) and re-attached SSE twice.
+        XCTAssertEqual(service.historyFetchCount, 2)
+        XCTAssertEqual(service.sseSubscribeCount, 2)
+        XCTAssertTrue(store.isConnectedStream)
+        XCTAssertFalse(store.isReconnecting)
+        // Zero duplicate timeline items (u1, a1, turnFooter, a2 = 4 items).
+        XCTAssertEqual(store.timeline.count, 4)
+        // Missed approval request was recovered from refetched history!
+        XCTAssertEqual(store.pendingApprovals.map(\.id), ["ap-missed"])
+
+        // Foreground + network recovery triggers reconnect cleanly without duplicating messages.
+        store.handleSceneDidEnterBackground()
+        store.handleSceneDidBecomeActive(profile: profile)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertGreaterThanOrEqual(service.historyFetchCount, 3)
+        XCTAssertEqual(store.timeline.count, 4)
+    }
+
+    @MainActor
+    func testNoReconnectWhileLockedAndCancelOnClearOrLogoutOrSwitch() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let service = ReconnectableMockChatService()
+        let slowBackoff = NativeChatReconnectBackoffPolicy(
+            baseDelayNs: 40_000_000,
+            maxDelayNs: 80_000_000
+        )
+        let store = NativeChatStore(service: service, reconnectBackoff: slowBackoff)
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "sess-lock",
+            hostID: nil,
+            title: "Sensitive",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            isLive: true
+        )
+
+        service.enqueueConnectScript { _, _ in
+            (.attached(status: "running", busy: false, epoch: "ep-1", replayEvents: [], pendingPermissions: [], replayTruncated: false), nil)
+        }
+        await store.open(target: target, profile: profile)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(service.connectCalls.count, 1)
+
+        // Drop socket to schedule backoff reconnect, then immediately engage App Lock.
+        service.dropLatestSocket(error: .networkError("Drop"))
+        try await Task.sleep(nanoseconds: 10_000_000)
+        XCTAssertTrue(store.isReconnecting)
+
+        store.setLocked(true)
+        XCTAssertNil(store.target)
+        XCTAssertFalse(store.isReconnecting)
+
+        // Foreground & network-online triggers while locked MUST NOT reconnect.
+        store.handleSceneDidBecomeActive(profile: profile)
+        store.handleNetworkPathChanged(isOnline: true, profile: profile)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(service.connectCalls.count, 1, "App Lock must cancel pending reconnect and refuse foreground/network triggers")
+
+        // Even after unlock, wiped state stays wiped (no phantom reconnect).
+        store.setLocked(false)
+        store.handleSceneDidBecomeActive(profile: profile)
+        store.handleNetworkPathChanged(isOnline: true, profile: profile)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(service.connectCalls.count, 1)
+
+        // Re-open, drop to schedule reconnect, then call clearAll() -> pending reconnect cancelled!
+        service.enqueueConnectScript { _, _ in
+            (.attached(status: "running", busy: false, epoch: "ep-1", replayEvents: [], pendingPermissions: [], replayTruncated: false), nil)
+        }
+        await store.open(target: target, profile: profile)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(service.connectCalls.count, 2)
+
+        service.dropLatestSocket(error: .networkError("Drop 2"))
+        try await Task.sleep(nanoseconds: 10_000_000)
+        store.clearAll()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(service.connectCalls.count, 2, "clearAll() must cancel any scheduled reconnect")
+    }
+
+    @MainActor
+    func testApprovalCardTruncationFlagDisablesAllowAndPermitsDenyAndFullView() async throws {
+        // 1. Medium-long command (600 chars, previously truncated at 240) is now preserved in full!
+        let mediumCmd = String(repeating: "echo step && ", count: 46) + "echo done"
+        XCTAssertGreaterThan(mediumCmd.count, 500)
+        let mediumEvent = NativeChatEventParser.parse(dictionary: [
+            "kind": "permission_request",
+            "id": "ap-med",
+            "toolName": "Bash",
+            "title": "Run build steps",
+            "input": ["command": mediumCmd],
+            "rememberScopes": ["workspace", "global"],
+        ])
+        guard case .permissionRequest(let medReq) = mediumEvent else {
+            return XCTFail("Expected permissionRequest")
+        }
+        XCTAssertEqual(medReq.inputSummary, mediumCmd)
+        XCTAssertFalse(medReq.isInputTruncated)
+        XCTAssertEqual(medReq.inputTotalChars, mediumCmd.count)
+        XCTAssertTrue(medReq.allowsInlineApproval)
+
+        // 2. Oversized command (> 16 KiB) with hidden dangerous tail is flagged truncated & disables Allow!
+        let hugeCmd = String(repeating: "a", count: NativeChatProtocolConstants.maxApprovalInputChars + 250) + "; rm -rf /"
+        let hugeEvent = NativeChatEventParser.parse(dictionary: [
+            "kind": "permission_request",
+            "id": "ap-huge",
+            "toolName": "Bash",
+            "title": "Run long script",
+            "input": ["command": hugeCmd],
+            "canAllowForSession": true,
+            "rememberScopes": ["workspace", "global"],
+        ])
+        guard case .permissionRequest(let hugeReq) = hugeEvent else {
+            return XCTFail("Expected huge permissionRequest")
+        }
+        XCTAssertTrue(hugeReq.isInputTruncated)
+        XCTAssertEqual(hugeReq.inputTotalChars, hugeCmd.count)
+        XCTAssertFalse(hugeReq.allowsInlineApproval)
+
+        // 3. NativeChatStore strictly refuses ALL allow choices on truncated approvals (never sends to server)
+        //    and routes to Full View, while still permitting immediate explicit Deny!
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let mockService = MockNativeChatService()
+        let store = NativeChatStore(service: mockService)
+        var handoffRoute: String?
+        store.onRequiresFullView = { route in handoffRoute = route }
+
+        let target = FastPathTargetSelection.plannerChat(
+            chatID: "chat-trunc",
+            hostID: "dev01",
+            title: "Audit",
+            workspaceName: "Default"
+        )
+        await store.open(target: target, profile: profile)
+        store.applyEvent(.permissionRequest(hugeReq), source: .activeTurn)
+
+        for disallowedChoice in [NativeChatApprovalChoice.allowOnce, .allowWorkspace, .allowGlobal, .allowSession] {
+            handoffRoute = nil
+            let ok = await store.resolveApproval(
+                approvalID: "ap-huge",
+                choice: disallowedChoice,
+                explicitUserAction: true,
+                profile: profile
+            )
+            XCTAssertFalse(ok, "Truncated approval must refuse \(disallowedChoice)")
+            XCTAssertEqual(handoffRoute, "#/h/dev01/planner/chat-trunc")
+            XCTAssertTrue(mockService.resolvedApprovals.isEmpty)
+        }
+
+        // Explicit Deny STILL succeeds immediately on truncated approval!
+        let denied = await store.resolveApproval(
+            approvalID: "ap-huge",
+            choice: .deny,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertTrue(denied)
+        XCTAssertEqual(mockService.resolvedApprovals.count, 1)
+        XCTAssertEqual(mockService.resolvedApprovals[0].choice, .deny)
+    }
+
+    @MainActor
+    func testNativeHomePendingApprovalEnrichmentAndTruncatedAllowDisabled() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let hugeCommand = String(repeating: "x", count: NativeChatProtocolConstants.maxApprovalInputChars + 100)
+        let transport = MockFastPathHTTPTransport()
+        transport.dataHandler = { request, _ in
+            let url = request.url!
+            switch url.path {
+            case "/api/planner/chats":
+                return (Data(#"{"chats":[{"id":"c-safe","workspaceName":"Ops","title":"Safe Chat","awaitingApproval":true,"pendingApprovalId":"ap-safe"},{"id":"c-huge","workspaceName":"Ops","title":"Huge Chat","awaitingApproval":true,"pendingApprovalId":"ap-huge"}]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case "/api/planner/chats/c-safe/history":
+                return (Data(#"{"events":[{"kind":"permission_request","id":"ap-safe","toolName":"exec_command","displayName":"Shell Exec","title":"Run tests","input":{"command":"pnpm test"}}]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case "/api/planner/chats/c-huge/history":
+                let payload = try JSONSerialization.data(withJSONObject: [
+                    "events": [[
+                        "kind": "permission_request",
+                        "id": "ap-huge",
+                        "toolName": "exec_command",
+                        "displayName": "Shell Exec",
+                        "title": "Run huge script",
+                        "input": ["command": hugeCommand],
+                    ]],
+                ])
+                return (payload, Self.makeHTTPResponse(url: url, status: 200))
+            default:
+                return (Data(#"{"sessions":[],"projects":[],"vaults":[]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            }
+        }
+        transport.sseHandler = { request, _, _ in
+            Self.makeHTTPResponse(url: request.url!, status: 200)
+        }
+
+        let client = NativeFleetClient(
+            transport: transport,
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_sid=ok")
+        )
+        let store = NativeHomeStore(service: client)
+        await store.refresh(for: profile)
+
+        XCTAssertEqual(store.pendingApprovals.count, 2)
+        let safeItem = try XCTUnwrap(store.pendingApprovals.first(where: { $0.approvalID == "ap-safe" }))
+        let hugeItem = try XCTUnwrap(store.pendingApprovals.first(where: { $0.approvalID == "ap-huge" }))
+
+        XCTAssertEqual(safeItem.toolName, "Shell Exec")
+        XCTAssertEqual(safeItem.inputPreview, "pnpm test")
+        XCTAssertFalse(safeItem.isInputTruncated)
+        XCTAssertTrue(safeItem.allowsInlineApproval)
+
+        XCTAssertEqual(hugeItem.toolName, "Shell Exec")
+        XCTAssertTrue(hugeItem.isInputTruncated)
+        XCTAssertFalse(hugeItem.allowsInlineApproval)
+
+        // Allow on truncated home approval MUST refuse and route to Full View without hitting POST.
+        let allowTruncOutcome = await store.resolveApproval(
+            itemID: hugeItem.id,
+            allow: true,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(allowTruncOutcome, .requiresInApp(route: "#/planner/c-huge"))
+        XCTAssertFalse(transport.paths().contains("/api/planner/chats/c-huge/approvals/ap-huge"))
+
+        // Deny on truncated home approval succeeds immediately.
+        let denyTruncOutcome = await store.resolveApproval(
+            itemID: hugeItem.id,
+            allow: false,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(denyTruncOutcome, .resolved(approvalID: "ap-huge", decision: .deny))
+    }
+}
+
+// MARK: - Reconnect Test Doubles
+
+private final class LockedIntBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int?
+
+    func set(_ newValue: Int) {
+        lock.withLock { value = newValue }
+    }
+
+    func get() -> Int? {
+        lock.withLock { value }
+    }
+}
+
+private final class ReconnectableMockChatService: NativeChatService, @unchecked Sendable {
+    struct ConnectCall: Sendable {
+        let sessionID: String
+        let afterSeq: Int?
+        let epoch: String?
+    }
+
+    enum SSEStep: Sendable {
+        case fail(NativeChatError)
+        case hold
+    }
+
+    private let lock = NSLock()
+    private var _connectCalls: [ConnectCall] = []
+    private var _connectScripts: [@Sendable (Int?, String?) -> (NativeStructuredWSFrame?, NativeChatError?)] = []
+    private var _latestOnClosed: (@Sendable (NativeChatError?) -> Void)?
+    private var _latestSocket: MockStructuredSocket?
+    private var _historySequence: [[NativeChatEvent]] = []
+    private var _historyFetchCount = 0
+    private var _sseSteps: [SSEStep] = []
+    private var _sseSubscribeCount = 0
+
+    var connectCalls: [ConnectCall] { lock.withLock { _connectCalls } }
+    var latestSocket: MockStructuredSocket? { lock.withLock { _latestSocket } }
+    var historyFetchCount: Int { lock.withLock { _historyFetchCount } }
+    var sseSubscribeCount: Int { lock.withLock { _sseSubscribeCount } }
+
+    func enqueueConnectScript(_ script: @escaping @Sendable (Int?, String?) -> (NativeStructuredWSFrame?, NativeChatError?)) {
+        lock.withLock { _connectScripts.append(script) }
+    }
+
+    func setHistorySequence(_ seq: [[NativeChatEvent]]) {
+        lock.withLock { _historySequence = seq }
+    }
+
+    func setSSEScript(_ steps: [SSEStep]) {
+        lock.withLock { _sseSteps = steps }
+    }
+
+    func dropLatestSocket(error: NativeChatError?) {
+        let cb: (@Sendable (NativeChatError?) -> Void)? = lock.withLock {
+            let fn = _latestOnClosed
+            _latestOnClosed = nil
+            return fn
+        }
+        cb?(error)
+    }
+
+    private func nextHistory() -> [NativeChatEvent] {
+        lock.withLock {
+            let idx = _historyFetchCount
+            _historyFetchCount += 1
+            guard !_historySequence.isEmpty else { return [] }
+            return _historySequence[min(idx, _historySequence.count - 1)]
+        }
+    }
+
+    private func nextSSEStep() -> SSEStep {
+        lock.withLock {
+            let idx = _sseSubscribeCount
+            _sseSubscribeCount += 1
+            guard !_sseSteps.isEmpty else { return .hold }
+            return _sseSteps[min(idx, _sseSteps.count - 1)]
+        }
+    }
+
+    private func recordConnect(
+        sessionID: String,
+        afterSeq: Int?,
+        epoch: String?,
+        onClosed: @escaping @Sendable (NativeChatError?) -> Void
+    ) -> (MockStructuredSocket, (@Sendable (Int?, String?) -> (NativeStructuredWSFrame?, NativeChatError?))?) {
+        lock.withLock {
+            let idx = _connectCalls.count
+            _connectCalls.append(ConnectCall(sessionID: sessionID, afterSeq: afterSeq, epoch: epoch))
+            let sock = MockStructuredSocket()
+            _latestSocket = sock
+            _latestOnClosed = onClosed
+            let script = idx < _connectScripts.count ? _connectScripts[idx] : nil
+            return (sock, script)
+        }
+    }
+
+    func fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) async throws -> [NativeChatEvent] {
+        nextHistory()
+    }
+
+    func subscribePlannerEvents(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {
+        switch nextSSEStep() {
+        case .fail(let err):
+            throw err
+        case .hold:
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+    }
+
+    func sendPlannerMessage(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String],
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func queuePlannerMessage(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String]
+    ) async throws -> Int { 1 }
+
+    func resolvePlannerApproval(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        approvalID: String,
+        choice: NativeChatApprovalChoice,
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func interruptPlannerChat(profile: ServerProfile, chatID: String, hostID: String?) async throws {}
+
+    func resolveSessionPermission(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        requestID: String,
+        choice: NativeChatApprovalChoice
+    ) async throws {}
+
+    func connectStructuredSession(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        afterSeq: Int?,
+        epoch: String?,
+        onFrame: @escaping @Sendable (NativeStructuredWSFrame) -> Void,
+        onClosed: @escaping @Sendable (NativeChatError?) -> Void
+    ) async throws -> NativeStructuredSessionSocket {
+        let (sock, script) = recordConnect(sessionID: sessionID, afterSeq: afterSeq, epoch: epoch, onClosed: onClosed)
+        if let script {
+            let (frame, err) = script(afterSeq, epoch)
+            if let err { throw err }
+            if let frame { onFrame(frame) }
+        }
+        return sock
+    }
+
+    func uploadAttachment(
+        profile: ServerProfile,
+        hostID: String?,
+        fileName: String,
+        mimeType: String,
+        data: Data
+    ) async throws -> String { "att_mock" }
+
+    func markRead(profile: ServerProfile, target: FastPathTargetSelection) async {}
 }

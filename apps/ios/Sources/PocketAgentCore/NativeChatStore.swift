@@ -369,6 +369,36 @@ public enum NativeCodeHighlighter {
     }
 }
 
+/// Capped exponential backoff schedule for reconnecting dropped streaming chat
+/// connections (structured coding-session WebSockets and Pocket Agent SSE observers).
+public struct NativeChatReconnectBackoffPolicy: Equatable, Sendable {
+    public static let `default` = NativeChatReconnectBackoffPolicy(
+        baseDelayNs: 1_000_000_000,   // 1 second
+        maxDelayNs: 30_000_000_000    // 30 seconds cap
+    )
+
+    public let baseDelayNs: UInt64
+    public let maxDelayNs: UInt64
+
+    public init(
+        baseDelayNs: UInt64 = 1_000_000_000,
+        maxDelayNs: UInt64 = 30_000_000_000
+    ) {
+        self.baseDelayNs = max(1, baseDelayNs)
+        self.maxDelayNs = max(self.baseDelayNs, maxDelayNs)
+    }
+
+    /// Returns the delay for 1-indexed `attempt` (`base * 2^(attempt-1)` capped at `maxDelayNs`).
+    public func delayNanoseconds(forAttempt attempt: Int) -> UInt64 {
+        guard attempt > 1 else { return min(baseDelayNs, maxDelayNs) }
+        let shift = min(attempt - 1, 30)
+        let factor = UInt64(1) << shift
+        let (product, overflow) = baseDelayNs.multipliedReportingOverflow(by: factor)
+        if overflow { return maxDelayNs }
+        return min(product, maxDelayNs)
+    }
+}
+
 // MARK: - Strictly Memory-Only Streaming Chat Store
 
 /// Observable store driving `NativeChatView` for both Pocket Agent chats and
@@ -390,6 +420,8 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var isStreaming: Bool = false
     @Published public private(set) var isSending: Bool = false
     @Published public private(set) var isConnectedStream: Bool = false
+    @Published public private(set) var isReconnecting: Bool = false
+    @Published public private(set) var reconnectAttempt: Int = 0
     @Published public private(set) var sessionIsLive: Bool = true
     @Published public private(set) var queuedPromptCount: Int = 0
     @Published public private(set) var errorMessage: String?
@@ -407,20 +439,33 @@ public final class NativeChatStore: ObservableObject {
     public var onApprovalHaptic: (@MainActor (NativeHapticStyle) -> Void)?
 
     private let service: NativeChatService
+    private let reconnectBackoff: NativeChatReconnectBackoffPolicy
+    private var activeProfile: ServerProfile?
     private var stateGeneration: UInt64 = 0
+    private var activeConnectionID: UInt64 = 0
     private var seenEventKeys: Set<String> = []
     private var activePlannerPostStreams: Int = 0
     private var observerTask: Task<Void, Never>?
     private var activeTurnTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var structuredSocket: NativeStructuredSessionSocket?
     private var lastStructuredSeq: Int = 0
     private var lastStructuredEpoch: String?
+    private var hasAttachedStructuredOnce: Bool = false
+    private var didEnterBackground: Bool = false
+    private var isNetworkOnline: Bool = true
+    private var isStreamClosedForSessionEnd: Bool = false
 
-    public init(service: NativeChatService) {
+    public init(
+        service: NativeChatService,
+        reconnectBackoff: NativeChatReconnectBackoffPolicy = .default
+    ) {
         self.service = service
+        self.reconnectBackoff = reconnectBackoff
     }
 
     deinit {
+        reconnectTask?.cancel()
         observerTask?.cancel()
         activeTurnTask?.cancel()
         structuredSocket?.close()
@@ -449,7 +494,9 @@ public final class NativeChatStore: ObservableObject {
 
     public func clearAll() {
         stateGeneration &+= 1
+        activeConnectionID &+= 1
         teardownActiveStreams()
+        activeProfile = nil
         target = nil
         timeline = []
         pendingApprovals = []
@@ -459,6 +506,8 @@ public final class NativeChatStore: ObservableObject {
         isStreaming = false
         isSending = false
         isConnectedStream = false
+        isReconnecting = false
+        reconnectAttempt = 0
         sessionIsLive = true
         queuedPromptCount = 0
         errorMessage = nil
@@ -468,6 +517,9 @@ public final class NativeChatStore: ObservableObject {
         stagedAttachments = []
         lastStructuredSeq = 0
         lastStructuredEpoch = nil
+        hasAttachedStructuredOnce = false
+        didEnterBackground = false
+        isStreamClosedForSessionEnd = false
     }
 
     public func setLocked(_ locked: Bool) {
@@ -494,6 +546,92 @@ public final class NativeChatStore: ObservableObject {
         clearAll()
     }
 
+    /// Cancels live SSE/WS streams and any scheduled reconnect when `NativeChatView`
+    /// disappears for `targetID` so dismissed chats never leak background tasks.
+    public func disconnectStreamsForDisappear(targetID: String) {
+        guard target?.id == targetID else { return }
+        activeConnectionID &+= 1
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        observerTask?.cancel()
+        observerTask = nil
+        structuredSocket?.close()
+        structuredSocket = nil
+        isConnectedStream = false
+        isReconnecting = false
+        reconnectAttempt = 0
+    }
+
+    /// Notes that the hosting scene moved to the background so returning to the
+    /// foreground re-establishes potentially OS-suspended half-open streams.
+    public func handleSceneDidEnterBackground() {
+        didEnterBackground = true
+    }
+
+    /// Triggered when the hosting scene returns to `.active` (foreground).
+    /// Strictly gated by `AppLockPolicy`: never reconnects while locked or wiped.
+    public func handleSceneDidBecomeActive(profile: ServerProfile?) {
+        let wasBackgrounded = didEnterBackground
+        didEnterBackground = false
+
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              !requiresWebLogin,
+              !isStreamClosedForSessionEnd,
+              let currentTarget = target,
+              let effectiveProfile = profile ?? activeProfile else {
+            cancelPendingReconnect()
+            return
+        }
+        guard isNetworkOnline else { return }
+
+        let needsReconnect: Bool
+        switch currentTarget {
+        case .plannerChat:
+            needsReconnect = wasBackgrounded || !isConnectedStream || isReconnecting || observerTask == nil
+        case .codingSession:
+            needsReconnect = sessionIsLive && (wasBackgrounded || !isConnectedStream || isReconnecting || structuredSocket == nil)
+        case .conversation:
+            needsReconnect = false
+        }
+        if needsReconnect {
+            triggerImmediateReconnect(profile: effectiveProfile)
+        }
+    }
+
+    /// Triggered by `NetworkPathObserver` when reachability or active interface
+    /// changes (Wi-Fi <-> cellular <-> VPN/Tailscale).
+    /// Strictly gated by `AppLockPolicy`: never reconnects while locked or wiped.
+    public func handleNetworkPathChanged(isOnline: Bool, profile: ServerProfile?) {
+        isNetworkOnline = isOnline
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked) else {
+            cancelPendingReconnect()
+            return
+        }
+        if !isOnline {
+            cancelPendingReconnect()
+            isConnectedStream = false
+            return
+        }
+        guard !requiresWebLogin,
+              !isStreamClosedForSessionEnd,
+              let currentTarget = target,
+              let effectiveProfile = profile ?? activeProfile else {
+            return
+        }
+        switch currentTarget {
+        case .plannerChat:
+            triggerImmediateReconnect(profile: effectiveProfile)
+        case .codingSession where sessionIsLive:
+            triggerImmediateReconnect(profile: effectiveProfile)
+        default:
+            break
+        }
+    }
+
     // MARK: - Open & Stream
 
     public func open(
@@ -513,8 +651,10 @@ public final class NativeChatStore: ObservableObject {
 
         teardownActiveStreams()
         stateGeneration &+= 1
+        activeConnectionID &+= 1
         let capturedGen = stateGeneration
 
+        activeProfile = profile
         target = newTarget
         timeline = []
         pendingApprovals = []
@@ -524,12 +664,17 @@ public final class NativeChatStore: ObservableObject {
         isStreaming = false
         isSending = false
         isConnectedStream = false
+        isReconnecting = false
+        reconnectAttempt = 0
         queuedPromptCount = 0
         errorMessage = nil
         requiresWebLogin = false
         inFlightApprovalIDs = []
         lastStructuredSeq = 0
         lastStructuredEpoch = nil
+        hasAttachedStructuredOnce = false
+        didEnterBackground = false
+        isStreamClosedForSessionEnd = false
         switch newTarget {
         case .plannerChat:
             sessionIsLive = true
@@ -556,6 +701,12 @@ public final class NativeChatStore: ObservableObject {
             errorMessage = err.errorDescription
             onUnauthorized?()
             return
+        } catch let err as NativeChatError where Self.isNotFoundError(err) {
+            guard !isLocked, stateGeneration == capturedGen else { return }
+            isLoadingHistory = false
+            isStreamClosedForSessionEnd = true
+            errorMessage = err.errorDescription
+            return
         } catch {
             guard !isLocked, stateGeneration == capturedGen else { return }
             isLoadingHistory = false
@@ -565,7 +716,13 @@ public final class NativeChatStore: ObservableObject {
         // Start live stream subscription for Pocket Agent chats or live structured sessions.
         switch newTarget {
         case .plannerChat(let chatID, let hostID, _, _, _):
-            startPlannerObserver(profile: profile, chatID: chatID, hostID: hostID, generation: capturedGen)
+            startPlannerObserver(
+                profile: profile,
+                chatID: chatID,
+                hostID: hostID,
+                generation: capturedGen,
+                refetchHistoryFirst: false
+            )
         case .codingSession(let sessionID, let hostID, _, _, _, let isLive, _) where isLive:
             await startStructuredSessionStream(
                 profile: profile,
@@ -814,6 +971,13 @@ public final class NativeChatStore: ObservableObject {
             return false
         }
         if approval.hasQuestions {
+            onRequiresFullView?(target.fullWebHashRoute)
+            return false
+        }
+        // If the command/tool input was truncated beyond what can be displayed inline,
+        // strictly refuse Allow / Always / Allow for Agent / Allow Globally so a hidden
+        // command tail can never be approved unseen. Deny remains allowed immediately.
+        if choice != .deny && !approval.allowsInlineApproval {
             onRequiresFullView?(target.fullWebHashRoute)
             return false
         }
@@ -1144,18 +1308,49 @@ public final class NativeChatStore: ObservableObject {
     public func applyStructuredWSFrame(_ frame: NativeStructuredWSFrame) {
         guard !isLocked else { return }
         switch frame {
-        case .attached(let status, let busy, let epoch, let replayEvents, let pending):
+        case .attached(let status, let busy, let epoch, let replayEvents, let pending, let replayTruncated):
             isConnectedStream = true
+            isReconnecting = false
+            reconnectAttempt = 0
+            errorMessage = nil
             sessionIsLive = (status == "running" || status == "starting")
+            if !sessionIsLive {
+                isStreamClosedForSessionEnd = true
+            }
             isStreaming = busy
-            if let epoch { lastStructuredEpoch = epoch }
+
+            let epochChanged = (lastStructuredEpoch != nil && epoch != nil && lastStructuredEpoch != epoch)
+            let needsReset = epochChanged || (replayTruncated && lastStructuredSeq > 0)
+            if needsReset {
+                lastStructuredSeq = 0
+                timeline = []
+                pendingApprovals = []
+                seenEventKeys = []
+            }
+            if let epoch {
+                lastStructuredEpoch = epoch
+            }
+
             for entry in replayEvents {
-                lastStructuredSeq = max(lastStructuredSeq, entry.seq)
+                if entry.seq > 0 && entry.seq <= lastStructuredSeq {
+                    continue
+                }
+                if entry.seq > 0 {
+                    lastStructuredSeq = entry.seq
+                }
                 applyEvent(entry.event, source: .structuredWS)
             }
-            for req in pending where !pendingApprovals.contains(where: { $0.id == req.id }) {
-                pendingApprovals.append(req)
+
+            if hasAttachedStructuredOnce || needsReset {
+                // On reconnect or epoch reset, `attached.pendingPermissions` is the
+                // server's authoritative live set (drops approvals resolved elsewhere).
+                pendingApprovals = pending
+            } else {
+                for req in pending where !pendingApprovals.contains(where: { $0.id == req.id }) {
+                    pendingApprovals.append(req)
+                }
             }
+            hasAttachedStructuredOnce = true
 
         case .agentEvent(let seq, let event):
             if seq > 0 && seq <= lastStructuredSeq {
@@ -1171,6 +1366,8 @@ public final class NativeChatStore: ObservableObject {
         case .exit:
             sessionIsLive = false
             isStreaming = false
+            isStreamClosedForSessionEnd = true
+            cancelPendingReconnect()
             finishAnyOpenStreamingMessage()
 
         case .error(let code, let message):
@@ -1178,9 +1375,11 @@ public final class NativeChatStore: ObservableObject {
                 clearAll()
                 requiresWebLogin = true
                 onUnauthorized?()
-            } else if code == "session_ended" || code == "terminated" {
+            } else if code == "session_ended" || code == "terminated" || code == "not_found" {
                 sessionIsLive = false
                 isStreaming = false
+                isStreamClosedForSessionEnd = true
+                cancelPendingReconnect()
             } else {
                 errorMessage = message
             }
@@ -1196,38 +1395,167 @@ public final class NativeChatStore: ObservableObject {
         }
     }
 
-    // MARK: - Private Stream Management
+    // MARK: - Private Stream Management & Reconnect
 
     private func startPlannerObserver(
         profile: ServerProfile,
         chatID: String,
         hostID: String?,
-        generation: UInt64
+        generation: UInt64,
+        refetchHistoryFirst: Bool
     ) {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              stateGeneration == generation,
+              !requiresWebLogin,
+              !isStreamClosedForSessionEnd else {
+            return
+        }
+        guard isNetworkOnline else {
+            isConnectedStream = false
+            isReconnecting = false
+            return
+        }
+
+        activeConnectionID &+= 1
+        let myConnID = activeConnectionID
         observerTask?.cancel()
         observerTask = Task { @MainActor [weak self] in
             guard let self else { return }
+
+            if refetchHistoryFirst {
+                guard let currentTarget = self.target else { return }
+                do {
+                    let history = try await self.service.fetchHistory(profile: profile, target: currentTarget)
+                    guard !Task.isCancelled,
+                          !self.isLocked,
+                          self.stateGeneration == generation,
+                          self.activeConnectionID == myConnID else {
+                        return
+                    }
+                    self.applyRefetchedPlannerHistory(history)
+                } catch let err as NativeChatError where err == .unauthorized {
+                    guard !self.isLocked, self.stateGeneration == generation, self.activeConnectionID == myConnID else { return }
+                    self.clearAll()
+                    self.requiresWebLogin = true
+                    self.onUnauthorized?()
+                    return
+                } catch let err as NativeChatError where Self.isNotFoundError(err) {
+                    guard !self.isLocked, self.stateGeneration == generation, self.activeConnectionID == myConnID else { return }
+                    self.isConnectedStream = false
+                    self.isReconnecting = false
+                    self.isStreamClosedForSessionEnd = true
+                    self.errorMessage = err.errorDescription
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled,
+                          !self.isLocked,
+                          self.stateGeneration == generation,
+                          self.activeConnectionID == myConnID else {
+                        return
+                    }
+                    self.isConnectedStream = false
+                    self.errorMessage = error.localizedDescription
+                    self.scheduleReconnect(generation: generation)
+                    return
+                }
+            }
+
+            guard !Task.isCancelled,
+                  !self.isLocked,
+                  AppLockPolicy.allowsFastPathNetworkActivity(isLocked: self.isLocked),
+                  self.stateGeneration == generation,
+                  self.activeConnectionID == myConnID else {
+                return
+            }
+
             self.isConnectedStream = true
+            self.isReconnecting = false
+            self.reconnectAttempt = 0
+            self.errorMessage = nil
+
+            let (stream, continuation) = AsyncStream<NativeChatEvent>.makeStream()
+            let consumer = Task { @MainActor [weak self] in
+                for await event in stream {
+                    guard let self,
+                          !self.isLocked,
+                          self.stateGeneration == generation,
+                          self.activeConnectionID == myConnID else {
+                        break
+                    }
+                    self.applyEvent(event, source: .observer)
+                }
+            }
+
             do {
                 try await self.service.subscribePlannerEvents(
                     profile: profile,
                     chatID: chatID,
                     hostID: hostID,
-                    onEvent: { [weak self] event in
-                        Task { @MainActor [weak self] in
-                            guard let self, !self.isLocked, self.stateGeneration == generation else { return }
-                            self.applyEvent(event, source: .observer)
-                        }
+                    onEvent: { event in
+                        continuation.yield(event)
                     }
                 )
+                continuation.finish()
+                await consumer.value
+
+                guard !Task.isCancelled,
+                      !self.isLocked,
+                      self.stateGeneration == generation,
+                      self.activeConnectionID == myConnID else {
+                    return
+                }
+                // Server or proxy closed the long-lived SSE observer; schedule reconnect.
+                self.isConnectedStream = false
+                self.scheduleReconnect(generation: generation)
             } catch let err as NativeChatError where err == .unauthorized {
-                guard !self.isLocked, self.stateGeneration == generation else { return }
+                continuation.finish()
+                await consumer.value
+                guard !self.isLocked, self.stateGeneration == generation, self.activeConnectionID == myConnID else { return }
                 self.clearAll()
                 self.requiresWebLogin = true
                 self.onUnauthorized?()
-            } catch {
-                guard !self.isLocked, self.stateGeneration == generation else { return }
+            } catch let err as NativeChatError where Self.isNotFoundError(err) {
+                continuation.finish()
+                await consumer.value
+                guard !self.isLocked, self.stateGeneration == generation, self.activeConnectionID == myConnID else { return }
                 self.isConnectedStream = false
+                self.isReconnecting = false
+                self.isStreamClosedForSessionEnd = true
+                self.errorMessage = err.errorDescription
+            } catch is CancellationError {
+                continuation.finish()
+                await consumer.value
+            } catch {
+                continuation.finish()
+                await consumer.value
+                guard !Task.isCancelled,
+                      !self.isLocked,
+                      self.stateGeneration == generation,
+                      self.activeConnectionID == myConnID else {
+                    return
+                }
+                self.isConnectedStream = false
+                self.scheduleReconnect(generation: generation)
+            }
+        }
+    }
+
+    private func applyRefetchedPlannerHistory(_ history: [NativeChatEvent]) {
+        if activePlannerPostStreams == 0 {
+            timeline = []
+            pendingApprovals = []
+            seenEventKeys = []
+            isStreaming = false
+            for event in history {
+                applyEvent(event, source: .history)
+            }
+        } else {
+            // Preserve the active POST streaming turn; only merge newly seen keyed events.
+            for event in history where event.deduplicationKey != nil {
+                applyEvent(event, source: .history)
             }
         }
     }
@@ -1238,6 +1566,25 @@ public final class NativeChatStore: ObservableObject {
         hostID: String?,
         generation: UInt64
     ) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              stateGeneration == generation,
+              !requiresWebLogin,
+              sessionIsLive,
+              !isStreamClosedForSessionEnd else {
+            return
+        }
+        guard isNetworkOnline else {
+            isConnectedStream = false
+            isReconnecting = false
+            return
+        }
+
+        activeConnectionID &+= 1
+        let myConnID = activeConnectionID
+        structuredSocket?.close()
+        structuredSocket = nil
+
         do {
             let socket = try await service.connectStructuredSession(
                 profile: profile,
@@ -1247,13 +1594,23 @@ public final class NativeChatStore: ObservableObject {
                 epoch: lastStructuredEpoch,
                 onFrame: { [weak self] frame in
                     Task { @MainActor [weak self] in
-                        guard let self, !self.isLocked, self.stateGeneration == generation else { return }
+                        guard let self,
+                              !self.isLocked,
+                              self.stateGeneration == generation,
+                              self.activeConnectionID == myConnID else {
+                            return
+                        }
                         self.applyStructuredWSFrame(frame)
                     }
                 },
                 onClosed: { [weak self] err in
                     Task { @MainActor [weak self] in
-                        guard let self, !self.isLocked, self.stateGeneration == generation else { return }
+                        guard let self,
+                              !self.isLocked,
+                              self.stateGeneration == generation,
+                              self.activeConnectionID == myConnID else {
+                            return
+                        }
                         self.isConnectedStream = false
                         self.structuredSocket = nil
                         if let err {
@@ -1261,30 +1618,170 @@ public final class NativeChatStore: ObservableObject {
                                 self.clearAll()
                                 self.requiresWebLogin = true
                                 self.onUnauthorized?()
-                            } else {
-                                self.errorMessage = err.errorDescription
+                                return
                             }
+                            if Self.isNonRetryableStreamError(err) {
+                                self.isStreamClosedForSessionEnd = true
+                                self.isReconnecting = false
+                                self.errorMessage = err.errorDescription
+                                return
+                            }
+                            self.errorMessage = err.errorDescription
+                        }
+                        if self.sessionIsLive && !self.isStreamClosedForSessionEnd {
+                            self.scheduleReconnect(generation: generation)
                         }
                     }
                 }
             )
-            guard !isLocked, stateGeneration == generation else {
+            guard !isLocked,
+                  stateGeneration == generation,
+                  activeConnectionID == myConnID else {
                 socket.close()
                 return
             }
             structuredSocket = socket
         } catch let err as NativeChatError where err == .unauthorized {
-            guard !isLocked, stateGeneration == generation else { return }
+            guard !isLocked, stateGeneration == generation, activeConnectionID == myConnID else { return }
             clearAll()
             requiresWebLogin = true
             onUnauthorized?()
+        } catch let err as NativeChatError where Self.isNonRetryableStreamError(err) {
+            guard !isLocked, stateGeneration == generation, activeConnectionID == myConnID else { return }
+            isConnectedStream = false
+            isReconnecting = false
+            isStreamClosedForSessionEnd = true
+            errorMessage = err.errorDescription
+        } catch is CancellationError {
+            return
         } catch {
-            guard !isLocked, stateGeneration == generation else { return }
+            guard !isLocked, stateGeneration == generation, activeConnectionID == myConnID else { return }
+            isConnectedStream = false
             errorMessage = error.localizedDescription
+            scheduleReconnect(generation: generation)
         }
     }
 
+    private func scheduleReconnect(generation: UInt64) {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              stateGeneration == generation,
+              !requiresWebLogin,
+              !isStreamClosedForSessionEnd,
+              isNetworkOnline,
+              let currentTarget = target,
+              let profile = activeProfile else {
+            cancelPendingReconnect()
+            return
+        }
+        switch currentTarget {
+        case .conversation:
+            return
+        case .codingSession where !sessionIsLive:
+            return
+        default:
+            break
+        }
+
+        reconnectTask?.cancel()
+        reconnectAttempt += 1
+        let delayNs = reconnectBackoff.delayNanoseconds(forAttempt: reconnectAttempt)
+        isReconnecting = true
+
+        reconnectTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isLocked,
+                  AppLockPolicy.allowsFastPathPresentation(isLocked: self.isLocked),
+                  AppLockPolicy.allowsFastPathNetworkActivity(isLocked: self.isLocked),
+                  self.stateGeneration == generation,
+                  !self.requiresWebLogin,
+                  !self.isStreamClosedForSessionEnd,
+                  self.isNetworkOnline,
+                  let latestTarget = self.target,
+                  let latestProfile = self.activeProfile else {
+                return
+            }
+            await self.performStreamReconnect(
+                target: latestTarget,
+                profile: latestProfile,
+                generation: generation
+            )
+        }
+    }
+
+    private func triggerImmediateReconnect(profile: ServerProfile) {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              !requiresWebLogin,
+              !isStreamClosedForSessionEnd,
+              isNetworkOnline,
+              let currentTarget = target else {
+            return
+        }
+        activeProfile = profile
+        let capturedGen = stateGeneration
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempt = 0
+        isReconnecting = true
+        reconnectTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isLocked,
+                  self.stateGeneration == capturedGen,
+                  let latestTarget = self.target,
+                  let latestProfile = self.activeProfile else {
+                return
+            }
+            await self.performStreamReconnect(
+                target: latestTarget,
+                profile: latestProfile,
+                generation: capturedGen
+            )
+        }
+    }
+
+    private func performStreamReconnect(
+        target currentTarget: FastPathTargetSelection,
+        profile: ServerProfile,
+        generation: UInt64
+    ) async {
+        switch currentTarget {
+        case .plannerChat(let chatID, let hostID, _, _, _):
+            startPlannerObserver(
+                profile: profile,
+                chatID: chatID,
+                hostID: hostID,
+                generation: generation,
+                refetchHistoryFirst: true
+            )
+        case .codingSession(let sessionID, let hostID, _, _, _, _, _) where sessionIsLive:
+            await startStructuredSessionStream(
+                profile: profile,
+                sessionID: sessionID,
+                hostID: hostID,
+                generation: generation
+            )
+        default:
+            isReconnecting = false
+        }
+    }
+
+    private func cancelPendingReconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
+    }
+
     private func teardownActiveStreams() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         observerTask?.cancel()
         observerTask = nil
         activeTurnTask?.cancel()
@@ -1321,5 +1818,19 @@ public final class NativeChatStore: ObservableObject {
     private static func isRequiresInApp(_ err: NativeChatError) -> Bool {
         if case .requiresInApp = err { return true }
         return false
+    }
+
+    private static func isNotFoundError(_ err: NativeChatError) -> Bool {
+        if case .notFound = err { return true }
+        return false
+    }
+
+    private static func isNonRetryableStreamError(_ err: NativeChatError) -> Bool {
+        switch err {
+        case .protocolMismatch, .notFound, .crossOriginRedirectRefused, .notConfigured, .appLocked:
+            return true
+        default:
+            return false
+        }
     }
 }
