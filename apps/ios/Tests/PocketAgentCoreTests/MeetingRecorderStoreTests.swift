@@ -1,5 +1,9 @@
 import XCTest
 @testable import PocketAgentCore
+#if canImport(UIKit)
+import AVFoundation
+@testable import PocketAgentUI
+#endif
 
 private struct FakeMeetingTranscoder: MeetingAudioTranscoder {
     let handler: @Sendable (URL) async throws -> (pcmData: Data, durationMs: Int)
@@ -86,6 +90,28 @@ private final class LockedCounter: @unchecked Sendable {
     }
 }
 
+private final class LockedBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) {
+        self.value = initial
+    }
+
+    var current: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+        set {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+    }
+}
+
 final class MeetingRecorderStoreTests: XCTestCase {
     private var tempRoot: URL!
     private var stagingDir: URL!
@@ -139,10 +165,10 @@ final class MeetingRecorderStoreTests: XCTestCase {
         )
         XCTAssertEqual(begun.chunk.index, 0)
         XCTAssertEqual(begun.chunk.startOffsetSeconds, 0)
-        XCTAssertEqual(begun.chunk.fileName, "chunk-0000.m4a")
+        XCTAssertEqual(begun.chunk.fileName, "chunk-0000.caf")
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.manifestFileURL.path))
 
-        // Write simulated M4A audio for chunk 0 and roll over at 5 minutes.
+        // Write simulated CAF audio for chunk 0 and roll over at 5 minutes.
         let fakeChunk0 = Data(repeating: 0xA1, count: 4096)
         try fakeChunk0.write(to: begun.fileURL)
 
@@ -157,7 +183,7 @@ final class MeetingRecorderStoreTests: XCTestCase {
         }
         XCTAssertEqual(chunk1.index, 1)
         XCTAssertEqual(chunk1.startOffsetSeconds, 300, accuracy: 0.01)
-        XCTAssertEqual(chunk1.fileName, "chunk-0001.m4a")
+        XCTAssertEqual(chunk1.fileName, "chunk-0001.caf")
         XCTAssertNotEqual(begun.chunk.idempotencyKey, chunk1.idempotencyKey)
 
         // Write chunk 1 and roll over to chunk 2.
@@ -795,4 +821,801 @@ final class MeetingRecorderStoreTests: XCTestCase {
         let text = body?["text"] as? String ?? ""
         XCTAssertTrue(text.contains("Part A. Part B."))
     }
+
+    // MARK: - 9. Undecodable Crash-Recovered Chunk Recovery (Finding 1)
+
+    func testCrashRecoveredUndecodableChunkInsertsPlaceholderDeletesBadChunkAndIngestsGoodChunks() async throws {
+        let store1 = MeetingRecorderStore(
+            stagingDirectoryURL: stagingDir,
+            chunkDurationSeconds: 300
+        )
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let begun = try store1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "eng-vault",
+            title: "Crash Interrupted Architecture Review",
+            destination: .inboxNote,
+            isLocked: false,
+            now: t0
+        )
+        try Data(repeating: 0x11, count: 2048).write(to: begun.fileURL)
+
+        let roll1 = try store1.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(300)
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll1 else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data(repeating: 0x22, count: 2048).write(to: chunk1URL)
+
+        let roll2 = try store1.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: chunk1.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(600)
+        )
+        guard case .continued(let chunk2, let chunk2URL) = roll2 else {
+            return XCTFail("Expected chunk 2")
+        }
+        // Simulate OS kill writing un-finalized / truncated garbage bytes into chunk 2 (never calling stopSession).
+        try Data("truncated-unfinalized-audio-missing-moov".utf8).write(to: chunk2URL)
+
+        // Relaunch store to trigger crash recovery.
+        let recoveredStore = MeetingRecorderStore(
+            stagingDirectoryURL: stagingDir,
+            chunkDurationSeconds: 300
+        )
+        let recovered = try XCTUnwrap(recoveredStore.session(id: begun.session.id))
+        XCTAssertEqual(recovered.state, .pendingUpload)
+        XCTAssertEqual(recovered.chunks.count, 3)
+        XCTAssertFalse(recovered.chunks[0].recoveredFromCrash)
+        XCTAssertFalse(recovered.chunks[1].recoveredFromCrash)
+        XCTAssertTrue(recovered.chunks[2].recoveredFromCrash)
+        XCTAssertEqual(recovered.chunks[2].id, chunk2.id)
+
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                let key = req.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+                if key.hasSuffix("-chunk-0") {
+                    return (Data("{\"text\":\"Opening remarks and goals.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                if key.hasSuffix("-chunk-1") {
+                    return (Data("{\"text\":\"Detailed API migration plan.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                XCTFail("Undecodable chunk 2 must not be uploaded to /api/voice/transcribe")
+                return (Data(), Self.httpResponse(url: url, status: 500))
+            }
+            if url.path == "/api/notes/vaults/eng-vault/capture" {
+                return (Data("{\"ok\":true,\"path\":\"Inbox/crash-review.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            }
+            XCTFail("Unexpected path \(url.path)")
+            return (Data(), Self.httpResponse(url: url, status: 404))
+        }
+
+        // Simulate AVFoundation failing to open the un-finalized chunk 2.
+        let transcoder = FakeMeetingTranscoder { fileURL in
+            if fileURL.lastPathComponent == chunk2.fileName {
+                throw MeetingRecorderError.corruptAudioSegment("Missing container header / moov atom.")
+            }
+            return (Data(repeating: 0x05, count: 32_000), 1_000)
+        }
+
+        let uploader = MeetingRecorderUploader(
+            store: recoveredStore,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: transcoder
+        )
+
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.transcribedChunkCount, 2)
+        XCTAssertEqual(result.unrecoverableChunkCount, 1)
+        XCTAssertEqual(result.totalChunkCount, 3)
+        XCTAssertEqual(result.localAudioFilesDeleted, 3)
+        XCTAssertEqual(result.savedNotePath, "Inbox/crash-review.md")
+
+        let captureReq = try XCTUnwrap(recorder.all.first { $0.url?.path == "/api/notes/vaults/eng-vault/capture" })
+        let body = try JSONSerialization.jsonObject(with: captureReq.httpBody ?? Data()) as? [String: Any]
+        let stitched = body?["text"] as? String ?? ""
+        XCTAssertTrue(stitched.contains("Opening remarks and goals."))
+        XCTAssertTrue(stitched.contains("Detailed API migration plan."))
+        XCTAssertTrue(stitched.contains("[audio segment 3 unrecoverable]"))
+
+        // Every chunk file (including the corrupt chunk 2) is deleted from disk and manifest cleaned up.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk2URL.path))
+        XCTAssertNil(recoveredStore.session(id: begun.session.id))
+        XCTAssertEqual(recoveredStore.totalStagedDiskBytes(), 0)
+    }
+
+    func testGenericTranscodeFailureOnRecoveredChunkSkipsBadChunkAndDoesNotLeakPlaceholderIntoPrompt() async throws {
+        let store1 = MeetingRecorderStore(stagingDirectoryURL: stagingDir, chunkDurationSeconds: 300)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let begun = try store1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "First Chunk Corrupt",
+            destination: .dailyNote,
+            isLocked: false,
+            now: t0
+        )
+        try Data("bad-bytes".utf8).write(to: begun.fileURL)
+        let roll = try store1.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(300)
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data(repeating: 0x44, count: 2048).write(to: chunk1URL)
+        _ = try store1.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: chunk1.id,
+            elapsedChunkSeconds: 90,
+            now: t0.addingTimeInterval(390)
+        )
+
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                return (Data("{\"text\":\"Second segment decoded cleanly.\"}".utf8), Self.httpResponse(url: url, status: 200))
+            }
+            return (Data("{\"ok\":true,\"path\":\"Daily/2026-12-26.md\"}".utf8), Self.httpResponse(url: url, status: 200))
+        }
+
+        let transcoder = FakeMeetingTranscoder { fileURL in
+            if fileURL.lastPathComponent == begun.chunk.fileName {
+                throw MeetingRecorderError.corruptAudioSegment("Unreadable audio frames")
+            }
+            return (Data(repeating: 0x05, count: 32_000), 1_000)
+        }
+
+        let uploader = MeetingRecorderUploader(
+            store: store1,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: transcoder
+        )
+
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.transcribedChunkCount, 1)
+        XCTAssertEqual(result.unrecoverableChunkCount, 1)
+        XCTAssertEqual(result.localAudioFilesDeleted, 2)
+
+        let transcribeReq = try XCTUnwrap(recorder.all.first { $0.url?.path == "/api/voice/transcribe" })
+        let transcribeBody = try JSONSerialization.jsonObject(with: transcribeReq.httpBody ?? Data()) as? [String: Any]
+        let prompt = transcribeBody?["prompt"] as? String ?? ""
+        XCTAssertFalse(prompt.contains("unrecoverable"))
+
+        let captureReq = try XCTUnwrap(recorder.all.first { $0.url?.path == "/api/notes/vaults/v1/capture" })
+        let captureBody = try JSONSerialization.jsonObject(with: captureReq.httpBody ?? Data()) as? [String: Any]
+        let stitched = captureBody?["text"] as? String ?? ""
+        XCTAssertTrue(stitched.contains("[audio segment 1 unrecoverable]"))
+        XCTAssertTrue(stitched.contains("Second segment decoded cleanly."))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
+    }
+
+    // MARK: - 10. Server Profile Mismatch Protection (Finding 2)
+
+    func testUploadRefusesMismatchedServerProfileWithZeroRequestsAndKeepsRecordingPending() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "work-vault",
+            title: "Confidential Board Sync",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x7A, count: 2048).write(to: begun.fileURL)
+        _ = try store.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: begun.chunk.id,
+            elapsedChunkSeconds: 45
+        )
+
+        let recorder = RecordedMeetingRequests()
+        let transcoderCalls = LockedCounter()
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorder.append(req)
+                let url = req.url!
+                if url.path.hasSuffix("/api/voice/transcribe") {
+                    return (Data("{\"text\":\"Uploaded to the right server.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Inbox/board.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { _ in
+                _ = transcoderCalls.next()
+                return (Data(repeating: 0x05, count: 32_000), 1_000)
+            }
+        )
+
+        // Attempting to upload standaloneProfile's recording using hubProfile MUST be refused!
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: hubProfile)
+            XCTFail("Expected serverProfileMismatch error")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .serverProfileMismatch)
+        }
+
+        XCTAssertEqual(recorder.all.count, 0, "Zero network requests may be issued for mismatched server")
+        XCTAssertEqual(transcoderCalls.current, 0, "Audio must not even be transcoded for mismatched server")
+        let pending = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(pending.state, .pendingUpload)
+        XCTAssertEqual(pending.profileID, standaloneProfile.id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+
+        // Direct store guard also enforces expectedProfileID.
+        XCTAssertThrowsError(
+            try store.markUploading(sessionID: begun.session.id, expectedProfileID: hubProfile.id)
+        ) { error in
+            XCTAssertEqual(error as? MeetingRecorderError, .serverProfileMismatch)
+        }
+
+        // Switching back to the originating profile uploads cleanly.
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.savedNotePath, "Inbox/board.md")
+        XCTAssertEqual(result.localAudioFilesDeleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+    }
+
+    // MARK: - 11. Dynamic Mid-Upload App Lock Re-Checking (Finding 3)
+
+    func testMidUploadAppLockStopsBeforeNextChunkAndResumesIdempotentlyAfterUnlock() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Lock Mid Upload",
+            destination: .inboxNote,
+            isLocked: false,
+            now: t0
+        )
+        try Data(repeating: 0x01, count: 2048).write(to: begun.fileURL)
+        let roll = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 300,
+            now: t0.addingTimeInterval(300)
+        )
+        guard case .continued(let chunk1, let chunk1URL) = roll else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data(repeating: 0x02, count: 2048).write(to: chunk1URL)
+        _ = try store.stopSession(
+            sessionID: begun.session.id,
+            activeChunkID: chunk1.id,
+            elapsedChunkSeconds: 120,
+            now: t0.addingTimeInterval(420)
+        )
+
+        let lockState = LockedBoolBox(false)
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                let key = req.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+                if key.hasSuffix("-chunk-0") {
+                    // Simulate App Lock engaging right as chunk 0 completes (before chunk 1 starts).
+                    lockState.current = true
+                    return (Data("{\"text\":\"Chunk zero before lock.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"text\":\"Chunk one after unlock.\"}".utf8), Self.httpResponse(url: url, status: 200))
+            }
+            return (Data("{\"ok\":true,\"path\":\"Inbox/resumed.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+        }
+
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: ClosureHeadlessAppLockChecker { lockState.current },
+            transcoder: FakeMeetingTranscoder { _ in (Data(repeating: 0x04, count: 32_000), 1_000) }
+        )
+
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected appLocked when App Lock engaged mid-upload")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .appLocked)
+        }
+
+        // Only chunk 0 was uploaded; chunk 1 and /capture were NOT called; session returned to .pendingUpload.
+        XCTAssertEqual(recorder.all.count, 1)
+        let paused = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(paused.state, .pendingUpload)
+        XCTAssertEqual(paused.transcribedChunkCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk1URL.path))
+
+        // Unlock and retry: chunk 0 is skipped, chunk 1 uploads, Notes saves, and all audio is deleted.
+        lockState.current = false
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.savedNotePath, "Inbox/resumed.md")
+        XCTAssertEqual(result.localAudioFilesDeleted, 2)
+
+        let chunk0Calls = recorder.all.filter {
+            ($0.value(forHTTPHeaderField: "Idempotency-Key") ?? "").hasSuffix("-chunk-0")
+        }
+        let chunk1Calls = recorder.all.filter {
+            ($0.value(forHTTPHeaderField: "Idempotency-Key") ?? "").hasSuffix("-chunk-1")
+        }
+        XCTAssertEqual(chunk0Calls.count, 1)
+        XCTAssertEqual(chunk1Calls.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
+    }
+
+    func testMidUploadAppLockBeforeNotesIngestStopsBeforeSavingAndCompletesAfterUnlock() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Lock Before Save",
+            destination: .dailyNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x09, count: 2048).write(to: begun.fileURL)
+        _ = try store.stopSession(sessionID: begun.session.id, activeChunkID: begun.chunk.id, elapsedChunkSeconds: 30)
+
+        let lockState = LockedBoolBox(false)
+        let recorder = RecordedMeetingRequests()
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorder.append(req)
+                let url = req.url!
+                if url.path == "/api/voice/transcribe" {
+                    // App Lock engages after final chunk transcribes, right before Notes ingest!
+                    lockState.current = true
+                    return (Data("{\"text\":\"Final chunk text.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Daily/2026-12-26.md\"}".utf8), Self.httpResponse(url: url, status: 200))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: ClosureHeadlessAppLockChecker { lockState.current },
+            transcoder: FakeMeetingTranscoder { _ in (Data(repeating: 0x05, count: 32_000), 1_000) }
+        )
+
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected appLocked before Notes ingest")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .appLocked)
+        }
+
+        XCTAssertFalse(recorder.all.contains { ($0.url?.path ?? "").contains("/capture") })
+        let paused = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(paused.state, .pendingUpload)
+        XCTAssertEqual(paused.transcribedChunkCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+
+        // Unlock & retry: zero additional transcribe calls, /capture succeeds, audio deleted.
+        lockState.current = false
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.savedNotePath, "Daily/2026-12-26.md")
+        XCTAssertEqual(result.localAudioFilesDeleted, 1)
+        let transcribeCalls = recorder.all.filter { $0.url?.path == "/api/voice/transcribe" }
+        XCTAssertEqual(transcribeCalls.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+    }
+
+    // MARK: - 12. Corrupt Manifest Quarantine & Orphan Sweep Protection (Finding 4)
+
+    func testCorruptManifestQuarantinesFileAndSkipsOrphanSweepAcrossSubsequentLaunches() throws {
+        let store1 = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun1 = try store1.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Precious Prior Lecture",
+            isLocked: false
+        )
+        let priorAudioBytes = Data(repeating: 0xAB, count: 4096)
+        try priorAudioBytes.write(to: begun1.fileURL)
+        _ = try store1.stopSession(
+            sessionID: begun1.session.id,
+            activeChunkID: begun1.chunk.id,
+            elapsedChunkSeconds: 180
+        )
+        let priorSessionDir = begun1.fileURL.deletingLastPathComponent()
+
+        // Corrupt manifest.json on disk.
+        let corruptPayload = Data("{corrupt-manifest-truncated".utf8)
+        try corruptPayload.write(to: store1.manifestFileURL)
+
+        // Relaunch #1: corrupt manifest MUST be quarantined and prior session directory preserved!
+        let store2 = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        XCTAssertTrue(store2.allSessions().isEmpty)
+        let quarantineName = try XCTUnwrap(store2.lastManifestQuarantineFileName)
+        XCTAssertTrue(quarantineName.hasPrefix(MeetingRecorderLimits.corruptManifestPrefix))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store2.manifestFileURL.path))
+
+        let quarantinedURLs = store2.quarantinedManifestURLs()
+        XCTAssertEqual(quarantinedURLs.count, 1)
+        XCTAssertEqual(try Data(contentsOf: quarantinedURLs[0]), corruptPayload)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: priorSessionDir.path))
+        XCTAssertEqual(try Data(contentsOf: begun1.fileURL), priorAudioBytes)
+
+        // Next recording writes a fresh manifest.json; subsequent launch MUST STILL skip orphan sweep
+        // while the quarantined manifest exists so older recordings are never deleted!
+        let begun2 = try store2.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "New Recording After Corruption",
+            isLocked: false
+        )
+        try Data(repeating: 0xCD, count: 2048).write(to: begun2.fileURL)
+        _ = try store2.stopSession(
+            sessionID: begun2.session.id,
+            activeChunkID: begun2.chunk.id,
+            elapsedChunkSeconds: 60
+        )
+
+        // Relaunch #2: new recording recovers AND older recording from before corruption is STILL intact!
+        let store3 = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        XCTAssertEqual(store3.allSessions().count, 1)
+        XCTAssertEqual(store3.session(id: begun2.session.id)?.state, .pendingUpload)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: priorSessionDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun1.fileURL.path))
+        XCTAssertEqual(store3.quarantinedManifestURLs().count, 1)
+    }
+
+    // MARK: - 13. Long Transcript Multi-Part Splitting Under 128 Ki Cap (Finding 5)
+
+    func testSplitMarkdownForCaptureSplitsRealOver128KiTranscriptUnderCapWithDeterministicIDs() {
+        let paragraphUnit = "Discussion point covering distributed caching, latency budgets, and rollout checkpoints 🚀. "
+        let segmentBody = String(repeating: paragraphUnit, count: 40) // ~3,600+ UTF-16 units per segment
+        var blocks: [String] = [
+            "# All-Hands Deep Dive Architecture Review",
+            "_Recorded 2026-12-26T00:00:00Z · Duration 1h 55m · 40 segments_"
+        ]
+        for idx in 1...42 {
+            blocks.append("### [\(String(format: "%02d", idx)):00 – \(String(format: "%02d", idx + 1)):00]\n\nMARKER-\(idx) \(segmentBody) END-\(idx)")
+        }
+        let hugeMarkdown = blocks.joined(separator: "\n\n") + "\n"
+        XCTAssertGreaterThan(hugeMarkdown.utf16.count, 131_072, "Test input must exceed server's 128 Ki char cap")
+
+        let baseCaptureID = "meeting-\(UUID().uuidString.lowercased())"
+        let parts = MeetingTranscriptStitcher.splitMarkdownForCapture(
+            markdown: hugeMarkdown,
+            title: "All-Hands Deep Dive Architecture Review",
+            baseCaptureID: baseCaptureID
+        )
+
+        XCTAssertGreaterThanOrEqual(parts.count, 2)
+        var seenCaptureIDs = Set<String>()
+        for (idx, part) in parts.enumerated() {
+            let expectedNumber = idx + 1
+            XCTAssertEqual(part.partIndex, expectedNumber)
+            XCTAssertEqual(part.totalParts, parts.count)
+            XCTAssertLessThanOrEqual(part.text.utf16.count, MeetingRecorderLimits.maxCapturePartUTF16Length)
+            XCTAssertLessThan(part.text.utf16.count, 128 * 1024)
+            XCTAssertLessThanOrEqual(part.title.utf16.count, MeetingRecorderLimits.maxCaptureTitleChars)
+            XCTAssertTrue(part.title.hasSuffix("(part \(expectedNumber)/\(parts.count))"))
+            XCTAssertTrue(part.text.hasPrefix("# \(part.title)\n\n"))
+            XCTAssertEqual(part.captureID, "\(baseCaptureID)-part-\(expectedNumber)-of-\(parts.count)")
+            XCTAssertLessThanOrEqual(part.captureID.count, 128)
+            XCTAssertTrue(seenCaptureIDs.insert(part.captureID).inserted)
+        }
+
+        // Verify zero dropped segments from beginning, middle, and end.
+        let recombined = parts.map(\.text).joined(separator: "\n")
+        for idx in [1, 10, 21, 35, 42] {
+            XCTAssertTrue(recombined.contains("MARKER-\(idx)"))
+            XCTAssertTrue(recombined.contains("END-\(idx)"))
+        }
+
+        // Verify deterministic repeat output.
+        let repeatParts = MeetingTranscriptStitcher.splitMarkdownForCapture(
+            markdown: hugeMarkdown,
+            title: "All-Hands Deep Dive Architecture Review",
+            baseCaptureID: baseCaptureID
+        )
+        XCTAssertEqual(parts, repeatParts)
+    }
+
+    func testUploaderSplitsLongInboxTranscriptIntoOrderedPartsAndRetriesIdempotentlyAfterMidSplitFailure() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "notes-vault",
+            title: "Long Lecture Transcript",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x55, count: 2048).write(to: begun.fileURL)
+        _ = try store.stopSession(sessionID: begun.session.id, activeChunkID: begun.chunk.id, elapsedChunkSeconds: 180)
+
+        let longSegmentTranscript = [
+            "ALPHA_START " + String(repeating: "Alpha content sentence. ", count: 14),
+            "BETA_MIDDLE " + String(repeating: "Beta content sentence. ", count: 14),
+            "GAMMA_FINAL " + String(repeating: "Gamma content sentence. ", count: 14)
+        ].joined(separator: "\n\n")
+
+        let captureAttempts = LockedCounter()
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                return (
+                    Data(try JSONSerialization.data(withJSONObject: ["text": longSegmentTranscript])),
+                    Self.httpResponse(url: url, status: 200)
+                )
+            }
+            if url.path == "/api/notes/vaults/notes-vault/capture" {
+                let attempt = captureAttempts.next()
+                let body = try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+                let captureID = body?["captureId"] as? String ?? ""
+                // Fail on part 2 during the first attempt to prove idempotent resume!
+                if attempt == 2 && captureID.contains("-part-2-of-") {
+                    return (
+                        Data("{\"error\":{\"message\":\"Temporary vault write error\"}}".utf8),
+                        Self.httpResponse(url: url, status: 503)
+                    )
+                }
+                return (
+                    Data("{\"ok\":true,\"path\":\"Inbox/long-lecture.md\",\"deduplicated\":false}".utf8),
+                    Self.httpResponse(url: url, status: 201)
+                )
+            }
+            XCTFail("Unexpected path \(url.path)")
+            return (Data(), Self.httpResponse(url: url, status: 404))
+        }
+
+        // Use a small 450 UTF-16 char part cap to exercise full multi-part upload + retry cleanly.
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: FakeMeetingTranscoder { _ in (Data(repeating: 0x03, count: 32_000), 1_000) },
+            maxCapturePartUTF16Length: 450
+        )
+
+        // First attempt: part 1 succeeds, part 2 fails -> local audio MUST remain on disk!
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected notesSaveFailed on part 2")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .notesSaveFailed("Temporary vault write error"))
+        }
+
+        let failedSession = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(failedSession.state, .failed)
+        XCTAssertEqual(failedSession.savedCapturePartCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+
+        // Second attempt: skips part 1, saves remaining parts in order, and deletes local audio!
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertGreaterThanOrEqual(result.savedPartCount, 3)
+        XCTAssertEqual(result.savedNotePath, "Inbox/long-lecture.md")
+        XCTAssertEqual(result.localAudioFilesDeleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertNil(store.session(id: begun.session.id))
+
+        let captureRequests = recorder.all.filter { $0.url?.path == "/api/notes/vaults/notes-vault/capture" }
+        let part1Requests = captureRequests.filter { req in
+            let body = try? JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+            return (body?["captureId"] as? String ?? "").contains("-part-1-of-")
+        }
+        XCTAssertEqual(part1Requests.count, 1, "Part 1 must not be re-sent on retry")
+
+        // Verify all parts respect the 450 UTF-16 cap and carry ordered headings/titles.
+        let sentBodies = try captureRequests.compactMap { req -> [String: Any]? in
+            try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+        }
+        let allSentText = sentBodies.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        XCTAssertTrue(allSentText.contains("ALPHA_START"))
+        XCTAssertTrue(allSentText.contains("BETA_MIDDLE"))
+        XCTAssertTrue(allSentText.contains("GAMMA_FINAL"))
+        for body in sentBodies {
+            let text = body["text"] as? String ?? ""
+            let title = body["title"] as? String ?? ""
+            XCTAssertLessThanOrEqual(text.utf16.count, 450)
+            XCTAssertTrue(title.contains("(part "))
+            XCTAssertTrue(text.contains("(part "))
+        }
+    }
+
+    func testDailyNoteMultiPartSplitSendsOrderedPartsWithoutTitleFieldAndResumesAfterLock() async throws {
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "daily-vault",
+            title: "Daily Brain Dump",
+            destination: .dailyNote,
+            isLocked: false
+        )
+        try Data(repeating: 0x66, count: 2048).write(to: begun.fileURL)
+        _ = try store.stopSession(sessionID: begun.session.id, activeChunkID: begun.chunk.id, elapsedChunkSeconds: 90)
+
+        let longTranscript = [
+            "PART1_MARKER " + String(repeating: "Daily note paragraph one. ", count: 14),
+            "PART2_MARKER " + String(repeating: "Daily note paragraph two. ", count: 14),
+            "PART3_MARKER " + String(repeating: "Daily note paragraph three. ", count: 14)
+        ].joined(separator: "\n\n")
+
+        let lockState = LockedBoolBox(false)
+        let recorder = RecordedMeetingRequests()
+        let transport = FakeMeetingHTTPTransport { req, _ in
+            recorder.append(req)
+            let url = req.url!
+            if url.path == "/api/voice/transcribe" {
+                return (
+                    Data(try JSONSerialization.data(withJSONObject: ["text": longTranscript])),
+                    Self.httpResponse(url: url, status: 200)
+                )
+            }
+            if url.path == "/api/notes/vaults/daily-vault/capture" {
+                let body = try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+                let captureID = body?["captureId"] as? String ?? ""
+                if captureID.contains("-part-1-of-") {
+                    // Lock right after part 1 saves, before part 2 is sent.
+                    lockState.current = true
+                }
+                return (
+                    Data("{\"ok\":true,\"path\":\"Daily/2026-12-26.md\",\"deduplicated\":false}".utf8),
+                    Self.httpResponse(url: url, status: 200)
+                )
+            }
+            return (Data(), Self.httpResponse(url: url, status: 404))
+        }
+
+        let uploader = MeetingRecorderUploader(
+            store: store,
+            transport: transport,
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: ClosureHeadlessAppLockChecker { lockState.current },
+            transcoder: FakeMeetingTranscoder { _ in (Data(repeating: 0x05, count: 32_000), 1_000) },
+            maxCapturePartUTF16Length: 450
+        )
+
+        do {
+            _ = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+            XCTFail("Expected appLocked between multi-part daily captures")
+        } catch let error as MeetingRecorderError {
+            XCTAssertEqual(error, .appLocked)
+        }
+
+        let paused = try XCTUnwrap(store.session(id: begun.session.id))
+        XCTAssertEqual(paused.state, .pendingUpload)
+        XCTAssertEqual(paused.savedCapturePartCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: begun.fileURL.path))
+
+        // Unlock and finish remaining parts without re-sending part 1 or re-transcribing.
+        lockState.current = false
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertGreaterThanOrEqual(result.savedPartCount, 3)
+        XCTAssertEqual(result.savedNotePath, "Daily/2026-12-26.md")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+
+        let transcribeReqs = recorder.all.filter { $0.url?.path == "/api/voice/transcribe" }
+        XCTAssertEqual(transcribeReqs.count, 1)
+        let captureReqs = recorder.all.filter { $0.url?.path == "/api/notes/vaults/daily-vault/capture" }
+        XCTAssertEqual(captureReqs.count, result.savedPartCount)
+        for req in captureReqs {
+            let body = try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+            XCTAssertEqual(body?["target"] as? String, "daily")
+            XCTAssertNil(body?["title"])
+        }
+    }
+
+    #if canImport(UIKit)
+    func testAVFoundationTranscoderDecodesValidCAFAndMarksCorruptUnfinalizedFileAsCorruptAudioSegment() async throws {
+        // 1. Write a real short audio CAF file via AVAudioFile and prove AVFoundationMeetingAudioTranscoder decodes it cleanly.
+        let goodCAFURL = tempRoot.appendingPathComponent("good-chunk.caf")
+        let pcmFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 1, interleaved: false)
+        )
+        do {
+            let audioFile = try AVAudioFile(
+                forWriting: goodCAFURL,
+                settings: [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 44_100,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderBitRateKey: 64_000,
+                ]
+            )
+            let frameCount: AVAudioFrameCount = 22_050 // 0.5 seconds
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: frameCount))
+            buffer.frameLength = frameCount
+            if let channel = buffer.floatChannelData?[0] {
+                for i in 0..<Int(frameCount) {
+                    channel[i] = sinf(Float(i) * 2.0 * .pi * 440.0 / 44_100.0) * 0.2
+                }
+            }
+            try audioFile.write(from: buffer)
+        }
+
+        let transcoder = AVFoundationMeetingAudioTranscoder()
+        let decoded = try await transcoder.decodeToPCM16Mono16kHz(fileURL: goodCAFURL)
+        XCTAssertGreaterThan(decoded.pcmData.count, 1_000)
+        XCTAssertGreaterThan(decoded.durationMs, 100)
+
+        // 2. Write a simulated un-finalized / corrupt M4A (missing moov atom) and prove transcoder throws .corruptAudioSegment.
+        let corruptURL = tempRoot.appendingPathComponent("corrupt-unfinalized.m4a")
+        try Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00]).write(to: corruptURL)
+        do {
+            _ = try await transcoder.decodeToPCM16Mono16kHz(fileURL: corruptURL)
+            XCTFail("Expected corruptAudioSegment for un-finalized/corrupt audio file")
+        } catch let error as MeetingRecorderError {
+            guard case .corruptAudioSegment = error else {
+                return XCTFail("Expected .corruptAudioSegment, got \(error)")
+            }
+        }
+
+        // 3. End-to-end uploader run with the real AVFoundation transcoder: good CAF + corrupt crash-recovered chunk!
+        let store = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let begun = try store.beginSession(
+            profileID: standaloneProfile.id,
+            vaultID: "v1",
+            title: "Real AVFoundation Recovery",
+            destination: .inboxNote,
+            isLocked: false
+        )
+        try Data(contentsOf: goodCAFURL).write(to: begun.fileURL)
+        let roll = try store.rolloverActiveChunk(
+            sessionID: begun.session.id,
+            chunkID: begun.chunk.id,
+            durationSeconds: 300
+        )
+        guard case .continued(_, let chunk1URL) = roll else {
+            return XCTFail("Expected chunk 1")
+        }
+        try Data(contentsOf: corruptURL).write(to: chunk1URL)
+
+        let relaunched = MeetingRecorderStore(stagingDirectoryURL: stagingDir)
+        let recorder = RecordedMeetingRequests()
+        let uploader = MeetingRecorderUploader(
+            store: relaunched,
+            transport: FakeMeetingHTTPTransport { req, _ in
+                recorder.append(req)
+                let url = req.url!
+                if url.path == "/api/voice/transcribe" {
+                    return (Data("{\"text\":\"Real CAF audio decoded cleanly.\"}".utf8), Self.httpResponse(url: url, status: 200))
+                }
+                return (Data("{\"ok\":true,\"path\":\"Inbox/av-recovery.md\"}".utf8), Self.httpResponse(url: url, status: 201))
+            },
+            cookieProvider: StaticMeetingCookieProvider(header: "pocketagent_sid=valid"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            transcoder: transcoder
+        )
+
+        let result = try await uploader.upload(sessionID: begun.session.id, profile: standaloneProfile)
+        XCTAssertEqual(result.transcribedChunkCount, 1)
+        XCTAssertEqual(result.unrecoverableChunkCount, 1)
+        XCTAssertEqual(result.localAudioFilesDeleted, 2)
+        let captureReq = try XCTUnwrap(recorder.all.first { $0.url?.path == "/api/notes/vaults/v1/capture" })
+        let captureBody = try JSONSerialization.jsonObject(with: captureReq.httpBody ?? Data()) as? [String: Any]
+        let text = captureBody?["text"] as? String ?? ""
+        XCTAssertTrue(text.contains("Real CAF audio decoded cleanly."))
+        XCTAssertTrue(text.contains("[audio segment 2 unrecoverable]"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: begun.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chunk1URL.path))
+    }
+    #endif
 }

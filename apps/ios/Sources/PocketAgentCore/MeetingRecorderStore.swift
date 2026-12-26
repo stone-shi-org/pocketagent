@@ -33,12 +33,15 @@ public enum MeetingRecorderLimits {
     /// (well under the server's 500-char cap).
     public static let maxContinuityPromptChars: Int = 240
 
-    /// M4A/AAC recording format parameters (compact & reliable for 5-120 min background capture).
+    /// Truncation-tolerant AAC-in-CAF recording parameters (unlike MP4/M4A whose `moov`
+    /// atom is only written on clean stop, Apple's Core Audio Format writes its header upfront
+    /// so segments interrupted by OS kill or battery drop remain decodable up to the last
+    /// flushed AAC packet; legacy `.m4a` chunks are still decoded and cleaned up seamlessly).
     public static let sampleRate: Double = 44_100
     public static let channelCount: Int = 1
     public static let bitRate: Int = 64_000
-    public static let mimeType = "audio/mp4"
-    public static let fileExtension = "m4a"
+    public static let mimeType = "audio/x-caf"
+    public static let fileExtension = "caf"
 
     /// Wire format expected by `POST /api/voice/transcribe` (`VoiceAudioUpload`).
     public static let transcribeSampleRateHz: Double = 16_000
@@ -48,8 +51,15 @@ public enum MeetingRecorderLimits {
     /// Fallback slice size (~20 s = 640 KB raw -> ~853 KB base64) if an older server enforces a 1 MiB body limit (HTTP 413).
     public static let fallback413SlicePCMBytes: Int = 640_000
 
+    /// Maximum UTF-16 code units per `POST /api/notes/vaults/:id/capture` request
+    /// (safely below server `LIMITS.maxInputChars = 128 * 1024 = 131_072` JS characters).
+    public static let maxCapturePartUTF16Length: Int = 120_000
+    /// Maximum title characters accepted by `NoteCaptureRequest.title`.
+    public static let maxCaptureTitleChars: Int = 120
+
     public static let stagingDirectoryName = "PocketAgentMeetingStaging"
     public static let manifestFileName = "manifest.json"
+    public static let corruptManifestPrefix = "manifest.corrupt-"
     public static let defaultFollowUpPrompt =
         "Summarize this meeting transcript, list key decisions, and extract action items with owners and next steps."
 }
@@ -87,6 +97,9 @@ public enum MeetingChunkStatus: String, Codable, Equatable, Hashable, Sendable {
     case staged
     /// Confirmed transcribed by `POST /api/voice/transcribe` (skipped on retry).
     case transcribed
+    /// Audio file was truncated or corrupt after a crash and could not be decoded;
+    /// replaced with a clear placeholder in the stitched transcript so good chunks still ingest.
+    case unrecoverable
     /// Last transcription attempt failed (retried idempotently on next upload).
     case failed
 }
@@ -116,6 +129,7 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
     case appLocked
     case signedOut
     case notConfigured
+    case serverProfileMismatch
     case invalidServerURL
     case crossOriginRedirectRefused
     case alreadyRecording
@@ -127,6 +141,7 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
     case maxPendingRecordingsReached(maxCount: Int)
     case unsafePath
     case emptyAudio
+    case corruptAudioSegment(String)
     case noVaultAvailable
     case transcriptionFailed(String)
     case notesSaveFailed(String)
@@ -141,6 +156,8 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
             return "Sign in to PocketAgent to upload meeting transcripts."
         case .notConfigured:
             return "Connect a PocketAgent server before uploading."
+        case .serverProfileMismatch:
+            return "This recording belongs to a different server. Switch to its original server to upload."
         case .invalidServerURL:
             return "The configured server URL is invalid."
         case .crossOriginRedirectRefused:
@@ -163,6 +180,8 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
             return "Refused access outside the meeting staging directory."
         case .emptyAudio:
             return "Recording contained no audio data."
+        case .corruptAudioSegment(let msg):
+            return msg.isEmpty ? "Audio segment was corrupted and could not be decoded." : msg
         case .noVaultAvailable:
             return "Select a Notes vault before uploading."
         case .transcriptionFailed(let msg):
@@ -177,7 +196,7 @@ public enum MeetingRecorderError: Error, Equatable, LocalizedError, Sendable {
     }
 }
 
-/// One sequential bounded M4A/AAC segment belonging to a `MeetingRecordingSession`.
+/// One sequential bounded audio segment belonging to a `MeetingRecordingSession`.
 public struct MeetingAudioChunk: Codable, Equatable, Hashable, Identifiable, Sendable {
     public let id: UUID
     public let index: Int
@@ -189,6 +208,9 @@ public struct MeetingAudioChunk: Codable, Equatable, Hashable, Identifiable, Sen
     public var durationSeconds: TimeInterval
     public var byteCount: Int64
     public var status: MeetingChunkStatus
+    /// True when this segment was still `.recording` during an OS kill / battery drop and
+    /// recovered on relaunch without a clean `AVAudioRecorder.stop()`.
+    public var recoveredFromCrash: Bool
     /// Transient transcribed text stored only until confirmed Notes save or discard.
     public var transcriptText: String?
     public var lastError: String?
@@ -204,6 +226,7 @@ public struct MeetingAudioChunk: Codable, Equatable, Hashable, Identifiable, Sen
         durationSeconds: TimeInterval = 0,
         byteCount: Int64 = 0,
         status: MeetingChunkStatus = .recording,
+        recoveredFromCrash: Bool = false,
         transcriptText: String? = nil,
         lastError: String? = nil,
         createdAt: Date = Date(),
@@ -211,20 +234,52 @@ public struct MeetingAudioChunk: Codable, Equatable, Hashable, Identifiable, Sen
     ) {
         self.id = id
         self.index = max(0, index)
-        self.fileName = FilenameSanitizer.sanitize(fileName, fallback: "chunk-\(max(0, index)).m4a")
+        self.fileName = FilenameSanitizer.sanitize(
+            fileName,
+            fallback: "chunk-\(max(0, index)).\(MeetingRecorderLimits.fileExtension)"
+        )
         self.idempotencyKey = idempotencyKey
         self.startOffsetSeconds = max(0, startOffsetSeconds)
         self.durationSeconds = max(0, durationSeconds)
         self.byteCount = max(0, byteCount)
         self.status = status
+        self.recoveredFromCrash = recoveredFromCrash
         self.transcriptText = transcriptText
         self.lastError = lastError
         self.createdAt = createdAt
         self.closedAt = closedAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, index, fileName, idempotencyKey, startOffsetSeconds, durationSeconds
+        case byteCount, status, recoveredFromCrash, transcriptText, lastError, createdAt, closedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.index = try c.decode(Int.self, forKey: .index)
+        self.fileName = try c.decode(String.self, forKey: .fileName)
+        self.idempotencyKey = try c.decode(String.self, forKey: .idempotencyKey)
+        self.startOffsetSeconds = try c.decode(TimeInterval.self, forKey: .startOffsetSeconds)
+        self.durationSeconds = try c.decode(TimeInterval.self, forKey: .durationSeconds)
+        self.byteCount = try c.decode(Int64.self, forKey: .byteCount)
+        self.status = try c.decode(MeetingChunkStatus.self, forKey: .status)
+        self.recoveredFromCrash = try c.decodeIfPresent(Bool.self, forKey: .recoveredFromCrash) ?? false
+        self.transcriptText = try c.decodeIfPresent(String.self, forKey: .transcriptText)
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.closedAt = try c.decodeIfPresent(Date.self, forKey: .closedAt)
+    }
+
     public var endOffsetSeconds: TimeInterval {
         startOffsetSeconds + durationSeconds
+    }
+
+    /// Human-readable stitched-transcript placeholder inserted when a crash-corrupted
+    /// segment cannot be decoded, allowing all remaining good chunks to ingest cleanly.
+    public var unrecoverablePlaceholder: String {
+        "[audio segment \(index + 1) unrecoverable]"
     }
 }
 
@@ -247,6 +302,8 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
     /// Deterministic vault-relative path when saving into Knowledge Studio `raw/`.
     public var plannedRawNotePath: String?
     public var savedNotePath: String?
+    /// Number of ordered `/capture` parts already confirmed saved during a multi-part upload.
+    public var savedCapturePartCount: Int
     public var followUpChatID: String?
     public var followUpSent: Bool
     public var state: MeetingRecordingState
@@ -273,6 +330,7 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         captureID: String? = nil,
         plannedRawNotePath: String? = nil,
         savedNotePath: String? = nil,
+        savedCapturePartCount: Int = 0,
         followUpChatID: String? = nil,
         followUpSent: Bool = false,
         state: MeetingRecordingState = .recording,
@@ -300,6 +358,7 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         self.captureID = cleanCapture.isEmpty ? "meeting-\(id.uuidString.lowercased())" : cleanCapture
         self.plannedRawNotePath = plannedRawNotePath
         self.savedNotePath = savedNotePath
+        self.savedCapturePartCount = max(0, savedCapturePartCount)
         self.followUpChatID = followUpChatID
         self.followUpSent = followUpSent
         self.state = state
@@ -313,6 +372,43 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
         self.hitDiskCap = hitDiskCap
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, profileID, hostID, vaultID, vaultName, title, destination
+        case triggerFollowUpAgent, followUpWorkspaceID, followUpPrompt
+        case captureID, plannedRawNotePath, savedNotePath, savedCapturePartCount
+        case followUpChatID, followUpSent, state, chunks, createdAt, updatedAt
+        case endedAt, lastError, interruptionCount, hitDurationCap, hitDiskCap
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.profileID = try c.decode(UUID.self, forKey: .profileID)
+        self.hostID = try c.decodeIfPresent(String.self, forKey: .hostID)
+        self.vaultID = try c.decodeIfPresent(String.self, forKey: .vaultID)
+        self.vaultName = try c.decodeIfPresent(String.self, forKey: .vaultName)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.destination = try c.decode(MeetingNotesDestination.self, forKey: .destination)
+        self.triggerFollowUpAgent = try c.decode(Bool.self, forKey: .triggerFollowUpAgent)
+        self.followUpWorkspaceID = try c.decodeIfPresent(String.self, forKey: .followUpWorkspaceID)
+        self.followUpPrompt = try c.decode(String.self, forKey: .followUpPrompt)
+        self.captureID = try c.decode(String.self, forKey: .captureID)
+        self.plannedRawNotePath = try c.decodeIfPresent(String.self, forKey: .plannedRawNotePath)
+        self.savedNotePath = try c.decodeIfPresent(String.self, forKey: .savedNotePath)
+        self.savedCapturePartCount = try c.decodeIfPresent(Int.self, forKey: .savedCapturePartCount) ?? 0
+        self.followUpChatID = try c.decodeIfPresent(String.self, forKey: .followUpChatID)
+        self.followUpSent = try c.decode(Bool.self, forKey: .followUpSent)
+        self.state = try c.decode(MeetingRecordingState.self, forKey: .state)
+        self.chunks = try c.decode([MeetingAudioChunk].self, forKey: .chunks).sorted { $0.index < $1.index }
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.endedAt = try c.decodeIfPresent(Date.self, forKey: .endedAt)
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        self.interruptionCount = try c.decode(Int.self, forKey: .interruptionCount)
+        self.hitDurationCap = try c.decode(Bool.self, forKey: .hitDurationCap)
+        self.hitDiskCap = try c.decode(Bool.self, forKey: .hitDiskCap)
+    }
+
     public var totalDurationSeconds: TimeInterval {
         chunks.reduce(0) { $0 + max(0, $1.durationSeconds) }
     }
@@ -323,6 +419,10 @@ public struct MeetingRecordingSession: Codable, Equatable, Hashable, Identifiabl
 
     public var transcribedChunkCount: Int {
         chunks.filter { $0.status == .transcribed }.count
+    }
+
+    public var unrecoverableChunkCount: Int {
+        chunks.filter { $0.status == .unrecoverable }.count
     }
 
     public var activeRecordingChunk: MeetingAudioChunk? {
@@ -404,6 +504,30 @@ public struct MeetingRecorderManifest: Codable, Equatable, Sendable {
 
 // MARK: - Transcript Stitching & Formatting
 
+/// One ordered chunk of a stitched transcript sized strictly within the server's
+/// `POST /api/notes/vaults/:id/capture` `128 Ki` character (`maxInputChars`) cap.
+public struct MeetingCapturePart: Equatable, Hashable, Sendable {
+    public let partIndex: Int
+    public let totalParts: Int
+    public let captureID: String
+    public let title: String
+    public let text: String
+
+    public init(
+        partIndex: Int,
+        totalParts: Int,
+        captureID: String,
+        title: String,
+        text: String
+    ) {
+        self.partIndex = partIndex
+        self.totalParts = totalParts
+        self.captureID = captureID
+        self.title = title
+        self.text = text
+    }
+}
+
 /// Pure Foundation formatter stitching chronologically transcribed chunks into
 /// clean timestamped Markdown for Daily Note, Inbox, or Knowledge Studio `raw/`.
 public enum MeetingTranscriptStitcher {
@@ -473,17 +597,22 @@ public enum MeetingTranscriptStitcher {
 
         var nonEmptySegmentCount = 0
         for chunk in ordered {
-            let text = (chunk.transcriptText ?? "")
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
+            let rawText: String
+            if chunk.status == .unrecoverable {
+                rawText = chunk.unrecoverablePlaceholder
+            } else {
+                rawText = (chunk.transcriptText ?? "")
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !rawText.isEmpty else { continue }
             nonEmptySegmentCount += 1
             let startStamp = formatTimestamp(chunk.startOffsetSeconds)
             let endStamp = formatTimestamp(max(chunk.startOffsetSeconds, chunk.endOffsetSeconds))
             lines.append("### [\(startStamp) – \(endStamp)]")
             lines.append("")
-            lines.append(text)
+            lines.append(rawText)
             lines.append("")
         }
 
@@ -493,6 +622,195 @@ public enum MeetingTranscriptStitcher {
         }
 
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    /// Splits a stitched Markdown transcript into ordered parts that each fit strictly
+    /// within `maxUTF16Length` UTF-16 code units (matching JavaScript `string.length`
+    /// validated by `NoteCaptureRequest.text.max(128 * 1024)`).
+    ///
+    /// - Single-part transcripts return `[MeetingCapturePart]` with `partIndex == 1`,
+    ///   `totalParts == 1`, `captureID == baseCaptureID`, and unchanged `title` / `text`.
+    /// - Multi-part transcripts emit deterministic per-part `captureID`s
+    ///   (`"<baseCaptureID>-part-<i>-of-<n>"`), bounded titles (`<= 120` chars with
+    ///   `"(part i/n)"`), and `"(part i/n)"` headings without splitting inside surrogate
+    ///   pairs or grapheme clusters.
+    public static func splitMarkdownForCapture(
+        markdown: String,
+        title: String,
+        baseCaptureID: String,
+        maxUTF16Length: Int = MeetingRecorderLimits.maxCapturePartUTF16Length
+    ) -> [MeetingCapturePart] {
+        let safeCap = max(256, maxUTF16Length)
+        let boundedTitle = formatPartTitle(base: title, partIndex: nil, totalParts: 1)
+        if markdown.utf16.count <= safeCap {
+            return [
+                MeetingCapturePart(
+                    partIndex: 1,
+                    totalParts: 1,
+                    captureID: baseCaptureID,
+                    title: boundedTitle,
+                    text: markdown
+                )
+            ]
+        }
+
+        // Strip a leading `# <title>` line so each part carries a clean `# <title> (part i/n)` header.
+        let bodySource: String
+        let expectedHeading = "# \(title)\n"
+        if markdown.hasPrefix(expectedHeading) {
+            bodySource = String(markdown.dropFirst(expectedHeading.count))
+                .trimmingCharacters(in: .newlines)
+        } else {
+            bodySource = markdown.trimmingCharacters(in: .newlines)
+        }
+
+        // Reserve enough UTF-16 room for the worst-case `# <title> (part i/n)\n\n` heading
+        // (matching `formatPartTitle`'s UTF-16 cap) + trailing newline so zero body text is lost.
+        let worstCaseHeading = "# \(formatPartTitle(base: title, partIndex: 9999, totalParts: 9999))\n\n"
+        let headerReserve = min(safeCap / 2, worstCaseHeading.utf16.count + 2)
+        let bodyBudget = max(64, safeCap - headerReserve)
+        let bodyChunks = splitTextByUTF16Budget(bodySource, maxUTF16: bodyBudget)
+        let total = max(1, bodyChunks.count)
+
+        return bodyChunks.enumerated().map { idx, chunkBody in
+            let partNumber = idx + 1
+            let partTitle = formatPartTitle(base: title, partIndex: partNumber, totalParts: total)
+            let heading = "# \(partTitle)\n\n"
+            let remaining = max(16, safeCap - heading.utf16.count - 1)
+            let fittedBody = truncateByUTF16(chunkBody, maxUTF16: remaining)
+            let fullText = "\(heading)\(fittedBody)\n"
+            let idSuffix = "-part-\(partNumber)-of-\(total)"
+            let baseIDBudget = max(1, 128 - idSuffix.count)
+            let trimmedBaseID = String(baseCaptureID.prefix(baseIDBudget))
+            let partCaptureID = "\(trimmedBaseID)\(idSuffix)"
+            return MeetingCapturePart(
+                partIndex: partNumber,
+                totalParts: total,
+                captureID: partCaptureID,
+                title: partTitle,
+                text: fullText
+            )
+        }
+    }
+
+    private static func formatPartTitle(base: String, partIndex: Int?, totalParts: Int) -> String {
+        let maxUTF16 = MeetingRecorderLimits.maxCaptureTitleChars
+        guard let partIndex, totalParts > 1 else {
+            return truncateByUTF16(base, maxUTF16: maxUTF16)
+        }
+        let suffix = " (part \(partIndex)/\(totalParts))"
+        let baseLimit = max(1, maxUTF16 - suffix.utf16.count)
+        let trimmedBase = truncateByUTF16(base, maxUTF16: baseLimit)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(trimmedBase.isEmpty ? "Meeting" : trimmedBase)\(suffix)"
+    }
+
+    private static func splitTextByUTF16Budget(_ text: String, maxUTF16: Int) -> [String] {
+        guard !text.isEmpty else { return [""] }
+        let blocks = text.components(separatedBy: "\n\n")
+        var parts: [String] = []
+        var current = ""
+
+        func flushCurrent() {
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                parts.append(trimmed)
+            }
+            current = ""
+        }
+
+        for rawBlock in blocks {
+            let block = rawBlock.trimmingCharacters(in: .newlines)
+            guard !block.isEmpty else { continue }
+
+            if block.utf16.count <= maxUTF16 {
+                let candidate = current.isEmpty ? block : "\(current)\n\n\(block)"
+                if candidate.utf16.count <= maxUTF16 {
+                    current = candidate
+                } else {
+                    flushCurrent()
+                    current = block
+                }
+            } else {
+                flushCurrent()
+                // Oversized single block: split by lines, then by word/character boundaries.
+                let subLines = block.components(separatedBy: "\n")
+                for line in subLines {
+                    if line.utf16.count <= maxUTF16 {
+                        let candidate = current.isEmpty ? line : "\(current)\n\(line)"
+                        if candidate.utf16.count <= maxUTF16 {
+                            current = candidate
+                        } else {
+                            flushCurrent()
+                            current = line
+                        }
+                    } else {
+                        flushCurrent()
+                        for slice in sliceOversizedLine(line, maxUTF16: maxUTF16) {
+                            parts.append(slice)
+                        }
+                    }
+                }
+                flushCurrent()
+            }
+        }
+        flushCurrent()
+        return parts.isEmpty ? [truncateByUTF16(text, maxUTF16: maxUTF16)] : parts
+    }
+
+    private static func sliceOversizedLine(_ line: String, maxUTF16: Int) -> [String] {
+        var result: [String] = []
+        var sliceStart = line.startIndex
+
+        while sliceStart < line.endIndex {
+            var cursor = sliceStart
+            var used = 0
+            var lastWhitespace: String.Index?
+
+            while cursor < line.endIndex {
+                let next = line.index(after: cursor)
+                let charLen = line[cursor..<next].utf16.count
+                if used + charLen > maxUTF16 {
+                    break
+                }
+                used += charLen
+                if line[cursor].isWhitespace {
+                    lastWhitespace = cursor
+                }
+                cursor = next
+            }
+
+            if cursor == sliceStart {
+                // Single grapheme larger than budget (defensive): advance by one Character.
+                cursor = line.index(after: sliceStart)
+            } else if cursor < line.endIndex, let ws = lastWhitespace, ws > sliceStart {
+                cursor = ws
+            }
+
+            let segment = String(line[sliceStart..<cursor]).trimmingCharacters(in: .whitespaces)
+            if !segment.isEmpty {
+                result.append(segment)
+            }
+            sliceStart = cursor
+            while sliceStart < line.endIndex && line[sliceStart].isWhitespace {
+                sliceStart = line.index(after: sliceStart)
+            }
+        }
+        return result
+    }
+
+    private static func truncateByUTF16(_ text: String, maxUTF16: Int) -> String {
+        guard text.utf16.count > maxUTF16 else { return text }
+        var used = 0
+        var end = text.startIndex
+        while end < text.endIndex {
+            let next = text.index(after: end)
+            let len = text[end..<next].utf16.count
+            if used + len > maxUTF16 { break }
+            used += len
+            end = next
+        }
+        return String(text[..<end])
     }
 
     /// Builds a deterministic, path-safe Knowledge Studio `raw/` Markdown path for a recording.
@@ -619,6 +937,19 @@ public final class MeetingRecorderStore: @unchecked Sendable {
     private let lock = NSLock()
     private let fileManager: FileManager
     private var manifest: MeetingRecorderManifest
+    private var quarantinedFileName: String?
+
+    public var lastManifestQuarantineFileName: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return quarantinedFileName
+    }
+
+    public func quarantinedManifestURLs() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return quarantinedManifestURLsLocked()
+    }
 
     public init(
         stagingDirectoryURL: URL? = nil,
@@ -729,15 +1060,32 @@ public final class MeetingRecorderStore: @unchecked Sendable {
     /// Reloads `manifest.json` from disk and recovers any in-flight `.recording`,
     /// `.paused*`, or `.uploading` sessions left behind by an OS kill or battery drop.
     ///
-    /// Previously completed segments are preserved intact; any non-empty active segment
-    /// on disk is promoted to `.staged` while empty 0-byte stubs are cleaned up.
+    /// - If `manifest.json` exists on disk but cannot be read or decoded, it is
+    ///   quarantined to `manifest.corrupt-<epochMs>-<shortUUID>.json` and the orphan
+    ///   directory sweep is skipped (both on this launch and on subsequent launches while
+    ///   any quarantined manifest file exists) so previously staged recordings are never
+    ///   silently deleted.
+    /// - Previously completed segments are preserved intact; any non-empty active segment
+    ///   on disk is promoted to `.staged` with `recoveredFromCrash = true` while empty
+    ///   0-byte stubs are cleaned up.
     @discardableResult
     public func reloadAndRecoverFromCrash(now: Date = Date()) -> [MeetingRecordingSession] {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let data = try? Data(contentsOf: manifestFileURL),
-              let decoded = try? makeDecoder().decode(MeetingRecorderManifest.self, from: data) else {
+        guard fileManager.fileExists(atPath: manifestFileURL.path) else {
+            manifest = MeetingRecorderManifest(sessions: [], updatedAt: now)
+            return []
+        }
+
+        let decoded: MeetingRecorderManifest
+        do {
+            let data = try Data(contentsOf: manifestFileURL)
+            decoded = try makeDecoder().decode(MeetingRecorderManifest.self, from: data)
+        } catch {
+            // Quarantine the unreadable/corrupt manifest rather than treating it as empty
+            // and never sweep session subdirectories as orphans.
+            quarantinedFileName = quarantineCorruptManifestLocked(now: now)
             manifest = MeetingRecorderManifest(sessions: [], updatedAt: now)
             return []
         }
@@ -765,6 +1113,7 @@ public final class MeetingRecorderStore: @unchecked Sendable {
                             chunk.durationSeconds = max(1, min(chunkDurationSeconds, estimated))
                         }
                         chunk.status = .staged
+                        chunk.recoveredFromCrash = true
                         chunk.closedAt = now
                         applyCompleteUnlessOpenProtectionLocked(at: url)
                         updatedChunks.append(chunk)
@@ -773,9 +1122,9 @@ public final class MeetingRecorderStore: @unchecked Sendable {
                             try? fileManager.removeItem(at: url)
                         }
                     }
-                } else if chunk.status == .transcribed {
-                    // Already transcribed in an earlier partial upload attempt; retain metadata
-                    // even if audio file was cleaned up or still present on disk.
+                } else if chunk.status == .transcribed || chunk.status == .unrecoverable {
+                    // Already transcribed (or marked unrecoverable) in an earlier attempt; retain
+                    // metadata even if audio file was cleaned up or still present on disk.
                     if fileExists {
                         chunk.byteCount = diskBytes
                     }
@@ -823,26 +1172,32 @@ public final class MeetingRecorderStore: @unchecked Sendable {
 
             case .pendingUpload, .failed:
                 if session.chunks.isEmpty {
-                    mutated = true
                     removeSessionDirectoryLocked(sessionID: session.id)
+                    mutated = true
                     continue
                 }
                 recoveredSessions.append(session)
             }
         }
 
-        // Remove any orphaned recording subdirectories not present in the recovered manifest.
-        let validDirNames = Set(recoveredSessions.map { $0.id.uuidString.lowercased() })
-        if let entries = try? fileManager.contentsOfDirectory(
-            at: stagingDirectoryURL,
-            includingPropertiesForKeys: [.isDirectoryKey]
-        ) {
-            for entry in entries {
-                let name = entry.lastPathComponent
-                if name == MeetingRecorderLimits.manifestFileName { continue }
-                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if isDir && !validDirNames.contains(name.lowercased()) {
-                    try? fileManager.removeItem(at: entry)
+        // Remove orphaned recording subdirectories ONLY when no quarantined corrupt manifests
+        // exist on disk (so older recordings from an earlier corrupt manifest are never swept).
+        if quarantinedManifestURLsLocked().isEmpty {
+            let validDirNames = Set(recoveredSessions.map { $0.id.uuidString.lowercased() })
+            if let entries = try? fileManager.contentsOfDirectory(
+                at: stagingDirectoryURL,
+                includingPropertiesForKeys: [.isDirectoryKey]
+            ) {
+                for entry in entries {
+                    let name = entry.lastPathComponent
+                    if name == MeetingRecorderLimits.manifestFileName
+                        || name.hasPrefix(MeetingRecorderLimits.corruptManifestPrefix) {
+                        continue
+                    }
+                    let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    if isDir && !validDirNames.contains(name.lowercased()) {
+                        try? fileManager.removeItem(at: entry)
+                    }
                 }
             }
         }
@@ -1250,7 +1605,11 @@ public final class MeetingRecorderStore: @unchecked Sendable {
 
     // MARK: - Upload Progress & Guaranteed Local Audio Cleanup
 
-    public func markUploading(sessionID: UUID, now: Date = Date()) throws -> MeetingRecordingSession {
+    public func markUploading(
+        sessionID: UUID,
+        expectedProfileID: UUID? = nil,
+        now: Date = Date()
+    ) throws -> MeetingRecordingSession {
         lock.lock()
         defer { lock.unlock() }
 
@@ -1258,6 +1617,9 @@ public final class MeetingRecorderStore: @unchecked Sendable {
             throw MeetingRecorderError.sessionNotFound
         }
         var session = manifest.sessions[sIdx]
+        if let expectedProfileID, session.profileID != expectedProfileID {
+            throw MeetingRecorderError.serverProfileMismatch
+        }
         guard session.state == .pendingUpload || session.state == .failed else {
             throw MeetingRecorderError.invalidState("Recording is currently \(session.state.rawValue).")
         }
@@ -1267,6 +1629,21 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         manifest.sessions[sIdx] = session
         try persistManifestLocked(now: now)
         return session
+    }
+
+    /// Returns an in-flight upload cleanly to `.pendingUpload` when App Lock engages
+    /// mid-upload, preserving all already-transcribed chunks and partial capture parts.
+    public func markPausedForLock(sessionID: UUID, now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let sIdx = manifest.sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        if manifest.sessions[sIdx].state == .uploading {
+            manifest.sessions[sIdx].state = .pendingUpload
+            manifest.sessions[sIdx].lastError = nil
+            manifest.sessions[sIdx].updatedAt = now
+            try? persistManifestLocked(now: now)
+        }
     }
 
     public func recordChunkTranscribed(
@@ -1288,6 +1665,53 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         manifest.sessions[sIdx].updatedAt = now
         try persistManifestLocked(now: now)
         return manifest.sessions[sIdx]
+    }
+
+    /// Marks an undecodable/corrupt chunk `.unrecoverable`, inserts its placeholder into
+    /// the stitched transcript (`"[audio segment N unrecoverable]"`), and deletes the
+    /// corrupt local chunk file immediately so remaining good chunks can still be ingested.
+    public func recordChunkUnrecoverable(
+        sessionID: UUID,
+        chunkID: UUID,
+        error: String,
+        now: Date = Date()
+    ) throws -> MeetingRecordingSession {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let sIdx = manifest.sessions.firstIndex(where: { $0.id == sessionID }),
+              let cIdx = manifest.sessions[sIdx].chunks.firstIndex(where: { $0.id == chunkID }) else {
+            throw MeetingRecorderError.chunkNotFound
+        }
+        let chunk = manifest.sessions[sIdx].chunks[cIdx]
+        if let url = try? chunkFileURLLocked(sessionID: sessionID, fileName: chunk.fileName),
+           fileManager.fileExists(atPath: url.path) {
+            try? fileManager.removeItem(at: url)
+        }
+        manifest.sessions[sIdx].chunks[cIdx].status = .unrecoverable
+        manifest.sessions[sIdx].chunks[cIdx].transcriptText = chunk.unrecoverablePlaceholder
+        manifest.sessions[sIdx].chunks[cIdx].byteCount = 0
+        manifest.sessions[sIdx].chunks[cIdx].lastError = error
+        manifest.sessions[sIdx].updatedAt = now
+        try persistManifestLocked(now: now)
+        return manifest.sessions[sIdx]
+    }
+
+    public func recordCapturePartSaved(
+        sessionID: UUID,
+        completedPartCount: Int,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let sIdx = manifest.sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        manifest.sessions[sIdx].savedCapturePartCount = max(
+            manifest.sessions[sIdx].savedCapturePartCount,
+            completedPartCount
+        )
+        manifest.sessions[sIdx].updatedAt = now
+        try? persistManifestLocked(now: now)
     }
 
     public func recordChunkFailed(
@@ -1324,8 +1748,8 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         try? persistManifestLocked(now: now)
     }
 
-    /// Records the server-confirmed Notes path and IMMEDIATELY deletes every local `.m4a`
-    /// audio chunk file for this session so no audio persists after confirmed upload.
+    /// Records the server-confirmed Notes path and IMMEDIATELY deletes every local audio
+    /// chunk file (`.caf` or legacy `.m4a`) for this session so no audio persists after confirmed upload.
     @discardableResult
     public func recordNotesSavedAndDeleteLocalAudio(
         sessionID: UUID,
@@ -1614,11 +2038,42 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         decoder.dateDecodingStrategy = .secondsSince1970
         return decoder
     }
+
+    private func quarantineCorruptManifestLocked(now: Date) -> String? {
+        guard fileManager.fileExists(atPath: manifestFileURL.path) else { return nil }
+        let epochMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+        let shortID = String(UUID().uuidString.lowercased().prefix(8))
+        let name = "\(MeetingRecorderLimits.corruptManifestPrefix)\(epochMs)-\(shortID).json"
+        let dest = stagingDirectoryURL.appendingPathComponent(name, isDirectory: false)
+        do {
+            try fileManager.moveItem(at: manifestFileURL, to: dest)
+            var mutableDest = dest
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? mutableDest.setResourceValues(values)
+            applyCompleteUnlessOpenProtectionLocked(at: dest)
+            return name
+        } catch {
+            return nil
+        }
+    }
+
+    private func quarantinedManifestURLsLocked() -> [URL] {
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: stagingDirectoryURL,
+            includingPropertiesForKeys: nil
+        ) else {
+            return []
+        }
+        return entries
+            .filter { $0.lastPathComponent.hasPrefix(MeetingRecorderLimits.corruptManifestPrefix) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
 }
 
 // MARK: - Audio Transcoder Seam & Request Builders
 
-/// Seam converting a staged `.m4a` audio chunk into raw 16 kHz mono Int16 PCM bytes
+/// Seam converting a staged audio chunk (`.caf` or legacy `.m4a`) into raw 16 kHz mono Int16 PCM bytes
 /// expected by `POST /api/voice/transcribe` (`VoiceAudioUpload`).
 public protocol MeetingAudioTranscoder: Sendable {
     func decodeToPCM16Mono16kHz(fileURL: URL) async throws -> (pcmData: Data, durationMs: Int)
@@ -1761,7 +2216,9 @@ public struct MeetingUploadResult: Equatable, Sendable {
     public let sessionID: UUID
     public let savedNotePath: String
     public let transcribedChunkCount: Int
+    public let unrecoverableChunkCount: Int
     public let totalChunkCount: Int
+    public let savedPartCount: Int
     public let localAudioFilesDeleted: Int
     public let followUpChatID: String?
     public let followUpSent: Bool
@@ -1771,7 +2228,9 @@ public struct MeetingUploadResult: Equatable, Sendable {
         sessionID: UUID,
         savedNotePath: String,
         transcribedChunkCount: Int,
+        unrecoverableChunkCount: Int = 0,
         totalChunkCount: Int,
+        savedPartCount: Int = 1,
         localAudioFilesDeleted: Int,
         followUpChatID: String? = nil,
         followUpSent: Bool = false,
@@ -1780,7 +2239,9 @@ public struct MeetingUploadResult: Equatable, Sendable {
         self.sessionID = sessionID
         self.savedNotePath = savedNotePath
         self.transcribedChunkCount = transcribedChunkCount
+        self.unrecoverableChunkCount = unrecoverableChunkCount
         self.totalChunkCount = totalChunkCount
+        self.savedPartCount = max(1, savedPartCount)
         self.localAudioFilesDeleted = localAudioFilesDeleted
         self.followUpChatID = followUpChatID
         self.followUpSent = followUpSent
@@ -1799,6 +2260,7 @@ public struct MeetingRecorderUploader: Sendable {
     public let lockChecker: HeadlessAppLockChecker
     public let transcoder: MeetingAudioTranscoder
     public let hintsStore: SharedCaptureHintsStore?
+    public let maxCapturePartUTF16Length: Int
 
     public init(
         store: MeetingRecorderStore,
@@ -1806,7 +2268,8 @@ public struct MeetingRecorderUploader: Sendable {
         cookieProvider: SessionCookieProvider,
         lockChecker: HeadlessAppLockChecker,
         transcoder: MeetingAudioTranscoder,
-        hintsStore: SharedCaptureHintsStore? = nil
+        hintsStore: SharedCaptureHintsStore? = nil,
+        maxCapturePartUTF16Length: Int = MeetingRecorderLimits.maxCapturePartUTF16Length
     ) {
         self.store = store
         self.transport = transport
@@ -1814,16 +2277,22 @@ public struct MeetingRecorderUploader: Sendable {
         self.lockChecker = lockChecker
         self.transcoder = transcoder
         self.hintsStore = hintsStore
+        self.maxCapturePartUTF16Length = max(256, maxCapturePartUTF16Length)
     }
 
     /// Uploads and ingests one pending/failed meeting recording session sequentially.
     ///
-    /// - Strictly refuses while App Lock is locked or when signed out.
-    /// - Idempotent across partial failures: already-transcribed chunks are skipped,
-    ///   Notes capture reuses deterministic `captureId` / `raw/` path, and follow-up
-    ///   reuses persisted `followUpChatID`.
-    /// - Immediately deletes all local `.m4a` chunk audio files as soon as the Notes save
-    ///   is confirmed by the server.
+    /// - Strictly refuses uploading a session to a mismatched server profile (`serverProfileMismatch`),
+    ///   leaving the session untouched and pending for its original server.
+    /// - Re-evaluates `lockChecker` dynamically before every chunk, sub-slice, Notes ingest part,
+    ///   and optional follow-up prompt; locking mid-upload stops immediately and leaves the
+    ///   recording cleanly `.pendingUpload` with prior progress preserved.
+    /// - Gracefully skips undecodable crash-recovered/corrupt audio segments (inserting
+    ///   `"[audio segment N unrecoverable]"` and deleting the corrupt chunk file) so remaining
+    ///   good chunks still ingest.
+    /// - Splits very long Daily Note / Inbox transcripts (> 128 Ki chars) into ordered parts
+    ///   with deterministic `captureId`s and `"(part i/n)"` headings.
+    /// - Immediately deletes all local chunk audio files as soon as the Notes save is confirmed.
     public func upload(
         sessionID: UUID,
         profile: ServerProfile?,
@@ -1838,6 +2307,13 @@ public struct MeetingRecorderUploader: Sendable {
         guard let profile else {
             throw MeetingRecorderError.notConfigured
         }
+        guard let existingSession = store.session(id: sessionID) else {
+            throw MeetingRecorderError.sessionNotFound
+        }
+        guard existingSession.profileID == profile.id else {
+            // Never leak meeting audio recorded for Server A to Server B; keep pending.
+            throw MeetingRecorderError.serverProfileMismatch
+        }
         guard let baseURL = profile.url,
               let originGuard = OriginGuard(allowedURLString: profile.urlString) else {
             throw MeetingRecorderError.invalidServerURL
@@ -1847,7 +2323,18 @@ public struct MeetingRecorderUploader: Sendable {
             throw MeetingRecorderError.signedOut
         }
 
-        var session = try store.markUploading(sessionID: sessionID, now: now)
+        // Re-check App Lock right after async cookie lookup before claiming `.uploading`.
+        guard AppLockPolicy.allowsMeetingRecordingUpload(
+            isLocked: lockChecker.isLockedForHeadlessExecution()
+        ) else {
+            throw MeetingRecorderError.appLocked
+        }
+
+        var session = try store.markUploading(
+            sessionID: sessionID,
+            expectedProfileID: profile.id,
+            now: now
+        )
         let orderedChunks = session.chunks.sorted { $0.index < $1.index }
         guard !orderedChunks.isEmpty else {
             store.markUploadFailed(sessionID: sessionID, error: MeetingRecorderError.emptyAudio.localizedDescription, now: now)
@@ -1873,6 +2360,8 @@ public struct MeetingRecorderUploader: Sendable {
             throw MeetingRecorderError.noVaultAvailable
         }
 
+        var deletedAudioFilesCount = 0
+
         // Step 1: Sequential chronological chunk transcription (idempotent across retries).
         var previousTranscript: String?
         for (position, chunk) in orderedChunks.enumerated() {
@@ -1884,25 +2373,95 @@ public struct MeetingRecorderUploader: Sendable {
                 }
                 continue
             }
+            if chunk.status == .unrecoverable {
+                // Already marked unrecoverable and cleaned up on a prior attempt.
+                continue
+            }
 
-            // Re-check App Lock before each chunk upload.
+            // Re-check App Lock dynamically before every chunk transcode & upload.
             guard AppLockPolicy.allowsMeetingRecordingUpload(
                 isLocked: lockChecker.isLockedForHeadlessExecution()
             ) else {
-                store.markUploadFailed(sessionID: sessionID, error: MeetingRecorderError.appLocked.localizedDescription, now: now)
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.appLocked
+            }
+
+            let fileURL: URL
+            do {
+                fileURL = try store.chunkFileURL(sessionID: session.id, fileName: chunk.fileName)
+            } catch let error as MeetingRecorderError {
+                store.recordChunkFailed(sessionID: session.id, chunkID: chunk.id, error: error.localizedDescription, now: now)
+                throw error
+            }
+
+            let decoded: (pcmData: Data, durationMs: Int)
+            let chunkFileExisted = FileManager.default.fileExists(atPath: fileURL.path)
+            do {
+                decoded = try await transcoder.decodeToPCM16Mono16kHz(fileURL: fileURL)
+            } catch MeetingRecorderError.corruptAudioSegment(let detail) {
+                session = try store.recordChunkUnrecoverable(
+                    sessionID: session.id,
+                    chunkID: chunk.id,
+                    error: detail,
+                    now: now
+                )
+                if chunkFileExisted {
+                    deletedAudioFilesCount += 1
+                }
+                continue
+            } catch {
+                if chunk.recoveredFromCrash {
+                    // Crash-interrupted un-finalized segment could not be decoded: insert a clear
+                    // placeholder, delete the bad chunk file, and ingest all remaining good chunks.
+                    session = try store.recordChunkUnrecoverable(
+                        sessionID: session.id,
+                        chunkID: chunk.id,
+                        error: error.localizedDescription,
+                        now: now
+                    )
+                    if chunkFileExisted {
+                        deletedAudioFilesCount += 1
+                    }
+                    continue
+                }
+                let wrapped = MeetingRecorderError.transcriptionFailed(error.localizedDescription)
+                store.recordChunkFailed(
+                    sessionID: session.id,
+                    chunkID: chunk.id,
+                    error: wrapped.localizedDescription,
+                    now: now
+                )
+                throw wrapped
+            }
+
+            // Re-check App Lock after local transcoding before sending audio over the network.
+            guard AppLockPolicy.allowsMeetingRecordingUpload(
+                isLocked: lockChecker.isLockedForHeadlessExecution()
+            ) else {
+                store.markPausedForLock(sessionID: session.id, now: now)
                 throw MeetingRecorderError.appLocked
             }
 
             do {
-                let fileURL = try store.chunkFileURL(sessionID: session.id, fileName: chunk.fileName)
-                let decoded = try await transcoder.decodeToPCM16Mono16kHz(fileURL: fileURL)
                 guard !decoded.pcmData.isEmpty else {
-                    session = try store.recordChunkTranscribed(
-                        sessionID: session.id,
-                        chunkID: chunk.id,
-                        transcriptText: "",
-                        now: now
-                    )
+                    if chunk.recoveredFromCrash {
+                        session = try store.recordChunkUnrecoverable(
+                            sessionID: session.id,
+                            chunkID: chunk.id,
+                            error: "Recovered audio segment contained no decodable audio frames.",
+                            now: now
+                        )
+                        if chunkFileExisted {
+                            deletedAudioFilesCount += 1
+                        }
+                    } else {
+                        session = try store.recordChunkTranscribed(
+                            sessionID: session.id,
+                            chunkID: chunk.id,
+                            transcriptText: "",
+                            now: now
+                        )
+                    }
                     continue
                 }
 
@@ -1929,6 +2488,9 @@ public struct MeetingRecorderUploader: Sendable {
                 if !text.isEmpty {
                     previousTranscript = text
                 }
+            } catch MeetingRecorderError.appLocked {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.appLocked
             } catch let error as MeetingRecorderError {
                 store.recordChunkFailed(
                     sessionID: session.id,
@@ -1950,14 +2512,24 @@ public struct MeetingRecorderUploader: Sendable {
         }
         onProgress?(orderedChunks.count, orderedChunks.count)
 
+        // Re-check App Lock right before Notes ingest!
+        guard AppLockPolicy.allowsMeetingRecordingUpload(
+            isLocked: lockChecker.isLockedForHeadlessExecution()
+        ) else {
+            store.markPausedForLock(sessionID: session.id, now: now)
+            throw MeetingRecorderError.appLocked
+        }
+
         // Step 2 & 3: Stitch timestamped transcript and save into chosen Notes vault.
         let savedPath: String
         let deduplicated: Bool
+        let savedPartCount: Int
         if let alreadySaved = session.savedNotePath, !alreadySaved.isEmpty {
             savedPath = alreadySaved
             deduplicated = true
+            savedPartCount = max(1, session.savedCapturePartCount)
         } else {
-            let saveOutcome: (path: String, deduplicated: Bool)
+            let saveOutcome: (path: String, deduplicated: Bool, partCount: Int)
             do {
                 saveOutcome = try await saveTranscriptToNotes(
                     session: session,
@@ -1968,6 +2540,9 @@ public struct MeetingRecorderUploader: Sendable {
                     cookieHeader: cookieHeader,
                     now: now
                 )
+            } catch MeetingRecorderError.appLocked {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.appLocked
             } catch let error as MeetingRecorderError {
                 store.markUploadFailed(sessionID: session.id, error: error.localizedDescription, now: now)
                 throw error
@@ -1978,10 +2553,11 @@ public struct MeetingRecorderUploader: Sendable {
             }
             savedPath = saveOutcome.path
             deduplicated = saveOutcome.deduplicated
+            savedPartCount = saveOutcome.partCount
         }
 
         // Step 4: Guaranteed immediate local audio chunk deletion upon confirmed server save.
-        let deletedCount = store.recordNotesSavedAndDeleteLocalAudio(
+        deletedAudioFilesCount += store.recordNotesSavedAndDeleteLocalAudio(
             sessionID: session.id,
             savedNotePath: savedPath,
             now: now
@@ -1991,6 +2567,14 @@ public struct MeetingRecorderUploader: Sendable {
         var followUpChatID = session.followUpChatID
         var followUpSent = session.followUpSent
         if session.triggerFollowUpAgent && !followUpSent {
+            guard AppLockPolicy.allowsMeetingRecordingUpload(
+                isLocked: lockChecker.isLockedForHeadlessExecution()
+            ) else {
+                // Notes ingest is already confirmed and local audio is already deleted;
+                // pause cleanly so follow-up runs after unlock without leaking anything while locked.
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.appLocked
+            }
             do {
                 followUpChatID = try await sendFollowUpPrompt(
                     session: session,
@@ -2003,6 +2587,9 @@ public struct MeetingRecorderUploader: Sendable {
                     now: now
                 )
                 followUpSent = true
+            } catch MeetingRecorderError.appLocked {
+                store.markPausedForLock(sessionID: session.id, now: now)
+                throw MeetingRecorderError.appLocked
             } catch let error as MeetingRecorderError {
                 // Local audio chunks are already deleted because Notes ingest succeeded.
                 store.markUploadFailed(sessionID: session.id, error: error.localizedDescription, now: now)
@@ -2015,14 +2602,18 @@ public struct MeetingRecorderUploader: Sendable {
         }
 
         // Step 6: Remove completed session folder & manifest entry completely.
+        let finalTranscribed = session.transcribedChunkCount
+        let finalUnrecoverable = session.unrecoverableChunkCount
         store.completeAndCleanupSession(sessionID: session.id, now: now)
 
         return MeetingUploadResult(
             sessionID: session.id,
             savedNotePath: savedPath,
-            transcribedChunkCount: orderedChunks.count,
+            transcribedChunkCount: finalTranscribed,
+            unrecoverableChunkCount: finalUnrecoverable,
             totalChunkCount: orderedChunks.count,
-            localAudioFilesDeleted: deletedCount,
+            savedPartCount: savedPartCount,
+            localAudioFilesDeleted: deletedAudioFilesCount,
             followUpChatID: followUpChatID,
             followUpSent: followUpSent,
             deduplicated: deduplicated
@@ -2130,6 +2721,11 @@ public struct MeetingRecorderUploader: Sendable {
         var prompt = initialContinuityPrompt
 
         while offset < pcmData.count {
+            guard AppLockPolicy.allowsMeetingRecordingUpload(
+                isLocked: lockChecker.isLockedForHeadlessExecution()
+            ) else {
+                throw MeetingRecorderError.appLocked
+            }
             let end = min(pcmData.count, offset + alignedSlice)
             let slice = pcmData.subdata(in: offset..<end)
             let sliceDurationMs = max(1, (slice.count * 1000) / MeetingRecorderLimits.transcribeBytesPerSecond)
@@ -2218,49 +2814,82 @@ public struct MeetingRecorderUploader: Sendable {
         originGuard: OriginGuard,
         cookieHeader: String,
         now: Date
-    ) async throws -> (path: String, deduplicated: Bool) {
+    ) async throws -> (path: String, deduplicated: Bool, partCount: Int) {
         switch session.destination {
         case .dailyNote, .inboxNote:
             let markdown = MeetingTranscriptStitcher.stitchMarkdown(
                 session: session,
                 includeFrontmatter: false
             )
+            let parts = MeetingTranscriptStitcher.splitMarkdownForCapture(
+                markdown: markdown,
+                title: session.title,
+                baseCaptureID: session.captureID,
+                maxUTF16Length: maxCapturePartUTF16Length
+            )
             let target = session.destination == .dailyNote ? "daily" : "inbox"
-            guard let req = CaptureRequestBuilder.noteCaptureRequest(
-                baseURLString: profile.urlString,
-                hostID: hostID,
-                vaultID: vaultID,
-                target: target,
-                captureID: session.captureID,
-                text: markdown,
-                title: session.destination == .inboxNote ? session.title : nil,
-                attachmentIDs: [],
-                cookieHeader: cookieHeader
-            ) else {
-                throw MeetingRecorderError.invalidServerURL
+            var resolvedPath = target
+            var allDeduplicated = true
+
+            for part in parts {
+                if part.partIndex <= session.savedCapturePartCount {
+                    continue
+                }
+                guard AppLockPolicy.allowsMeetingRecordingUpload(
+                    isLocked: lockChecker.isLockedForHeadlessExecution()
+                ) else {
+                    throw MeetingRecorderError.appLocked
+                }
+
+                guard let req = CaptureRequestBuilder.noteCaptureRequest(
+                    baseURLString: profile.urlString,
+                    hostID: hostID,
+                    vaultID: vaultID,
+                    target: target,
+                    captureID: part.captureID,
+                    text: part.text,
+                    title: session.destination == .inboxNote ? part.title : nil,
+                    attachmentIDs: [],
+                    cookieHeader: cookieHeader
+                ) else {
+                    throw MeetingRecorderError.invalidServerURL
+                }
+                let (data, http): (Data, HTTPURLResponse)
+                do {
+                    (data, http) = try await transport.data(for: req, originGuard: originGuard)
+                } catch let error as HeadlessClientError {
+                    throw mapHeadlessError(error)
+                } catch {
+                    throw MeetingRecorderError.notesSaveFailed(error.localizedDescription)
+                }
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    throw MeetingRecorderError.signedOut
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    let msg = Self.extractErrorMessage(from: data)
+                        ?? "Could not save transcript to Notes (HTTP \(http.statusCode))."
+                    throw MeetingRecorderError.notesSaveFailed(msg)
+                }
+                struct CaptureResp: Decodable {
+                    let path: String?
+                    let deduplicated: Bool?
+                }
+                let parsed = try? JSONDecoder().decode(CaptureResp.self, from: data)
+                if let returnedPath = parsed?.path, !returnedPath.isEmpty {
+                    if part.partIndex == 1 || resolvedPath == target {
+                        resolvedPath = returnedPath
+                    }
+                }
+                if parsed?.deduplicated != true {
+                    allDeduplicated = false
+                }
+                store.recordCapturePartSaved(
+                    sessionID: session.id,
+                    completedPartCount: part.partIndex,
+                    now: now
+                )
             }
-            let (data, http): (Data, HTTPURLResponse)
-            do {
-                (data, http) = try await transport.data(for: req, originGuard: originGuard)
-            } catch let error as HeadlessClientError {
-                throw mapHeadlessError(error)
-            } catch {
-                throw MeetingRecorderError.notesSaveFailed(error.localizedDescription)
-            }
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw MeetingRecorderError.signedOut
-            }
-            guard (200...299).contains(http.statusCode) else {
-                let msg = Self.extractErrorMessage(from: data)
-                    ?? "Could not save transcript to Notes (HTTP \(http.statusCode))."
-                throw MeetingRecorderError.notesSaveFailed(msg)
-            }
-            struct CaptureResp: Decodable {
-                let path: String?
-                let deduplicated: Bool?
-            }
-            let parsed = try? JSONDecoder().decode(CaptureResp.self, from: data)
-            return (parsed?.path ?? target, parsed?.deduplicated == true)
+            return (resolvedPath, allDeduplicated, parts.count)
 
         case .knowledgeRaw:
             let notePath: String
@@ -2282,6 +2911,12 @@ public struct MeetingRecorderUploader: Sendable {
                 )
                 store.recordPlannedRawNotePath(sessionID: session.id, path: built, now: now)
                 notePath = built
+            }
+
+            guard AppLockPolicy.allowsMeetingRecordingUpload(
+                isLocked: lockChecker.isLockedForHeadlessExecution()
+            ) else {
+                throw MeetingRecorderError.appLocked
             }
 
             let markdown = MeetingTranscriptStitcher.stitchMarkdown(
@@ -2312,7 +2947,7 @@ public struct MeetingRecorderUploader: Sendable {
             }
             // Idempotent retry: our deterministic `plannedRawNotePath` already landed on a prior attempt.
             if http.statusCode == 409 {
-                return (notePath, true)
+                return (notePath, true, 1)
             }
             guard (200...299).contains(http.statusCode) else {
                 let msg = Self.extractErrorMessage(from: data)
@@ -2321,7 +2956,7 @@ public struct MeetingRecorderUploader: Sendable {
             }
             struct CreateResp: Decodable { let path: String? }
             let parsed = try? JSONDecoder().decode(CreateResp.self, from: data)
-            return (parsed?.path ?? notePath, false)
+            return (parsed?.path ?? notePath, false, 1)
         }
     }
 
@@ -2371,6 +3006,12 @@ public struct MeetingRecorderUploader: Sendable {
             }
             chatID = created.id
             store.recordFollowUpChatID(sessionID: session.id, chatID: chatID, now: now)
+        }
+
+        guard AppLockPolicy.allowsMeetingRecordingUpload(
+            isLocked: lockChecker.isLockedForHeadlessExecution()
+        ) else {
+            throw MeetingRecorderError.appLocked
         }
 
         let prompt = MeetingTranscriptStitcher.buildFollowUpPrompt(

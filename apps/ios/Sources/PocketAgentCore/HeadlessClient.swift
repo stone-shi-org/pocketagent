@@ -96,6 +96,21 @@ public struct StaticHeadlessAppLockChecker: HeadlessAppLockChecker, Sendable {
     }
 }
 
+/// Evaluates App Lock dynamically on every check via a `@Sendable` closure so
+/// long-running operations (such as multi-chunk meeting uploads) detect App Lock
+/// engaging mid-flight.
+public struct ClosureHeadlessAppLockChecker: HeadlessAppLockChecker, Sendable {
+    private let check: @Sendable () -> Bool
+
+    public init(_ check: @escaping @Sendable () -> Bool) {
+        self.check = check
+    }
+
+    public func isLockedForHeadlessExecution() -> Bool {
+        check()
+    }
+}
+
 /// Errors returned by `HeadlessClient` (always user-friendly for Siri / Shortcuts dialogs).
 public enum HeadlessClientError: Error, Equatable, LocalizedError, Sendable {
     case appLocked

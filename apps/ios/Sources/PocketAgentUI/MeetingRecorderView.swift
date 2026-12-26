@@ -131,7 +131,7 @@ public struct MeetingRecorderView: View {
                     confirmDeleteSession = nil
                 }
             } message: {
-                Text("All local M4A audio segments for \"\(confirmDeleteSession?.title ?? "this recording")\" will be deleted immediately.")
+                Text("All local audio segments for \"\(confirmDeleteSession?.title ?? "this recording")\" will be deleted immediately.")
             }
             .sheet(
                 isPresented: Binding(
@@ -173,6 +173,12 @@ public struct MeetingRecorderView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(PocketTheme.textDim)
                         .lineLimit(1)
+                    if let currentProfileID = profile?.id, active.profileID != currentProfileID {
+                        Text("Started on another server — stopping saves segments locally until you switch back.")
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.warn)
+                            .multilineTextAlignment(.center)
+                    }
                 }
 
                 controlButtonsRow
@@ -251,17 +257,18 @@ public struct MeetingRecorderView: View {
                 .tint(PocketTheme.warn)
                 .accessibilityIdentifier("meetingRecorder.pauseButton")
 
+                let activeMatchesCurrentServer = recorder.activeSession?.profileID == profile?.id
                 Button {
                     HapticsManager.shared.trigger(.medium, isLocked: appLock.isLocked)
                     Task {
                         await recorder.stopRecording(
                             profile: profile,
                             isLocked: appLock.isLocked,
-                            autoUpload: true
+                            autoUpload: activeMatchesCurrentServer
                         )
                     }
                 } label: {
-                    Label("Stop & Ingest", systemImage: "stop.fill")
+                    Label(activeMatchesCurrentServer ? "Stop & Ingest" : "Stop & Save", systemImage: "stop.fill")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -284,17 +291,18 @@ public struct MeetingRecorderView: View {
                 .disabled(appLock.isLocked)
                 .accessibilityIdentifier("meetingRecorder.resumeButton")
 
+                let activeMatchesCurrentServer = recorder.activeSession?.profileID == profile?.id
                 Button {
                     HapticsManager.shared.trigger(.medium, isLocked: appLock.isLocked)
                     Task {
                         await recorder.stopRecording(
                             profile: profile,
                             isLocked: appLock.isLocked,
-                            autoUpload: true
+                            autoUpload: activeMatchesCurrentServer
                         )
                     }
                 } label: {
-                    Label("Finish", systemImage: "checkmark.circle.fill")
+                    Label(activeMatchesCurrentServer ? "Finish" : "Finish & Save", systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -617,7 +625,7 @@ public struct MeetingRecorderView: View {
     }
 }
 
-/// Presents `UIActivityViewController` to export local `.m4a` chunks on iPhone & iPad.
+/// Presents `UIActivityViewController` to export local audio chunks (`.caf` / legacy `.m4a`) on iPhone & iPad.
 private struct MeetingAudioExportSheet: UIViewControllerRepresentable {
     let urls: [URL]
 

@@ -4,10 +4,14 @@ import AVFoundation
 import Foundation
 import PocketAgentCore
 
-// MARK: - AVFoundation M4A -> 16 kHz Mono PCM16 Transcoder
+// MARK: - AVFoundation CAF/M4A -> 16 kHz Mono PCM16 Transcoder
 
-/// Decodes a staged `.m4a` audio chunk strictly in memory into raw 16 kHz mono
-/// signed 16-bit little-endian PCM bytes expected by `POST /api/voice/transcribe`.
+/// Decodes a staged audio chunk (`.caf` AAC or legacy `.m4a`) strictly in memory into raw
+/// 16 kHz mono signed 16-bit little-endian PCM bytes expected by `POST /api/voice/transcribe`.
+///
+/// Unreadable, truncated, or corrupt audio files throw `MeetingRecorderError.corruptAudioSegment`
+/// so `MeetingRecorderUploader` can insert `"[audio segment N unrecoverable]"`, delete the bad
+/// chunk, and still ingest all remaining good segments.
 public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendable {
     public init() {}
 
@@ -22,9 +26,13 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
         do {
             inputFile = try AVAudioFile(forReading: fileURL)
         } catch {
-            throw MeetingRecorderError.transcriptionFailed(
+            throw MeetingRecorderError.corruptAudioSegment(
                 "Could not open recorded audio segment: \(error.localizedDescription)"
             )
+        }
+
+        guard inputFile.length > 0 else {
+            throw MeetingRecorderError.corruptAudioSegment("Recorded audio segment contains no audio frames.")
         }
 
         let inputFormat = inputFile.processingFormat
@@ -38,7 +46,7 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
         }
 
         guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            throw MeetingRecorderError.transcriptionFailed("Could not initialize audio transcoder.")
+            throw MeetingRecorderError.corruptAudioSegment("Could not initialize audio transcoder for recorded segment.")
         }
 
         let inputFrameCapacity: AVAudioFrameCount = 8192
@@ -80,16 +88,19 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
             }
 
             if let conversionError {
-                throw MeetingRecorderError.transcriptionFailed(
+                // If we already recovered usable PCM from a truncated CAF segment before trailing
+                // bytes failed, keep what decoded cleanly; otherwise mark the segment corrupt.
+                if !pcmData.isEmpty {
+                    break
+                }
+                throw MeetingRecorderError.corruptAudioSegment(
                     "Audio conversion failed: \(conversionError.localizedDescription)"
                 )
             }
 
             let frameCount = Int(outputBuffer.frameLength)
             if frameCount > 0, let channelData = outputBuffer.int16ChannelData {
-                let byteCount = frameCount * MemoryLayout<Int16>.size
                 pcmData.append(UnsafeBufferPointer(start: channelData[0], count: frameCount))
-                _ = byteCount
             }
 
             if status == .endOfStream || status == .error {
@@ -100,9 +111,11 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
             }
         }
 
-        let durationMs = pcmData.isEmpty
-            ? 0
-            : max(1, (pcmData.count * 1000) / MeetingRecorderLimits.transcribeBytesPerSecond)
+        guard !pcmData.isEmpty else {
+            throw MeetingRecorderError.corruptAudioSegment("Recorded audio segment produced no decodable PCM audio.")
+        }
+
+        let durationMs = max(1, (pcmData.count * 1000) / MeetingRecorderLimits.transcribeBytesPerSecond)
         return (pcmData, durationMs)
     }
 }
@@ -114,11 +127,13 @@ public struct AVFoundationMeetingAudioTranscoder: MeetingAudioTranscoder, Sendab
 /// - Reuses `UIBackgroundModes: audio` so 5–90 minute meetings continue recording
 ///   reliably with the screen locked.
 /// - Coordinates exclusive single-mic ownership via `AudioSessionManager` (`.meetingRecorder`).
-/// - Rolls over into sequential bounded 5-minute M4A/AAC chunks backed by `MeetingRecorderStore`
-///   (`FileProtectionType.completeUnlessOpen` + atomic `manifest.json`) so OS kill,
-///   battery drop, or phone call interruptions never lose completed segments.
-/// - Auto-uploads pending recordings on stop or network reconnect (strictly when unlocked)
-///   and deletes local audio chunks immediately upon confirmed Notes save or explicit discard.
+/// - Rolls over into sequential bounded 5-minute truncation-tolerant AAC-in-CAF (`.caf`) chunks
+///   backed by `MeetingRecorderStore` (`FileProtectionType.completeUnlessOpen` + atomic `manifest.json`)
+///   so OS kill, battery drop, or phone call interruptions never lose completed segments.
+/// - Auto-uploads pending recordings on stop or network reconnect (strictly when unlocked and
+///   matching the recording's originating server profile), re-checking App Lock dynamically before
+///   every chunk and ingest step, and deletes local audio chunks immediately upon confirmed Notes
+///   save or explicit discard.
 @MainActor
 public final class LongFormAudioRecorder: NSObject, ObservableObject {
     public static let shared = LongFormAudioRecorder()
@@ -144,6 +159,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
     private let audioLeaseID = UUID()
     private let cookieProvider: SessionCookieProvider
     private let transcoder: MeetingAudioTranscoder
+    private let lockChecker: HeadlessAppLockChecker
     private var recorder: AVAudioRecorder?
     private var activeChunkID: UUID?
     private var activeChunkStartedAt: Date?
@@ -156,11 +172,15 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
     public init(
         store: MeetingRecorderStore = MeetingRecorderStore(),
         cookieProvider: SessionCookieProvider = ZeroLoadSessionCookieProvider(),
-        transcoder: MeetingAudioTranscoder = AVFoundationMeetingAudioTranscoder()
+        transcoder: MeetingAudioTranscoder = AVFoundationMeetingAudioTranscoder(),
+        lockChecker: HeadlessAppLockChecker = ClosureHeadlessAppLockChecker {
+            AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
+        }
     ) {
         self.store = store
         self.cookieProvider = cookieProvider
         self.transcoder = transcoder
+        self.lockChecker = lockChecker
         super.init()
         refreshSessionsFromStore()
         installObservers()
@@ -408,8 +428,13 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             return
         }
 
-        if autoUpload && !isLocked, let targetProfile = profile ?? activeProfileProvider?() {
-            await uploadSession(id: finalized.id, profile: targetProfile, isLocked: isLocked)
+        if autoUpload && !isLocked && !lockChecker.isLockedForHeadlessExecution() {
+            let targetProfile = profile ?? activeProfileProvider?()
+            if let targetProfile, targetProfile.id == finalized.profileID {
+                await uploadSession(id: finalized.id, profile: targetProfile, isLocked: isLocked)
+            } else {
+                lastStatusMessage = "Saved \(finalized.chunks.count) segment\(finalized.chunks.count == 1 ? "" : "s") — switch back to the recording's server to upload."
+            }
         } else {
             lastStatusMessage = "Saved \(finalized.chunks.count) segment\(finalized.chunks.count == 1 ? "" : "s") for upload."
         }
@@ -445,7 +470,9 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         profile: ServerProfile?,
         isLocked: Bool
     ) async {
-        guard AppLockPolicy.allowsMeetingRecordingUpload(isLocked: isLocked) else {
+        guard AppLockPolicy.allowsMeetingRecordingUpload(
+            isLocked: isLocked || lockChecker.isLockedForHeadlessExecution()
+        ) else {
             lastErrorMessage = MeetingRecorderError.appLocked.localizedDescription
             return
         }
@@ -458,7 +485,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             refreshSessionsFromStore()
         }
 
-        let uploader = makeUploader(isLocked: isLocked)
+        let uploader = makeUploader(initialLocked: isLocked)
         do {
             let result = try await uploader.upload(
                 sessionID: sessionID,
@@ -468,15 +495,22 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
                     self?.uploadProgressBySession[sessionID] = (completed, total)
                 }
             }
+            let partNote = result.savedPartCount > 1 ? " (\(result.savedPartCount) parts)" : ""
+            let skippedNote = result.unrecoverableChunkCount > 0
+                ? " (\(result.unrecoverableChunkCount) unrecoverable segment\(result.unrecoverableChunkCount == 1 ? "" : "s") skipped)"
+                : ""
             if result.followUpSent {
-                lastStatusMessage = "Saved transcript to \(result.savedNotePath) and prompted Pocket Agent."
+                lastStatusMessage = "Saved transcript\(partNote) to \(result.savedNotePath)\(skippedNote) and prompted Pocket Agent."
             } else {
-                lastStatusMessage = "Saved transcript to \(result.savedNotePath) and cleaned up local audio."
+                lastStatusMessage = "Saved transcript\(partNote) to \(result.savedNotePath)\(skippedNote) and cleaned up local audio."
             }
-            HapticsManager.shared.trigger(.success, isLocked: isLocked)
+            HapticsManager.shared.trigger(.success, isLocked: isLocked || lockChecker.isLockedForHeadlessExecution())
+        } catch MeetingRecorderError.appLocked {
+            lastStatusMessage = "Upload paused while PocketAgent is locked — segments remain pending."
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
-            HapticsManager.shared.trigger(.warning, isLocked: isLocked)
+            HapticsManager.shared.trigger(.warning, isLocked: isLocked || lockChecker.isLockedForHeadlessExecution())
         }
     }
 
@@ -485,13 +519,15 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         isLocked: Bool
     ) async {
         guard let profile,
-              AppLockPolicy.allowsMeetingRecordingUpload(isLocked: isLocked) else {
+              AppLockPolicy.allowsMeetingRecordingUpload(
+                  isLocked: isLocked || lockChecker.isLockedForHeadlessExecution()
+              ) else {
             return
         }
         let pending = store.pendingUploadSessions(forProfileID: profile.id)
             .sorted { $0.createdAt < $1.createdAt }
         for session in pending {
-            guard !AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() else { break }
+            guard !lockChecker.isLockedForHeadlessExecution() else { break }
             await uploadSession(id: session.id, profile: profile, isLocked: isLocked)
         }
     }
@@ -643,7 +679,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         refreshSessionsFromStore()
 
         // Auto-upload only if currently unlocked and connected; otherwise keep pending until unlocked.
-        let isLocked = AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
+        let isLocked = lockChecker.isLockedForHeadlessExecution()
         if !isLocked, let profile = activeProfileProvider?(), profile.id == session.profileID {
             Task { @MainActor [weak self] in
                 await self?.uploadSession(id: session.id, profile: profile, isLocked: false)
@@ -748,7 +784,7 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
             let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
             Task { @MainActor [weak self] in
                 guard let self, payload?.online == true else { return }
-                let isLocked = AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
+                let isLocked = self.lockChecker.isLockedForHeadlessExecution()
                 guard AppLockPolicy.allowsMeetingRecordingUpload(isLocked: isLocked),
                       let profile = self.activeProfileProvider?() else {
                     return
@@ -852,14 +888,16 @@ public final class LongFormAudioRecorder: NSObject, ObservableObject {
         activeSession = store.activeSession()
     }
 
-    private func makeUploader(isLocked: Bool) -> MeetingRecorderUploader {
-        MeetingRecorderUploader(
+    private func makeUploader(initialLocked: Bool) -> MeetingRecorderUploader {
+        let runtimeChecker = self.lockChecker
+        let dynamicChecker = ClosureHeadlessAppLockChecker {
+            initialLocked || runtimeChecker.isLockedForHeadlessExecution()
+        }
+        return MeetingRecorderUploader(
             store: store,
             transport: URLSessionHeadlessTransport(),
             cookieProvider: cookieProvider,
-            lockChecker: StaticHeadlessAppLockChecker(
-                locked: isLocked || AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
-            ),
+            lockChecker: dynamicChecker,
             transcoder: transcoder,
             hintsStore: SharedContainerCoordinator.shared.hintsStore
         )

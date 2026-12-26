@@ -538,13 +538,16 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     spawned by `apps/server`. They share no bundle ID, executable, or TCC grants.
 - **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
-    Stages sequential bounded M4A/AAC segments (default 5-minute chunks, capped at 120 min total duration and 128 MiB
-    total disk budget, max 24 pending sessions) inside app-private Application Support (`PocketAgentMeetingStaging/`,
+    Stages sequential bounded truncation-tolerant AAC-in-CAF (`.caf`) segments (default 5-minute chunks, capped at
+    120 min total duration and 128 MiB total disk budget, max 24 pending sessions; legacy `.m4a` filenames in existing
+    manifests remain supported) inside app-private Application Support (`PocketAgentMeetingStaging/`,
     `isExcludedFromBackup = true`, `#if os(iOS)` `FileProtectionType.completeUnlessOpen` on directory, chunks, and
     atomic `manifest.json` — never in App Group, iCloud, Spotlight, or logs). Writes `manifest.json` atomically before
     opening each segment and on every rollover, interruption pause/resume, and upload checkpoint so an OS kill, battery
-    drop, or phone call never loses completed segments (relaunch promotes non-empty in-flight segments to `.staged` and
-    sweeps 0-byte stubs and orphaned directories).
+    drop, or phone call never loses completed segments (relaunch promotes non-empty in-flight segments to `.staged` with
+    `recoveredFromCrash = true` and sweeps 0-byte stubs; if `manifest.json` itself is unreadable or corrupt, it is
+    quarantined to `manifest.corrupt-<epochMs>-<id>.json` and the orphan directory sweep is skipped on that and
+    subsequent launches while any quarantined manifest exists so older recordings are never silently deleted).
   - **Background capture & interruption handling (`LongFormAudioRecorder.swift`, `MeetingRecorderView.swift`):**
     Reuses `UIBackgroundModes: audio` and coordinates exclusive single-mic ownership via
     `AudioSessionManager.acquireMicLease(..., owner: .meetingRecorder)`. Auto-pauses cleanly on
@@ -554,16 +557,24 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     with a pending-recordings list offering **Retry**, **Export Audio** (`UIActivityViewController`), and
     confirmation-gated **Delete**.
   - **Sequential transcription upload, Notes auto-ingest & guaranteed cleanup (`MeetingRecorderUploader`):**
-    On stop or automatic `NetworkPathObserver` reconnect (strictly when unlocked), `AVFoundationMeetingAudioTranscoder`
-    decodes each `.m4a` segment in memory to 16 kHz mono Int16 PCM and uploads sequentially in chronological order to
-    `POST [/h/<hostId>]/api/voice/transcribe` (with per-chunk `Idempotency-Key` headers, `target: "note"`, continuity
-    prompt tails `<= 240` chars, and `apps/server/src/routes/voice.ts` `bodyLimit` matching `VoiceAudioUpload`'s 10 MiB
-    cap plus automatic HTTP 413 20-second sub-slicing fallback for older servers). Retries after partial failure skip
-    already-transcribed chunks idempotently. `MeetingTranscriptStitcher` builds timestamped Markdown (`### [MM:SS – MM:SS]`)
-    and saves to the chosen Notes vault via `POST /api/notes/vaults/:id/capture` (`daily` / `inbox`, deterministic
-    `captureId`) or Knowledge Studio `raw/` (`GET /config` `knowledge.folders.raw` + `POST /note` deterministic path
-    handling `409` idempotently). Deletes every local `.m4a` audio chunk file immediately once server save is confirmed
-    (or on explicit user discard). Optional user-selected **Summarize & Extract Action Items** toggle creates a
+    On stop or automatic `NetworkPathObserver` reconnect (strictly when unlocked and matching the recording's originating
+    `ServerProfile.id` — cross-server uploads are refused with `serverProfileMismatch` and left pending),
+    `AVFoundationMeetingAudioTranscoder` decodes each `.caf` (or legacy `.m4a`) segment in memory to 16 kHz mono Int16
+    PCM and uploads sequentially in chronological order to `POST [/h/<hostId>]/api/voice/transcribe` (with per-chunk
+    `Idempotency-Key` headers, `target: "note"`, continuity prompt tails `<= 240` chars, and
+    `apps/server/src/routes/voice.ts` `bodyLimit` matching `VoiceAudioUpload`'s 10 MiB cap plus automatic HTTP 413
+    20-second sub-slicing fallback for older servers). If an undecodable/corrupt chunk fails decoding, it is marked
+    `.unrecoverable`, replaced in the stitched transcript with `"[audio segment N unrecoverable]"`, and deleted so all
+    remaining good segments still ingest cleanly. Live App Lock state (`ClosureHeadlessAppLockChecker` backed by
+    `AppLockRuntimeTracker.shared`) is re-checked dynamically before every chunk, sub-slice, Notes ingest part, and
+    follow-up step so locking mid-upload pauses cleanly back to `.pendingUpload`. Retries after partial failure or lock
+    pause skip already-transcribed chunks and already-saved capture parts idempotently. `MeetingTranscriptStitcher`
+    builds timestamped Markdown (`### [MM:SS – MM:SS]`) and saves to the chosen Notes vault via
+    `POST /api/notes/vaults/:id/capture` (`daily` / `inbox`, automatically splitting transcripts exceeding the server's
+    `128 Ki` character cap into ordered `<= 120,000` UTF-16 code-unit parts with deterministic per-part `captureId`s and
+    `"(part i/n)"` headings/titles) or Knowledge Studio `raw/` (`GET /config` `knowledge.folders.raw` + `POST /note`
+    deterministic path handling `409` idempotently). Deletes every local audio chunk file immediately once server save is
+    confirmed (or on explicit user discard). Optional user-selected **Summarize & Extract Action Items** toggle creates a
     vault-attached Pocket Agent chat (`docWorkspaceId`) and sends the follow-up prompt without ever auto-approving edits.
   - **Dynamic `AppEntity` Siri & Shortcuts pickers (`PocketAgentEntityCache.swift`, `PocketAgentEntities.swift`, `HeadlessPocketAgentIntents.swift`):**
     Exposes `PocketAgentHostEntity` (Hub hosts), `PocketAgentBotEntity` (Pocket Agents), and `PocketAgentVaultEntity`
