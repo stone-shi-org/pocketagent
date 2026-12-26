@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.NativeInkCancelReason
@@ -63,6 +64,7 @@ fun InAppWebSheet(
     profile: ServerProfile,
     targetUrl: String,
     layoutProfile: DeviceLayoutProfile,
+    webCacheManager: WebCacheManager? = null,
     supportsNativeInk: Boolean = false,
     isLockedProvider: () -> Boolean,
     onDownloadRequest: (url: String, userAgent: String, contentDisposition: String, mimeType: String) -> Unit,
@@ -82,6 +84,7 @@ fun InAppWebSheet(
             context = context,
             shellState = sheetState,
             isLockedProvider = isLockedProvider,
+            webCacheManager = webCacheManager,
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { _, _ -> },
             onBridgeMessage = { message ->

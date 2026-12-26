@@ -95,28 +95,6 @@ data class BridgeBootstrapConfig(
     }
 }
 
-enum class NativeThemeSurfaceKind(val wireValue: String) {
-    LIGHT("light"),
-    DARK("dark"),
-    TERMINAL("terminal");
-
-    companion object {
-        fun fromWire(value: String): NativeThemeSurfaceKind? = entries.firstOrNull { it.wireValue == value }
-    }
-}
-
-data class ThemeSurfacePayload(
-    val surface: NativeThemeSurfaceKind,
-    val backgroundHex: String,
-) {
-    val prefersLightStatusBarContent: Boolean
-        get() = surface != NativeThemeSurfaceKind.LIGHT
-
-    companion object {
-        val DEFAULT_LIGHT = ThemeSurfacePayload(NativeThemeSurfaceKind.LIGHT, "#ffffff")
-    }
-}
-
 enum class NativeHapticStyle(val wireValue: String) {
     LIGHT("light"),
     MEDIUM("medium"),
@@ -293,7 +271,6 @@ object BridgeMessageDecoder {
     private const val MAX_NOTIFY_TEXT_LENGTH = 240
     private const val MAX_URL_LENGTH = 512
 
-    private val hexColorRegex = Regex("^#[0-9a-fA-F]{6}$")
     private val jsonParser = Json { ignoreUnknownKeys = false }
 
     fun decode(
@@ -603,21 +580,19 @@ object BridgeMessageDecoder {
             }
 
             BridgeMessageKind.SET_THEME_SURFACE.wireType -> {
-                rejectExtraKeys(obj, setOf("type", "surface", "backgroundHex"))?.let { return BridgeDecodeResult.Failure(it) }
+                rejectExtraKeys(obj, ThemeSurfaceValidator.ALLOWED_TOP_LEVEL_KEYS)?.let {
+                    return BridgeDecodeResult.Failure(it)
+                }
                 val surfaceRaw = obj.stringField("surface")
                     ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("surface"))
-                val surface = NativeThemeSurfaceKind.fromWire(surfaceRaw)
-                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("surface"))
-                val hex = obj.stringField("backgroundHex")
+                val hexRaw = obj.stringField("backgroundHex")
                     ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("backgroundHex"))
-                if (!hexColorRegex.matches(hex)) {
-                    return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("backgroundHex"))
+                val validated = try {
+                    ThemeSurfaceValidator.validate(surfaceRaw = surfaceRaw, backgroundHexRaw = hexRaw)
+                } catch (err: BridgeMessageError) {
+                    return BridgeDecodeResult.Failure(err)
                 }
-                BridgeDecodeResult.Success(
-                    BridgeMessage.SetThemeSurface(
-                        ThemeSurfacePayload(surface = surface, backgroundHex = hex.lowercase()),
-                    ),
-                )
+                BridgeDecodeResult.Success(BridgeMessage.SetThemeSurface(validated))
             }
 
             BridgeMessageKind.SET_WINDOW_TITLE.wireType -> {

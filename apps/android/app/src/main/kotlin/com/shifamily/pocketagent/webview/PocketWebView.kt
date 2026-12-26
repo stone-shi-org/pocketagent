@@ -37,9 +37,11 @@ import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.shifamily.pocketagent.BuildConfig
+import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockGatedEvent
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.AssetPrefetcher
 import com.shifamily.pocketagent.core.BridgeBootstrapConfig
 import com.shifamily.pocketagent.core.BridgeCapabilities
 import com.shifamily.pocketagent.core.BridgeDecodeResult
@@ -64,6 +66,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.net.URI
 
 @Stable
 class WebShellState {
@@ -72,6 +75,7 @@ class WebShellState {
     var currentUrl: String? by mutableStateOf(null)
     var loadError: HealthProbeFailure? by mutableStateOf(null)
     var hasLoadedOnce: Boolean by mutableStateOf(false)
+    var hasFinishedInitialPaint: Boolean by mutableStateOf(false)
     var themeSurface: ThemeSurfacePayload by mutableStateOf(ThemeSurfacePayload.DEFAULT_LIGHT)
     var isAuthenticated: Boolean by mutableStateOf(false)
     var canGoBack: Boolean by mutableStateOf(false)
@@ -98,6 +102,7 @@ class PocketWebViewController(
     context: Context,
     val shellState: WebShellState,
     private val isLockedProvider: () -> Boolean,
+    private val webCacheManager: WebCacheManager? = null,
     private val initialUrlOverride: String? = null,
     private val onDidFinishLoad: (profileId: String, epochMs: Long) -> Unit,
     private val onBridgeMessage: (BridgeMessage) -> Unit,
@@ -119,6 +124,7 @@ class PocketWebViewController(
     private val keyPayloadJson = Json { encodeDefaults = true }
 
     private var activeProfile: ServerProfile? = null
+    @Volatile
     private var activeOriginGuard: OriginGuard? = null
     private var activeLayoutProfile: DeviceLayoutProfile = DeviceLayoutClassifier.classify(412, 915)
     private var activeSupportsNativeInk: Boolean = false
@@ -128,6 +134,11 @@ class PocketWebViewController(
     private var installedBridgeOrigin: String? = null
     private var lastLoadedProfileId: String? = null
     private var lastLoadedUrl: String? = null
+    private var lastPrefetchedSignature: String? = null
+    private var initialPaintFallbackRunnable: Runnable? = null
+    private var initialPaintCeilingRunnable: Runnable? = null
+    private var revealRequestSeq: Long = 0L
+    @Volatile
     private var isDestroyed: Boolean = false
 
     val currentOriginGuard: OriginGuard?
@@ -230,10 +241,13 @@ class PocketWebViewController(
             shellState.isLoading = true
             shellState.estimatedProgress = 0.08f
             shellState.isTerminalFocused = false
+            lastPrefetchedSignature = null
             if (profileChanged) {
+                cancelInitialPaintTimers()
                 shellState.hasLoadedOnce = false
+                shellState.hasFinishedInitialPaint = false
                 shellState.currentUrl = desiredUrl
-                shellState.themeSurface = ThemeSurfacePayload.DEFAULT_LIGHT
+                applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
             }
             lastLoadedProfileId = profile.id
             lastLoadedUrl = desiredUrl
@@ -256,6 +270,7 @@ class PocketWebViewController(
         shellState.loadError = null
         shellState.isLoading = true
         shellState.estimatedProgress = 0.08f
+        lastPrefetchedSignature = null
         val current = webView.url
         val guard = activeOriginGuard
         if (current != null && guard != null && guard.isSameOriginNavigation(current)) {
@@ -269,6 +284,7 @@ class PocketWebViewController(
 
     fun clearWebCachePreservingCookies() {
         if (isDestroyed) return
+        lastPrefetchedSignature = null
         webView.clearCache(true)
     }
 
@@ -473,11 +489,117 @@ class PocketWebViewController(
     fun destroy() {
         if (isDestroyed) return
         isDestroyed = true
+        cancelInitialPaintTimers()
         flushCookies()
         removeOriginScopedBridge()
         webView.setDownloadListener(null)
         webView.stopLoading()
         webView.destroy()
+    }
+
+    private fun applyThemeSurface(payload: ThemeSurfacePayload) {
+        if (shellState.themeSurface != payload) {
+            shellState.themeSurface = payload
+        }
+        if (!isDestroyed) {
+            webView.setBackgroundColor(payload.rgb.argbInt)
+        }
+    }
+
+    private fun cancelInitialPaintTimers() {
+        initialPaintFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        initialPaintFallbackRunnable = null
+        initialPaintCeilingRunnable?.let { mainHandler.removeCallbacks(it) }
+        initialPaintCeilingRunnable = null
+    }
+
+    private fun scheduleCommittedFallbackReveal() {
+        if (isDestroyed || shellState.hasFinishedInitialPaint || initialPaintFallbackRunnable != null) {
+            return
+        }
+        val fallback = Runnable {
+            if (!isDestroyed) {
+                shellState.hasFinishedInitialPaint = true
+            }
+            initialPaintFallbackRunnable = null
+        }
+        initialPaintFallbackRunnable = fallback
+        mainHandler.postDelayed(fallback, INITIAL_PAINT_FALLBACK_TIMEOUT_MS)
+    }
+
+    private fun revealAfterFirstPaint() {
+        if (isDestroyed || shellState.hasFinishedInitialPaint) return
+        cancelInitialPaintTimers()
+        val seq = ++revealRequestSeq
+        val ceiling = Runnable {
+            if (!isDestroyed && revealRequestSeq == seq) {
+                shellState.hasFinishedInitialPaint = true
+                initialPaintCeilingRunnable = null
+            }
+        }
+        initialPaintCeilingRunnable = ceiling
+        mainHandler.postDelayed(ceiling, INITIAL_PAINT_REVEAL_CEILING_MS)
+
+        try {
+            webView.postVisualStateCallback(
+                seq,
+                object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) {
+                        if (!isDestroyed && requestId == revealRequestSeq) {
+                            cancelInitialPaintTimers()
+                            shellState.hasFinishedInitialPaint = true
+                        }
+                    }
+                },
+            )
+        } catch (_: Exception) {
+            cancelInitialPaintTimers()
+            shellState.hasFinishedInitialPaint = true
+        }
+    }
+
+    private fun scheduleAssetPrefetchIfEligible() {
+        val cacheManager = webCacheManager ?: return
+        if (isDestroyed) return
+        val guard = activeOriginGuard ?: return
+        val currentUrl = webView.url ?: return
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return
+
+        val currentPath = try {
+            URI(currentUrl).rawPath.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        val signature = "${guard.allowedOrigin.serialized}|$currentPath"
+        if (lastPrefetchedSignature == signature) return
+        lastPrefetchedSignature = signature
+
+        val snapshotScript = AssetPrefetcher.makeAssetTagsSnapshotScript(guard.allowedOrigin)
+        webView.evaluateJavascript(snapshotScript) { rawJson ->
+            if (isDestroyed || rawJson.isNullOrBlank() || rawJson == "null") return@evaluateJavascript
+            val html = try {
+                Json.decodeFromString<String>(rawJson)
+            } catch (_: Exception) {
+                return@evaluateJavascript
+            }
+            if (html.isNotEmpty()) {
+                cacheManager.warmAssets(
+                    html = html,
+                    baseUrl = currentUrl,
+                    originGuard = guard,
+                )
+            }
+        }
+    }
+
+    private fun isCodePath(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val path = try {
+            URI(url).rawPath.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        return path == "/code" || path.startsWith("/code/")
     }
 
     private fun removeOriginScopedBridge() {
@@ -550,7 +672,10 @@ class PocketWebViewController(
                             }
 
                             is BridgeMessage.SetThemeSurface -> {
-                                shellState.themeSurface = decodedMessage.payload
+                                applyThemeSurface(decodedMessage.payload)
+                                if (!shellState.hasFinishedInitialPaint) {
+                                    revealAfterFirstPaint()
+                                }
                             }
 
                             is BridgeMessage.SetTerminalFocused -> {
@@ -613,6 +738,21 @@ class PocketWebViewController(
     }
 
     private inner class PocketWebViewClient : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView,
+            request: WebResourceRequest,
+        ): WebResourceResponse? {
+            if (isDestroyed) return null
+            val cacheManager = webCacheManager ?: return null
+            return cacheManager.interceptStaticAssetRequest(
+                url = request.url?.toString(),
+                method = request.method,
+                isMainFrame = request.isForMainFrame,
+                requestHeaders = request.requestHeaders,
+                originGuard = activeOriginGuard,
+            )
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val uri = request.url ?: return true
             val urlString = uri.toString()
@@ -656,6 +796,10 @@ class PocketWebViewController(
             shellState.currentUrl = url
             shellState.canGoBack = view.canGoBack()
             shellState.isTerminalFocused = false
+            val guard = activeOriginGuard
+            if (url == null || guard == null || !guard.isAllowed(url, isMainFrame = true) || isCodePath(url)) {
+                applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
+            }
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -664,6 +808,9 @@ class PocketWebViewController(
             shellState.canGoBack = view.canGoBack()
             val profile = activeProfile
             val guard = activeOriginGuard
+            if (url == null || guard == null || !guard.isAllowed(url, isMainFrame = true) || isCodePath(url)) {
+                applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
+            }
             if (profile != null && url != null && guard != null && guard.isSameOriginNavigation(url)) {
                 onVisitedUrl(profile.id, url)
             }
@@ -673,8 +820,14 @@ class PocketWebViewController(
             super.onPageCommitVisible(view, url)
             val guard = activeOriginGuard
             if (url != null && guard != null && guard.isSameOriginNavigation(url)) {
+                if (isCodePath(url)) {
+                    applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
+                }
                 syncLiveLayout(activeLayoutProfile, activeSupportsNativeInk, guard)
+            } else {
+                applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
             }
+            scheduleCommittedFallbackReveal()
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
@@ -694,7 +847,9 @@ class PocketWebViewController(
                 syncLiveLayout(activeLayoutProfile, activeSupportsNativeInk, guard)
                 onVisitedUrl(profile.id, url)
                 onDidFinishLoad(profile.id, System.currentTimeMillis())
+                scheduleAssetPrefetchIfEligible()
             }
+            revealAfterFirstPaint()
         }
 
         override fun onReceivedError(
@@ -705,7 +860,9 @@ class PocketWebViewController(
             super.onReceivedError(view, request, error)
             if (!request.isForMainFrame) return
             val failingUrl = request.url?.toString()
+            cancelInitialPaintTimers()
             shellState.isLoading = false
+            shellState.hasFinishedInitialPaint = true
             shellState.loadError = mapWebViewError(error.errorCode, error.description?.toString(), failingUrl)
         }
 
@@ -718,7 +875,9 @@ class PocketWebViewController(
             if (!request.isForMainFrame) return
             val status = errorResponse.statusCode
             if (status >= 500) {
+                cancelInitialPaintTimers()
                 shellState.isLoading = false
+                shellState.hasFinishedInitialPaint = true
                 shellState.loadError = HealthProbeFailure(
                     kind = HealthProbeErrorKind.HttpStatus(status),
                     title = "Server returned HTTP $status",
@@ -736,7 +895,9 @@ class PocketWebViewController(
             // Never call handler.proceed(): preserve strict TLS verification and guide users to
             // install private/self-signed CAs under Android User Certificates (trusted via network_security_config.xml).
             handler.cancel()
+            cancelInitialPaintTimers()
             shellState.isLoading = false
+            shellState.hasFinishedInitialPaint = true
             shellState.loadError = HealthProbeFailure(
                 kind = HealthProbeErrorKind.TlsError,
                 title = "TLS certificate could not be verified",
@@ -881,6 +1042,8 @@ class PocketWebViewController(
         const val BRIDGE_CHANNEL_NAME = "__pocketAgentAndroidChannel"
         private const val BRIDGE_ASSET_NAME = "BridgeScript.js"
         private const val TEMP_WINDOW_CLEANUP_TIMEOUT_MS = 5_000L
+        private const val INITIAL_PAINT_FALLBACK_TIMEOUT_MS = 6_000L
+        private const val INITIAL_PAINT_REVEAL_CEILING_MS = 220L
 
         @Volatile
         private var webContentsDebuggingEnabled: Boolean = false

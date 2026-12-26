@@ -14,6 +14,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -71,6 +73,7 @@ import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.URLRoutingPolicy
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
@@ -83,11 +86,14 @@ import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.screens.ConnectionBanner
 import com.shifamily.pocketagent.ui.screens.DownloadBanner
+import com.shifamily.pocketagent.ui.screens.LaunchSkeletonOverlay
 import com.shifamily.pocketagent.ui.screens.LockScreenOverlay
 import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
 import com.shifamily.pocketagent.ui.screens.parseHexColorOrDefault
+import com.shifamily.pocketagent.ui.screens.rememberReducedMotionEnabled
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
@@ -371,6 +377,7 @@ private fun BreakoutShellScreen(
             context = activity,
             shellState = shellState,
             isLockedProvider = { app.appLockManager.isLocked },
+            webCacheManager = app.webCacheManager,
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { profileId, epochMs ->
                 app.serverStore.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
@@ -526,13 +533,29 @@ private fun BreakoutShellScreen(
         controller.goBackIfPossible()
     }
 
-    val backgroundColor = remember(appLockState.isLocked, shellState.loadError, shellState.themeSurface) {
-        if (!appLockState.isLocked && shellState.loadError == null) {
-            parseHexColorOrDefault(shellState.themeSurface.backgroundHex, PocketColors.Background)
-        } else {
-            PocketColors.Background
-        }
+    val reducedMotion = rememberReducedMotionEnabled()
+    val effectiveSurface = remember(appLockState.isLocked, shellState.loadError, shellState.themeSurface) {
+        ShellSurfacePolicy.effectiveThemeSurface(
+            hasActiveProfile = true,
+            isLocked = appLockState.isLocked,
+            hasLoadError = shellState.loadError != null,
+            requested = shellState.themeSurface,
+        )
     }
+
+    SystemBarSurfaceSyncEffect(
+        activity = activity,
+        effectiveSurface = effectiveSurface,
+    )
+
+    val targetBackgroundColor = remember(effectiveSurface) {
+        parseHexColorOrDefault(effectiveSurface.backgroundHex, PocketColors.Background)
+    }
+    val backgroundColor by animateColorAsState(
+        targetValue = targetBackgroundColor,
+        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 160),
+        label = "breakoutSurfaceBackground",
+    )
 
     Box(
         modifier = Modifier
@@ -553,7 +576,7 @@ private fun BreakoutShellScreen(
             }
             .testTag("breakout.root"),
     ) {
-        val isDarkChrome = shellState.loadError == null && shellState.themeSurface.prefersLightStatusBarContent
+        val isDarkChrome = effectiveSurface.prefersLightStatusBarContent
         val barFg = if (isDarkChrome) PocketColors.ConsoleText else PocketColors.Text
         val barSubFg = if (isDarkChrome) PocketColors.ConsoleText.copy(alpha = 0.72f) else PocketColors.TextDim
         val barBorder = if (isDarkChrome) Color.White.copy(alpha = 0.12f) else PocketColors.Border
@@ -632,7 +655,20 @@ private fun BreakoutShellScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                if (shellState.isLoading && !appLockState.isLocked) {
+                if (!appLockState.isLocked && shellState.loadError == null) {
+                    LaunchSkeletonOverlay(
+                        visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
+                            hasActiveProfile = true,
+                            isLocked = appLockState.isLocked,
+                            hasLoadError = shellState.loadError != null,
+                            hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
+                        ),
+                        isSplitLayout = false,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                if (shellState.isLoading && shellState.hasFinishedInitialPaint && !appLockState.isLocked) {
                     LinearProgressIndicator(
                         progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
                         color = PocketColors.Accent,

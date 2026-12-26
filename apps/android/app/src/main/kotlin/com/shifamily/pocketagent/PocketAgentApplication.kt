@@ -5,6 +5,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.ServerStore
@@ -61,8 +62,12 @@ class PocketAgentApplication : Application() {
     lateinit var lastRouteStore: LastRouteStore
         private set
 
+    lateinit var webCacheManager: WebCacheManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
+        webCacheManager = WebCacheManager(this)
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
         appLockManager = AppLockManager(this)

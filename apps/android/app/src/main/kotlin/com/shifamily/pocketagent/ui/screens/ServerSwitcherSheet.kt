@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +64,8 @@ import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Native bottom sheet for switching/managing servers, reloading/clearing cache,
@@ -85,7 +89,7 @@ fun ServerSwitcherSheet(
     onEditServer: (ServerProfile) -> Unit,
     onDeleteServer: (ServerProfile) -> Unit,
     onReload: () -> Unit,
-    onClearWebCache: () -> Unit,
+    onClearWebCache: suspend () -> Unit,
     onRetryCapturesNow: () -> Unit = {},
     onDiscardDetachedCaptures: () -> Unit = {},
     onOpenLiveUpdateSettings: () -> Unit = {},
@@ -95,8 +99,10 @@ fun ServerSwitcherSheet(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var copiedUrl by remember { mutableStateOf(false) }
+    var isClearingCache by remember { mutableStateOf(false) }
     var cacheCleared by remember { mutableStateOf(false) }
     val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
     val urlToCopy = currentUrl ?: activeProfile?.urlString
@@ -182,10 +188,24 @@ fun ServerSwitcherSheet(
                             icon = if (cacheCleared) Icons.Rounded.Check else Icons.Rounded.DeleteSweep,
                             label = if (cacheCleared) "Web Cache Cleared" else "Clear Web Cache",
                             tint = if (cacheCleared) PocketColors.Ok else PocketColors.Text,
+                            enabled = !appLockState.isLocked && !isClearingCache,
+                            trailingBusy = isClearingCache,
                             testTag = "switcher.clearCacheButton",
                             onClick = {
-                                onClearWebCache()
-                                cacheCleared = true
+                                if (!appLockState.isLocked && !isClearingCache) {
+                                    isClearingCache = true
+                                    cacheCleared = false
+                                    coroutineScope.launch {
+                                        try {
+                                            onClearWebCache()
+                                            cacheCleared = true
+                                        } finally {
+                                            isClearingCache = false
+                                        }
+                                        delay(1_800L)
+                                        cacheCleared = false
+                                    }
+                                }
                             },
                         )
                         if (urlToCopy != null) {
@@ -580,6 +600,7 @@ private fun SwitcherActionRow(
     label: String,
     tint: androidx.compose.ui.graphics.Color = PocketColors.Text,
     enabled: Boolean = true,
+    trailingBusy: Boolean = false,
     testTag: String,
     onClick: () -> Unit,
 ) {
@@ -603,6 +624,14 @@ private fun SwitcherActionRow(
             style = MaterialTheme.typography.bodyLarge,
             fontWeight = FontWeight.Medium,
             color = if (enabled) tint else PocketColors.TextDim,
+            modifier = Modifier.weight(1f),
         )
+        if (trailingBusy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = PocketColors.Accent,
+            )
+        }
     }
 }

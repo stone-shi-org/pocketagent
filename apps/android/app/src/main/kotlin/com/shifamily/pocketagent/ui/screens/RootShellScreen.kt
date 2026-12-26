@@ -8,6 +8,8 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -54,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
@@ -78,6 +81,7 @@ import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.URLRoutingPolicy
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
@@ -93,6 +97,7 @@ import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
@@ -124,6 +129,7 @@ fun RootShellScreen(
     nativePushCoordinator: NativePushCoordinator,
     captureQueueCoordinator: CaptureQueueCoordinator,
     widgetCoordinator: PocketAgentWidgetCoordinator,
+    webCacheManager: WebCacheManager,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -132,6 +138,7 @@ fun RootShellScreen(
     onActivityHooksReady: (ShellActivityHooks?) -> Unit,
 ) {
     val context = LocalContext.current
+    val reducedMotion = rememberReducedMotionEnabled()
     val storeSnapshot by store.state.collectAsState()
     val appLockState by appLockManager.uiState.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
@@ -455,11 +462,12 @@ fun RootShellScreen(
         }
     }
 
-    val controller = remember(activity) {
+    val controller = remember(activity, webCacheManager) {
         PocketWebViewController(
             context = activity,
             shellState = shellState,
             isLockedProvider = { appLockManager.isLocked },
+            webCacheManager = webCacheManager,
             onDidFinishLoad = { profileId, epochMs ->
                 store.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
                 val loadedProfile = store.profile(profileId) ?: latestActiveProfile
@@ -707,13 +715,33 @@ fun RootShellScreen(
         controller.goBackIfPossible()
     }
 
-    val backgroundColor = remember(activeProfile, appLockState.isLocked, shellState.loadError, shellState.themeSurface) {
-        if (activeProfile != null && !appLockState.isLocked && shellState.loadError == null) {
-            parseHexColorOrDefault(shellState.themeSurface.backgroundHex, PocketColors.Background)
-        } else {
-            PocketColors.Background
-        }
+    val effectiveSurface = remember(
+        activeProfile,
+        appLockState.isLocked,
+        shellState.loadError,
+        shellState.themeSurface,
+    ) {
+        ShellSurfacePolicy.effectiveThemeSurface(
+            hasActiveProfile = activeProfile != null,
+            isLocked = appLockState.isLocked,
+            hasLoadError = shellState.loadError != null,
+            requested = shellState.themeSurface,
+        )
     }
+
+    SystemBarSurfaceSyncEffect(
+        activity = activity,
+        effectiveSurface = effectiveSurface,
+    )
+
+    val targetBackgroundColor = remember(effectiveSurface) {
+        parseHexColorOrDefault(effectiveSurface.backgroundHex, PocketColors.Background)
+    }
+    val backgroundColor by animateColorAsState(
+        targetValue = targetBackgroundColor,
+        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 160),
+        label = "shellSurfaceBackground",
+    )
 
     val postureLabel = remember(layoutProfile) {
         formatPostureLabel(layoutProfile.layoutKind, layoutProfile.supportsMultiWindow)
@@ -738,7 +766,7 @@ fun RootShellScreen(
             },
     ) {
         if (activeProfile != null) {
-            val isDarkChrome = shellState.loadError == null && shellState.themeSurface.prefersLightStatusBarContent
+            val isDarkChrome = effectiveSurface.prefersLightStatusBarContent
             val barFg = if (isDarkChrome) PocketColors.ConsoleText else PocketColors.Text
             val barSubFg = if (isDarkChrome) PocketColors.ConsoleText.copy(alpha = 0.72f) else PocketColors.TextDim
             val barBorder = if (isDarkChrome) Color.White.copy(alpha = 0.12f) else PocketColors.Border
@@ -829,7 +857,20 @@ fun RootShellScreen(
                         modifier = Modifier.fillMaxSize(),
                     )
 
-                    if (shellState.isLoading && !appLockState.isLocked) {
+                    if (!appLockState.isLocked && shellState.loadError == null) {
+                        LaunchSkeletonOverlay(
+                            visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
+                                hasActiveProfile = true,
+                                isLocked = appLockState.isLocked,
+                                hasLoadError = shellState.loadError != null,
+                                hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
+                            ),
+                            isSplitLayout = layoutProfile.supportsMultiWindow,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    if (shellState.isLoading && shellState.hasFinishedInitialPaint && !appLockState.isLocked) {
                         LinearProgressIndicator(
                             progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
                             color = PocketColors.Accent,
@@ -893,6 +934,7 @@ fun RootShellScreen(
                 profile = activeProfile,
                 targetUrl = sheetTarget,
                 layoutProfile = layoutProfile,
+                webCacheManager = webCacheManager,
                 supportsNativeInk = supportsNativeInk,
                 isLockedProvider = { appLockManager.isLocked },
                 onDownloadRequest = { url, userAgent, disposition, mime ->
@@ -923,7 +965,15 @@ fun RootShellScreen(
                 onComplete = { saved ->
                     if (activeOnboarding is ServerOnboardingMode.Edit) {
                         val mutation = ServerLifecycleCleanupPolicy.classifyEdit(activeOnboarding.profile, saved)
-                        if (ServerLifecycleCleanupPolicy.plan(mutation).clearSessionState) {
+                        val cleanupPlan = ServerLifecycleCleanupPolicy.plan(mutation)
+                        if (cleanupPlan.clearWebCaches) {
+                            webCacheManager.evictCacheForProfile(
+                                profile = activeOnboarding.profile,
+                                remainingProfiles = store.profiles,
+                                clearWebViewCache = { controller.clearWebCachePreservingCookies() },
+                            )
+                        }
+                        if (cleanupPlan.clearSessionState) {
                             nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
                             captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
                             liveUpdateNotificationManager.clearAll()
@@ -968,10 +1018,14 @@ fun RootShellScreen(
                     captureQueueCoordinator.onServerDeleted(target)
                     store.delete(target.id)
                     lastRouteStore.clear(target.id)
+                    webCacheManager.evictCacheForProfile(
+                        profile = target,
+                        remainingProfiles = store.profiles,
+                        clearWebViewCache = { controller.clearWebCachePreservingCookies() },
+                    )
                     if (wasActive) {
                         liveUpdateNotificationManager.clearAll()
                         widgetCoordinator.onServerSwitchedOrCleared()
-                        controller.clearWebCachePreservingCookies()
                         localNotificationManager.cancelAll()
                     }
                     if (store.activeProfile == null) {
@@ -982,7 +1036,9 @@ fun RootShellScreen(
                     reloadToken += 1
                 },
                 onClearWebCache = {
-                    controller.clearWebCachePreservingCookies()
+                    webCacheManager.clearAllWebCache {
+                        controller.clearWebCachePreservingCookies()
+                    }
                 },
                 onRetryCapturesNow = {
                     captureQueueCoordinator.retryActiveServerNow()

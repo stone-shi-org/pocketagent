@@ -3363,12 +3363,14 @@ describe('native-bridge (PA-335)', () => {
     expect(subframe.classes.size).toBe(0);
     expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
 
-    // 4) CSS dock clearance generalized for `html.android-native[data-native-dock='visible']`
+    // 4) CSS dock clearance & PA-373 dark PTY terminal chrome generalized for `html.android-native`
     const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
     expect(css).toContain("html.android-native[data-native-dock='visible']");
     expect(css).toContain("html.android-native[data-native-dock='visible'] .notes-floating-chat-launcher");
     expect(css).toContain("html.android-native[data-native-dock='visible'] .detected-question-chips--floating");
     expect(css).toContain("html.android-native[data-native-dock='visible'] .notes-floating-chat-window");
+    expect(css).not.toMatch(/html\.android-native\s+#root\s*>\s*\.terminal-page(?:\s*[{>])/);
+    expect(css).toContain('html.android-native #root > .terminal-page.terminal-page--pty');
 
     // 5) Web sources never add `android-native` themselves
     const walk = (dir: string): string[] => {
