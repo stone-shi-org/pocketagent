@@ -223,18 +223,41 @@ export function parseMarkAnnotationIds(markEl: Element): {
   return { annIds, primaryId, isSecondary };
 }
 
+/**
+ * Extra bottom clearance (px) occupied by the native iOS/iPadOS SwiftUI
+ * `NativeBottomDockView` while `html.ios-native[data-native-dock="visible"]`
+ * is active. Returns 0 in regular browsers, Node tests, and whenever the dock
+ * is hidden (Breakout, Chat, Terminal, open soft keyboard, or App Lock).
+ */
+export function getNativeDockBottomReserve(): number {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return 0;
+  const root = document.documentElement;
+  if (!root || !root.classList?.contains('ios-native') || root.dataset?.nativeDock !== 'visible') {
+    return 0;
+  }
+  const raw =
+    typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle(root).getPropertyValue('--ios-native-dock-inset').trim()
+      : '';
+  const parsed = Number.parseFloat(raw);
+  const dockInset = Number.isFinite(parsed) && parsed > 0 ? parsed : 76;
+  return Math.round(dockInset + 24);
+}
+
 export function computeAnchoredCardPosition(
   anchorRect: AnchoredRect | null | undefined,
   cardWidth: number,
   cardHeight: number,
   viewportWidth: number,
   viewportHeight: number,
+  bottomInset = getNativeDockBottomReserve(),
 ): { top: number; left: number } {
   const pad = 12;
+  const usableHeight = Math.max(160, viewportHeight - Math.max(0, bottomInset));
   if (!anchorRect || viewportWidth <= 0 || viewportHeight <= 0) {
     return {
       left: Math.max(pad, Math.round((viewportWidth - cardWidth) / 2)),
-      top: Math.max(pad + 48, Math.round((viewportHeight - cardHeight) / 3)),
+      top: Math.max(pad + 48, Math.round((usableHeight - cardHeight) / 3)),
     };
   }
 
@@ -242,11 +265,11 @@ export function computeAnchoredCardPosition(
   const maxLeft = Math.max(pad, viewportWidth - cardWidth - pad);
   const left = Math.max(pad, Math.min(maxLeft, Math.round(centerX - cardWidth / 2)));
 
-  const spaceBelow = viewportHeight - anchorRect.bottom - pad;
+  const spaceBelow = usableHeight - anchorRect.bottom - pad;
   const spaceAbove = anchorRect.top - 56;
   let top: number;
   if (spaceBelow >= cardHeight || spaceBelow >= spaceAbove) {
-    top = Math.min(Math.max(56, viewportHeight - cardHeight - pad), Math.round(anchorRect.bottom + 8));
+    top = Math.min(Math.max(56, usableHeight - cardHeight - pad), Math.round(anchorRect.bottom + 8));
   } else {
     top = Math.max(56, Math.round(anchorRect.top - cardHeight - 8));
   }

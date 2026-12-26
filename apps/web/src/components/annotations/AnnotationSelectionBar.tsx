@@ -7,6 +7,7 @@ import type { TranslateRequestPayload } from './TranslatePopover.js';
 import {
   ANNOTATION_COLORS,
   ANNOTATION_COLOR_META,
+  getNativeDockBottomReserve,
   isCoarsePointerDevice,
   toNoteSelectionAnchor,
   type AnchoredRect,
@@ -20,7 +21,7 @@ import { useVisualViewportInset } from './useVisualViewportInset.js';
  *
  * - Desktop (`pointer: fine`): floating bar above/below the selected range.
  * - Phone / Touch (`pointer: coarse`): docked bottom bar above
- *   `env(safe-area-inset-bottom)` + `--vv-kb-inset`, with eager selection
+ *   `var(--safe-bottom)` + `--vv-kb-inset`, with eager selection
  *   snapshot (`selectionchange` debounced ~140 ms + `touchend`) so iOS Safari
  *   collapsing the native selection on tap never loses the range.
  * - Supports re-attach mode when re-anchoring an unanchored annotation.
@@ -197,7 +198,7 @@ export function AnnotationSelectionBar({
         noteTitle,
         coarse,
         viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
+        viewportHeight: Math.max(200, window.innerHeight - getNativeDockBottomReserve()),
       });
 
       if (snap) {

@@ -29769,12 +29769,15 @@ mark.pa-ann-mark:focus-visible {
   filter: brightness(1.08);
 }
 
-/* Coarse-pointer docked bottom selection bar (iPhone & iPad) */
+/* Coarse-pointer docked bottom selection bar (iPhone & iPad).
+   Uses `--safe-bottom` so it clears `NativeBottomDockView` when
+   `html.ios-native[data-native-dock='visible']` is active, while dropping
+   cleanly when the soft keyboard opens or in regular Safari. */
 .pa-selection-dock {
   position: fixed;
   left: 8px;
   right: 8px;
-  bottom: calc(10px + var(--vv-kb-inset, 0px) + env(safe-area-inset-bottom));
+  bottom: calc(10px + var(--vv-kb-inset, 0px) + var(--safe-bottom));
   z-index: 920;
   display: flex;
   justify-content: center;
@@ -30469,7 +30472,7 @@ mark.pa-ann-mark:focus-visible {
     max-width: none;
     max-height: calc(var(--vv-height, 100dvh) - 24px);
     border-radius: 16px 16px 0 0;
-    padding-bottom: calc(14px + env(safe-area-inset-bottom));
+    padding-bottom: calc(14px + var(--safe-bottom));
   }
 
   .pa-ann-popover.is-pinned {
@@ -30481,7 +30484,7 @@ mark.pa-ann-mark:focus-visible {
     max-width: none;
     max-height: calc(var(--vv-height, 100dvh) - 36px);
     border-radius: 16px 16px 0 0;
-    padding-bottom: calc(14px + env(safe-area-inset-bottom));
+    padding-bottom: calc(14px + var(--safe-bottom));
   }
 
   .pa-ann-sheet-handle {
@@ -30716,7 +30719,7 @@ mark.pa-ann-mark:focus-visible {
     max-width: none;
     max-height: calc(var(--vv-height, 100dvh) - 48px);
     border-radius: 16px 16px 0 0;
-    padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
+    padding: 14px 16px calc(14px + var(--safe-bottom));
   }
 
   .pa-translate-select {
@@ -31036,7 +31039,7 @@ mark.pa-ann-mark:focus-visible {
 .pa-pencil-palette {
   position: fixed;
   left: 50%;
-  bottom: calc(56px + env(safe-area-inset-bottom));
+  bottom: calc(56px + var(--safe-bottom));
   transform: translateX(-50%);
   z-index: 35;
   display: flex;
@@ -31400,7 +31403,7 @@ mark.pa-ann-mark:focus-visible {
   }
 
   .pa-pencil-palette {
-    bottom: calc(62px + env(safe-area-inset-bottom));
+    bottom: calc(62px + var(--safe-bottom));
   }
 
   .pa-palette-btn-label {
@@ -39501,4 +39504,17 @@ html.ios-native[data-native-dock='visible'] .fleet-page,
 html.ios-native[data-native-dock='visible'] .hub-agents-page,
 html.ios-native[data-native-dock='visible'] .notes-vault-page {
   padding-bottom: calc(16px + var(--safe-bottom));
+}
+
+html.ios-native[data-native-dock='visible'] .notes-floating-chat-launcher {
+  bottom: calc(44px + var(--safe-bottom));
+}
+
+html.ios-native[data-native-dock='visible'] .detected-question-chips--floating {
+  bottom: calc(94px + var(--safe-bottom));
+}
+
+html.ios-native[data-native-dock='visible'] .notes-floating-chat-window {
+  bottom: calc(12px + var(--safe-bottom));
+  max-height: calc(100vh - 32px - var(--notes-floating-top-inset, 0px) - var(--safe-bottom));
 }

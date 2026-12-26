@@ -1562,6 +1562,36 @@ describe('native-bridge (PA-335)', () => {
     const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
     expect(css).toContain("html.ios-native[data-native-dock='visible']");
     expect(css).toContain('--ios-native-dock-inset');
+
+    // Regression: Notes touch selection floating menu, pencil palette, mobile annotation
+    // sheets, and desktop/iPad floating Ask AI overlays must clear `--safe-bottom`
+    // (never hardcode raw `env(safe-area-inset-bottom)`) so they never overlap
+    // behind the native SwiftUI Bottom Dock glass pill.
+    const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const selectionDockBlock = cssNoComments.match(/\.pa-selection-dock\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(selectionDockBlock).toContain('var(--safe-bottom)');
+    expect(selectionDockBlock).not.toContain('env(safe-area-inset-bottom');
+
+    const pencilPaletteBlocks = [...cssNoComments.matchAll(/\.pa-pencil-palette\s*\{[^}]*\}/g)].map((m) => m[0]);
+    expect(pencilPaletteBlocks.length).toBeGreaterThanOrEqual(2);
+    for (const block of pencilPaletteBlocks) {
+      expect(block).toContain('var(--safe-bottom)');
+      expect(block).not.toContain('env(safe-area-inset-bottom');
+    }
+
+    for (const selector of [
+      /\.pa-ann-composer\s*\{[^}]*padding-bottom:[^}]*\}/,
+      /\.pa-ann-popover\.is-pinned\s*\{[^}]*padding-bottom:[^}]*\}/,
+      /\.pa-translate-popover\s*\{[^}]*padding:\s*14px\s+16px[^}]*\}/,
+    ]) {
+      const match = cssNoComments.match(selector)?.[0] ?? '';
+      expect(match).toContain('var(--safe-bottom)');
+      expect(match).not.toContain('env(safe-area-inset-bottom');
+    }
+
+    expect(css).toContain("html.ios-native[data-native-dock='visible'] .notes-floating-chat-launcher");
+    expect(css).toContain("html.ios-native[data-native-dock='visible'] .detected-question-chips--floating");
+    expect(css).toContain("html.ios-native[data-native-dock='visible'] .notes-floating-chat-window");
   });
 
   it('handles PA-350 showToast, setWindowTitle, setKeepAwake, and terminal-zoom/network-change events (strict no-op in browsers)', () => {

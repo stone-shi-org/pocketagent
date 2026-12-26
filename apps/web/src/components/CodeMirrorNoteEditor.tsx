@@ -42,6 +42,7 @@ import {
 import type { SelectionSnapshot } from './annotations/AnnotationSelectionBar.js';
 import { extractMarkdownSurroundingContext } from '../notes/note-translate.js';
 import {
+  getNativeDockBottomReserve,
   parseMarkAnnotationIds,
   toNoteSelectionAnchor,
   type AnchoredRect,
@@ -541,7 +542,10 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       });
 
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      const vh =
+        typeof window !== 'undefined'
+          ? Math.max(200, window.innerHeight - getNativeDockBottomReserve())
+          : 800;
       const below = rect.top < 110;
       const left = Math.max(170, Math.min(vw - 170, rect.left + (rect.width ?? 0) / 2));
       const top = below ? Math.min(vh - 64, rect.bottom + 10) : Math.max(56, rect.top - 10);

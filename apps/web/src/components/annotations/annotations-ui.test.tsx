@@ -37,7 +37,9 @@ import {
 import { InlineCalloutCard } from './InlineCalloutCard.js';
 import { AnnotationsPanel } from './AnnotationsPanel.js';
 import {
+  computeAnchoredCardPosition,
   computeComposerDefaults,
+  getNativeDockBottomReserve,
   matchesAnnotationFilter,
   orderResolvedForPanel,
   parseMarkAnnotationIds,
@@ -913,5 +915,78 @@ describe('PA-286: TranslatePopover & context extraction', () => {
     expect(extractMarkdownSurroundingContext(md, idx, idx + 'virtual nodes'.length)).toBe(
       'Consistent hashing maps keys onto a ring using virtual nodes.',
     );
+  });
+});
+
+describe('Native iOS bottom dock clearance for annotation overlays', () => {
+  it('returns 0 outside native iOS dock-visible state and reserves clearance when dock is visible', () => {
+    const origDocument = (globalThis as { document?: unknown }).document;
+    const origWindow = (globalThis as { window?: unknown }).window;
+    try {
+      expect(getNativeDockBottomReserve()).toBe(0);
+
+      // Regular browser (no ios-native class) -> 0
+      (globalThis as { document?: unknown }).document = {
+        documentElement: {
+          classList: { contains: () => false },
+          dataset: { nativeDock: 'visible' },
+        },
+      };
+      (globalThis as { window?: unknown }).window = {
+        getComputedStyle: () => ({ getPropertyValue: () => '76px' }),
+      };
+      expect(getNativeDockBottomReserve()).toBe(0);
+
+      // Native iOS with dock hidden (e.g., keyboard open or breakout) -> 0
+      (globalThis as { document?: unknown }).document = {
+        documentElement: {
+          classList: { contains: (cls: string) => cls === 'ios-native' },
+          dataset: {},
+        },
+      };
+      expect(getNativeDockBottomReserve()).toBe(0);
+
+      // Native iOS with dock visible -> dock inset + home-indicator clearance
+      (globalThis as { document?: unknown }).document = {
+        documentElement: {
+          classList: { contains: (cls: string) => cls === 'ios-native' },
+          dataset: { nativeDock: 'visible' },
+        },
+      };
+      expect(getNativeDockBottomReserve()).toBe(100);
+    } finally {
+      if (origDocument === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = origDocument;
+      if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = origWindow;
+    }
+  });
+
+  it('flips/clamps anchored annotation cards above the reserved native bottom dock zone', () => {
+    const anchorNearBottom = { top: 680, left: 200, bottom: 700, width: 120, height: 20 };
+    const cardHeight = 200;
+    const viewportHeight = 820;
+
+    // Without bottom dock reserve, spaceBelow = 820 - 700 - 12 = 108 (< 200, < spaceAbove = 624)
+    // and with a higher anchor where spaceBelow barely fits without dock (anchor.bottom = 600):
+    const anchorLowerMid = { top: 580, left: 200, bottom: 600, width: 120, height: 20 };
+    const withoutDock = computeAnchoredCardPosition(anchorLowerMid, 320, cardHeight, 1024, viewportHeight, 0);
+    expect(withoutDock.top).toBe(608); // fits below (608 + 200 <= 808)
+
+    // With 100px native dock reserve, usableHeight = 720, spaceBelow = 108 < 200 -> flips above!
+    const withDock = computeAnchoredCardPosition(anchorLowerMid, 320, cardHeight, 1024, viewportHeight, 100);
+    expect(withDock.top).toBe(372); // 580 - 200 - 8
+    expect(withDock.top + cardHeight).toBeLessThanOrEqual(viewportHeight - 100);
+
+    // Near-bottom anchor also stays well above viewportHeight - bottomInset
+    const nearBottomWithDock = computeAnchoredCardPosition(
+      anchorNearBottom,
+      320,
+      cardHeight,
+      1024,
+      viewportHeight,
+      100,
+    );
+    expect(nearBottomWithDock.top + cardHeight).toBeLessThanOrEqual(viewportHeight - 100);
   });
 });

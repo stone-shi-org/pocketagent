@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { NoteAnnotation, NoteAnnotationColor } from '@pocketagent/protocol';
 import { extractSelectionAnchor } from '../../notes/annotations-dom.js';
-import { toNoteSelectionAnchor, type NoteSelectionAnchor } from './helpers.js';
+import {
+  getNativeDockBottomReserve,
+  toNoteSelectionAnchor,
+  type NoteSelectionAnchor,
+} from './helpers.js';
 
 /**
  * PA-285 (Epic PA-280, Notes Annotations 5/5; ported from IQB IN-106 `usePencilHighlight.ts`):
@@ -446,7 +450,8 @@ export function usePencilHighlight({
       });
       const color = activeColorRef.current;
       const rect = range.getBoundingClientRect();
-      const top = Math.min(window.innerHeight - 72, Math.max(56, rect.bottom + 10));
+      const usableHeight = Math.max(200, window.innerHeight - getNativeDockBottomReserve());
+      const top = Math.min(usableHeight - 72, Math.max(56, rect.bottom + 10));
       const left = Math.max(150, Math.min(window.innerWidth - 150, rect.left + rect.width / 2));
 
       setPostHighlight({
