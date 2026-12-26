@@ -100,6 +100,28 @@
   const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
   const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
+  const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+  const pendingInkRequests = new Map();
+  let inkRequestSeq = 0;
+
+  function nextInkRequestId() {
+    inkRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'ink_' + Date.now().toString(36) + '_' + inkRequestSeq + '_' + rand;
+  }
+
+  function handleNativeInkResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingInkRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingInkRequests.delete(detail.requestId);
+    if (pendingInkRequests.size === 0 && typeof window.removeEventListener === 'function') {
+      window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+    }
+    resolver(detail);
+  }
+
   function truncateSafeUnicode(str, maxCodePoints) {
     if (maxCodePoints <= 0) return '';
     let out = '';
@@ -124,12 +146,12 @@
   const rawCaps =
     config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
   let currentMultiWindow = Boolean(rawCaps.multiWindow);
+  let currentPencilKit = Boolean(rawCaps.pencilKit);
 
   const capabilitiesObj = {
     localNotify: Boolean(rawCaps.localNotify),
     apns: Boolean(rawCaps.apns),
     audioSession: Boolean(rawCaps.audioSession),
-    pencilKit: Boolean(rawCaps.pencilKit),
     liveActivities: Boolean(rawCaps.liveActivities),
     documentScanner: Boolean(rawCaps.documentScanner),
     spotlight: Boolean(rawCaps.spotlight),
@@ -150,6 +172,13 @@
   Object.defineProperty(capabilitiesObj, 'multiWindow', {
     get: function () {
       return currentMultiWindow;
+    },
+    enumerable: true,
+    configurable: false,
+  });
+  Object.defineProperty(capabilitiesObj, 'pencilKit', {
+    get: function () {
+      return currentPencilKit;
     },
     enumerable: true,
     configurable: false,
@@ -203,6 +232,70 @@
     setAuthenticated: function setAuthenticated(authenticated) {
       if (!isOnAllowedMainFrame()) return;
       post({ type: 'setAuthenticated', authenticated: Boolean(authenticated) });
+    },
+    openNativeInkSheet: function openNativeInkSheet(options) {
+      if (!capabilities.pencilKit) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      if (!isOnAllowedMainFrame()) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const requestId =
+        typeof opts.requestId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(opts.requestId)
+          ? opts.requestId
+          : nextInkRequestId();
+      const payload = {
+        type: 'openNativeInkSheet',
+        requestId,
+        includeVectorStrokes: opts.includeVectorStrokes !== false,
+      };
+      if (typeof opts.title === 'string') {
+        const cleanTitle = truncateSafeUnicode(
+          opts.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+          160
+        ).trim();
+        if (cleanTitle.length > 0) {
+          payload.title = cleanTitle;
+        }
+      }
+      if (typeof opts.scale === 'number' && Number.isFinite(opts.scale) && opts.scale > 0) {
+        payload.scale = opts.scale;
+      }
+      if (opts.background === 'white' || opts.background === 'transparent') {
+        payload.background = opts.background;
+      }
+      if (
+        typeof opts.canvasWidthPt === 'number' &&
+        Number.isFinite(opts.canvasWidthPt) &&
+        opts.canvasWidthPt >= 1
+      ) {
+        payload.canvasWidthPt = opts.canvasWidthPt;
+      }
+      if (
+        typeof opts.canvasHeightPt === 'number' &&
+        Number.isFinite(opts.canvasHeightPt) &&
+        opts.canvasHeightPt >= 1
+      ) {
+        payload.canvasHeightPt = opts.canvasHeightPt;
+      }
+      if (opts.drawingPolicy === 'anyInput' || opts.drawingPolicy === 'pencilOnly') {
+        payload.drawingPolicy = opts.drawingPolicy;
+      }
+
+      return new Promise(function (resolve) {
+        if (pendingInkRequests.size === 0 && typeof window.addEventListener === 'function') {
+          window.addEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+        }
+        pendingInkRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingInkRequests.delete(requestId);
+          if (pendingInkRequests.size === 0 && typeof window.removeEventListener === 'function') {
+            window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+          }
+          resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
+        }
+      });
     },
     haptic: function haptic(style) {
       if (!capabilities.haptics) return;
@@ -279,6 +372,9 @@
       }
       if (typeof detail.multiWindow === 'boolean') {
         currentMultiWindow = detail.multiWindow;
+      }
+      if (typeof detail.pencilKit === 'boolean') {
+        currentPencilKit = detail.pencilKit;
       }
       if (typeof detail.posture === 'string' && VALID_POSTURES.has(detail.posture)) {
         currentPosture = detail.posture;

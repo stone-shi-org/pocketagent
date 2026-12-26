@@ -52,6 +52,8 @@ import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.LocalNetworkClassifier
+import com.shifamily.pocketagent.core.NativeInkCancelReason
+import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeKeyEventPayload
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
@@ -119,6 +121,7 @@ class PocketWebViewController(
     private var activeProfile: ServerProfile? = null
     private var activeOriginGuard: OriginGuard? = null
     private var activeLayoutProfile: DeviceLayoutProfile = DeviceLayoutClassifier.classify(412, 915)
+    private var activeSupportsNativeInk: Boolean = false
     private var scriptHandler: ScriptHandler? = null
     private var webMessageListenerRegistered: Boolean = false
     private var installedBridgeProfileId: String? = null
@@ -183,6 +186,7 @@ class PocketWebViewController(
     fun bindServer(
         profile: ServerProfile,
         layoutProfile: DeviceLayoutProfile,
+        supportsNativeInk: Boolean = false,
         forceReload: Boolean = false,
     ) {
         if (isDestroyed) return
@@ -192,11 +196,13 @@ class PocketWebViewController(
         val profileChanged = lastLoadedProfileId != profile.id || lastLoadedUrl != desiredUrl
         val layoutChanged = activeLayoutProfile.bridgePlatform != layoutProfile.bridgePlatform ||
             activeLayoutProfile.supportsMultiWindow != layoutProfile.supportsMultiWindow ||
-            activeLayoutProfile.layoutKind != layoutProfile.layoutKind
+            activeLayoutProfile.layoutKind != layoutProfile.layoutKind ||
+            activeSupportsNativeInk != supportsNativeInk
 
         activeProfile = profile
         activeOriginGuard = guard
         activeLayoutProfile = layoutProfile
+        activeSupportsNativeInk = supportsNativeInk
 
         val desiredOrigin = guard?.allowedOrigin?.serialized
         val bridgeOriginChanged = installedBridgeProfileId != profile.id || installedBridgeOrigin != desiredOrigin
@@ -208,14 +214,15 @@ class PocketWebViewController(
                 profile = profile,
                 originGuard = guard,
                 layoutProfile = layoutProfile,
+                supportsNativeInk = supportsNativeInk,
             )
             installedBridgeProfileId = profile.id
             installedBridgeOrigin = desiredOrigin
         } else if (!profileChanged && layoutChanged && guard != null) {
-            // Live foldable open/half/close or tablet split-screen transition: update
-            // `platform`, `capabilities.multiWindow`, posture attribute, and root CSS classes
-            // in-place without reloading the page or touching WebMessageListener registrations.
-            syncLiveLayout(layoutProfile, guard)
+            // Live foldable open/half/close, tablet split-screen, or stylus attach/detach: update
+            // `platform`, `capabilities.multiWindow`, `capabilities.pencilKit`, posture attribute,
+            // and root CSS classes in-place without reloading the page or touching listener registrations.
+            syncLiveLayout(layoutProfile, supportsNativeInk, guard)
         }
 
         if (profileChanged || forceReload) {
@@ -372,6 +379,34 @@ class PocketWebViewController(
         return true
     }
 
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-ink-result` `CustomEvent`
+     * to the active main frame carrying an in-memory PNG + normalized vector JSON payload
+     * (or cancellation reason).
+     */
+    fun dispatchNativeInkResult(payload: NativeInkResultPayload): Boolean {
+        if (isDestroyed) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-ink-result', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
     fun openExternalUrlInCustomTab(urlString: String) {
         if (!AppLockPolicy.allows(AppLockGatedEvent.EXTERNAL_NAVIGATION, isLocked = isLockedProvider())) {
             return
@@ -467,6 +502,7 @@ class PocketWebViewController(
         profile: ServerProfile,
         originGuard: OriginGuard?,
         layoutProfile: DeviceLayoutProfile,
+        supportsNativeInk: Boolean,
     ) {
         removeOriginScopedBridge()
         if (originGuard == null) return
@@ -480,6 +516,7 @@ class PocketWebViewController(
             posture = layoutProfile.layoutKind.wireValue,
             capabilities = BridgeCapabilities.forAndroidPhase1(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                supportsNativeInk = supportsNativeInk,
             ),
         )
 
@@ -522,6 +559,14 @@ class PocketWebViewController(
                             else -> Unit
                         }
                         onBridgeMessage(decodedMessage)
+                    } else if (decodedMessage is BridgeMessage.OpenNativeInkSheet) {
+                        // Resolve the caller's pending Promise cleanly without ever opening the sheet under App Lock.
+                        dispatchNativeInkResult(
+                            NativeInkResultPayload.cancelled(
+                                requestId = decodedMessage.request.requestId,
+                                reason = NativeInkCancelReason.DISMISSED,
+                            ),
+                        )
                     }
                 }
             }
@@ -538,7 +583,11 @@ class PocketWebViewController(
         }
     }
 
-    private fun syncLiveLayout(layoutProfile: DeviceLayoutProfile, guard: OriginGuard) {
+    private fun syncLiveLayout(
+        layoutProfile: DeviceLayoutProfile,
+        supportsNativeInk: Boolean,
+        guard: OriginGuard,
+    ) {
         if (isDestroyed) return
         val currentUrl = webView.url ?: return
         if (!guard.isAllowed(currentUrl, isMainFrame = true)) return
@@ -547,6 +596,7 @@ class PocketWebViewController(
             buildJsonObject {
                 put("platform", layoutProfile.bridgePlatform.wireValue)
                 put("multiWindow", layoutProfile.supportsMultiWindow)
+                put("pencilKit", supportsNativeInk)
                 put("posture", layoutProfile.layoutKind.wireValue)
             },
         )
@@ -622,7 +672,7 @@ class PocketWebViewController(
             super.onPageCommitVisible(view, url)
             val guard = activeOriginGuard
             if (url != null && guard != null && guard.isSameOriginNavigation(url)) {
-                syncLiveLayout(activeLayoutProfile, guard)
+                syncLiveLayout(activeLayoutProfile, activeSupportsNativeInk, guard)
             }
         }
 
@@ -640,7 +690,7 @@ class PocketWebViewController(
             val guard = activeOriginGuard
             if (profile != null && shellState.loadError == null && url != null && guard != null && guard.isSameOriginNavigation(url)) {
                 shellState.hasLoadedOnce = true
-                syncLiveLayout(activeLayoutProfile, guard)
+                syncLiveLayout(activeLayoutProfile, activeSupportsNativeInk, guard)
                 onVisitedUrl(profile.id, url)
                 onDidFinishLoad(profile.id, System.currentTimeMillis())
             }
@@ -843,6 +893,7 @@ fun PocketWebViewHost(
     layoutProfile: DeviceLayoutProfile,
     reloadToken: Int,
     modifier: Modifier = Modifier,
+    supportsNativeInk: Boolean = false,
 ) {
     LaunchedEffect(
         profile.id,
@@ -850,10 +901,12 @@ fun PocketWebViewHost(
         layoutProfile.bridgePlatform,
         layoutProfile.supportsMultiWindow,
         layoutProfile.layoutKind,
+        supportsNativeInk,
     ) {
         controller.bindServer(
             profile = profile,
             layoutProfile = layoutProfile,
+            supportsNativeInk = supportsNativeInk,
             forceReload = false,
         )
     }

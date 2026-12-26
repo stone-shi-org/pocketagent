@@ -64,6 +64,10 @@ import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.NativeInkCancelReason
+import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
+import com.shifamily.pocketagent.core.NativeInkRequest
+import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.ServerProfile
@@ -72,6 +76,8 @@ import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.ink.NativeInkSheet
+import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
@@ -246,7 +252,12 @@ private fun BreakoutShellScreen(
     val context = LocalContext.current
     val appLockState by app.appLockManager.uiState.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
+    val hasStylusHardware = rememberHasStylusHardware()
+    val supportsNativeInk = remember(layoutProfile, hasStylusHardware) {
+        NativeInkDeviceSupportPolicy.supportsNativeInk(layoutProfile, hasStylusHardware)
+    }
     val latestLayoutProfile by rememberUpdatedState(layoutProfile)
+    val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
 
     val windowInstanceId = remember { "breakout-${UUID.randomUUID()}" }
     val shellState = remember { WebShellState() }
@@ -259,6 +270,7 @@ private fun BreakoutShellScreen(
     val downloadBanner by downloadManager.bannerState.collectAsState()
 
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
+    var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
 
@@ -369,6 +381,33 @@ private fun BreakoutShellScreen(
                         app.audioFocusManager.setWebVoiceActive(windowInstanceId, message.active)
                     }
 
+                    is BridgeMessage.OpenNativeInkSheet -> {
+                        val req = message.request
+                        when {
+                            app.appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativeInkResult(
+                                    NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.DISMISSED),
+                                )
+                            }
+
+                            !latestSupportsNativeInk -> {
+                                webControllerRef?.dispatchNativeInkResult(
+                                    NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.UNAVAILABLE),
+                                )
+                            }
+
+                            activeInkRequest != null -> {
+                                webControllerRef?.dispatchNativeInkResult(
+                                    NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.BUSY),
+                                )
+                            }
+
+                            else -> {
+                                activeInkRequest = req
+                            }
+                        }
+                    }
+
                     is BridgeMessage.Notify -> {
                         val origin = profile.origin
                         if (origin != null) {
@@ -441,7 +480,7 @@ private fun BreakoutShellScreen(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
                 supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
                 isTerminalFocused = { shellState.isTerminalFocused },
-                isShowingNativeModal = { false },
+                isShowingNativeModal = { activeInkRequest != null },
             ),
         )
         onDispose {
@@ -456,6 +495,13 @@ private fun BreakoutShellScreen(
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
         if (appLockState.isLocked) {
+            val openInk = activeInkRequest
+            activeInkRequest = null
+            if (openInk != null) {
+                controller.dispatchNativeInkResult(
+                    NativeInkResultPayload.cancelled(openInk.requestId, NativeInkCancelReason.DISMISSED),
+                )
+            }
             pendingSafSource = null
             shellState.isTerminalFocused = false
             app.audioFocusManager.releaseAll()
@@ -463,7 +509,7 @@ private fun BreakoutShellScreen(
         }
     }
 
-    BackHandler(enabled = !appLockState.isLocked && shellState.canGoBack) {
+    BackHandler(enabled = !appLockState.isLocked && activeInkRequest == null && shellState.canGoBack) {
         controller.goBackIfPossible()
     }
 
@@ -480,13 +526,17 @@ private fun BreakoutShellScreen(
             .fillMaxSize()
             .background(backgroundColor)
             .onPreviewKeyEvent { keyEvent ->
-                hardwareKeyRouter.handleComposeKeyEvent(
-                    composeEvent = keyEvent,
-                    supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
-                    isTerminalFocused = shellState.isTerminalFocused,
-                    isLocked = app.appLockManager.isLocked,
-                    onAction = { action -> handleHardwareAction(action) },
-                )
+                if (activeInkRequest != null) {
+                    false
+                } else {
+                    hardwareKeyRouter.handleComposeKeyEvent(
+                        composeEvent = keyEvent,
+                        supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
+                        isTerminalFocused = shellState.isTerminalFocused,
+                        isLocked = app.appLockManager.isLocked,
+                        onAction = { action -> handleHardwareAction(action) },
+                    )
+                }
             }
             .testTag("breakout.root"),
     ) {
@@ -565,6 +615,7 @@ private fun BreakoutShellScreen(
                     profile = profile,
                     layoutProfile = layoutProfile,
                     reloadToken = reloadToken,
+                    supportsNativeInk = supportsNativeInk,
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -608,6 +659,27 @@ private fun BreakoutShellScreen(
                     )
                 }
             }
+        }
+
+        val inkRequest = activeInkRequest
+        if (inkRequest != null && !appLockState.isLocked) {
+            NativeInkSheet(
+                request = inkRequest,
+                onDone = { result ->
+                    if (activeInkRequest?.requestId == inkRequest.requestId) {
+                        activeInkRequest = null
+                        controller.dispatchNativeInkResult(result)
+                    }
+                },
+                onCancel = { reason ->
+                    if (activeInkRequest?.requestId == inkRequest.requestId) {
+                        activeInkRequest = null
+                        controller.dispatchNativeInkResult(
+                            NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
+                        )
+                    }
+                },
+            )
         }
 
         if (appLockState.isLocked) {

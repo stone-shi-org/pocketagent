@@ -65,11 +65,18 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.serialization.json)
 
-  // Security, WebView, Custom Tabs, Foldable/Tablet Window Metrics
+  // Security, WebView, Custom Tabs, Foldable/Tablet Window Metrics, Jetpack Ink (PA-370)
   implementation(libs.androidx.biometric)
   implementation(libs.androidx.browser)
   implementation(libs.androidx.webkit)
   implementation(libs.androidx.window)
+  implementation(libs.androidx.ink.authoring)
+  implementation(libs.androidx.ink.brush)
+  implementation(libs.androidx.ink.geometry)
+  implementation(libs.androidx.ink.nativeloader)
+  implementation(libs.androidx.ink.rendering)
+  implementation(libs.androidx.ink.strokes)
+  implementation(libs.androidx.input.motionprediction)
   implementation(libs.okhttp)
   implementation(libs.tink.android)
 

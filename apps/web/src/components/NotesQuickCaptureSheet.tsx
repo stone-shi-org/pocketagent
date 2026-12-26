@@ -1511,8 +1511,16 @@ export function NotesQuickCaptureSheet({
                   type="button"
                   className="attach-btn"
                   data-testid="notes-capture-native-ink"
-                  aria-label="Sketch with native PencilKit"
-                  title="Sketch with native PencilKit (experimental)"
+                  aria-label={
+                    nativeBridge.platform === 'android' || nativeBridge.platform === 'android-tablet'
+                      ? 'Sketch with native Jetpack Ink'
+                      : 'Sketch with native PencilKit'
+                  }
+                  title={
+                    nativeBridge.platform === 'android' || nativeBridge.platform === 'android-tablet'
+                      ? 'Sketch with native Jetpack Ink (experimental)'
+                      : 'Sketch with native PencilKit (experimental)'
+                  }
                   disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
                   onClick={() => {
                     if (nativeInkOpen) return;

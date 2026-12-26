@@ -3501,4 +3501,116 @@ describe('native-bridge (PA-335)', () => {
     expect(classes.has('android-native-tablet')).toBe(true);
     expect(attrs.get('data-android-posture')).toBe('fold-tabletop');
   });
+
+  it('supports Android Phase 1.5 Jetpack Ink openNativeInkSheet, lazy result listener, and live capability sync (PA-370)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const posted: Array<Record<string, unknown>> = [];
+    const fakeDoc = {
+      documentElement: {
+        classList: {
+          add: vi.fn(),
+          remove: vi.fn(),
+        },
+        setAttribute: vi.fn(),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      location: { origin: 'https://hub.example.com', hash: '' },
+      __pocketAgentAndroidChannel: {
+        postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+      },
+    });
+    const config = {
+      platform: 'android-tablet',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-tab-1',
+      posture: 'tablet',
+      capabilities: {
+        localNotify: true,
+        multiWindow: true,
+        audioSession: true,
+        pencilKit: true,
+      },
+    };
+    const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, fakeDoc, config);
+
+    (globalThis as unknown as { window: unknown }).window = sandboxWin;
+    expect(nativeBridge.capabilities.pencilKit).toBe(true);
+
+    // Request with title sanitization resolves on pocketagent:native-ink-result and cleans up listener
+    const pending = nativeBridge.openNativeInkSheet({
+      requestId: 'android_ink_1',
+      title: 'Tablet\n\tSketch',
+      background: 'white',
+      drawingPolicy: 'pencilOnly',
+      canvasWidthPt: 612,
+      canvasHeightPt: 792,
+    });
+    expect(posted).toEqual([
+      {
+        type: 'openNativeInkSheet',
+        requestId: 'android_ink_1',
+        includeVectorStrokes: true,
+        title: 'Tablet Sketch',
+        background: 'white',
+        canvasWidthPt: 612,
+        canvasHeightPt: 792,
+        drawingPolicy: 'pencilOnly',
+      },
+    ]);
+    const inkAddCalls = addSpy.mock.calls.filter((c) => c[0] === NATIVE_INK_RESULT_EVENT);
+    expect(inkAddCalls).toHaveLength(1);
+
+    const doneDetail: NativeInkSheetResult = {
+      requestId: 'android_ink_1',
+      status: 'done',
+      pngBase64: 'iVBORw0KGgo=',
+      mimeType: 'image/png',
+      widthPx: 256,
+      heightPx: 128,
+      scale: 2,
+      canvasWidthPt: 612,
+      canvasHeightPt: 792,
+      boundsPt: { x: 10, y: 20, width: 128, height: 64 },
+      strokeCount: 1,
+      pointCount: 5,
+      exportDurationMs: 4.2,
+      background: 'white',
+      createdAt: '2026-12-26T21:00:00.000Z',
+    };
+    sandboxWin.dispatchEvent(new CustomEvent(NATIVE_INK_RESULT_EVENT, { detail: doneDetail }));
+    await expect(pending).resolves.toEqual(doneDetail);
+    const inkRemoveCalls = removeSpy.mock.calls.filter((c) => c[0] === NATIVE_INK_RESULT_EVENT);
+    expect(inkRemoveCalls).toHaveLength(1);
+
+    // Foldable closes without stylus -> pencilKit flips false dynamically and rejects new sheet requests
+    sandboxWin.dispatchEvent(
+      new CustomEvent('__pa_android_layout_sync', {
+        detail: {
+          platform: 'android',
+          multiWindow: false,
+          pencilKit: false,
+          posture: 'fold-closed',
+        },
+      }),
+    );
+    expect(nativeBridge.capabilities.pencilKit).toBe(false);
+    await expect(nativeBridge.openNativeInkSheet({ requestId: 'android_ink_2' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+  });
 });

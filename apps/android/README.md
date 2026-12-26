@@ -11,7 +11,8 @@ This directory intentionally contains **zero `package.json` files** so `pnpm` wo
   - `ServerProfile`, `ServerKind`, `ServerURLNormalizer`, `LocalNetworkClassifier` — URL validation/normalization and local/remote network classification.
   - `ServerStore`, `ServerStorePersistence`, `ServerLifecycleCleanupPolicy` — Saved server profiles CRUD and cleanup classification.
   - `HealthProbeClient`, `HealthPayload`, `TransportNotice`, `SameOriginRedirectPolicy`, `UrlConnectionHttpTransport` — Live `GET /health` probing, Hub vs standalone detection (`GET /api/auth/hub-bind`), and cross-origin redirect refusal.
-  - `BridgeMessage`, `BridgeBootstrapConfig`, `BridgeCapabilities`, `BridgeMessageDecoder` — Strict origin-verified, allowlisted JS ↔ Kotlin bridge codec (Phase 1 enables `localNotify`, `audioSession`, and live `multiWindow`).
+  - `BridgeMessage`, `BridgeBootstrapConfig`, `BridgeCapabilities`, `BridgeMessageDecoder` — Strict origin-verified, allowlisted JS ↔ Kotlin bridge codec (Phase 1 / 1.5 enables `localNotify`, `audioSession`, live `multiWindow`, and live `pencilKit` on tablets/foldables/stylus-capable devices).
+  - `NativeInkPolicy` (`NativeInkRequestValidator`, `NativeInkExportGeometry`, `NativeInkNormalizer`, `NativeInkDeviceSupportPolicy`, `NativeInkPalmRejectionPolicy`, `NativeInkHistoryStack`) — Pure-JVM validation, padded/pixel-capped export geometry, W3C `tiltX`/`tiltY` + pressure normalization, stylus palm rejection, and bounded in-memory undo/redo history (PA-370).
   - `DeviceLayoutPolicy`, `WindowLaunchRequest`, `URLRoutingPolicy` — Jetpack WindowManager `FoldingFeature` posture classification (`phone`, `fold-closed`, `fold-open`, `fold-tabletop`, `fold-book`, `tablet`) and Split-Screen / in-app sheet routing.
   - `HardwareKeyCatalog` — Closed hardware keyboard shortcut catalog (`Esc`, `Ctrl+C/D/Z/L/R`, `Ctrl+K`, `Ctrl+R`, `Ctrl+Shift+S`, `Ctrl+[`, `Ctrl+N`) with App Lock blocking.
   - `PocketAgentDeepLink`, `DeepLinkRouter`, `LastRouteStore` — Zero-secret `pocketagent://` URI parser and safe `#/...` hash router (`agents`, `notes`, `daily-note`, `ink`, `native-capture`, `voice`, `inbox`).
@@ -21,6 +22,7 @@ This directory intentionally contains **zero `package.json` files** so `pnpm` wo
   - `MainActivity.kt` & `BreakoutActivity.kt` + `multiwindow/MultiWindowLauncher.kt` — Adjacent Split-Screen breakout windows (`FLAG_ACTIVITY_LAUNCH_ADJACENT | FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_MULTIPLE_TASK`) on tablets and unfolded foldables, plus `InAppWebSheet` on phones / closed foldables.
   - `input/HardwareKeyRouter.kt` — Activity (`dispatchKeyEvent`, `onKeyShortcut`, `onProvideKeyboardShortcuts`) + Compose (`onPreviewKeyEvent`) hardware keyboard capture dispatching `OriginGuard`-checked `pocketagent:native-key` (`cancelable: true`).
   - `audio/AudioFocusManager.kt` — Process-scoped `AudioFocusRequest` (`USAGE_VOICE_COMMUNICATION`, BLE Audio / Bluetooth SCO routing via API 31+ `setCommunicationDevice`) with clean release on teardown/lock.
+  - `ink/` (`NativeInkSheet.kt`, `NativeInkCanvasView.kt`, `NativeInkExporter.kt`, `StylusCapabilityDetector.kt`) — Optional Phase 1.5 Jetpack Ink (`androidx.ink`) low-latency stylus benchmark sheet (`InProgressStrokesView` front-buffered rendering + `MotionEventPredictor`, stylus palm rejection, pen/highlighter/eraser, undo/redo, strictly in-memory 8-bit sRGB PNG + normalized vector JSON export, denied under App Lock).
   - `download/AuthenticatedDownloadManager.kt` — `OkHttp` authenticated downloads (same-origin cookies, `SameOriginRedirectPolicy`, `FilenameSanitizer`) into scoped `MediaStore.Downloads` with 1-tap Android SAF `ACTION_CREATE_DOCUMENT` ("Save As…").
   - `notifications/LocalNotificationManager.kt` — Notification Channels (`pocketagent_approvals`, `pocketagent_sessions`), strictly generic text (never auto-approving), and API 33+ `POST_NOTIFICATIONS` permission flow.
   - `security/EncryptedServerStorePersistence.kt` — Android Keystore + Google Tink AEAD (`AES256_GCM`) encrypted `ServerStore` storage in `noBackupFilesDir`, excluded from Auto Backup via `backup_rules.xml` and `data_extraction_rules.xml`.
@@ -98,5 +100,62 @@ kill "$SRV"
 - **Zero secrets in backups or logs**: `EncryptedServerStorePersistence` stores Keystore-backed Tink AEAD ciphertext in `noBackupFilesDir`, and `backup_rules.xml` / `data_extraction_rules.xml` exclude Tink keysets, App Lock prefs, and WebView cookies from cloud backup and device transfer.
 - **Screen protection under App Lock**: `MainActivity` sets `WindowManager.LayoutParams.FLAG_SECURE` whenever locked (and on `onUserLeaveHint` when App Lock is enabled) so screenshots and Recents thumbnails never leak content.
 - **Strict TLS verification**: `WebViewClient.onReceivedSslError` always calls `handler.cancel()`. Private/self-signed CAs are supported cleanly via Android User Certificates trusted in `res/xml/network_security_config.xml`.
+- **In-memory native ink spike (PA-370)**: Raw Jetpack Ink strokes and rasterized PNGs live strictly in RAM (never written to disk, cache, or MediaStore), **Cancel** leaves web note state untouched, and `openNativeInkSheet` is denied (and any open sheet dismissed & wiped) whenever App Lock is active.
+
+---
+
+## Jetpack Ink Latency Spike (PA-370): Benchmark Protocol & Go/No-Go Template
+
+> **Status: Pending physical tablet/stylus evaluation.**
+> PA-370 has been built and verified on the headless `homesrv` Android toolchain (`:core:test`, `:app:assembleDebug`, and `android-emu` `tablet` & `fold` smoke/bridge checks). Real hardware front-buffered latency (`GLFrontBufferedRenderer`), 120 Hz display motion prediction (`MotionEventPredictor`), physical palm rejection, S Pen / USI 2.0 / OnePlus Stylo tilt & pressure feel, and slow-motion ink-to-tip lag **cannot be measured in an emulator**. Run the protocol below on physical Android tablet/foldable hardware and fill in observed numbers before deciding on Phase 4F.
+
+### Test Protocol (Physical Android Tablet / Foldable + Stylus)
+
+1. **Build & install Debug/Release APK onto target device:**
+   ```bash
+   cd apps/android
+   android-gradle :app:assembleDebug
+   adb -s <device-serial> install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
+   Connect to a PocketAgent server or Hub (record LAN / Tailscale / TLS details), open a blank **Ink Notebook** page (`zoom: 100%`), and verify `window.__pocketAgentNative.capabilities.pencilKit === true` and the **Native Ink** button appears in the Ink Floating Action Bar (and in **Quick Capture**).
+2. **Record test environment:**
+   - **Tester / Date:** `_TBD_`
+   - **Device model & display refresh rate (60 Hz / 90 Hz / 120 Hz):** `_TBD_` (e.g., Galaxy Tab S9 / Z Fold / Pixel Tablet / OnePlus Pad)
+   - **Android version & Chromium WebView version (`chrome://version` / Android System WebView):** `_TBD_`
+   - **Stylus model & protocol (S Pen / USI 2.0 / OnePlus Stylo / Bluetooth):** `_TBD_`
+   - **App commit / build type:** `_TBD_`
+   - **Server connection (LAN / Tailscale / TLS):** `_TBD_`
+3. **Run paired trials** alternating between **Chromium WebView Canvas** (`InkNotebookView.tsx`, blank page, 100% zoom) and **Native Jetpack Ink** (`InkFloatingActionBar` → **Native Ink**):
+   - **T1 — Ink-to-tip lag (fast strokes):** Draw rapid diagonal strokes and figure-8 loops across the canvas. Film with a second phone at 240 fps slow-motion and count frames between stylus tip movement and rendered ink pixel (~4.2 ms/frame); also record perceived responsiveness (1–5).
+   - **T2 — Small cursive & quick taps:** Write a dense paragraph of small cursive with dotted `i`s, crossed `t`s, and quick punctuation. Note dropped dots, corner clipping, or initial-stroke wake delay.
+   - **T3 — Sustained writing (60 s):** Write continuously for 60 seconds (~200–500 strokes). Watch for frame drops, jitter, thermal throttling, front-buffer flicker on pen-up (`onStrokesFinished` → dry layer handoff), or WebView scroll/zoom hiccups.
+   - **T4 — Palm rejection & stylus-only mode:** Rest the heel of the writing hand firmly on the screen before and during strokes with **Stylus only** ON and OFF. Count stray marks, OS `FLAG_CANCELED` palm cancellations, and accidental gestures.
+   - **T5 — Pressure, tilt & tool fidelity:** Vary light-to-heavy pressure and tilt angle with **Pen** (`StockBrushes.pressurePen()`) and **Highlighter** (`StockBrushes.highlighter()`), plus **Eraser** (and stylus tail eraser button if supported) and **Undo/Redo**. Click **Insert strokes** in the preview dialog and verify normalized vector geometry + W3C `tiltX`/`tiltY`/pressure round-trip.
+   - **T6 — Foldable posture & Split-Screen:** On a foldable (e.g. Z Fold / Pixel Fold) or tablet Split-Screen, open Ink Breakout in an adjacent window (`BreakoutActivity`), rotate portrait ↔ landscape, and fold/unfold (confirming `capabilities.pencilKit` updates live without reloading WebView).
+   - **T7 — Export & bridge round-trip:** Tap **Done** on ~10 strokes, ~100 strokes, and ~500 strokes. Record `exportDurationMs` and PNG byte size shown in the preview dialog, perceived delay until the dialog renders, and verify **Download PNG**, **Save to vault**, **Ask AI**, **Copy JSON**, **Insert strokes**, and **Quick Capture** sketch attach.
+   - **T8 — Cancel, App Lock & zero disk persistence:** Draw strokes, tap **Cancel**, and confirm the open notebook page and save status are untouched. Engage Biometric App Lock while the sheet is open (confirm immediate dismissal + RAM wipe) and verify `adb shell run-as com.shifamily.pocketagent ls -R` shows zero persisted raw stroke or exported PNG files on disk.
+
+### Side-by-Side Results Template
+
+| Metric / Trial | Chromium WebView (`InkNotebookView`) | Native Jetpack Ink (`NativeInkSheet`) | Notes |
+| --- | --- | --- | --- |
+| **T1: Fast-stroke lag (240 fps frames / ~ms)** | `_TBD_` | `_TBD_` | |
+| **T1: Perceived lag rating (1 = sluggish, 5 = instant)** | `_TBD_` | `_TBD_` | |
+| **T2: Small cursive & dot/tap accuracy** | `_TBD_` | `_TBD_` | |
+| **T3: 60 s sustained smoothness & wet→dry handoff** | `_TBD_` | `_TBD_` | |
+| **T4: Stray palm marks (Stylus only ON / OFF)** | `_TBD_` | `_TBD_` | |
+| **T5: Pressure, tilt, eraser & vector import fidelity** | `_TBD_` | `_TBD_` | |
+| **T6: Foldable posture / Split-Screen Breakout** | `_TBD_` | `_TBD_` | |
+| **T7: Export (10 / 100 / 500 strokes: ms & KB)** | N/A | `_TBD_ / _TBD_ / _TBD_` | |
+| **T8: Cancel, App Lock & zero disk persistence** | N/A | `_TBD_ (Pass/Fail)` | |
+
+### Decision Rubric & Go/No-Go Recommendation
+
+- **Go (commit to full Phase 4F native PDF + Jetpack Ink layer):** Choose if Jetpack Ink `InProgressStrokesView` delivers noticeably lower ink-to-tip latency or cleaner palm rejection in T1/T2/T4 on real hardware (e.g. ≥ 2 frames / ~8–16+ ms faster than Chromium WebView Canvas or materially fewer stray palm marks) *and* justifies maintaining a native PDF + ink annotation layer alongside `InkNotebookView.tsx`.
+- **Hybrid (keep opt-in native Jetpack Ink scratchpad sheet):** Choose if Jetpack Ink feels noticeably better for quick freehand sketching/capture, while WebView `InkNotebookView` remains sufficient for inline PDF annotation, lasso/stickers/text boxes, and cross-platform parity.
+- **No-Go (stay on WebView Canvas / archive spike):** Choose if Chromium WebView's low-latency canvas (`desynchronized` / stylus prediction) stays within ~1–2 frames of Jetpack Ink with acceptable palm rejection, or if native sync complexity outweighs the gain.
+
+- **Recommendation:** `_TBD — pending physical Android tablet/stylus benchmark run (Go / Hybrid / No-Go)_`
+- **Rationale & follow-up ticket(s):** `_TBD_`
 
 See [docs/architecture/android-app.md](../../docs/architecture/android-app.md) for full architecture details.

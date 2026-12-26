@@ -146,6 +146,7 @@ object AppLockPolicy {
 
             is BridgeMessage.OpenWindow,
             BridgeMessage.OpenServerSwitcher,
+            is BridgeMessage.OpenNativeInkSheet,
             is BridgeMessage.Haptic,
             is BridgeMessage.ShowToast,
             -> AppLockAction.DENY

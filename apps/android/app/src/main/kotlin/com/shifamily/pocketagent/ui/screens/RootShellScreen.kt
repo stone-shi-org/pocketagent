@@ -66,6 +66,10 @@ import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.NativeInkCancelReason
+import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
+import com.shifamily.pocketagent.core.NativeInkRequest
+import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.Origin
@@ -78,6 +82,8 @@ import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.ink.NativeInkSheet
+import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
@@ -121,6 +127,10 @@ fun RootShellScreen(
     val storeSnapshot by store.state.collectAsState()
     val appLockState by appLockManager.uiState.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
+    val hasStylusHardware = rememberHasStylusHardware()
+    val supportsNativeInk = remember(layoutProfile, hasStylusHardware) {
+        NativeInkDeviceSupportPolicy.supportsNativeInk(layoutProfile, hasStylusHardware)
+    }
     val activeProfile = storeSnapshot.activeProfile
 
     val windowInstanceId = remember { "main-${UUID.randomUUID()}" }
@@ -137,12 +147,14 @@ fun RootShellScreen(
     var showingSwitcher by remember { mutableStateOf(false) }
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
     var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
+    var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
 
     val latestLayoutProfile by rememberUpdatedState(layoutProfile)
+    val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
     val latestActiveProfile by rememberUpdatedState(activeProfile)
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -441,6 +453,36 @@ fun RootShellScreen(
                         }
                     }
 
+                    is BridgeMessage.OpenNativeInkSheet -> {
+                        val req = message.request
+                        when {
+                            appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativeInkResult(
+                                    NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.DISMISSED),
+                                )
+                            }
+
+                            !latestSupportsNativeInk -> {
+                                webControllerRef?.dispatchNativeInkResult(
+                                    NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.UNAVAILABLE),
+                                )
+                            }
+
+                            activeInkRequest != null ||
+                                showingSwitcher ||
+                                onboardingMode != null ||
+                                inAppSheetUrl != null -> {
+                                webControllerRef?.dispatchNativeInkResult(
+                                    NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.BUSY),
+                                )
+                            }
+
+                            else -> {
+                                activeInkRequest = req
+                            }
+                        }
+                    }
+
                     is BridgeMessage.SetAudioActive -> {
                         audioFocusManager.setWebVoiceActive(
                             instanceId = windowInstanceId,
@@ -512,7 +554,12 @@ fun RootShellScreen(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
                 supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
                 isTerminalFocused = { shellState.isTerminalFocused },
-                isShowingNativeModal = { onboardingMode != null || showingSwitcher || inAppSheetUrl != null },
+                isShowingNativeModal = {
+                    onboardingMode != null ||
+                        showingSwitcher ||
+                        inAppSheetUrl != null ||
+                        activeInkRequest != null
+                },
             ),
         )
         onDispose {
@@ -532,10 +579,24 @@ fun RootShellScreen(
         }
     }
 
+    // Dismiss active ink sheet immediately when switching or removing the active server.
+    LaunchedEffect(activeProfile?.id) {
+        if (activeInkRequest != null) {
+            activeInkRequest = null
+        }
+    }
+
     // Dismiss overlays, release audio/downloads & prompt unlock when locked; drain deferred events when unlocked.
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
         if (appLockState.isLocked) {
+            val openInk = activeInkRequest
+            activeInkRequest = null
+            if (openInk != null) {
+                controller.dispatchNativeInkResult(
+                    NativeInkResultPayload.cancelled(openInk.requestId, NativeInkCancelReason.DISMISSED),
+                )
+            }
             showingSwitcher = false
             onboardingMode = null
             inAppSheetUrl = null
@@ -563,6 +624,7 @@ fun RootShellScreen(
             onboardingMode == null &&
             !showingSwitcher &&
             inAppSheetUrl == null &&
+            activeInkRequest == null &&
             shellState.canGoBack,
     ) {
         controller.goBackIfPossible()
@@ -585,7 +647,7 @@ fun RootShellScreen(
             .fillMaxSize()
             .background(backgroundColor)
             .onPreviewKeyEvent { keyEvent ->
-                if (onboardingMode != null || showingSwitcher) {
+                if (onboardingMode != null || showingSwitcher || activeInkRequest != null) {
                     false
                 } else {
                     hardwareKeyRouter.handleComposeKeyEvent(
@@ -686,6 +748,7 @@ fun RootShellScreen(
                         profile = activeProfile,
                         layoutProfile = layoutProfile,
                         reloadToken = reloadToken,
+                        supportsNativeInk = supportsNativeInk,
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -753,6 +816,7 @@ fun RootShellScreen(
                 profile = activeProfile,
                 targetUrl = sheetTarget,
                 layoutProfile = layoutProfile,
+                supportsNativeInk = supportsNativeInk,
                 isLockedProvider = { appLockManager.isLocked },
                 onDownloadRequest = { url, userAgent, disposition, mime ->
                     handleDownloadStart(url, userAgent, disposition, mime)
@@ -839,6 +903,27 @@ fun RootShellScreen(
                     appLockManager.lockIfEnabled()
                 },
                 onDismiss = { showingSwitcher = false },
+            )
+        }
+
+        val inkRequest = activeInkRequest
+        if (inkRequest != null && activeProfile != null && !appLockState.isLocked) {
+            NativeInkSheet(
+                request = inkRequest,
+                onDone = { result ->
+                    if (activeInkRequest?.requestId == inkRequest.requestId) {
+                        activeInkRequest = null
+                        controller.dispatchNativeInkResult(result)
+                    }
+                },
+                onCancel = { reason ->
+                    if (activeInkRequest?.requestId == inkRequest.requestId) {
+                        activeInkRequest = null
+                        controller.dispatchNativeInkResult(
+                            NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
+                        )
+                    }
+                },
             )
         }
 

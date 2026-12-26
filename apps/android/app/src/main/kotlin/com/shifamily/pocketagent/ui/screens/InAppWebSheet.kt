@@ -28,7 +28,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,8 +42,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.NativeInkCancelReason
+import com.shifamily.pocketagent.core.NativeInkRequest
+import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
@@ -57,6 +63,7 @@ fun InAppWebSheet(
     profile: ServerProfile,
     targetUrl: String,
     layoutProfile: DeviceLayoutProfile,
+    supportsNativeInk: Boolean = false,
     isLockedProvider: () -> Boolean,
     onDownloadRequest: (url: String, userAgent: String, contentDisposition: String, mimeType: String) -> Unit,
     onBridgeMessage: (BridgeMessage) -> Unit,
@@ -65,7 +72,10 @@ fun InAppWebSheet(
 ) {
     val context = LocalContext.current
     val sheetState = remember(targetUrl) { WebShellState() }
+    val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
     var reloadToken by remember(targetUrl) { mutableIntStateOf(0) }
+    var activeInkRequest by remember(targetUrl) { mutableStateOf<NativeInkRequest?>(null) }
+    var sheetControllerRef by remember(targetUrl) { mutableStateOf<PocketWebViewController?>(null) }
 
     val sheetController = remember(profile.id, targetUrl) {
         PocketWebViewController(
@@ -74,7 +84,36 @@ fun InAppWebSheet(
             isLockedProvider = isLockedProvider,
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { _, _ -> },
-            onBridgeMessage = onBridgeMessage,
+            onBridgeMessage = { message ->
+                if (message is BridgeMessage.OpenNativeInkSheet) {
+                    val req = message.request
+                    when {
+                        isLockedProvider() -> {
+                            sheetControllerRef?.dispatchNativeInkResult(
+                                NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.DISMISSED),
+                            )
+                        }
+
+                        !latestSupportsNativeInk -> {
+                            sheetControllerRef?.dispatchNativeInkResult(
+                                NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.UNAVAILABLE),
+                            )
+                        }
+
+                        activeInkRequest != null -> {
+                            sheetControllerRef?.dispatchNativeInkResult(
+                                NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.BUSY),
+                            )
+                        }
+
+                        else -> {
+                            activeInkRequest = req
+                        }
+                    }
+                } else {
+                    onBridgeMessage(message)
+                }
+            },
             onDeepLink = onDeepLink,
             onNewWindowUrl = { _ -> },
             onDownloadRequest = onDownloadRequest,
@@ -83,12 +122,15 @@ fun InAppWebSheet(
     }
 
     DisposableEffect(sheetController) {
+        sheetControllerRef = sheetController
         onDispose {
+            sheetControllerRef = null
+            activeInkRequest = null
             sheetController.destroy()
         }
     }
 
-    BackHandler {
+    BackHandler(enabled = activeInkRequest == null) {
         if (!sheetController.goBackIfPossible()) {
             onDismiss()
         }
@@ -161,6 +203,7 @@ fun InAppWebSheet(
                     profile = profile,
                     layoutProfile = layoutProfile,
                     reloadToken = reloadToken,
+                    supportsNativeInk = supportsNativeInk,
                     modifier = Modifier.fillMaxSize(),
                 )
                 if (sheetState.isLoading) {
@@ -172,6 +215,26 @@ fun InAppWebSheet(
                             .fillMaxWidth()
                             .height(2.dp)
                             .align(Alignment.TopCenter),
+                    )
+                }
+                val inkRequest = activeInkRequest
+                if (inkRequest != null && !isLockedProvider()) {
+                    NativeInkSheet(
+                        request = inkRequest,
+                        onDone = { result ->
+                            if (activeInkRequest?.requestId == inkRequest.requestId) {
+                                activeInkRequest = null
+                                sheetController.dispatchNativeInkResult(result)
+                            }
+                        },
+                        onCancel = { reason ->
+                            if (activeInkRequest?.requestId == inkRequest.requestId) {
+                                activeInkRequest = null
+                                sheetController.dispatchNativeInkResult(
+                                    NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
+                                )
+                            }
+                        },
                     )
                 }
             }

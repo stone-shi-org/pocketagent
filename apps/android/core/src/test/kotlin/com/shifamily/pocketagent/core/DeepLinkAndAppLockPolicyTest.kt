@@ -99,6 +99,14 @@ class DeepLinkAndAppLockPolicyTest {
             ),
         )
         assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.OpenServerSwitcher, isLocked = true))
+        assertEquals(
+            AppLockAction.DENY,
+            AppLockPolicy.evaluate(BridgeMessage.OpenNativeInkSheet(NativeInkRequest("ink_lock_1")), isLocked = true),
+        )
+        assertEquals(
+            AppLockAction.ALLOW,
+            AppLockPolicy.evaluate(BridgeMessage.OpenNativeInkSheet(NativeInkRequest("ink_lock_1")), isLocked = false),
+        )
         assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.ShowToast(NativeToastPayload(NativeToastKind.INFO, "hi")), isLocked = true))
         assertEquals(AppLockAction.DEFER_UNTIL_UNLOCKED, AppLockPolicy.evaluate(BridgeMessage.SetKeepAwake(true), isLocked = true))
         assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(BridgeMessage.SetKeepAwake(false), isLocked = true))

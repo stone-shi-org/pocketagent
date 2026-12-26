@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 
 /** Host platform advertised on `window.__pocketAgentNative.platform`. */
@@ -51,11 +52,15 @@ data class BridgeCapabilities(
     val terminalControls: Boolean = false,
 ) {
     companion object {
-        /** Capabilities active in Android Phase 1 (PA-369). */
-        fun forAndroidPhase1(supportsMultiWindow: Boolean): BridgeCapabilities = BridgeCapabilities(
+        /** Capabilities active in Android Phase 1 / Phase 1.5 (PA-369 / PA-370). */
+        fun forAndroidPhase1(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+        ): BridgeCapabilities = BridgeCapabilities(
             localNotify = true,
             multiWindow = supportsMultiWindow,
             audioSession = true,
+            pencilKit = supportsNativeInk,
         )
     }
 }
@@ -164,6 +169,7 @@ enum class BridgeMessageKind(val wireType: String) {
     SET_TERMINAL_FOCUSED("setTerminalFocused"),
     OPEN_SERVER_SWITCHER("openServerSwitcher"),
     SET_AUTHENTICATED("setAuthenticated"),
+    OPEN_NATIVE_INK_SHEET("openNativeInkSheet"),
     HAPTIC("haptic"),
     SET_SWIPE_BACK_ENABLED("setSwipeBackEnabled"),
     SET_THEME_SURFACE("setThemeSurface"),
@@ -198,6 +204,10 @@ sealed class BridgeMessage {
 
     data class SetAuthenticated(val authenticated: Boolean) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.SET_AUTHENTICATED
+    }
+
+    data class OpenNativeInkSheet(val request: NativeInkRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_NATIVE_INK_SHEET
     }
 
     data class Haptic(val style: NativeHapticStyle) : BridgeMessage() {
@@ -318,6 +328,106 @@ object BridgeMessageDecoder {
                 val authenticated = obj.boolField("authenticated")
                     ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("authenticated"))
                 BridgeDecodeResult.Success(BridgeMessage.SetAuthenticated(authenticated))
+            }
+
+            BridgeMessageKind.OPEN_NATIVE_INK_SHEET.wireType -> {
+                rejectExtraKeys(
+                    obj,
+                    setOf(
+                        "type",
+                        "requestId",
+                        "title",
+                        "includeVectorStrokes",
+                        "scale",
+                        "background",
+                        "canvasWidthPt",
+                        "canvasHeightPt",
+                        "drawingPolicy",
+                    ),
+                )?.let { return BridgeDecodeResult.Failure(it) }
+                val requestId = obj.stringField("requestId")
+                    ?.takeIf { NativeInkRequestValidator.isValidRequestId(it) }
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("requestId"))
+                val title = try {
+                    if ("title" in obj) {
+                        val rawTitle = obj.stringField("title")
+                            ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("title"))
+                        NativeInkRequestValidator.normalizeTitle(rawTitle)
+                    } else {
+                        null
+                    }
+                } catch (err: BridgeMessageError) {
+                    return BridgeDecodeResult.Failure(err)
+                }
+                val includeVectorStrokes = if ("includeVectorStrokes" in obj) {
+                    obj.boolField("includeVectorStrokes")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("includeVectorStrokes"))
+                } else {
+                    true
+                }
+                val scale = try {
+                    if ("scale" in obj) {
+                        val rawScale = obj.doubleField("scale")
+                            ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("scale"))
+                        NativeInkRequestValidator.normalizeScale(rawScale)
+                    } else {
+                        null
+                    }
+                } catch (err: BridgeMessageError) {
+                    return BridgeDecodeResult.Failure(err)
+                }
+                val background = if ("background" in obj) {
+                    val rawBg = obj.stringField("background")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("background"))
+                    NativeInkBackground.fromWire(rawBg)
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("background"))
+                } else {
+                    NativeInkBackground.WHITE
+                }
+                val canvasWidthPt = try {
+                    if ("canvasWidthPt" in obj) {
+                        val rawW = obj.doubleField("canvasWidthPt")
+                            ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("canvasWidthPt"))
+                        NativeInkRequestValidator.normalizeDimension(rawW, "canvasWidthPt")
+                    } else {
+                        null
+                    }
+                } catch (err: BridgeMessageError) {
+                    return BridgeDecodeResult.Failure(err)
+                }
+                val canvasHeightPt = try {
+                    if ("canvasHeightPt" in obj) {
+                        val rawH = obj.doubleField("canvasHeightPt")
+                            ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("canvasHeightPt"))
+                        NativeInkRequestValidator.normalizeDimension(rawH, "canvasHeightPt")
+                    } else {
+                        null
+                    }
+                } catch (err: BridgeMessageError) {
+                    return BridgeDecodeResult.Failure(err)
+                }
+                val drawingPolicy = if ("drawingPolicy" in obj) {
+                    val rawPolicy = obj.stringField("drawingPolicy")
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("drawingPolicy"))
+                    NativeInkDrawingPolicy.fromWire(rawPolicy)
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("drawingPolicy"))
+                } else {
+                    NativeInkDrawingPolicy.ANY_INPUT
+                }
+                BridgeDecodeResult.Success(
+                    BridgeMessage.OpenNativeInkSheet(
+                        NativeInkRequest(
+                            requestId = requestId,
+                            title = title,
+                            includeVectorStrokes = includeVectorStrokes,
+                            scale = scale,
+                            background = background,
+                            canvasWidthPt = canvasWidthPt,
+                            canvasHeightPt = canvasHeightPt,
+                            drawingPolicy = drawingPolicy,
+                        ),
+                    ),
+                )
             }
 
             BridgeMessageKind.SET_SWIPE_BACK_ENABLED.wireType -> {
@@ -449,6 +559,12 @@ object BridgeMessageDecoder {
         val el = this[key] as? JsonPrimitive ?: return null
         if (el.isString) return null
         return el.booleanOrNull
+    }
+
+    private fun JsonObject.doubleField(key: String): Double? {
+        val el = this[key] as? JsonPrimitive ?: return null
+        if (el.isString) return null
+        return el.doubleOrNull
     }
 
     private fun sanitizeSingleLine(raw: String, maxCodePoints: Int): String? {

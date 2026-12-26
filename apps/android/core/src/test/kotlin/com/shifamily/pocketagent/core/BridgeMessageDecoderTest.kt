@@ -140,6 +140,47 @@ class BridgeMessageDecoderTest {
             ),
         )
 
+        // Valid Phase 1.5 openNativeInkSheet message & strict validation
+        val validInk = BridgeMessageDecoder.decode(
+            """{"type":"openNativeInkSheet","requestId":"ink_req_1","title":"  Sketch Pad  ","includeVectorStrokes":true,"scale":2.5,"background":"transparent","canvasWidthPt":820,"canvasHeightPt":1080,"drawingPolicy":"pencilOnly"}""",
+            allowedFrame,
+            guard,
+        )
+        assertEquals(
+            BridgeDecodeResult.Success(
+                BridgeMessage.OpenNativeInkSheet(
+                    NativeInkRequest(
+                        requestId = "ink_req_1",
+                        title = "Sketch Pad",
+                        includeVectorStrokes = true,
+                        scale = 2.5,
+                        background = NativeInkBackground.TRANSPARENT,
+                        canvasWidthPt = 820.0,
+                        canvasHeightPt = 1080.0,
+                        drawingPolicy = NativeInkDrawingPolicy.PENCIL_ONLY,
+                    ),
+                ),
+            ),
+            validInk,
+        )
+        // Reject invalid requestId, unknown background, disallowed field, and out-of-range canvas dimension
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("requestId")),
+            BridgeMessageDecoder.decode("""{"type":"openNativeInkSheet","requestId":"bad/id"}""", allowedFrame, guard),
+        )
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("background")),
+            BridgeMessageDecoder.decode("""{"type":"openNativeInkSheet","requestId":"ink_1","background":"neon"}""", allowedFrame, guard),
+        )
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("canvasWidthPt")),
+            BridgeMessageDecoder.decode("""{"type":"openNativeInkSheet","requestId":"ink_1","canvasWidthPt":99999}""", allowedFrame, guard),
+        )
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.DisallowedField("diskPath")),
+            BridgeMessageDecoder.decode("""{"type":"openNativeInkSheet","requestId":"ink_1","diskPath":"/tmp/a.png"}""", allowedFrame, guard),
+        )
+
         // Oversized payload rejected
         val huge = """{"type":"showToast","kind":"info","message":"${"a".repeat(70_000)}"}"""
         assertEquals(
@@ -155,7 +196,10 @@ class BridgeMessageDecoderTest {
             appVersion = "0.1.0",
             allowedOrigin = "https://hub.example.com",
             serverId = "srv-1",
-            capabilities = BridgeCapabilities.forAndroidPhase1(supportsMultiWindow = true),
+            capabilities = BridgeCapabilities.forAndroidPhase1(
+                supportsMultiWindow = true,
+                supportsNativeInk = true,
+            ),
         )
         val json = config.toJson()
         assertTrue(json.contains("\"platform\":\"android-tablet\""))
@@ -163,6 +207,7 @@ class BridgeMessageDecoderTest {
         assertTrue(json.contains("\"localNotify\":true"))
         assertTrue(json.contains("\"multiWindow\":true"))
         assertTrue(json.contains("\"audioSession\":true"))
+        assertTrue(json.contains("\"pencilKit\":true"))
         assertTrue(json.contains("\"nativeChrome\":false"))
     }
 }
