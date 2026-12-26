@@ -90,6 +90,106 @@ public struct AudioMicOwnershipState: Equatable, Sendable {
     }
 }
 
+/// Pure, Foundation-only snapshot of active leases inside `AudioSessionManager`.
+public struct AudioSessionLeaseSnapshot: Equatable, Hashable, Sendable {
+    public let webVoiceInstanceCount: Int
+    public let activeMicOwner: AudioMicOwnerKind?
+    public let isPiPPlaybackLeaseActive: Bool
+
+    public init(
+        webVoiceInstanceCount: Int = 0,
+        activeMicOwner: AudioMicOwnerKind? = nil,
+        isPiPPlaybackLeaseActive: Bool = false
+    ) {
+        self.webVoiceInstanceCount = max(0, webVoiceInstanceCount)
+        self.activeMicOwner = activeMicOwner
+        self.isPiPPlaybackLeaseActive = isPiPPlaybackLeaseActive
+    }
+
+    /// True when at least one `WKWebView` voice session holds an active lease.
+    public var hasWebVoiceLease: Bool {
+        webVoiceInstanceCount > 0
+    }
+
+    /// True when a native capture subsystem (offline dictation or voice memo)
+    /// owns the microphone without an active web voice session.
+    public var hasNativeMicLease: Bool {
+        guard let activeMicOwner else { return false }
+        return activeMicOwner != .webVoice
+    }
+
+    /// True when any microphone/voice capture lease (web voice or native
+    /// dictation/memo) is active. Spoken status cues and PiP playback must
+    /// defer while this is true.
+    public var isAnyVoiceOrMicActive: Bool {
+        hasWebVoiceLease || activeMicOwner != nil
+    }
+}
+
+/// Pure, Foundation-only policy deciding when `AudioSessionManager` should
+/// manage `.playAndRecord` category recovery, interruption/reset recovery,
+/// `MPNowPlayingInfoCenter`, and `MPRemoteCommandCenter` (PA-356).
+///
+/// Invariant: route-change, interruption, media-services-reset, Now Playing,
+/// and remote-command handlers act strictly for web voice leases
+/// (`hasWebVoiceLease`), never for native `.onDeviceDictation`, `.voiceMemo`,
+/// or PiP `.playback` leases. Otherwise `AVAudioSession.routeChangeNotification`
+/// (`.categoryChange`) fired when `OnDeviceSpeechRecognizer` switches the audio
+/// session to `.record` would flip it back to `.playAndRecord` while
+/// `AVAudioEngine` is running.
+public enum AudioSessionLeasePolicy {
+    /// Whether `AudioSessionManager` should re-assert `.playAndRecord` on
+    /// `AVAudioSession.routeChangeNotification`.
+    public static func shouldHandleRouteChange(for snapshot: AudioSessionLeaseSnapshot) -> Bool {
+        snapshot.hasWebVoiceLease
+    }
+
+    /// Whether `AudioSessionManager` should remember an active web voice lease
+    /// when `AVAudioSession.interruptionNotification` `.began` arrives.
+    public static func shouldTrackInterruptionBegan(for snapshot: AudioSessionLeaseSnapshot) -> Bool {
+        snapshot.hasWebVoiceLease
+    }
+
+    /// Whether `AudioSessionManager` should re-activate `.playAndRecord` and
+    /// refresh Now Playing metadata when an interruption ends with `.shouldResume`.
+    public static func shouldResumeAfterInterruption(
+        for snapshot: AudioSessionLeaseSnapshot,
+        shouldResumeOption: Bool,
+        wasWebVoiceActiveBeforeInterruption: Bool
+    ) -> Bool {
+        guard shouldResumeOption, !snapshot.hasNativeMicLease else {
+            return false
+        }
+        return snapshot.hasWebVoiceLease || wasWebVoiceActiveBeforeInterruption
+    }
+
+    /// Whether `AudioSessionManager` should re-activate `.playAndRecord` and
+    /// refresh Now Playing metadata after `AVAudioSession.mediaServicesWereResetNotification`.
+    public static func shouldHandleMediaServicesReset(for snapshot: AudioSessionLeaseSnapshot) -> Bool {
+        snapshot.hasWebVoiceLease
+    }
+
+    /// Whether `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` should be
+    /// active and dispatch commands to the active web voice instance.
+    public static func shouldManageNowPlayingAndRemoteCommands(
+        for snapshot: AudioSessionLeaseSnapshot
+    ) -> Bool {
+        snapshot.hasWebVoiceLease
+    }
+
+    /// Whether `SpokenCueService` must stay silent to avoid talking over live
+    /// web voice, offline dictation, or voice memo recording.
+    public static func shouldSuppressSpokenCues(for snapshot: AudioSessionLeaseSnapshot) -> Bool {
+        snapshot.isAnyVoiceOrMicActive
+    }
+
+    /// Whether `PiPStatusMonitor` may claim the non-intrusive `.playback`
+    /// (`.mixWithOthers`) audio category.
+    public static func shouldAllowPiPPlaybackCategory(for snapshot: AudioSessionLeaseSnapshot) -> Bool {
+        !snapshot.isAnyVoiceOrMicActive
+    }
+}
+
 /// Capabilities reported by the current device's `SFSpeechRecognizer`.
 public struct OnDeviceSpeechAvailability: Equatable, Hashable, Sendable {
     public let isFrameworkAvailable: Bool

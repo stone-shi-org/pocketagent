@@ -2805,7 +2805,9 @@ export function installNativeBridgeHandlers(): () => void {
   if (!isNativeApp()) return () => {};
 
   const unsubNavigate = nativeBridge.onNavigate((detail) => {
-    if (typeof detail.route === 'string') {
+    // Voice Mode leaves the current route untouched so an already-open Pocket
+    // chat is not unmounted before `runVoiceAssist` starts voice (PA-356).
+    if (detail.action !== 'voice-mode' && typeof detail.route === 'string') {
       const hash = normalizeSafeHashRoute(detail.route);
       if (hash && typeof window !== 'undefined' && window.location && window.location.hash !== hash) {
         window.location.hash = hash;

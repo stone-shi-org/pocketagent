@@ -118,7 +118,7 @@ public final class OnDeviceSpeechRecognizer: NSObject, ObservableObject {
         generation &+= 1
         let startGeneration = generation
         isRequestingPermission = true
-        let permissionsGranted = await requestPermissions()
+        let permissionsGranted = await Self.requestSpeechAndMicPermissions()
         isRequestingPermission = false
 
         // Abort immediately if App Lock, cancel, stop, or background fired mid-prompt.
@@ -318,10 +318,10 @@ public final class OnDeviceSpeechRecognizer: NSObject, ObservableObject {
         self.normalizedLevel = 0
         self.isListening = true
 
-        self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            let formatted = result?.bestTranscription.formattedString
-            let isFinal = result?.isFinal ?? false
-            let errorMessage = error?.localizedDescription
+        self.recognitionTask = Self.startRecognitionTask(
+            recognizer: recognizer,
+            request: request
+        ) { [weak self] formatted, isFinal, errorMessage in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == activeGeneration else { return }
                 if let formatted {
@@ -343,6 +343,19 @@ public final class OnDeviceSpeechRecognizer: NSObject, ObservableObject {
         }
     }
 
+    private nonisolated static func startRecognitionTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onResult: @escaping @Sendable (String?, Bool, String?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            let formatted = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            let errorMessage = error?.localizedDescription
+            onResult(formatted, isFinal, errorMessage)
+        }
+    }
+
     private nonisolated static func installAudioTap(
         on inputNode: AVAudioInputNode,
         format: AVAudioFormat,
@@ -354,8 +367,12 @@ public final class OnDeviceSpeechRecognizer: NSObject, ObservableObject {
         }
     }
 
-    private func requestPermissions() async -> Bool {
-        let speechStatus = await withCheckedContinuation { continuation in
+    /// Requests Speech and Microphone permissions from a `nonisolated` context so
+    /// the completion closures passed to `SFSpeechRecognizer.requestAuthorization`
+    /// and `AVAudioApplication.requestRecordPermission` never inherit `@MainActor`
+    /// isolation in Swift 6 when invoked on Speech/AVFoundation background queues.
+    private nonisolated static func requestSpeechAndMicPermissions() async -> Bool {
+        let speechStatus = await withCheckedContinuation { (continuation: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status)
             }
@@ -370,7 +387,7 @@ public final class OnDeviceSpeechRecognizer: NSObject, ObservableObject {
         case .denied:
             return false
         case .undetermined:
-            return await withCheckedContinuation { continuation in
+            return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 AVAudioApplication.requestRecordPermission { allowed in
                     continuation.resume(returning: allowed)
                 }

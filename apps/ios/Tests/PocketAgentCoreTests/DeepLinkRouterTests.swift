@@ -123,11 +123,11 @@ final class DeepLinkRouterTests: XCTestCase {
         )
         XCTAssertEqual(
             DeepLinkRouter.resolve(url: URL(string: "pocketagent://voice-mode")!, context: standalone),
-            ResolvedRoute(hashRoute: "#/", action: .voiceMode)
+            ResolvedRoute(hashRoute: "", action: .voiceMode)
         )
         XCTAssertEqual(
             DeepLinkRouter.resolve(url: URL(string: "pocketagent://voice-mode?host=alpha")!, context: hub),
-            ResolvedRoute(hashRoute: "#/h/alpha", action: .voiceMode)
+            ResolvedRoute(hashRoute: "", action: .voiceMode)
         )
     }
 
@@ -495,14 +495,18 @@ final class DeepLinkRouterTests: XCTestCase {
             )
 
             // Standalone & Hub resolution preserve the expected follow-up action and host scoping.
+            // `.voiceMode` intentionally preserves the current SPA route (`hashRoute: ""`) so
+            // an already-open Pocket chat is never unmounted before `runVoiceAssist` starts voice.
+            let expectedStandaloneHash = expectedAction == .voiceMode ? "" : "#/"
+            let expectedHostScopedHash = expectedAction == .voiceMode ? "" : "#/h/dev02"
             XCTAssertEqual(
                 DeepLinkRouter.resolve(url: parsedURL, context: standalone),
-                ResolvedRoute(hashRoute: "#/", action: expectedAction)
+                ResolvedRoute(hashRoute: expectedStandaloneHash, action: expectedAction)
             )
             let hostScopedURL = try XCTUnwrap(URL(string: "\(expectedURL)?host=dev02"))
             XCTAssertEqual(
                 DeepLinkRouter.resolve(url: hostScopedURL, context: hub),
-                ResolvedRoute(hashRoute: "#/h/dev02", action: expectedAction)
+                ResolvedRoute(hashRoute: expectedHostScopedHash, action: expectedAction)
             )
         }
 

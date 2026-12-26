@@ -23,7 +23,8 @@ public struct DeepLinkContext: Equatable, Sendable {
 
 /// Resolved in-app hash navigation emitted by `DeepLinkRouter`.
 public struct ResolvedRoute: Equatable, Sendable {
-    /// Canonical PocketAgent hash route starting with `#/` (or `#/h/<id>`).
+    /// Canonical PocketAgent hash route starting with `#/` (or `#/h/<id>`), or
+    /// empty string when an action preserves the current SPA route (e.g. `.voiceMode`).
     public let hashRoute: String
     public let action: DeepLinkAction?
     public let prefersNewWindowOnIPad: Bool
@@ -131,8 +132,9 @@ public enum DeepLinkRouter {
             return ResolvedRoute(hashRoute: hash, action: .voiceAssist)
 
         case .voiceMode:
-            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
-            return ResolvedRoute(hashRoute: hash, action: .voiceMode)
+            // Preserve the current SPA route so an already-open Pocket chat is
+            // not unmounted before `runVoiceAssist` chooses/starts voice (PA-356).
+            return ResolvedRoute(hashRoute: "", action: .voiceMode)
 
         case .openDailyNote:
             if let safeVault = sanitizeHostID(context.defaultVaultID) {

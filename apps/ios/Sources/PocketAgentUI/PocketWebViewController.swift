@@ -639,8 +639,11 @@ public final class PocketWebViewController: UIViewController {
         }
 
         pendingNavigation = payload
+        let fallbackHash = (currentURL?.path.hasPrefix("/code") == true && resolved.hashRoute.isEmpty)
+            ? "#/"
+            : resolved.hashRoute
         if let activeURLString,
-           let target = DeepLinkRouter.buildURL(baseURLString: activeURLString, hashOrPath: resolved.hashRoute) {
+           let target = DeepLinkRouter.buildURL(baseURLString: activeURLString, hashOrPath: fallbackHash) {
             shellState.currentURL = target
             webView.load(URLRequest(url: target))
         }

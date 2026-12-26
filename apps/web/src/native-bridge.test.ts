@@ -2418,16 +2418,30 @@ describe('native-bridge (PA-335)', () => {
     nativeBridge.announceStatusCue({ kind: 'raw-text' as 'build-passed' });
     expect(announceStatusCue).not.toHaveBeenCalled();
 
-    // pocketagent:navigate with action: 'voice-mode' triggers voice assist handler.
+    // pocketagent:navigate with action: 'voice-mode' triggers voice assist handler
+    // without rewriting an already-open Pocket chat route (PA-356).
+    win.location.hash = '#/planner/chat-1';
     const cleanup = installNativeBridgeHandlers();
     const onVoice = vi.fn();
     const unsubVoice = subscribeVoiceAssist(onVoice);
     win.dispatchEvent(
       new CustomEvent(NATIVE_NAVIGATE_EVENT, {
+        detail: { route: '', action: 'voice-mode' },
+      }),
+    );
+    expect(win.location.hash).toBe('#/planner/chat-1');
+    expect(onVoice).toHaveBeenCalledTimes(1);
+    expect(consumePendingVoiceAssist()).toBe(true);
+
+    // Even if a fallback route were ever provided, voice-mode still preserves
+    // the current hash so `runVoiceAssist` can reuse the mounted planner chat.
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NAVIGATE_EVENT, {
         detail: { route: '#/', action: 'voice-mode' },
       }),
     );
-    expect(onVoice).toHaveBeenCalledTimes(1);
+    expect(win.location.hash).toBe('#/planner/chat-1');
+    expect(onVoice).toHaveBeenCalledTimes(2);
     expect(consumePendingVoiceAssist()).toBe(true);
     unsubVoice();
     cleanup();

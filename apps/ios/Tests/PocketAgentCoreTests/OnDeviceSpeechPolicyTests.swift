@@ -241,4 +241,105 @@ final class OnDeviceSpeechPolicyTests: XCTestCase {
         XCTAssertEqual(OnDeviceSpeechPolicy.mergeDictatedText(base: "First line", dictated: "second part"), "First line second part")
         XCTAssertEqual(OnDeviceSpeechPolicy.mergeDictatedText(base: "First line\n", dictated: "second line"), "First line\nsecond line")
     }
+
+    func testAudioSessionLeasePolicyScopesRouteChangeInterruptionResetAndNowPlayingToWebVoiceOnly() {
+        // 1) Idle: no observers or Now Playing act; spoken cues and PiP are allowed.
+        let idle = AudioSessionLeaseSnapshot()
+        XCTAssertFalse(idle.hasWebVoiceLease)
+        XCTAssertFalse(idle.hasNativeMicLease)
+        XCTAssertFalse(idle.isAnyVoiceOrMicActive)
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleRouteChange(for: idle))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldTrackInterruptionBegan(for: idle))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldResumeAfterInterruption(
+            for: idle,
+            shouldResumeOption: true,
+            wasWebVoiceActiveBeforeInterruption: false
+        ))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleMediaServicesReset(for: idle))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: idle))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldSuppressSpokenCues(for: idle))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldAllowPiPPlaybackCategory(for: idle))
+
+        // 2) Active web voice session: AudioSessionManager owns .playAndRecord,
+        //    route-change recovery, interruption recovery, reset recovery, and Now Playing.
+        let webVoice = AudioSessionLeaseSnapshot(
+            webVoiceInstanceCount: 1,
+            activeMicOwner: .webVoice,
+            isPiPPlaybackLeaseActive: true
+        )
+        XCTAssertTrue(webVoice.hasWebVoiceLease)
+        XCTAssertFalse(webVoice.hasNativeMicLease)
+        XCTAssertTrue(webVoice.isAnyVoiceOrMicActive)
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldHandleRouteChange(for: webVoice))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldTrackInterruptionBegan(for: webVoice))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldResumeAfterInterruption(
+            for: webVoice,
+            shouldResumeOption: true,
+            wasWebVoiceActiveBeforeInterruption: true
+        ))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldResumeAfterInterruption(
+            for: webVoice,
+            shouldResumeOption: false,
+            wasWebVoiceActiveBeforeInterruption: true
+        ))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldHandleMediaServicesReset(for: webVoice))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: webVoice))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldSuppressSpokenCues(for: webVoice))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldAllowPiPPlaybackCategory(for: webVoice))
+
+        // 3) Native on-device dictation (e.g. after an earlier web voice session in the same launch):
+        //    route-change / interruption / reset / Now Playing MUST NOT run so .record is never flipped
+        //    back to .playAndRecord, while spoken cues and PiP stay suppressed.
+        let dictation = AudioSessionLeaseSnapshot(
+            webVoiceInstanceCount: 0,
+            activeMicOwner: .onDeviceDictation,
+            isPiPPlaybackLeaseActive: false
+        )
+        XCTAssertFalse(dictation.hasWebVoiceLease)
+        XCTAssertTrue(dictation.hasNativeMicLease)
+        XCTAssertTrue(dictation.isAnyVoiceOrMicActive)
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleRouteChange(for: dictation))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldTrackInterruptionBegan(for: dictation))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldResumeAfterInterruption(
+            for: dictation,
+            shouldResumeOption: true,
+            wasWebVoiceActiveBeforeInterruption: true
+        ))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleMediaServicesReset(for: dictation))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: dictation))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldSuppressSpokenCues(for: dictation))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldAllowPiPPlaybackCategory(for: dictation))
+
+        // 4) Native voice memo recording: same isolation from web voice handlers.
+        let memo = AudioSessionLeaseSnapshot(
+            webVoiceInstanceCount: 0,
+            activeMicOwner: .voiceMemo,
+            isPiPPlaybackLeaseActive: false
+        )
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleRouteChange(for: memo))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldTrackInterruptionBegan(for: memo))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleMediaServicesReset(for: memo))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: memo))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldSuppressSpokenCues(for: memo))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldAllowPiPPlaybackCategory(for: memo))
+
+        // 5) PiP playback lease alone: must NOT trigger web voice .playAndRecord recovery or Now Playing,
+        //    and allows PiP category + spoken cues.
+        let pipOnly = AudioSessionLeaseSnapshot(
+            webVoiceInstanceCount: 0,
+            activeMicOwner: nil,
+            isPiPPlaybackLeaseActive: true
+        )
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleRouteChange(for: pipOnly))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldTrackInterruptionBegan(for: pipOnly))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldResumeAfterInterruption(
+            for: pipOnly,
+            shouldResumeOption: true,
+            wasWebVoiceActiveBeforeInterruption: false
+        ))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldHandleMediaServicesReset(for: pipOnly))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldManageNowPlayingAndRemoteCommands(for: pipOnly))
+        XCTAssertFalse(AudioSessionLeasePolicy.shouldSuppressSpokenCues(for: pipOnly))
+        XCTAssertTrue(AudioSessionLeasePolicy.shouldAllowPiPPlaybackCategory(for: pipOnly))
+    }
 }

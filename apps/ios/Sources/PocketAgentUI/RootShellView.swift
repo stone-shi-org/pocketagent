@@ -1074,6 +1074,13 @@ public struct RootShellView: View {
         showingSwitcher = false
         showingCommandPalette = false
         showingOfflineReader = false
+        pendingOpenOfflineReader = false
+        showingDiagnostics = false
+        pendingOpenDiagnostics = false
+        showingNativeQuickCapture = false
+        showingAttentionInbox = false
+        onboardingSheetMode = nil
+        pendingOnboardingMode = nil
         let opened = chromeStore.openVoiceMode(
             mode: chromeStore.voice.voice.mode,
             hostLabel: SpokenCuePolicy.validateHostLabel(profile.name)
