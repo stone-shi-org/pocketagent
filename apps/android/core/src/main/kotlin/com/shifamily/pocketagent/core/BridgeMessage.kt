@@ -1,0 +1,472 @@
+package com.shifamily.pocketagent.core
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+
+/** Host platform advertised on `window.__pocketAgentNative.platform`. */
+@Serializable
+enum class BridgePlatform(val wireValue: String) {
+    @SerialName("android")
+    ANDROID("android"),
+
+    @SerialName("android-tablet")
+    ANDROID_TABLET("android-tablet"),
+}
+
+/**
+ * Feature flags advertised on `window.__pocketAgentNative.capabilities`.
+ *
+ * Mirrors `NativeCapabilities` in `apps/web/src/native-bridge.ts`. In Phase 0 all
+ * optional native capabilities default to `false` until subsequent tickets wire them.
+ */
+@Serializable
+data class BridgeCapabilities(
+    val localNotify: Boolean = false,
+    val apns: Boolean = false,
+    val multiWindow: Boolean = false,
+    val audioSession: Boolean = false,
+    val pencilKit: Boolean = false,
+    val liveActivities: Boolean = false,
+    val documentScanner: Boolean = false,
+    val spotlight: Boolean = false,
+    val haptics: Boolean = false,
+    val nativeChrome: Boolean = false,
+    val quickLook: Boolean = false,
+    val commandPalette: Boolean = false,
+    val nativeDrop: Boolean = false,
+    val offlineNotes: Boolean = false,
+    val voiceMode: Boolean = false,
+    val spokenCues: Boolean = false,
+    val attentionInbox: Boolean = false,
+    val liveTextScanner: Boolean = false,
+    val pipStatusMonitor: Boolean = false,
+    val diffViewer: Boolean = false,
+    val terminalControls: Boolean = false,
+)
+
+/** Configuration injected into `BridgeScript.js` at document start on the active server origin. */
+@Serializable
+data class BridgeBootstrapConfig(
+    val platform: BridgePlatform,
+    val appVersion: String,
+    val allowedOrigin: String,
+    val serverId: String? = null,
+    val capabilities: BridgeCapabilities = BridgeCapabilities(),
+) {
+    fun toJson(): String = bridgeJson.encodeToString(this)
+
+    companion object {
+        private val bridgeJson = Json { encodeDefaults = true }
+    }
+}
+
+enum class NativeThemeSurfaceKind(val wireValue: String) {
+    LIGHT("light"),
+    DARK("dark"),
+    TERMINAL("terminal");
+
+    companion object {
+        fun fromWire(value: String): NativeThemeSurfaceKind? = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+data class ThemeSurfacePayload(
+    val surface: NativeThemeSurfaceKind,
+    val backgroundHex: String,
+) {
+    val prefersLightStatusBarContent: Boolean
+        get() = surface != NativeThemeSurfaceKind.LIGHT
+
+    companion object {
+        val DEFAULT_LIGHT = ThemeSurfacePayload(NativeThemeSurfaceKind.LIGHT, "#ffffff")
+    }
+}
+
+enum class NativeHapticStyle(val wireValue: String) {
+    LIGHT("light"),
+    MEDIUM("medium"),
+    HEAVY("heavy"),
+    SELECTION("selection"),
+    SUCCESS("success"),
+    WARNING("warning"),
+    ERROR("error");
+
+    companion object {
+        fun fromWire(value: String): NativeHapticStyle? = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+enum class NativeToastKind(val wireValue: String) {
+    CLIPBOARD("clipboard"),
+    INFO("info"),
+    SUCCESS("success");
+
+    companion object {
+        fun fromWire(value: String): NativeToastKind? = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+data class NativeToastPayload(
+    val kind: NativeToastKind,
+    val message: String,
+)
+
+data class WindowTitlePayload(
+    val title: String,
+    val subtitle: String? = null,
+) {
+    companion object {
+        val DEFAULT = WindowTitlePayload(title = "PocketAgent", subtitle = null)
+    }
+}
+
+enum class NativeNotificationKind(val wireValue: String) {
+    APPROVAL("approval"),
+    TURN_COMPLETE("turn-complete"),
+    IDLE("idle"),
+    INFO("info");
+
+    companion object {
+        fun fromWire(value: String): NativeNotificationKind? = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+data class NativeNotificationPayload(
+    val title: String,
+    val body: String,
+    val url: String,
+    val tag: String? = null,
+    val kind: NativeNotificationKind = NativeNotificationKind.INFO,
+)
+
+/** Exhaustive wire message identifiers matching [BridgeMessage]. */
+enum class BridgeMessageKind(val wireType: String) {
+    SET_AUDIO_ACTIVE("setAudioActive"),
+    NOTIFY("notify"),
+    OPEN_WINDOW("openWindow"),
+    SET_TERMINAL_FOCUSED("setTerminalFocused"),
+    OPEN_SERVER_SWITCHER("openServerSwitcher"),
+    SET_AUTHENTICATED("setAuthenticated"),
+    HAPTIC("haptic"),
+    SET_SWIPE_BACK_ENABLED("setSwipeBackEnabled"),
+    SET_THEME_SURFACE("setThemeSurface"),
+    SET_WINDOW_TITLE("setWindowTitle"),
+    SET_KEEP_AWAKE("setKeepAwake"),
+    SHOW_TOAST("showToast"),
+}
+
+/** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
+sealed class BridgeMessage {
+    abstract val kind: BridgeMessageKind
+
+    data class SetAudioActive(val active: Boolean) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_AUDIO_ACTIVE
+    }
+
+    data class Notify(val payload: NativeNotificationPayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.NOTIFY
+    }
+
+    data class OpenWindow(val hashOrUrl: String) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_WINDOW
+    }
+
+    data class SetTerminalFocused(val focused: Boolean) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_TERMINAL_FOCUSED
+    }
+
+    data object OpenServerSwitcher : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_SERVER_SWITCHER
+    }
+
+    data class SetAuthenticated(val authenticated: Boolean) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_AUTHENTICATED
+    }
+
+    data class Haptic(val style: NativeHapticStyle) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.HAPTIC
+    }
+
+    data class SetSwipeBackEnabled(val enabled: Boolean) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_SWIPE_BACK_ENABLED
+    }
+
+    data class SetThemeSurface(val payload: ThemeSurfacePayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_THEME_SURFACE
+    }
+
+    data class SetWindowTitle(val payload: WindowTitlePayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_WINDOW_TITLE
+    }
+
+    data class SetKeepAwake(val active: Boolean) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_KEEP_AWAKE
+    }
+
+    data class ShowToast(val payload: NativeToastPayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SHOW_TOAST
+    }
+}
+
+sealed class BridgeMessageError(message: String) : IllegalArgumentException(message) {
+    data object MissingOriginGuard : BridgeMessageError("Missing OriginGuard")
+    data object SubframeRejected : BridgeMessageError("Bridge messages from subframes are rejected")
+    data object UnauthorizedOrigin : BridgeMessageError("Bridge message origin does not match allowed origin")
+    data object PayloadTooLarge : BridgeMessageError("Bridge message exceeds maximum payload size")
+    data object InvalidJson : BridgeMessageError("Bridge message is not a valid JSON object")
+    data class UnknownMessageType(val type: String) : BridgeMessageError("Unknown bridge message type: $type")
+    data class InvalidField(val field: String) : BridgeMessageError("Invalid bridge field: $field")
+    data class DisallowedField(val field: String) : BridgeMessageError("Disallowed bridge field: $field")
+    data class UnsafeUrl(val url: String) : BridgeMessageError("Unsafe URL in bridge message")
+}
+
+/** Frame provenance extracted from `WebViewCompat.WebMessageListener.onPostMessage`. */
+data class BridgeFrameContext(
+    val sourceOrigin: String?,
+    val isMainFrame: Boolean,
+    val frameUrl: String? = null,
+)
+
+sealed class BridgeDecodeResult {
+    data class Success(val message: BridgeMessage) : BridgeDecodeResult()
+    data class Failure(val error: BridgeMessageError) : BridgeDecodeResult()
+}
+
+/**
+ * Validates frame origin provenance, payload size, strict field allowlists, and types
+ * for incoming WebView bridge messages.
+ */
+object BridgeMessageDecoder {
+    const val MAX_PAYLOAD_BYTES: Int = 64 * 1024
+    private const val MAX_TOAST_LENGTH = 120
+    private const val MAX_WINDOW_TITLE_LENGTH = 80
+    private const val MAX_NOTIFY_TEXT_LENGTH = 240
+    private const val MAX_URL_LENGTH = 512
+
+    private val hexColorRegex = Regex("^#[0-9a-fA-F]{6}$")
+    private val jsonParser = Json { ignoreUnknownKeys = false }
+
+    fun decode(
+        rawMessage: String?,
+        frameContext: BridgeFrameContext,
+        originGuard: OriginGuard?,
+    ): BridgeDecodeResult {
+        if (originGuard == null) {
+            return BridgeDecodeResult.Failure(BridgeMessageError.MissingOriginGuard)
+        }
+        if (!frameContext.isMainFrame) {
+            return BridgeDecodeResult.Failure(BridgeMessageError.SubframeRejected)
+        }
+        if (!originGuard.isAllowedOriginString(frameContext.sourceOrigin, isMainFrame = true, frameUrl = frameContext.frameUrl)) {
+            return BridgeDecodeResult.Failure(BridgeMessageError.UnauthorizedOrigin)
+        }
+        if (rawMessage == null) {
+            return BridgeDecodeResult.Failure(BridgeMessageError.InvalidJson)
+        }
+        if (rawMessage.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES) {
+            return BridgeDecodeResult.Failure(BridgeMessageError.PayloadTooLarge)
+        }
+
+        val obj: JsonObject = try {
+            jsonParser.parseToJsonElement(rawMessage).jsonObject
+        } catch (_: Exception) {
+            return BridgeDecodeResult.Failure(BridgeMessageError.InvalidJson)
+        }
+
+        val type = obj.stringField("type")
+            ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("type"))
+
+        return when (type) {
+            BridgeMessageKind.SET_AUDIO_ACTIVE.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "active"))?.let { return BridgeDecodeResult.Failure(it) }
+                val active = obj.boolField("active")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("active"))
+                BridgeDecodeResult.Success(BridgeMessage.SetAudioActive(active))
+            }
+
+            BridgeMessageKind.SET_TERMINAL_FOCUSED.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "focused"))?.let { return BridgeDecodeResult.Failure(it) }
+                val focused = obj.boolField("focused")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("focused"))
+                BridgeDecodeResult.Success(BridgeMessage.SetTerminalFocused(focused))
+            }
+
+            BridgeMessageKind.OPEN_SERVER_SWITCHER.wireType -> {
+                rejectExtraKeys(obj, setOf("type"))?.let { return BridgeDecodeResult.Failure(it) }
+                BridgeDecodeResult.Success(BridgeMessage.OpenServerSwitcher)
+            }
+
+            BridgeMessageKind.SET_AUTHENTICATED.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "authenticated"))?.let { return BridgeDecodeResult.Failure(it) }
+                val authenticated = obj.boolField("authenticated")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("authenticated"))
+                BridgeDecodeResult.Success(BridgeMessage.SetAuthenticated(authenticated))
+            }
+
+            BridgeMessageKind.SET_SWIPE_BACK_ENABLED.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "enabled"))?.let { return BridgeDecodeResult.Failure(it) }
+                val enabled = obj.boolField("enabled")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("enabled"))
+                BridgeDecodeResult.Success(BridgeMessage.SetSwipeBackEnabled(enabled))
+            }
+
+            BridgeMessageKind.SET_KEEP_AWAKE.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "active"))?.let { return BridgeDecodeResult.Failure(it) }
+                val active = obj.boolField("active")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("active"))
+                BridgeDecodeResult.Success(BridgeMessage.SetKeepAwake(active))
+            }
+
+            BridgeMessageKind.HAPTIC.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "style"))?.let { return BridgeDecodeResult.Failure(it) }
+                val styleRaw = obj.stringField("style")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("style"))
+                val style = NativeHapticStyle.fromWire(styleRaw)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("style"))
+                BridgeDecodeResult.Success(BridgeMessage.Haptic(style))
+            }
+
+            BridgeMessageKind.SET_THEME_SURFACE.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "surface", "backgroundHex"))?.let { return BridgeDecodeResult.Failure(it) }
+                val surfaceRaw = obj.stringField("surface")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("surface"))
+                val surface = NativeThemeSurfaceKind.fromWire(surfaceRaw)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("surface"))
+                val hex = obj.stringField("backgroundHex")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("backgroundHex"))
+                if (!hexColorRegex.matches(hex)) {
+                    return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("backgroundHex"))
+                }
+                BridgeDecodeResult.Success(
+                    BridgeMessage.SetThemeSurface(
+                        ThemeSurfacePayload(surface = surface, backgroundHex = hex.lowercase()),
+                    ),
+                )
+            }
+
+            BridgeMessageKind.SET_WINDOW_TITLE.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "title", "subtitle"))?.let { return BridgeDecodeResult.Failure(it) }
+                val rawTitle = obj.stringField("title")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("title"))
+                val cleanTitle = sanitizeSingleLine(rawTitle, MAX_WINDOW_TITLE_LENGTH)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("title"))
+                val rawSubtitle = obj.optionalStringField("subtitle")
+                val cleanSubtitle = rawSubtitle?.let { sanitizeSingleLine(it, MAX_WINDOW_TITLE_LENGTH) }
+                BridgeDecodeResult.Success(
+                    BridgeMessage.SetWindowTitle(WindowTitlePayload(cleanTitle, cleanSubtitle)),
+                )
+            }
+
+            BridgeMessageKind.SHOW_TOAST.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "kind", "message"))?.let { return BridgeDecodeResult.Failure(it) }
+                val kindRaw = obj.stringField("kind")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("kind"))
+                val kind = NativeToastKind.fromWire(kindRaw)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("kind"))
+                val rawMsg = obj.stringField("message")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("message"))
+                val cleanMsg = sanitizeSingleLine(rawMsg, MAX_TOAST_LENGTH)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("message"))
+                BridgeDecodeResult.Success(BridgeMessage.ShowToast(NativeToastPayload(kind, cleanMsg)))
+            }
+
+            BridgeMessageKind.OPEN_WINDOW.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "hashOrUrl"))?.let { return BridgeDecodeResult.Failure(it) }
+                val raw = obj.stringField("hashOrUrl")
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("hashOrUrl"))
+                val safeTarget = validateRelativeOrSameOriginTarget(raw, originGuard)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.UnsafeUrl(raw))
+                BridgeDecodeResult.Success(BridgeMessage.OpenWindow(safeTarget))
+            }
+
+            BridgeMessageKind.NOTIFY.wireType -> {
+                rejectExtraKeys(obj, setOf("type", "title", "body", "url", "tag", "kind"))?.let {
+                    return BridgeDecodeResult.Failure(it)
+                }
+                val title = sanitizeSingleLine(obj.stringField("title").orEmpty(), MAX_NOTIFY_TEXT_LENGTH)
+                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("title"))
+                val body = sanitizeSingleLine(obj.stringField("body").orEmpty(), MAX_NOTIFY_TEXT_LENGTH).orEmpty()
+                val rawUrl = obj.stringField("url").orEmpty()
+                val safeUrl = if (rawUrl.isEmpty()) {
+                    "#/"
+                } else {
+                    validateRelativeOrSameOriginTarget(rawUrl, originGuard)
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.UnsafeUrl(rawUrl))
+                }
+                val tag = obj.optionalStringField("tag")?.let { sanitizeSingleLine(it, 128) }
+                val kindRaw = obj.optionalStringField("kind")
+                val kind = if (kindRaw == null) {
+                    NativeNotificationKind.INFO
+                } else {
+                    NativeNotificationKind.fromWire(kindRaw)
+                        ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("kind"))
+                }
+                BridgeDecodeResult.Success(
+                    BridgeMessage.Notify(NativeNotificationPayload(title, body, safeUrl, tag, kind)),
+                )
+            }
+
+            else -> BridgeDecodeResult.Failure(BridgeMessageError.UnknownMessageType(type))
+        }
+    }
+
+    private fun rejectExtraKeys(obj: JsonObject, allowed: Set<String>): BridgeMessageError.DisallowedField? {
+        for (key in obj.keys) {
+            if (key !in allowed) return BridgeMessageError.DisallowedField(key)
+        }
+        return null
+    }
+
+    private fun JsonObject.stringField(key: String): String? {
+        val el = this[key] as? JsonPrimitive ?: return null
+        if (!el.isString) return null
+        return el.contentOrNull
+    }
+
+    private fun JsonObject.optionalStringField(key: String): String? {
+        if (key !in this) return null
+        return stringField(key)
+    }
+
+    private fun JsonObject.boolField(key: String): Boolean? {
+        val el = this[key] as? JsonPrimitive ?: return null
+        if (el.isString) return null
+        return el.booleanOrNull
+    }
+
+    private fun sanitizeSingleLine(raw: String, maxCodePoints: Int): String? {
+        val collapsed = raw.replace(Regex("[\\r\\n\\t\\u0000-\\u001f\\u007f-\\u009f]+"), " ").trim()
+        if (collapsed.isEmpty()) return null
+        val sb = StringBuilder()
+        var count = 0
+        var i = 0
+        while (i < collapsed.length && count < maxCodePoints) {
+            val cp = collapsed.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (Character.isValidCodePoint(cp) && (cp !in 0xD800..0xDFFF)) {
+                sb.appendCodePoint(cp)
+                count += 1
+            }
+            i += charCount
+        }
+        return sb.toString().trim().ifEmpty { null }
+    }
+
+    private fun validateRelativeOrSameOriginTarget(raw: String, originGuard: OriginGuard): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_URL_LENGTH) return null
+        if (trimmed.any { it.code < 0x20 || it.code == 0x7f || it == '\\' }) return null
+        if (trimmed.startsWith("#/") && !trimmed.startsWith("#//")) return trimmed
+        if (trimmed.startsWith("/#/") && !trimmed.startsWith("/#//")) return trimmed.substring(1)
+        if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed
+        if (originGuard.isSameOriginNavigation(trimmed)) return trimmed
+        return null
+    }
+}

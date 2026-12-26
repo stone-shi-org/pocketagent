@@ -1,0 +1,409 @@
+package com.shifamily.pocketagent.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.security.AppLockUiState
+import com.shifamily.pocketagent.ui.theme.PocketColors
+
+/**
+ * Native bottom sheet for switching/managing servers, reloading/clearing cache,
+ * and configuring opt-in BiometricPrompt App Lock.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ServerSwitcherSheet(
+    profiles: List<ServerProfile>,
+    activeProfileId: String?,
+    currentUrl: String?,
+    appLockState: AppLockUiState,
+    onSelectServer: (ServerProfile) -> Unit,
+    onAddServer: () -> Unit,
+    onEditServer: (ServerProfile) -> Unit,
+    onDeleteServer: (ServerProfile) -> Unit,
+    onReload: () -> Unit,
+    onClearWebCache: () -> Unit,
+    onToggleAppLock: (Boolean) -> Unit,
+    onLockNow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var copiedUrl by remember { mutableStateOf(false) }
+    var cacheCleared by remember { mutableStateOf(false) }
+    val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
+    val urlToCopy = currentUrl ?: activeProfile?.urlString
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = PocketColors.Background,
+        contentColor = PocketColors.Text,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = "Servers & Security",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = PocketColors.Text,
+            )
+
+            if (activeProfile != null) {
+                SectionHeader("Current Page")
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PocketColors.Elevated,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SwitcherActionRow(
+                            icon = Icons.Rounded.Refresh,
+                            label = "Reload",
+                            testTag = "switcher.reloadButton",
+                            onClick = {
+                                onReload()
+                                onDismiss()
+                            },
+                        )
+                        HorizontalDivider(color = PocketColors.Border)
+                        SwitcherActionRow(
+                            icon = if (copiedUrl) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            label = if (copiedUrl) "URL Copied" else "Copy Current URL",
+                            tint = if (copiedUrl) PocketColors.Ok else PocketColors.Text,
+                            enabled = urlToCopy != null,
+                            testTag = "switcher.copyUrlButton",
+                            onClick = {
+                                if (urlToCopy != null) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("PocketAgent URL", urlToCopy))
+                                    copiedUrl = true
+                                }
+                            },
+                        )
+                        HorizontalDivider(color = PocketColors.Border)
+                        SwitcherActionRow(
+                            icon = if (cacheCleared) Icons.Rounded.Check else Icons.Rounded.DeleteSweep,
+                            label = if (cacheCleared) "Web Cache Cleared" else "Clear Web Cache",
+                            tint = if (cacheCleared) PocketColors.Ok else PocketColors.Text,
+                            testTag = "switcher.clearCacheButton",
+                            onClick = {
+                                onClearWebCache()
+                                cacheCleared = true
+                            },
+                        )
+                        if (urlToCopy != null) {
+                            HorizontalDivider(color = PocketColors.Border)
+                            Text(
+                                text = urlToCopy,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = PocketColors.TextDim,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            SectionHeader("Saved Servers")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    profiles.forEachIndexed { idx, profile ->
+                        if (idx > 0) HorizontalDivider(color = PocketColors.Border)
+                        val isActive = profile.id == activeProfileId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSelectServer(profile)
+                                    onDismiss()
+                                }
+                                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp)
+                                .testTag("switcher.serverRow.${profile.id}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (isActive) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Active",
+                                            tint = PocketColors.Accent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = profile.name,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = PocketColors.Text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = profile.urlString,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = PocketColors.TextDim,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val metaParts = buildList {
+                                    add(profile.kind.displayName)
+                                    profile.lastVersion?.let { add("v$it") }
+                                }
+                                Text(
+                                    text = metaParts.joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PocketColors.TextDim,
+                                )
+                            }
+                            IconButton(
+                                onClick = { onEditServer(profile) },
+                                modifier = Modifier
+                                    .testTag("switcher.editServer.${profile.id}")
+                                    .semantics { contentDescription = "Edit ${profile.name}" },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Edit",
+                                    tint = PocketColors.TextDim,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = { onDeleteServer(profile) },
+                                modifier = Modifier
+                                    .testTag("switcher.deleteServer.${profile.id}")
+                                    .semantics { contentDescription = "Delete ${profile.name}" },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete",
+                                    tint = PocketColors.Danger,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (profiles.isNotEmpty()) {
+                        HorizontalDivider(color = PocketColors.Border)
+                    }
+
+                    SwitcherActionRow(
+                        icon = Icons.Rounded.AddCircleOutline,
+                        label = "Add Server",
+                        tint = PocketColors.Accent,
+                        testTag = "switcher.addServerButton",
+                        onClick = onAddServer,
+                    )
+                }
+            }
+
+            SectionHeader("Security")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "App Lock",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Require ${appLockState.authDisplayName} when opening PocketAgent and hide Recents previews when locked.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = appLockState.isEnabled,
+                            onCheckedChange = { requested -> onToggleAppLock(requested) },
+                            enabled = !appLockState.isAuthenticating,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.appLockToggle")
+                                .semantics { contentDescription = "App Lock" },
+                        )
+                    }
+
+                    if (!appLockState.lastErrorMessage.isNullOrBlank()) {
+                        Text(
+                            text = appLockState.lastErrorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.Danger,
+                            modifier = Modifier.testTag("switcher.appLockError"),
+                        )
+                    }
+
+                    if (appLockState.isEnabled) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onLockNow()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .testTag("switcher.lockNowButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = PocketColors.Text,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Lock Now",
+                                color = PocketColors.Text,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title.uppercase(),
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = PocketColors.TextDim,
+    )
+}
+
+@Composable
+private fun SwitcherActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: androidx.compose.ui.graphics.Color = PocketColors.Text,
+    enabled: Boolean = true,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 14.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (enabled) tint else PocketColors.TextDim,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = if (enabled) tint else PocketColors.TextDim,
+        )
+    }
+}

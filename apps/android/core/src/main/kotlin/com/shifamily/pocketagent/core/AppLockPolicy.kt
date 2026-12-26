@@ -1,0 +1,190 @@
+package com.shifamily.pocketagent.core
+
+/** Interactive entry points gated by App Lock while `isLocked` is true. */
+enum class AppLockGatedEvent {
+    DEEP_LINK,
+    KEY_COMMAND,
+    BRIDGE_ACTION,
+    MODAL_PRESENTATION,
+    EXTERNAL_NAVIGATION,
+    MEDIA_CAPTURE,
+    WINDOW_CREATION,
+}
+
+/** Disposition for an incoming event evaluated against App Lock state. */
+enum class AppLockAction {
+    ALLOW,
+    DENY,
+    DEFER_UNTIL_UNLOCKED,
+}
+
+/** Whether toggling App Lock requires fresh device-owner authentication. */
+enum class AppLockAuthRequirement {
+    NO_CHANGE,
+    REQUIRE_AUTHENTICATION,
+}
+
+/** Resulting App Lock state after an enable/disable toggle attempt resolves. */
+data class AppLockState(
+    val isEnabled: Boolean,
+    val isLocked: Boolean,
+)
+
+/** A launch/navigation event received while App Lock was active, held until unlock. */
+sealed class DeferredUnlockEvent {
+    data class DeepLink(val link: PocketAgentDeepLink) : DeferredUnlockEvent()
+}
+
+/**
+ * Bounded (capacity 1, latest-wins) holder for [DeferredUnlockEvent]s.
+ *
+ * Denied events (such as `pocketagent://switch`) do not overwrite a valid previously
+ * deferred event.
+ */
+class DeferredUnlockBuffer(initialPending: DeferredUnlockEvent? = null) {
+    var pending: DeferredUnlockEvent? = initialPending
+        private set
+
+    fun enqueue(event: DeferredUnlockEvent, isLocked: Boolean): AppLockAction {
+        val action = when (event) {
+            is DeferredUnlockEvent.DeepLink -> AppLockPolicy.evaluate(event.link, isLocked)
+        }
+        if (action == AppLockAction.DEFER_UNTIL_UNLOCKED) {
+            pending = event
+        }
+        return action
+    }
+
+    fun takeIfUnlocked(isLocked: Boolean): DeferredUnlockEvent? {
+        if (isLocked) return null
+        val value = pending ?: return null
+        pending = null
+        return value
+    }
+
+    fun clear() {
+        pending = null
+    }
+
+    companion object {
+        const val CAPACITY: Int = 1
+    }
+}
+
+/**
+ * Pure JVM App Lock gating rules shared across `:app` and unit-tested directly in `:core:test`.
+ */
+object AppLockPolicy {
+    fun allows(event: AppLockGatedEvent, isLocked: Boolean): Boolean =
+        evaluate(event, isLocked) == AppLockAction.ALLOW
+
+    fun evaluate(event: AppLockGatedEvent, isLocked: Boolean): AppLockAction {
+        if (!isLocked) return AppLockAction.ALLOW
+        return when (event) {
+            AppLockGatedEvent.DEEP_LINK -> AppLockAction.DEFER_UNTIL_UNLOCKED
+            AppLockGatedEvent.KEY_COMMAND,
+            AppLockGatedEvent.BRIDGE_ACTION,
+            AppLockGatedEvent.MODAL_PRESENTATION,
+            AppLockGatedEvent.EXTERNAL_NAVIGATION,
+            AppLockGatedEvent.MEDIA_CAPTURE,
+            AppLockGatedEvent.WINDOW_CREATION,
+            -> AppLockAction.DENY
+        }
+    }
+
+    fun evaluate(deepLink: PocketAgentDeepLink, isLocked: Boolean): AppLockAction {
+        if (!isLocked) return AppLockAction.ALLOW
+        return when (deepLink) {
+            is PocketAgentDeepLink.OpenRoute,
+            is PocketAgentDeepLink.RunQuickAction,
+            is PocketAgentDeepLink.PrefillServer,
+            is PocketAgentDeepLink.PairServer,
+            -> AppLockAction.DEFER_UNTIL_UNLOCKED
+
+            PocketAgentDeepLink.OpenSwitcher -> AppLockAction.DENY
+        }
+    }
+
+    fun allows(deepLink: PocketAgentDeepLink, isLocked: Boolean): Boolean =
+        evaluate(deepLink, isLocked) == AppLockAction.ALLOW
+
+    /**
+     * Per-message gating rule for origin-authorized JS <-> Kotlin bridge messages.
+     *
+     * Exhaustive over [BridgeMessage] (no `else` branch) so adding a new message
+     * forces an explicit lock classification.
+     */
+    fun evaluate(bridgeMessage: BridgeMessage, isLocked: Boolean): AppLockAction {
+        if (!isLocked) return AppLockAction.ALLOW
+        return when (bridgeMessage) {
+            is BridgeMessage.SetAudioActive ->
+                if (bridgeMessage.active) AppLockAction.DENY else AppLockAction.ALLOW
+
+            is BridgeMessage.SetTerminalFocused ->
+                if (bridgeMessage.focused) AppLockAction.DENY else AppLockAction.ALLOW
+
+            is BridgeMessage.SetSwipeBackEnabled ->
+                if (bridgeMessage.enabled) AppLockAction.DENY else AppLockAction.ALLOW
+
+            is BridgeMessage.SetKeepAwake ->
+                if (bridgeMessage.active) AppLockAction.DEFER_UNTIL_UNLOCKED else AppLockAction.ALLOW
+
+            is BridgeMessage.Notify,
+            is BridgeMessage.SetAuthenticated,
+            is BridgeMessage.SetThemeSurface,
+            is BridgeMessage.SetWindowTitle,
+            -> AppLockAction.ALLOW
+
+            is BridgeMessage.OpenWindow,
+            BridgeMessage.OpenServerSwitcher,
+            is BridgeMessage.Haptic,
+            is BridgeMessage.ShowToast,
+            -> AppLockAction.DENY
+        }
+    }
+
+    fun allows(bridgeMessage: BridgeMessage, isLocked: Boolean): Boolean =
+        evaluate(bridgeMessage, isLocked) == AppLockAction.ALLOW
+
+    /** Both enabling and disabling App Lock require fresh device-owner authentication. */
+    fun authenticationRequirement(
+        currentEnabled: Boolean,
+        requestedEnabled: Boolean,
+    ): AppLockAuthRequirement =
+        if (currentEnabled == requestedEnabled) {
+            AppLockAuthRequirement.NO_CHANGE
+        } else {
+            AppLockAuthRequirement.REQUIRE_AUTHENTICATION
+        }
+
+    fun shouldAllowToggleAttempt(
+        state: AppLockState,
+        requestedEnabled: Boolean,
+        isAuthenticating: Boolean,
+    ): Boolean {
+        if (state.isLocked || isAuthenticating) return false
+        return state.isEnabled != requestedEnabled
+    }
+
+    fun resolveToggle(
+        stateAfterAuth: AppLockState,
+        requestedEnabled: Boolean,
+        authenticationSucceeded: Boolean,
+    ): AppLockState {
+        if (!authenticationSucceeded || stateAfterAuth.isLocked) {
+            return stateAfterAuth
+        }
+        return AppLockState(isEnabled = requestedEnabled, isLocked = false)
+    }
+
+    fun shouldLockOnBackground(isEnabled: Boolean): Boolean = isEnabled
+
+    /**
+     * Ensures `WindowManager.LayoutParams.FLAG_SECURE` is active whenever App Lock is locked
+     * so screenshots and Recents thumbnails never leak session content.
+     */
+    fun shouldSetFlagSecure(isLocked: Boolean): Boolean = isLocked
+
+    fun effectiveWindowTitle(requested: WindowTitlePayload, isLocked: Boolean): WindowTitlePayload =
+        if (isLocked) WindowTitlePayload.DEFAULT else requested
+}

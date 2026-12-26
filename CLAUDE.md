@@ -253,7 +253,8 @@ PocketAgent runs normally-installed agent CLIs on this machine and drives them f
   (cron solver, webhook templates, protocol negotiation). The single source of truth.
 - `packages/node-kit`: Node-only security primitives shared by server and Hub.
 - `apps/server`: the Fastify backend. `apps/web`: the React frontend. `apps/hub`: one origin fronting many backends.
-- `apps/extension`: Page Watch Chrome extension. `apps/ios`: pure Swift native iOS/iPadOS shell (no `package.json`).
+- `apps/extension`: Page Watch Chrome extension. `apps/ios`: pure Swift native iOS/iPadOS/macOS shell (no `package.json`).
+  `apps/android`: Kotlin + Jetpack Compose + Material 3 universal Android Phone/Foldable/Tablet shell (no `package.json`; Gradle `:core` + `:app`, built via homesrv `android-gradle` / `android` / `adb` / `android-emu`).
   `holder/`: Rust daemon that keeps agent processes alive across restarts. `helpers/`: Windows and macOS desktop helpers.
 
 Two independent dimensions shape sessions. **Transport**: `terminal` (node-pty to xterm.js, works with any CLI)
@@ -282,6 +283,7 @@ Each doc ends with the full invariants for its area.
 | `/health`, passkeys, device approval, sliding sessions, code-server proxy | [auth.md](docs/architecture/auth.md) |
 | Shared Chromium, browser tools, Windows/macOS desktop helpers | [browser-desktop.md](docs/architecture/browser-desktop.md) |
 | Native iOS app: toolchain, project layout, limits | [ios-app.md](docs/architecture/ios-app.md) |
+| Native Android app: Gradle `:core`/`:app`, homesrv workflow, invariants | [android-app.md](docs/architecture/android-app.md) |
 | Chrome extension, `/embed/`, page and speech pipeline | [page-watch.md](docs/architecture/page-watch.md) |
 | Prompt history, ghost text, model completion, metrics | [autocomplete.md](docs/architecture/autocomplete.md) |
 | CI connections, push detection, build tracking | [build-watch.md](docs/architecture/build-watch.md) |

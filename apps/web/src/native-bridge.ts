@@ -1,13 +1,14 @@
 /**
  * Thin, zero-overhead wrapper around `window.__pocketAgentNative`, injected by
- * the native iOS/iPadOS/macOS shells (`apps/ios`) at document start for the
- * active server origin (main frame only, outside page CSP `script-src`).
+ * the native iOS/iPadOS/macOS (`apps/ios`) and Android (`apps/android`) shells
+ * at document start for the active server origin (main frame only, outside page
+ * CSP `script-src`).
  *
  * Every method is a strict no-op in regular browsers when
  * `window.__pocketAgentNative` is undefined.
  */
 
-export type NativePlatform = 'ios' | 'ipados' | 'macos';
+export type NativePlatform = 'ios' | 'ipados' | 'macos' | 'android' | 'android-tablet';
 
 export type NativeHapticStyle =
   | 'light'

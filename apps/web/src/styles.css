@@ -39485,36 +39485,47 @@ html.ios-native #root > .terminal-page.terminal-page--pty .dialog {
   color: var(--text);
 }
 
-/* ---- PA-348: Bottom safe-area clearance while NativeBottomDockView is visible ---- */
-/* Applied strictly when the native shell sets `data-native-dock="visible"` on
-   `html.ios-native` (automatically cleared on Chat, Terminal, Notes/Ink Breakout,
-   soft keyboard open, App Lock, logout, and server switch). Zero impact in
-   regular desktop or mobile Safari browsers. */
-html.ios-native {
+/* ---- PA-348 / PA-368: Bottom safe-area clearance while native bottom dock is visible ---- */
+/* Applied strictly when a native shell sets `data-native-dock="visible"` on
+   `html.ios-native` or `html.android-native` (automatically cleared on Chat,
+   Terminal, Notes/Ink Breakout, soft keyboard open, App Lock, logout, and
+   server switch). Zero impact in regular desktop or mobile browsers. */
+html.ios-native,
+html.android-native {
   --ios-native-dock-inset: 0px;
+  --native-dock-inset: 0px;
 }
 
-html.ios-native[data-native-dock='visible'] {
+html.ios-native[data-native-dock='visible'],
+html.android-native[data-native-dock='visible'] {
   --ios-native-dock-inset: 76px;
-  --safe-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--ios-native-dock-inset));
+  --native-dock-inset: 76px;
+  --safe-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--native-dock-inset));
 }
 
 html.ios-native[data-native-dock='visible'] .hub-home .home-scroll,
 html.ios-native[data-native-dock='visible'] .fleet-page,
 html.ios-native[data-native-dock='visible'] .hub-agents-page,
-html.ios-native[data-native-dock='visible'] .notes-vault-page {
+html.ios-native[data-native-dock='visible'] .notes-vault-page,
+html.android-native[data-native-dock='visible'] .hub-home .home-scroll,
+html.android-native[data-native-dock='visible'] .fleet-page,
+html.android-native[data-native-dock='visible'] .hub-agents-page,
+html.android-native[data-native-dock='visible'] .notes-vault-page {
   padding-bottom: calc(16px + var(--safe-bottom));
 }
 
-html.ios-native[data-native-dock='visible'] .notes-floating-chat-launcher {
+html.ios-native[data-native-dock='visible'] .notes-floating-chat-launcher,
+html.android-native[data-native-dock='visible'] .notes-floating-chat-launcher {
   bottom: calc(44px + var(--safe-bottom));
 }
 
-html.ios-native[data-native-dock='visible'] .detected-question-chips--floating {
+html.ios-native[data-native-dock='visible'] .detected-question-chips--floating,
+html.android-native[data-native-dock='visible'] .detected-question-chips--floating {
   bottom: calc(94px + var(--safe-bottom));
 }
 
-html.ios-native[data-native-dock='visible'] .notes-floating-chat-window {
+html.ios-native[data-native-dock='visible'] .notes-floating-chat-window,
+html.android-native[data-native-dock='visible'] .notes-floating-chat-window {
   bottom: calc(12px + var(--safe-bottom));
   max-height: calc(100vh - 32px - var(--notes-floating-top-inset, 0px) - var(--safe-bottom));
 }
