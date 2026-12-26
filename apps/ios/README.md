@@ -60,7 +60,9 @@ apps/ios/
 │   │                             #   HandoffManager, PiPStatusPolicy, ExternalDisplayLayout,
 │   │                             #   DiagnosticsSnapshot, StandByWidgetModel, MacCompanion,
 │   │                             #   MacCompanion, MeetingRecorderStore, PocketAgentEntityCache,
-│   │                             #   GitDiffParser, DiffViewerModels, TerminalMacroStore
+│   │                             #   GitDiffParser, DiffViewerModels, TerminalMacroStore,
+│   │                             #   FastPathRouter, NativeFleetClient, NativeHomeStore,
+│   │                             #   NativeChatClient, NativeChatStore
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -75,6 +77,7 @@ apps/ios/
 │   │   │                         #   QuickLookPresenter, CommandPaletteStore, CommandPaletteView,
 │   │   │                         #   DropTargetController, OfflineNotesStore, OfflineReaderView,
 │   │   │                         #   TerminalMacroBarView, NativeDiffViewerView,
+│   │   │                         #   NativeHomeView, NativeChatView,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
@@ -95,11 +98,13 @@ apps/ios/
                                   #   DiagnosticsSnapshotTests, StandByWidgetModelTests,
                                   #   MacCompanionTests, MeetingRecorderStoreTests,
                                   #   PocketAgentEntitiesTests, GitDiffParserTests,
-                                  #   TerminalMacroStoreTests, ...)
+                                  #   TerminalMacroStoreTests, NativeFastPathTests, ...)
 ```
 
 ### Key shell behaviors
 
+- **Zero-WebView cold-start native SwiftUI Home/Fleet browser & 120 Hz streaming Chat fast-path (PA-361, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  Opt-in **Native Fast-Path Home & Chat** toggle in `ServerSwitcherView` (`FastPathRouter.swift`, storing only the boolean preference in `UserDefaults`; default OFF) launches straight into pure SwiftUI `NativeHomeView` (`NavigationSplitView` persistent sidebar on iPad, push stack on iPhone) while silently pre-warming `PocketWebViewController` off-screen after frame 1 for instant 1-tap handoff into PTY terminals, Notes vaults, Ink notebooks, Excalidraw, `/code/`, and Full View (with a compact **Native Home** return pill). `NativeFleetClient.swift` + `NativeHomeStore.swift` fetch cookie-authenticated Hub (`/api/hub/hosts`, `/h/<hostId>/api/...`) and standalone endpoints via `OriginGuard` + `SameOriginRedirectDelegate` (HTTP `401` hands off cleanly to WebView login and returns automatically on auth), supporting Pending Approvals, Hosts, Coding Agents/Sessions (+ Shells), Pocket Agents, Notes Vaults, Projects, pull-to-refresh, instant local `.searchable`, swipe actions (Pin, Stop with confirmation dialog, Open in Terminal), and context menus (Open Native Chat, Open Full Web View, Open in New iPad Window, View Diff → PA-362 `NativeDiffViewerView`). `NativeChatClient.swift` + `NativeChatStore.swift` + `NativeChatView.swift` stream Pocket Agent chats (SSE) and live structured coding sessions (WS `/api/ws?v=21`) with selectable Markdown, syntax-tinted code blocks with 1-tap Copy (+haptic), collapsible Thinking & Tool-Call pills, inline explicit-only Approval Cards (never auto-approving, zero timers, `409`/questions → Full View), a floating Liquid Glass composer (text, on-device dictation/Voice Mode, Photos/Camera, VisionKit Document Scan, Live Text OCR via `/api/attachments`), persistent **Full View** toolbar jump, and **View Diff** / **Ask Agent** pre-fill (never auto-sending). Strictly memory-only (zero transcript or list persistence) and immediately hidden & cleared on App Lock (`AppLockPolicy`), logout, server switch, or deletion.
 - **Top-level document & persistent cookies:** Loads the configured Hub/server URL as a top-level document (preserving `X-Frame-Options: DENY` and `APP_CSP`) using `WKWebsiteDataStore.default()`, so `HttpOnly` session cookies (`pocketagent_sid` / `pocketagent_hub_sid`) and sliding expiry survive force-quit and relaunch.
 - **Keyboard & gesture compatibility:** Applies `.ignoresSafeArea(.keyboard)` on `WebShellView` so WebKit shrinks `window.visualViewport` cleanly for `useVisualViewportBox` and `MobileKeyBar` without double-shrinking, and disables `allowsBackForwardNavigationGestures` so Notes sidebar swipes and Ink canvas gestures are unaffected.
 - **Origin-scoped JS↔Swift bridge:** `BridgeScript.js` is injected via `WKUserContentController` at `.atDocumentStart` (main frame only, outside page CSP `script-src`) tagging `document.documentElement` with `ios-native` (plus `ios-native-ipad` on iPad) on the allowed origin only and exposing `window.__pocketAgentNative` (`platform`, `appVersion`, `serverId`, `capabilities`, `setAudioActive`, `notify`, `openWindow`, `setTerminalFocused`, `openServerSwitcher`, `setAuthenticated`, `openNativeInkSheet`, `syncLiveActivity`, `endLiveActivity`, `openDocumentScanner`, `syncSpotlightItems`, `haptic`, `setSwipeBackEnabled`, `setThemeSurface`, `syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`, `syncVoiceState`, `showToast`, `setWindowTitle`, `setKeepAwake`, `openQuickLook`, `syncCommandPaletteIndex`, `syncOfflineNote`, `openVoiceMode`, `announceStatusCue`, `openAttentionInbox`, `openLiveTextScanner`, `setPiPMonitor`, `syncPiPStatus`, `openDiffViewer`, `setTerminalTrackpadMode`; also aliased as `window.pocketAgentNative` on the allowed main-frame origin). `NativeBridgeHandler` validates every message against `frameInfo.isMainFrame == true` and `OriginGuard` (exact active server/Hub origin, rejecting subframes, cross-origin frames, and unsafe/cross-origin URLs). Native → Web events (`pocketagent:native-key`, `pocketagent:navigate`, `pocketagent:native-ink-result`, `pocketagent:native-scan-result`, `pocketagent:native-live-text-result`, `pocketagent:native-quicklook-result`, `pocketagent:native-spotlight-resync`, `pocketagent:native-command-palette-resync`, `pocketagent:native-drop`, `pocketagent:native-offline-notes-resync`, `pocketagent:native-chrome-action`, `pocketagent:attention-inbox-action`, `pocketagent:native-diff-ask-agent`, `pocketagent:network-change`, `pocketagent:terminal-zoom`) are only dispatched when the committed main-frame URL matches `OriginGuard`. `apps/web/src/native-bridge.ts` is a strict no-op with zero listeners in regular browsers.
@@ -565,6 +570,38 @@ If distributing publicly on the App Store as a bring-your-own-server client:
               and while `Trackpad` is active; verify the diff viewer dismisses immediately, memory caches clear,
               trackpad turns off, `pocketagent://diff` defers until unlock, and neither terminal output nor diff content
               is written to disk, `UserDefaults`, App Group, Spotlight, or iCloud.
+      - [ ] Zero-WebView cold-start native SwiftUI Home/Fleet browser & 120 Hz streaming Chat fast-path (PA-361,
+            physical iPhone & iPad via `mbp` using `FreeDev` / `FreeRelease` / `PaidRelease`):
+            - Regenerate `PocketAgent.xcodeproj` (`./scripts/generate.sh`), install onto physical iPhone and iPad via
+              `./scripts/install-device.sh --all`, and sign in to a live Hub or standalone server (`FreeDev` /
+              `FreeRelease` require zero paid entitlements).
+            - **Zero-WebView cold start & off-screen pre-warm:** Open `ServerSwitcherView`, toggle **Native Fast-Path
+              Home & Chat** ON, force-quit PocketAgent, and relaunch. Verify frame 0 lands directly in pure SwiftUI
+              `NativeHomeView` with no React/WebKit splash delay (iPad persistent `NavigationSplitView` sidebar in
+              portrait & landscape; iPhone push stack), and confirm the placeholder/handoff indicator transitions to
+              *"Full WebView pre-warmed and ready"* silently in the background.
+            - **Home/Fleet browser & actions:** On a Hub server, verify Pending Approvals, Hosts (live online/offline &
+              switching hosts), Coding Agents & Sessions (+ Shells), Pocket Agents, Notes Vaults, and Projects. Test
+              pull-to-refresh, instant `.searchable` filtering, swipe-leading **Pin**, swipe-trailing **Stop** (confirm
+              dialog terminates session) and **Terminal**, and long-press context menus (**Open Native Chat**, **Open
+              Full Web View**, **Open in New iPad Window**, **View Diff** → PA-362 `NativeDiffViewerView`). Verify
+              tapping a PTY terminal or Notes vault transitions instantaneously into the pre-warmed `WKWebView` on that
+              exact route and that the **Native Home** glass pill returns immediately.
+            - **120 Hz streaming Chat, inline Approvals & composer:** Open both a Pocket Agent chat (SSE) and a live
+              structured coding session (WS `/api/ws?v=21`). Stream a multi-paragraph response with fenced code blocks
+              and tool calls; confirm smooth ProMotion scrolling, selectable Markdown, 1-tap **Copy** (+haptic) on code
+              blocks, collapsible thinking/tool-call pills, and explicit **Allow** / **Deny** on an inline Approval Card
+              (confirming zero auto-approval and that `AskUserQuestion` routes cleanly to **Full View**). Exercise the
+              floating composer across text send (and busy `/queue` follow-up), on-device dictation / Voice Mode,
+              Photos/Camera, VisionKit Document Scan, and Live Text OCR; tap **Full View** to verify instant handoff to
+              `#/h/<hostId>/s/<id>` or `#/planner/<id>` and **View Diff** → **Ask Agent about this line** to verify
+              native composer pre-fill without auto-sending.
+            - **401 login handoff, App Lock & memory-only privacy:** Expire/clear the server session cookie to confirm
+              HTTP `401` hands off cleanly to `WKWebView` sign-in and returns to Native Home once authenticated. Engage
+              Face ID / passcode App Lock while viewing a live chat and confirm the native UI hides and wipes all
+              in-memory messages, approvals, and home lists immediately (and refuses approvals while locked). Verify
+              logout, server switch, and toggling Fast-Path OFF clear all in-memory state and leave zero chat
+              transcripts or home lists in `UserDefaults`, disk caches, App Group, Spotlight, or logs.
 
 ---
 

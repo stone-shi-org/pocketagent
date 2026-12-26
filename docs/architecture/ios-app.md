@@ -605,6 +605,48 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     existing `QuickLookPresenter` (`allowMarkup: false`). `DiffViewerMemoryCache` and `NativeDiffViewerStore` are strictly
     in-memory (zero disk/UserDefaults/App Group/iCloud/Spotlight/log persistence) and cleared immediately on dismiss, App
     Lock, logout, server switch, or server delete.
+- **Zero-WebView cold-start native SwiftUI Home/Fleet browser & 120 Hz streaming Chat fast-path (PA-361, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Opt-in Fast-Path Router & silent WKWebView pre-warming (`FastPathRouter.swift`, `ServerSwitcherView.swift`, `RootShellView.swift`):**
+    Controlled by the **Native Fast-Path Home & Chat** toggle in `ServerSwitcherView` (persisting strictly the single
+    opt-in boolean `com.shifamily.pocketagent.fastPathEnabled.v1` in `UserDefaults`, default `false`). When enabled,
+    cold-start renders pure SwiftUI `NativeHomeView` on frame 0 with `shouldMountWebView == false` (zero WebView/React
+    blocking), then triggers `beginDeferredWebViewPrewarm` ~120 ms after frame 1 to mount `PocketWebViewController`
+    silently off-screen (`opacity(0)`, `allowsHitTesting(false)`). Tapping a PTY terminal, Notes vault, Ink notebook,
+    `/code/`, or **Full View** switches immediately to the already-warm WebView on that exact hash route alongside a
+    compact frosted-glass **Native Home** return pill.
+  - **Native `NavigationSplitView` Home / Fleet & Sessions browser (`NativeFleetClient.swift`, `NativeHomeStore.swift`, `NativeHomeView.swift`):**
+    Pure SwiftUI `NavigationSplitView` (persistent sidebar on iPad, push stack on iPhone) backed by existing
+    cookie-authenticated endpoints via `HeadlessHTTPTransport` + `OriginGuard` + `SameOriginRedirectDelegate` (`GET /api/hub/hosts`,
+    `GET /api/hub/agents/summary`, `GET [/h/<hostId>]/api/projects`, `GET [/h/<hostId>]/api/sessions`,
+    `GET [/h/<hostId>]/api/planner/chats`, `GET [/h/<hostId>]/api/notes/vaults`). Any HTTP `401` clears in-memory state
+    and transitions cleanly into `WKWebView` login, returning to Native Home once `setAuthenticated(true)` fires. Renders
+    Pending Approvals (with explicit Allow/Deny buttons), Hosts (Hub online/offline & running counts), Coding Agents &
+    Sessions (plus live Shells), Pocket Agents, Notes Vaults, and Projects, with pull-to-refresh, instant local
+    `.searchable`, swipe actions (Pin via `POST /api/chats/pin`, Stop with `.confirmationDialog` via
+    `DELETE /api/sessions/:id`, Open in Terminal), and context menus (Open Native Chat, Open Full Web View, Open in New
+    iPad Window, View Diff wired directly to PA-362's `NativeDiffViewerView`).
+  - **120 Hz Native Streaming Chat (`NativeChatClient.swift`, `NativeChatStore.swift`, `NativeChatView.swift`):**
+    Supports both Pocket Agent chats (`GET /api/planner/chats/:id/history`, long-lived SSE `GET .../events`,
+    `POST .../messages` SSE, busy fallback `POST .../queue`, `POST .../approvals/:approvalId`, `POST .../interrupt`) and
+    live structured coding-agent sessions (`GET /api/sessions/:id/history`, `ws(s)://...[/h/<hostId>]/api/ws?v=21` via
+    `URLSessionWebSocketTask` with `Cookie` auth, no `Origin` header, `afterSeq`/`epoch` replay, close `4003` → 401
+    handoff, close `4001` → Full View notice, and `POST /api/sessions/:id/permissions/:requestId`). Uses deterministic
+    FIFO `AsyncStream` event folding with active-turn vs observer SSE deduplication so `text_delta` / `thinking_delta`
+    merge smoothly without token doubling. Renders selectable Markdown prose + syntax-tinted code blocks with 1-tap Copy
+    (+haptic), collapsible Thinking & Tool-Call pills, inline native Approval Cards strictly requiring explicit human
+    confirmation (never auto-approving, zero expiration timers; `AskUserQuestion` / HTTP `409` routes cleanly to Full
+    View), a floating `.pocketGlassSurface` composer (text, on-device dictation via `OnDeviceSpeechRecognizer` + Voice
+    Mode, `PhotosPicker`, Camera, VisionKit `DocumentScannerView`, and `LiveTextScannerView` uploading via
+    `POST [/h/<hostId>]/api/attachments`), a persistent **Full View** toolbar jump (`#/h/<hostId>/s/<id>` or
+    `#/planner/<id>`), and **View Diff** / **View Artifacts** wired into PA-362 (`Ask Agent` pre-fills the native
+    composer without ever auto-sending). All Core files (`FastPathRouter`, `NativeFleetClient`, `NativeHomeStore`,
+    `NativeChatClient`, `NativeChatStore`) remain Foundation/Combine-only so `PocketAgentCoreMac` stays compatible on
+    macOS 14+.
+  - **Strict Memory-Only & App Lock Invariants:** Neither home lists nor chat transcripts, tool outputs, drafts, or
+    staged attachments are ever written to disk, `UserDefaults`, App Group, iCloud, Spotlight, or logs. Engaging App
+    Lock (`AppLockPolicy.allowsFastPathPresentation` / `allowsFastPathNetworkActivity` /
+    `allowsFastPathApprovalDecision`), logging out, switching servers, deleting a server, or toggling Fast-Path OFF
+    immediately cancels active SSE/WS streams, bumps monotonic `stateGeneration`, and wipes all in-memory state.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -642,6 +684,10 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   `allowsMeetingRecordingUpload`), while an already-running background recording stays active safely until unlocked or
   stopped without leaking transcript text (`allowsMeetingRecordingBackgroundContinuation`), and all dynamic `AppEntity`
   queries (`AppLockPolicy.allowsEntityQuery`) refuse with `"Unlock PocketAgent to continue."` while locked;
+  Native Fast-Path Home & Streaming Chat presentation, network/SSE/WS activity, and inline approval decisions are
+  strictly denied while locked (`AppLockPolicy.allowsFastPathPresentation` / `allowsFastPathNetworkActivity` /
+  `allowsFastPathApprovalDecision`) with immediate in-memory wipe of `FastPathRouter.selectedTarget`, `NativeHomeStore`,
+  and `NativeChatStore` on lock, logout, server switch, or server deletion;
   non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
   unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `syncPiPStatus`, `setPiPMonitor(false)`,

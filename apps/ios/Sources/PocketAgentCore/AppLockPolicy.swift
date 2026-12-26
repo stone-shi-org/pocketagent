@@ -215,6 +215,24 @@ public enum AppLockPolicy {
         allows(.modalPresentation, isLocked: isLocked)
     }
 
+    /// Native SwiftUI Fast-Path Home/Fleet & Streaming Chat views must stay hidden
+    /// and strictly cleared from memory while App Lock is active (PA-361).
+    public static func allowsFastPathPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Fast-Path network fetches, SSE observers, and WebSocket streams are
+    /// strictly refused while App Lock is active (PA-361).
+    public static func allowsFastPathNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Fast-Path inline approval Allow/Deny decisions require explicit human
+    /// confirmation and are strictly denied while App Lock is active (PA-361).
+    public static func allowsFastPathApprovalDecision(isLocked: Bool) -> Bool {
+        allows(chromeAction: .approvalAllow, isLocked: isLocked)
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

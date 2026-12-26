@@ -1,0 +1,1667 @@
+import Foundation
+
+// MARK: - Native Home / Fleet Browser Models (PA-361, Strictly In-Memory)
+
+public enum NativeFleetError: Error, Equatable, LocalizedError, Sendable {
+    case appLocked
+    case notConfigured
+    case unauthorized
+    case crossOriginRedirectRefused
+    case serverError(statusCode: Int, message: String)
+    case networkError(String)
+    case decodingError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .appLocked:
+            return "Unlock PocketAgent to view your hosts and sessions."
+        case .notConfigured:
+            return "No PocketAgent server is configured."
+        case .unauthorized:
+            return "Sign in required to load hosts and sessions."
+        case .crossOriginRedirectRefused:
+            return "Refused an unexpected cross-origin redirect from the server."
+        case .serverError(let statusCode, let message):
+            return message.isEmpty ? "Server returned HTTP \(statusCode)." : message
+        case .networkError(let message):
+            return message.isEmpty ? "Could not reach your PocketAgent server." : message
+        case .decodingError(let message):
+            return message.isEmpty ? "Unexpected server response format." : message
+        }
+    }
+}
+
+/// Transport mode of a PocketAgent session (`packages/protocol/src/agent-events.ts`).
+public enum FleetSessionTransport: String, Codable, Equatable, Hashable, Sendable {
+    case structured
+    case terminal
+}
+
+/// Host row displayed in the **Hosts** section on a Hub deployment (`GET /api/hub/hosts`).
+public struct FleetHostItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let baseUrl: String
+    public let enabled: Bool
+    public let isDefault: Bool
+    public let online: Bool
+    public let version: String?
+    public let error: String?
+    public let runningCount: Int
+    public let pendingApprovalsCount: Int
+
+    public init(
+        id: String,
+        label: String,
+        baseUrl: String = "",
+        enabled: Bool = true,
+        isDefault: Bool = false,
+        online: Bool,
+        version: String? = nil,
+        error: String? = nil,
+        runningCount: Int = 0,
+        pendingApprovalsCount: Int = 0
+    ) {
+        self.id = id
+        self.label = label
+        self.baseUrl = baseUrl
+        self.enabled = enabled
+        self.isDefault = isDefault
+        self.online = online
+        self.version = version
+        self.error = error
+        self.runningCount = max(0, runningCount)
+        self.pendingApprovalsCount = max(0, pendingApprovalsCount)
+    }
+}
+
+/// Pending approval row surfaced at the top of `NativeHomeView` whenever any
+/// coding agent or Pocket Agent is waiting on an explicit human decision.
+public struct FleetPendingApprovalItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let approvalID: String?
+    public let sessionID: String
+    public let hostID: String?
+    public let hostLabel: String?
+    public let agentKind: NativeApprovalAgentKind
+    public let title: String
+    public let subtitle: String
+    public let route: String
+    public let pendingCount: Int
+
+    public init(
+        approvalID: String?,
+        sessionID: String,
+        hostID: String? = nil,
+        hostLabel: String? = nil,
+        agentKind: NativeApprovalAgentKind,
+        title: String,
+        subtitle: String,
+        route: String,
+        pendingCount: Int = 1
+    ) {
+        self.id = "\(hostID ?? "local"):\(agentKind.rawValue):\(sessionID):\(approvalID ?? "prompt")"
+        self.approvalID = approvalID
+        self.sessionID = sessionID
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.agentKind = agentKind
+        self.title = title
+        self.subtitle = subtitle
+        self.route = route
+        self.pendingCount = max(1, pendingCount)
+    }
+
+    public var canDecideDirectly: Bool {
+        approvalID != nil
+    }
+
+    public var decisionTarget: ApprovalDecisionTarget? {
+        guard let approvalID else { return nil }
+        switch agentKind {
+        case .coding:
+            return .session(sessionID: sessionID, approvalID: approvalID, hostID: hostID)
+        case .pocket:
+            return .planner(chatID: sessionID, approvalID: approvalID, hostID: hostID)
+        }
+    }
+
+    public var nativeChatTarget: FastPathTargetSelection {
+        switch agentKind {
+        case .coding:
+            return .codingSession(
+                sessionID: sessionID,
+                hostID: hostID,
+                title: title,
+                agentDisplayName: subtitle,
+                cwd: nil,
+                isLive: true
+            )
+        case .pocket:
+            return .plannerChat(
+                chatID: sessionID,
+                hostID: hostID,
+                title: title,
+                workspaceName: subtitle
+            )
+        }
+    }
+}
+
+/// Coding agent or shell session row (`GET [/h/<hostId>]/api/sessions` merged with
+/// pin state from `GET [/h/<hostId>]/api/projects`).
+public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let sessionID: String
+    public let conversationID: String?
+    public let hostID: String?
+    public let hostLabel: String?
+    public let title: String
+    public let agent: String
+    public let agentDisplayName: String
+    public let cwd: String
+    public let workspaceLabel: String
+    public let transport: FleetSessionTransport
+    public let status: String
+    public let isLive: Bool
+    public let isBusy: Bool
+    public let awaitingApproval: Bool
+    public let pendingApprovalsCount: Int
+    public let pendingApprovalID: String?
+    public let unread: Bool
+    public var pinned: Bool
+    public let skipPermissionsEnabled: Bool
+    public let model: String?
+    public let adopted: Bool
+    public let updatedAtMs: Int64
+
+    public init(
+        sessionID: String,
+        conversationID: String? = nil,
+        hostID: String? = nil,
+        hostLabel: String? = nil,
+        title: String,
+        agent: String,
+        agentDisplayName: String,
+        cwd: String,
+        workspaceLabel: String,
+        transport: FleetSessionTransport,
+        status: String,
+        isLive: Bool,
+        isBusy: Bool,
+        awaitingApproval: Bool = false,
+        pendingApprovalsCount: Int = 0,
+        pendingApprovalID: String? = nil,
+        unread: Bool = false,
+        pinned: Bool = false,
+        skipPermissionsEnabled: Bool = false,
+        model: String? = nil,
+        adopted: Bool = false,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.id = "\(hostID ?? "local"):session:\(sessionID)"
+        self.sessionID = sessionID
+        self.conversationID = conversationID
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.title = title
+        self.agent = agent
+        self.agentDisplayName = agentDisplayName
+        self.cwd = cwd
+        self.workspaceLabel = workspaceLabel
+        self.transport = transport
+        self.status = status
+        self.isLive = isLive
+        self.isBusy = isBusy
+        self.awaitingApproval = awaitingApproval || pendingApprovalsCount > 0
+        self.pendingApprovalsCount = max(0, pendingApprovalsCount)
+        self.pendingApprovalID = pendingApprovalID
+        self.unread = unread
+        self.pinned = pinned
+        self.skipPermissionsEnabled = skipPermissionsEnabled
+        self.model = model
+        self.adopted = adopted
+        self.updatedAtMs = updatedAtMs
+    }
+
+    public var isTerminal: Bool {
+        transport == .terminal || agent == "shell" || adopted
+    }
+
+    public var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? agentDisplayName : trimmed
+    }
+
+    public var hashRoute: String {
+        FastPathRouteBuilder.sessionHash(sessionID: sessionID, hostID: hostID)
+    }
+
+    /// Structured sessions open in `NativeChatView`; raw PTY terminals hand off to `WKWebView`.
+    public var nativeChatTarget: FastPathTargetSelection? {
+        guard !isTerminal else { return nil }
+        return .codingSession(
+            sessionID: sessionID,
+            hostID: hostID,
+            title: displayTitle,
+            agentDisplayName: agentDisplayName,
+            cwd: cwd.isEmpty ? nil : cwd,
+            isLive: isLive,
+            skipPermissionsEnabled: skipPermissionsEnabled
+        )
+    }
+
+    public var diffViewerRequest: DiffViewerOpenRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(sessionID) else { return nil }
+        let safeHost = hostID.flatMap { NativeChromeValidator.isValidOpaqueID($0) ? $0 : nil }
+        return DiffViewerOpenRequest(
+            sessionId: sessionID,
+            hostId: safeHost,
+            kind: .session,
+            initialTab: .diff
+        )
+    }
+}
+
+/// Pocket Agent chat row (`GET [/h/<hostId>]/api/planner/chats`).
+public struct FleetPlannerChatItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let chatID: String
+    public let hostID: String?
+    public let hostLabel: String?
+    public let workspaceID: String?
+    public let workspaceName: String
+    public let title: String?
+    public let lastModelID: String?
+    public let isBusy: Bool
+    public let awaitingApproval: Bool
+    public let pendingApprovalID: String?
+    public let unread: Bool
+    public var pinned: Bool
+    public let skipToolApprovalsEnabled: Bool
+    public let lastActivityAtMs: Int64
+
+    public init(
+        chatID: String,
+        hostID: String? = nil,
+        hostLabel: String? = nil,
+        workspaceID: String? = nil,
+        workspaceName: String,
+        title: String? = nil,
+        lastModelID: String? = nil,
+        isBusy: Bool = false,
+        awaitingApproval: Bool = false,
+        pendingApprovalID: String? = nil,
+        unread: Bool = false,
+        pinned: Bool = false,
+        skipToolApprovalsEnabled: Bool = false,
+        lastActivityAtMs: Int64 = 0
+    ) {
+        self.id = "\(hostID ?? "local"):planner:\(chatID)"
+        self.chatID = chatID
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.workspaceID = workspaceID
+        self.workspaceName = workspaceName
+        self.title = title
+        self.lastModelID = lastModelID
+        self.isBusy = isBusy
+        self.awaitingApproval = awaitingApproval
+        self.pendingApprovalID = pendingApprovalID
+        self.unread = unread
+        self.pinned = pinned
+        self.skipToolApprovalsEnabled = skipToolApprovalsEnabled
+        self.lastActivityAtMs = lastActivityAtMs
+    }
+
+    public var displayTitle: String {
+        if let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return trimmed
+        }
+        return workspaceName.isEmpty ? "Untitled Pocket Chat" : workspaceName
+    }
+
+    public var hashRoute: String {
+        FastPathRouteBuilder.plannerChatHash(chatID: chatID, hostID: hostID)
+    }
+
+    public var nativeChatTarget: FastPathTargetSelection {
+        .plannerChat(
+            chatID: chatID,
+            hostID: hostID,
+            title: displayTitle,
+            workspaceName: workspaceName,
+            skipToolApprovalsEnabled: skipToolApprovalsEnabled
+        )
+    }
+
+    public var diffViewerRequest: DiffViewerOpenRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(chatID) else { return nil }
+        let safeHost = hostID.flatMap { NativeChromeValidator.isValidOpaqueID($0) ? $0 : nil }
+        return DiffViewerOpenRequest(
+            sessionId: chatID,
+            hostId: safeHost,
+            kind: .plannerChat,
+            initialTab: .artifacts
+        )
+    }
+}
+
+/// Summary of one chat inside a project folder (`GET [/h/<hostId>]/api/projects`).
+public struct FleetProjectChatRef: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let sessionID: String?
+    public let conversationID: String?
+    public let hostID: String?
+    public let title: String
+    public let agentDisplayName: String
+    public let transport: FleetSessionTransport?
+    public let isLive: Bool
+    public let isBusy: Bool
+    public let awaitingApproval: Bool
+    public let unread: Bool
+    public let pinned: Bool
+    public let cwd: String
+    public let updatedAtMs: Int64
+
+    public init(
+        id: String,
+        sessionID: String? = nil,
+        conversationID: String? = nil,
+        hostID: String? = nil,
+        title: String,
+        agentDisplayName: String,
+        transport: FleetSessionTransport? = nil,
+        isLive: Bool = false,
+        isBusy: Bool = false,
+        awaitingApproval: Bool = false,
+        unread: Bool = false,
+        pinned: Bool = false,
+        cwd: String,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.id = "\(hostID ?? "local"):projchat:\(id)"
+        self.sessionID = sessionID
+        self.conversationID = conversationID
+        self.hostID = hostID
+        self.title = title
+        self.agentDisplayName = agentDisplayName
+        self.transport = transport
+        self.isLive = isLive
+        self.isBusy = isBusy
+        self.awaitingApproval = awaitingApproval
+        self.unread = unread
+        self.pinned = pinned
+        self.cwd = cwd
+        self.updatedAtMs = updatedAtMs
+    }
+
+    public var isTerminal: Bool {
+        transport == .terminal
+    }
+
+    public var hashRoute: String {
+        if let sessionID {
+            return FastPathRouteBuilder.sessionHash(sessionID: sessionID, hostID: hostID)
+        }
+        if let conversationID {
+            return FastPathRouteBuilder.conversationHash(conversationID: conversationID, hostID: hostID)
+        }
+        return FastPathRouteBuilder.composeHash(cwd: cwd, hostID: hostID)
+    }
+
+    public var nativeChatTarget: FastPathTargetSelection? {
+        guard !isTerminal else { return nil }
+        if let sessionID {
+            return .codingSession(
+                sessionID: sessionID,
+                hostID: hostID,
+                title: title,
+                agentDisplayName: agentDisplayName,
+                cwd: cwd,
+                isLive: isLive
+            )
+        }
+        if let conversationID {
+            return .conversation(
+                conversationID: conversationID,
+                hostID: hostID,
+                title: title,
+                agentDisplayName: agentDisplayName,
+                cwd: cwd
+            )
+        }
+        return nil
+    }
+}
+
+/// Project / workspace directory row (`GET [/h/<hostId>]/api/projects`).
+public struct FleetProjectItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let cwd: String
+    public let name: String
+    public let workspaceLabel: String
+    public let hostID: String?
+    public let hostLabel: String?
+    public let isGitRepo: Bool
+    public let gitBranch: String?
+    public let gitStatus: String?
+    public let isWorkspace: Bool
+    public let chats: [FleetProjectChatRef]
+    public let worktrees: [FleetProjectItem]
+
+    public init(
+        cwd: String,
+        name: String,
+        workspaceLabel: String,
+        hostID: String? = nil,
+        hostLabel: String? = nil,
+        isGitRepo: Bool = false,
+        gitBranch: String? = nil,
+        gitStatus: String? = nil,
+        isWorkspace: Bool = true,
+        chats: [FleetProjectChatRef] = [],
+        worktrees: [FleetProjectItem] = []
+    ) {
+        self.id = "\(hostID ?? "local"):project:\(cwd)"
+        self.cwd = cwd
+        self.name = name
+        self.workspaceLabel = workspaceLabel
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.isGitRepo = isGitRepo
+        self.gitBranch = gitBranch
+        self.gitStatus = gitStatus
+        self.isWorkspace = isWorkspace
+        self.chats = chats
+        self.worktrees = worktrees
+    }
+
+    public var liveChatCount: Int {
+        chats.filter(\.isLive).count + worktrees.reduce(0) { $0 + $1.liveChatCount }
+    }
+
+    public var totalChatCount: Int {
+        chats.count + worktrees.reduce(0) { $0 + $1.totalChatCount }
+    }
+
+    public var composeHashRoute: String {
+        FastPathRouteBuilder.composeHash(cwd: cwd, hostID: hostID)
+    }
+}
+
+/// Notes vault entry (`GET [/h/<hostId>]/api/notes/vaults`) for 1-tap handoff into pre-warmed `WKWebView`.
+public struct FleetVaultItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let vaultID: String
+    public let name: String
+    public let hostID: String?
+    public let hostLabel: String?
+    public var pinned: Bool
+
+    public init(
+        vaultID: String,
+        name: String,
+        hostID: String? = nil,
+        hostLabel: String? = nil,
+        pinned: Bool = false
+    ) {
+        self.id = "\(hostID ?? "local"):vault:\(vaultID)"
+        self.vaultID = vaultID
+        self.name = name
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.pinned = pinned
+    }
+
+    public var hashRoute: String {
+        FastPathRouteBuilder.notesVaultHash(vaultID: vaultID, hostID: hostID)
+    }
+}
+
+/// Aggregated strictly in-memory snapshot returned by `NativeFleetClient`.
+public struct NativeFleetSnapshot: Equatable, Sendable {
+    public let hosts: [FleetHostItem]
+    public let selectedHostID: String?
+    public let pendingApprovals: [FleetPendingApprovalItem]
+    public let sessions: [FleetSessionItem]
+    public let shells: [FleetSessionItem]
+    public let plannerChats: [FleetPlannerChatItem]
+    public let projects: [FleetProjectItem]
+    public let vaults: [FleetVaultItem]
+    public let partialWarnings: [String]
+
+    public init(
+        hosts: [FleetHostItem] = [],
+        selectedHostID: String? = nil,
+        pendingApprovals: [FleetPendingApprovalItem] = [],
+        sessions: [FleetSessionItem] = [],
+        shells: [FleetSessionItem] = [],
+        plannerChats: [FleetPlannerChatItem] = [],
+        projects: [FleetProjectItem] = [],
+        vaults: [FleetVaultItem] = [],
+        partialWarnings: [String] = []
+    ) {
+        self.hosts = hosts
+        self.selectedHostID = selectedHostID
+        self.pendingApprovals = pendingApprovals
+        self.sessions = sessions
+        self.shells = shells
+        self.plannerChats = plannerChats
+        self.projects = projects
+        self.vaults = vaults
+        self.partialWarnings = partialWarnings
+    }
+}
+
+// MARK: - Pure Request Builders (Origin-Scoped & Hub `/h/<hostId>/` Prefixed)
+
+public enum NativeFleetPinKind: String, Codable, Equatable, Hashable, Sendable {
+    case session
+    case conversation
+    case planner
+    case vault
+}
+
+public enum NativeFleetRequestBuilder {
+    public static func hubHostsRequest(
+        baseURLString: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        makeGet(baseURLString: baseURLString, path: "/api/hub/hosts", cookieHeader: cookieHeader)
+    }
+
+    public static func hubAgentsSummaryRequest(
+        baseURLString: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        makeGet(baseURLString: baseURLString, path: "/api/hub/agents/summary", cookieHeader: cookieHeader)
+    }
+
+    public static func projectsRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(baseURLString: baseURLString, path: "\(prefix)/api/projects", cookieHeader: cookieHeader)
+    }
+
+    public static func sessionsRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(baseURLString: baseURLString, path: "\(prefix)/api/sessions", cookieHeader: cookieHeader)
+    }
+
+    public static func plannerChatsRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(baseURLString: baseURLString, path: "\(prefix)/api/planner/chats", cookieHeader: cookieHeader)
+    }
+
+    public static func vaultsRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(baseURLString: baseURLString, path: "\(prefix)/api/notes/vaults", cookieHeader: cookieHeader)
+    }
+
+    public static func setPinRequest(
+        baseURLString: String,
+        hostID: String?,
+        kind: NativeFleetPinKind,
+        id: String,
+        pinned: Bool,
+        sessionID: String? = nil,
+        conversationID: String? = nil,
+        cookieHeader: String
+    ) -> URLRequest? {
+        struct Body: Encodable {
+            let kind: String
+            let id: String
+            let pinned: Bool
+            let sessionId: String?
+            let conversationId: String?
+        }
+        guard !id.isEmpty else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/chats/pin",
+            body: Body(
+                kind: kind.rawValue,
+                id: id,
+                pinned: pinned,
+                sessionId: sessionID,
+                conversationId: conversationID
+            ),
+            cookieHeader: cookieHeader
+        )
+    }
+
+    public static func stopSessionRequest(
+        baseURLString: String,
+        hostID: String?,
+        sessionID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(sessionID),
+              let normalized = try? ServerURLNormalizer.normalize(baseURLString) else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encodedID = AttentionInboxRequestBuilder.encodeSegment(sessionID)
+        guard let url = URL(string: "\(normalized)\(prefix)/api/sessions/\(encodedID)") else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.httpMethod = "DELETE"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        return req
+    }
+
+    public static func interruptPlannerChatRequest(
+        baseURLString: String,
+        hostID: String?,
+        chatID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(chatID) else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encodedID = AttentionInboxRequestBuilder.encodeSegment(chatID)
+        struct EmptyBody: Encodable {}
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/chats/\(encodedID)/interrupt",
+            body: EmptyBody(),
+            cookieHeader: cookieHeader
+        )
+    }
+
+    public static func markChatReadRequest(
+        baseURLString: String,
+        hostID: String?,
+        kind: String,
+        id: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard kind == "session" || kind == "planner", !id.isEmpty else { return nil }
+        struct Body: Encodable {
+            let kind: String
+            let id: String
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/chats/read",
+            body: Body(kind: kind, id: id),
+            cookieHeader: cookieHeader
+        )
+    }
+
+    private static func makeGet(
+        baseURLString: String,
+        path: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let url = URL(string: "\(normalized)\(path)") else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        return req
+    }
+
+    private static func makeJSONPost<T: Encodable>(
+        baseURLString: String,
+        path: String,
+        body: T,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let url = URL(string: "\(normalized)\(path)"),
+              let encoded = try? JSONEncoder().encode(body) else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.httpBody = encoded
+        return req
+    }
+}
+
+// MARK: - Service Protocol & Authenticated Client
+
+public protocol NativeFleetService: Sendable {
+    func fetchHomeSnapshot(
+        profile: ServerProfile,
+        selectedHostID: String?
+    ) async throws -> NativeFleetSnapshot
+
+    func setPinned(
+        profile: ServerProfile,
+        hostID: String?,
+        kind: NativeFleetPinKind,
+        id: String,
+        pinned: Bool,
+        sessionID: String?,
+        conversationID: String?
+    ) async throws -> Bool
+
+    func stopSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionID: String
+    ) async throws
+
+    func resolvePendingApproval(
+        profile: ServerProfile,
+        item: FleetPendingApprovalItem,
+        allow: Bool
+    ) async -> AttentionApprovalActionOutcome
+}
+
+// MARK: - Wire DTOs (Verified Against packages/protocol/src/)
+
+private struct FleetHubHostsResponseDTO: Decodable {
+    struct StatusDTO: Decodable {
+        let online: Bool
+        let version: String?
+        let error: String?
+    }
+    struct EntryDTO: Decodable {
+        let id: String
+        let label: String
+        let baseUrl: String?
+        let enabled: Bool?
+        let isDefault: Bool?
+        let status: StatusDTO?
+    }
+    let hosts: [EntryDTO]
+}
+
+private struct FleetHubAgentsSummaryResponseDTO: Decodable {
+    struct SummaryDTO: Decodable {
+        let running: Int?
+        let needYou: Int?
+        let unread: Int?
+        let queued: Int?
+    }
+    struct HostDTO: Decodable {
+        let hostId: String
+        let label: String
+        let online: Bool
+        let status: String?
+        let summary: SummaryDTO?
+    }
+    let hosts: [HostDTO]
+}
+
+private struct FleetProjectsResponseDTO: Decodable {
+    struct ChatDTO: Decodable {
+        let id: String
+        let sessionId: String?
+        let conversationId: String?
+        let title: String?
+        let agent: String?
+        let agentDisplayName: String?
+        let transport: String?
+        let status: String?
+        let live: Bool?
+        let updatedAt: Int64?
+        let busySince: Int64?
+        let awaitingApproval: Bool?
+        let unread: Bool?
+        let pinned: Bool?
+    }
+
+    struct ShellDTO: Decodable {
+        let id: String
+        let sessionId: String?
+        let conversationId: String?
+        let title: String?
+        let agent: String?
+        let agentDisplayName: String?
+        let transport: String?
+        let status: String?
+        let live: Bool?
+        let updatedAt: Int64?
+        let busySince: Int64?
+        let awaitingApproval: Bool?
+        let unread: Bool?
+        let pinned: Bool?
+        let cwd: String?
+        let cwdLabel: String?
+        let adopted: Bool?
+    }
+
+    struct ProjectDTO: Decodable {
+        let cwd: String
+        let name: String
+        let workspaceLabel: String?
+        let isGitRepo: Bool?
+        let gitBranch: String?
+        let gitStatus: String?
+        let hidden: Bool?
+        let isWorkspace: Bool?
+        let chats: [ChatDTO]?
+        let worktrees: [ProjectDTO]?
+    }
+
+    let projects: [ProjectDTO]
+    let shells: [ShellDTO]?
+}
+
+private struct FleetSessionsResponseDTO: Decodable {
+    struct SessionDTO: Decodable {
+        let id: String
+        let title: String?
+        let agent: String?
+        let agentDisplayName: String?
+        let cwd: String?
+        let workspaceLabel: String?
+        let status: String?
+        let transport: String?
+        let agentSessionId: String?
+        let busy: Bool?
+        let busySince: Int64?
+        let createdAt: Int64?
+        let startedAt: Int64?
+        let lastActivityAt: Int64?
+        let pendingApprovalsCount: Int?
+        let pendingApprovalId: String?
+        let unread: Bool?
+        let skipPermissionsEnabled: Bool?
+        let model: String?
+        let adopted: Bool?
+    }
+    let sessions: [SessionDTO]
+}
+
+private struct FleetPlannerChatsResponseDTO: Decodable {
+    struct ChatDTO: Decodable {
+        let id: String
+        let workspaceId: String?
+        let workspaceName: String?
+        let title: String?
+        let lastModelId: String?
+        let createdAt: Int64?
+        let lastActivityAt: Int64?
+        let skipToolApprovalsEnabled: Bool?
+        let busy: Bool?
+        let awaitingApproval: Bool?
+        let pendingApprovalId: String?
+        let unread: Bool?
+        let pinned: Bool?
+    }
+    let chats: [ChatDTO]
+}
+
+private struct FleetVaultsResponseDTO: Decodable {
+    struct VaultDTO: Decodable {
+        let id: String
+        let name: String
+        let pinned: Bool?
+    }
+    let vaults: [VaultDTO]
+}
+
+private struct FleetPinResponseDTO: Decodable {
+    let ok: Bool
+    let pinned: Bool
+}
+
+private struct FleetErrorEnvelopeDTO: Decodable {
+    struct Body: Decodable {
+        let code: String?
+        let message: String?
+    }
+    let error: Body?
+}
+
+/// Origin-scoped, cookie-authenticated Home/Fleet client (`FreeDev` + `PaidRelease`,
+/// Foundation-only for iOS 17+ & macOS 14+).
+///
+/// Enforces `OriginGuard`, `SameOriginRedirectDelegate` (via `HeadlessHTTPTransport`),
+/// Hub `/h/<hostId>/` prefixing, and HTTP `401` -> `.unauthorized` handoff.
+public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
+    private let transport: HeadlessHTTPTransport
+    private let cookieProvider: SessionCookieProvider
+
+    public init(
+        transport: HeadlessHTTPTransport = URLSessionHeadlessTransport(),
+        cookieProvider: SessionCookieProvider
+    ) {
+        self.transport = transport
+        self.cookieProvider = cookieProvider
+    }
+
+    public func fetchHomeSnapshot(
+        profile: ServerProfile,
+        selectedHostID: String? = nil
+    ) async throws -> NativeFleetSnapshot {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+
+        var hosts: [FleetHostItem] = []
+        var activeHostID: String? = nil
+        var activeHostLabel: String? = nil
+        var warnings: [String] = []
+        var approvalScanHosts: [(hostID: String, label: String)] = []
+
+        if profile.kind == .hub {
+            guard let hostsReq = NativeFleetRequestBuilder.hubHostsRequest(
+                baseURLString: normalized,
+                cookieHeader: cookieHeader
+            ) else {
+                throw NativeFleetError.notConfigured
+            }
+            let (hostsData, hostsHTTP) = try await perform(hostsReq, originGuard: originGuard)
+            let decodedHosts: FleetHubHostsResponseDTO
+            do {
+                decodedHosts = try JSONDecoder().decode(FleetHubHostsResponseDTO.self, from: hostsData)
+            } catch {
+                throw NativeFleetError.decodingError("Could not decode Hub hosts list (HTTP \(hostsHTTP.statusCode)).")
+            }
+
+            // Best-effort fleet-wide summary for live running/approval counts per host.
+            var countsByHostID: [String: (running: Int, needYou: Int)] = [:]
+            if let summaryReq = NativeFleetRequestBuilder.hubAgentsSummaryRequest(
+                baseURLString: normalized,
+                cookieHeader: cookieHeader
+            ),
+               let (sumData, _) = try? await perform(summaryReq, originGuard: originGuard),
+               let sumDTO = try? JSONDecoder().decode(FleetHubAgentsSummaryResponseDTO.self, from: sumData) {
+                for entry in sumDTO.hosts {
+                    let running = entry.summary?.running ?? 0
+                    let needYou = entry.summary?.needYou ?? 0
+                    countsByHostID[entry.hostId] = (running: running, needYou: needYou)
+                    if entry.online && needYou > 0 {
+                        approvalScanHosts.append((entry.hostId, entry.label))
+                    }
+                }
+            }
+
+            hosts = decodedHosts.hosts.map { entry in
+                let counts = countsByHostID[entry.id]
+                return FleetHostItem(
+                    id: entry.id,
+                    label: entry.label,
+                    baseUrl: entry.baseUrl ?? "",
+                    enabled: entry.enabled ?? true,
+                    isDefault: entry.isDefault ?? false,
+                    online: entry.status?.online ?? false,
+                    version: entry.status?.version,
+                    error: entry.status?.error,
+                    runningCount: counts?.running ?? 0,
+                    pendingApprovalsCount: counts?.needYou ?? 0
+                )
+            }
+
+            let enabledHosts = hosts.filter(\.enabled)
+            if let requested = selectedHostID,
+               let match = enabledHosts.first(where: { $0.id == requested }) {
+                activeHostID = match.id
+                activeHostLabel = match.label
+            } else if let defOnline = enabledHosts.first(where: { $0.isDefault && $0.online }) {
+                activeHostID = defOnline.id
+                activeHostLabel = defOnline.label
+            } else if let firstOnline = enabledHosts.first(where: \.online) {
+                activeHostID = firstOnline.id
+                activeHostLabel = firstOnline.label
+            } else if let defAny = enabledHosts.first(where: \.isDefault) ?? enabledHosts.first {
+                activeHostID = defAny.id
+                activeHostLabel = defAny.label
+            }
+
+            if activeHostID == nil {
+                return NativeFleetSnapshot(
+                    hosts: hosts,
+                    selectedHostID: nil,
+                    pendingApprovals: [],
+                    sessions: [],
+                    shells: [],
+                    plannerChats: [],
+                    projects: [],
+                    vaults: [],
+                    partialWarnings: []
+                )
+            }
+        }
+
+        let resolvedHostID = activeHostID
+        let resolvedHostLabel = activeHostLabel
+
+        // Fetch active host's projects, sessions, planner chats, and vaults concurrently.
+        async let projectsResult = fetchOptionalProjects(
+            baseURLString: normalized,
+            hostID: resolvedHostID,
+            cookieHeader: cookieHeader,
+            originGuard: originGuard
+        )
+        async let sessionsResult = fetchOptionalSessions(
+            baseURLString: normalized,
+            hostID: resolvedHostID,
+            cookieHeader: cookieHeader,
+            originGuard: originGuard
+        )
+        async let chatsResult = fetchOptionalPlannerChats(
+            baseURLString: normalized,
+            hostID: resolvedHostID,
+            cookieHeader: cookieHeader,
+            originGuard: originGuard
+        )
+        async let vaultsResult = fetchOptionalVaults(
+            baseURLString: normalized,
+            hostID: resolvedHostID,
+            cookieHeader: cookieHeader,
+            originGuard: originGuard
+        )
+
+        let projectsOutcome = try await projectsResult
+        let sessionsOutcome = try await sessionsResult
+        let chatsOutcome = try await chatsResult
+        let vaultsOutcome = try await vaultsResult
+
+        if let w = projectsOutcome.warning { warnings.append(w) }
+        if let w = sessionsOutcome.warning { warnings.append(w) }
+        if let w = chatsOutcome.warning { warnings.append(w) }
+
+        // If every primary endpoint failed with a non-401 error (e.g., host unreachable),
+        // surface the error cleanly while still preserving any loaded Hub host list.
+        if projectsOutcome.dto == nil && sessionsOutcome.dto == nil && chatsOutcome.dto == nil,
+           let firstWarning = warnings.first,
+           hosts.isEmpty {
+            throw NativeFleetError.networkError(firstWarning)
+        }
+
+        // Extract pin flags from `/api/projects` to enrich `/api/sessions`.
+        var pinnedSessionIDs: Set<String> = []
+        var pinnedConversationIDs: Set<String> = []
+        if let projDTO = projectsOutcome.dto {
+            collectPinnedIDs(from: projDTO.projects, sessions: &pinnedSessionIDs, conversations: &pinnedConversationIDs)
+            for shell in projDTO.shells ?? [] where shell.pinned == true {
+                if let sid = shell.sessionId { pinnedSessionIDs.insert(sid) }
+                if let cid = shell.conversationId { pinnedConversationIDs.insert(cid) }
+            }
+        }
+
+        var codingSessions: [FleetSessionItem] = []
+        var shellSessions: [FleetSessionItem] = []
+        var pendingApprovals: [FleetPendingApprovalItem] = []
+
+        if let sessDTO = sessionsOutcome.dto {
+            for row in sessDTO.sessions {
+                let transport = FleetSessionTransport(rawValue: row.transport ?? "") ?? .structured
+                let status = row.status ?? "running"
+                let isLive = status == "running" || status == "starting"
+                let pendingCount = max(0, row.pendingApprovalsCount ?? 0)
+                let isPinned = pinnedSessionIDs.contains(row.id)
+                    || (row.agentSessionId.map { pinnedConversationIDs.contains($0) } ?? false)
+                let updatedAt = row.lastActivityAt ?? row.startedAt ?? row.createdAt ?? 0
+                let item = FleetSessionItem(
+                    sessionID: row.id,
+                    conversationID: row.agentSessionId,
+                    hostID: resolvedHostID,
+                    hostLabel: resolvedHostLabel,
+                    title: row.title ?? row.agentDisplayName ?? row.agent ?? "Session",
+                    agent: row.agent ?? "claude",
+                    agentDisplayName: row.agentDisplayName ?? row.agent ?? "Agent",
+                    cwd: row.cwd ?? "",
+                    workspaceLabel: row.workspaceLabel ?? "",
+                    transport: transport,
+                    status: status,
+                    isLive: isLive,
+                    isBusy: row.busy ?? (row.busySince != nil),
+                    awaitingApproval: pendingCount > 0,
+                    pendingApprovalsCount: pendingCount,
+                    pendingApprovalID: row.pendingApprovalId,
+                    unread: row.unread ?? false,
+                    pinned: isPinned,
+                    skipPermissionsEnabled: row.skipPermissionsEnabled ?? false,
+                    model: row.model,
+                    adopted: row.adopted ?? false,
+                    updatedAtMs: updatedAt
+                )
+                if item.isTerminal {
+                    shellSessions.append(item)
+                } else {
+                    codingSessions.append(item)
+                }
+
+                if pendingCount > 0 {
+                    pendingApprovals.append(FleetPendingApprovalItem(
+                        approvalID: row.pendingApprovalId,
+                        sessionID: row.id,
+                        hostID: resolvedHostID,
+                        hostLabel: resolvedHostLabel,
+                        agentKind: .coding,
+                        title: item.displayTitle,
+                        subtitle: item.agentDisplayName,
+                        route: item.hashRoute,
+                        pendingCount: pendingCount
+                    ))
+                }
+            }
+        }
+
+        // Include any finished/live shell rows from `/api/projects.shells` not already in `shellSessions`.
+        if let shellsDTO = projectsOutcome.dto?.shells {
+            let knownIDs = Set(shellSessions.map(\.sessionID))
+            for row in shellsDTO {
+                let sid = row.sessionId ?? row.id
+                guard !knownIDs.contains(sid) else { continue }
+                let status = row.status ?? ((row.live == true) ? "running" : "exited")
+                shellSessions.append(FleetSessionItem(
+                    sessionID: sid,
+                    conversationID: row.conversationId,
+                    hostID: resolvedHostID,
+                    hostLabel: resolvedHostLabel,
+                    title: row.title ?? row.agentDisplayName ?? "Shell",
+                    agent: row.agent ?? "shell",
+                    agentDisplayName: row.agentDisplayName ?? "Shell",
+                    cwd: row.cwd ?? "",
+                    workspaceLabel: row.cwdLabel ?? "",
+                    transport: .terminal,
+                    status: status,
+                    isLive: row.live ?? false,
+                    isBusy: row.busySince != nil,
+                    awaitingApproval: row.awaitingApproval ?? false,
+                    unread: row.unread ?? false,
+                    pinned: row.pinned ?? false,
+                    adopted: row.adopted ?? false,
+                    updatedAtMs: row.updatedAt ?? 0
+                ))
+            }
+        }
+
+        var plannerChats: [FleetPlannerChatItem] = []
+        if let chatsDTO = chatsOutcome.dto {
+            for row in chatsDTO.chats {
+                let item = FleetPlannerChatItem(
+                    chatID: row.id,
+                    hostID: resolvedHostID,
+                    hostLabel: resolvedHostLabel,
+                    workspaceID: row.workspaceId,
+                    workspaceName: row.workspaceName ?? "Pocket Agent",
+                    title: row.title,
+                    lastModelID: row.lastModelId,
+                    isBusy: row.busy ?? false,
+                    awaitingApproval: row.awaitingApproval ?? false,
+                    pendingApprovalID: row.pendingApprovalId,
+                    unread: row.unread ?? false,
+                    pinned: row.pinned ?? false,
+                    skipToolApprovalsEnabled: row.skipToolApprovalsEnabled ?? false,
+                    lastActivityAtMs: row.lastActivityAt ?? row.createdAt ?? 0
+                )
+                plannerChats.append(item)
+
+                if item.awaitingApproval {
+                    pendingApprovals.append(FleetPendingApprovalItem(
+                        approvalID: row.pendingApprovalId,
+                        sessionID: row.id,
+                        hostID: resolvedHostID,
+                        hostLabel: resolvedHostLabel,
+                        agentKind: .pocket,
+                        title: item.displayTitle,
+                        subtitle: item.workspaceName,
+                        route: item.hashRoute,
+                        pendingCount: 1
+                    ))
+                }
+            }
+        }
+
+        // On Hub, also collect pending approvals from sibling online hosts that reported `needYou > 0`.
+        if profile.kind == .hub {
+            let siblingApprovalHosts = approvalScanHosts.filter { $0.hostID != resolvedHostID }
+            for sibling in siblingApprovalHosts {
+                let siblingApprovals = await fetchPendingApprovalsForHost(
+                    baseURLString: normalized,
+                    hostID: sibling.hostID,
+                    hostLabel: sibling.label,
+                    cookieHeader: cookieHeader,
+                    originGuard: originGuard
+                )
+                pendingApprovals.append(contentsOf: siblingApprovals)
+            }
+        }
+
+        let mappedProjects = (projectsOutcome.dto?.projects ?? [])
+            .filter { $0.hidden != true }
+            .map { mapProject($0, hostID: resolvedHostID, hostLabel: resolvedHostLabel) }
+
+        let mappedVaults = (vaultsOutcome.dto?.vaults ?? []).map { row in
+            FleetVaultItem(
+                vaultID: row.id,
+                name: row.name,
+                hostID: resolvedHostID,
+                hostLabel: resolvedHostLabel,
+                pinned: row.pinned ?? false
+            )
+        }
+
+        return NativeFleetSnapshot(
+            hosts: hosts,
+            selectedHostID: resolvedHostID,
+            pendingApprovals: pendingApprovals,
+            sessions: Self.sortSessions(codingSessions),
+            shells: Self.sortSessions(shellSessions),
+            plannerChats: Self.sortPlannerChats(plannerChats),
+            projects: mappedProjects,
+            vaults: mappedVaults,
+            partialWarnings: warnings
+        )
+    }
+
+    public func setPinned(
+        profile: ServerProfile,
+        hostID: String?,
+        kind: NativeFleetPinKind,
+        id: String,
+        pinned: Bool,
+        sessionID: String? = nil,
+        conversationID: String? = nil
+    ) async throws -> Bool {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeFleetRequestBuilder.setPinRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            kind: kind,
+            id: id,
+            pinned: pinned,
+            sessionID: sessionID,
+            conversationID: conversationID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeFleetError.notConfigured
+        }
+        let (data, _) = try await perform(req, originGuard: originGuard)
+        if let decoded = try? JSONDecoder().decode(FleetPinResponseDTO.self, from: data) {
+            return decoded.pinned
+        }
+        return pinned
+    }
+
+    public func stopSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionID: String
+    ) async throws {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeFleetRequestBuilder.stopSessionRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            sessionID: sessionID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeFleetError.notConfigured
+        }
+        _ = try await perform(req, originGuard: originGuard)
+    }
+
+    public func resolvePendingApproval(
+        profile: ServerProfile,
+        item: FleetPendingApprovalItem,
+        allow: Bool
+    ) async -> AttentionApprovalActionOutcome {
+        guard let target = item.decisionTarget, let approvalID = item.approvalID else {
+            return .requiresInApp(route: item.route)
+        }
+        guard let normalized = try? ServerURLNormalizer.normalize(profile.urlString),
+              let originGuard = OriginGuard(allowedURLString: normalized),
+              let baseURL = URL(string: normalized),
+              let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+              !cookieHeader.isEmpty else {
+            return .needsReauth
+        }
+
+        let path = target.endpointPath()
+        guard let url = URL(string: "\(normalized)\(path)"),
+              let body = try? JSONEncoder().encode(target.requestBody(allow: allow)) else {
+            return .failed("Could not build approval request.")
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(
+            target.expectsStreamingResponse ? "text/event-stream, application/json" : "application/json",
+            forHTTPHeaderField: "Accept"
+        )
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.httpBody = body
+
+        let statusCode: Int
+        do {
+            if target.expectsStreamingResponse {
+                let http = try await transport.streamSSE(
+                    for: req,
+                    originGuard: originGuard,
+                    maxBytes: 32 * 1024,
+                    onLine: { _ in false }
+                )
+                statusCode = http.statusCode
+            } else {
+                let (_, http) = try await transport.data(for: req, originGuard: originGuard)
+                statusCode = http.statusCode
+            }
+        } catch let error as HeadlessClientError {
+            if error == .crossOriginRedirectRefused {
+                return .failed("Refused unexpected cross-origin redirect.")
+            }
+            return .failed(error.localizedDescription)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+
+        switch statusCode {
+        case 200...299:
+            return .resolved(approvalID: approvalID, decision: allow ? .allow : .deny)
+        case 401, 403:
+            return .needsReauth
+        case 404:
+            return .alreadyResolved(approvalID: approvalID)
+        case 409:
+            return .requiresInApp(route: item.route)
+        default:
+            return .failed("Server returned HTTP \(statusCode).")
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private func authenticatedContext(
+        for profile: ServerProfile
+    ) async throws -> (normalized: String, originGuard: OriginGuard, cookieHeader: String) {
+        guard let normalized = try? ServerURLNormalizer.normalize(profile.urlString),
+              let originGuard = OriginGuard(allowedURLString: normalized),
+              let baseURL = URL(string: normalized) else {
+            throw NativeFleetError.notConfigured
+        }
+        guard let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+              !cookieHeader.isEmpty else {
+            throw NativeFleetError.unauthorized
+        }
+        return (normalized, originGuard, cookieHeader)
+    }
+
+    private func perform(
+        _ request: URLRequest,
+        originGuard: OriginGuard
+    ) async throws -> (Data, HTTPURLResponse) {
+        let (data, http): (Data, HTTPURLResponse)
+        do {
+            (data, http) = try await transport.data(for: request, originGuard: originGuard)
+        } catch let err as HeadlessClientError {
+            switch err {
+            case .crossOriginRedirectRefused:
+                throw NativeFleetError.crossOriginRedirectRefused
+            case .signedOut:
+                throw NativeFleetError.unauthorized
+            default:
+                throw NativeFleetError.networkError(err.localizedDescription)
+            }
+        } catch {
+            throw NativeFleetError.networkError(error.localizedDescription)
+        }
+
+        if http.statusCode == 401 {
+            throw NativeFleetError.unauthorized
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let envelope = try? JSONDecoder().decode(FleetErrorEnvelopeDTO.self, from: data)
+            throw NativeFleetError.serverError(
+                statusCode: http.statusCode,
+                message: envelope?.error?.message ?? "Server returned HTTP \(http.statusCode)."
+            )
+        }
+        return (data, http)
+    }
+
+    private func fetchOptionalProjects(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard
+    ) async throws -> (dto: FleetProjectsResponseDTO?, warning: String?) {
+        guard let req = NativeFleetRequestBuilder.projectsRequest(
+            baseURLString: baseURLString,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            return (nil, "Invalid projects URL.")
+        }
+        do {
+            let (data, _) = try await perform(req, originGuard: originGuard)
+            let decoded = try JSONDecoder().decode(FleetProjectsResponseDTO.self, from: data)
+            return (decoded, nil)
+        } catch let err as NativeFleetError where err == .unauthorized || err == .crossOriginRedirectRefused {
+            throw err
+        } catch {
+            return (nil, "Projects unavailable: \(error.localizedDescription)")
+        }
+    }
+
+    private func fetchOptionalSessions(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard
+    ) async throws -> (dto: FleetSessionsResponseDTO?, warning: String?) {
+        guard let req = NativeFleetRequestBuilder.sessionsRequest(
+            baseURLString: baseURLString,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            return (nil, "Invalid sessions URL.")
+        }
+        do {
+            let (data, _) = try await perform(req, originGuard: originGuard)
+            let decoded = try JSONDecoder().decode(FleetSessionsResponseDTO.self, from: data)
+            return (decoded, nil)
+        } catch let err as NativeFleetError where err == .unauthorized || err == .crossOriginRedirectRefused {
+            throw err
+        } catch {
+            return (nil, "Sessions unavailable: \(error.localizedDescription)")
+        }
+    }
+
+    private func fetchOptionalPlannerChats(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard
+    ) async throws -> (dto: FleetPlannerChatsResponseDTO?, warning: String?) {
+        guard let req = NativeFleetRequestBuilder.plannerChatsRequest(
+            baseURLString: baseURLString,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            return (nil, "Invalid Pocket Agents URL.")
+        }
+        do {
+            let (data, _) = try await perform(req, originGuard: originGuard)
+            let decoded = try JSONDecoder().decode(FleetPlannerChatsResponseDTO.self, from: data)
+            return (decoded, nil)
+        } catch let err as NativeFleetError where err == .unauthorized || err == .crossOriginRedirectRefused {
+            throw err
+        } catch {
+            return (nil, "Pocket Agents unavailable: \(error.localizedDescription)")
+        }
+    }
+
+    private func fetchOptionalVaults(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard
+    ) async throws -> (dto: FleetVaultsResponseDTO?, warning: String?) {
+        guard let req = NativeFleetRequestBuilder.vaultsRequest(
+            baseURLString: baseURLString,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            return (nil, nil)
+        }
+        do {
+            let (data, _) = try await perform(req, originGuard: originGuard)
+            let decoded = try JSONDecoder().decode(FleetVaultsResponseDTO.self, from: data)
+            return (decoded, nil)
+        } catch let err as NativeFleetError where err == .unauthorized || err == .crossOriginRedirectRefused {
+            throw err
+        } catch {
+            // Notes vaults are optional on older or minimal backends; ignore non-auth errors.
+            return (nil, nil)
+        }
+    }
+
+    private func fetchPendingApprovalsForHost(
+        baseURLString: String,
+        hostID: String,
+        hostLabel: String,
+        cookieHeader: String,
+        originGuard: OriginGuard
+    ) async -> [FleetPendingApprovalItem] {
+        var found: [FleetPendingApprovalItem] = []
+        if let sessReq = NativeFleetRequestBuilder.sessionsRequest(
+            baseURLString: baseURLString,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ),
+           let (data, _) = try? await perform(sessReq, originGuard: originGuard),
+           let dto = try? JSONDecoder().decode(FleetSessionsResponseDTO.self, from: data) {
+            for row in dto.sessions where (row.pendingApprovalsCount ?? 0) > 0 {
+                found.append(FleetPendingApprovalItem(
+                    approvalID: row.pendingApprovalId,
+                    sessionID: row.id,
+                    hostID: hostID,
+                    hostLabel: hostLabel,
+                    agentKind: .coding,
+                    title: row.title ?? row.agentDisplayName ?? "Coding Session",
+                    subtitle: row.agentDisplayName ?? row.agent ?? "Coding Agent",
+                    route: FastPathRouteBuilder.sessionHash(sessionID: row.id, hostID: hostID),
+                    pendingCount: row.pendingApprovalsCount ?? 1
+                ))
+            }
+        }
+        if let chatReq = NativeFleetRequestBuilder.plannerChatsRequest(
+            baseURLString: baseURLString,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ),
+           let (data, _) = try? await perform(chatReq, originGuard: originGuard),
+           let dto = try? JSONDecoder().decode(FleetPlannerChatsResponseDTO.self, from: data) {
+            for row in dto.chats where row.awaitingApproval == true {
+                let title = (row.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? row.title!
+                    : (row.workspaceName ?? "Pocket Agent")
+                found.append(FleetPendingApprovalItem(
+                    approvalID: row.pendingApprovalId,
+                    sessionID: row.id,
+                    hostID: hostID,
+                    hostLabel: hostLabel,
+                    agentKind: .pocket,
+                    title: title,
+                    subtitle: row.workspaceName ?? "Pocket Agent",
+                    route: FastPathRouteBuilder.plannerChatHash(chatID: row.id, hostID: hostID),
+                    pendingCount: 1
+                ))
+            }
+        }
+        return found
+    }
+
+    private func collectPinnedIDs(
+        from projects: [FleetProjectsResponseDTO.ProjectDTO],
+        sessions: inout Set<String>,
+        conversations: inout Set<String>
+    ) {
+        for proj in projects {
+            for chat in proj.chats ?? [] where chat.pinned == true {
+                if let sid = chat.sessionId { sessions.insert(sid) }
+                if let cid = chat.conversationId { conversations.insert(cid) }
+            }
+            if let worktrees = proj.worktrees {
+                collectPinnedIDs(from: worktrees, sessions: &sessions, conversations: &conversations)
+            }
+        }
+    }
+
+    private func mapProject(
+        _ dto: FleetProjectsResponseDTO.ProjectDTO,
+        hostID: String?,
+        hostLabel: String?
+    ) -> FleetProjectItem {
+        let chats = (dto.chats ?? []).map { chat in
+            FleetProjectChatRef(
+                id: chat.id,
+                sessionID: chat.sessionId,
+                conversationID: chat.conversationId,
+                hostID: hostID,
+                title: chat.title ?? chat.agentDisplayName ?? "Chat",
+                agentDisplayName: chat.agentDisplayName ?? chat.agent ?? "Agent",
+                transport: chat.transport.flatMap(FleetSessionTransport.init(rawValue:)),
+                isLive: chat.live ?? false,
+                isBusy: chat.busySince != nil,
+                awaitingApproval: chat.awaitingApproval ?? false,
+                unread: chat.unread ?? false,
+                pinned: chat.pinned ?? false,
+                cwd: dto.cwd,
+                updatedAtMs: chat.updatedAt ?? 0
+            )
+        }
+        let worktrees = (dto.worktrees ?? [])
+            .filter { $0.hidden != true }
+            .map { mapProject($0, hostID: hostID, hostLabel: hostLabel) }
+        return FleetProjectItem(
+            cwd: dto.cwd,
+            name: dto.name,
+            workspaceLabel: dto.workspaceLabel ?? dto.name,
+            hostID: hostID,
+            hostLabel: hostLabel,
+            isGitRepo: dto.isGitRepo ?? false,
+            gitBranch: dto.gitBranch,
+            gitStatus: dto.gitStatus,
+            isWorkspace: dto.isWorkspace ?? true,
+            chats: chats,
+            worktrees: worktrees
+        )
+    }
+
+    public static func sortSessions(_ items: [FleetSessionItem]) -> [FleetSessionItem] {
+        items.sorted { lhs, rhs in
+            if lhs.pinned != rhs.pinned { return lhs.pinned }
+            if lhs.awaitingApproval != rhs.awaitingApproval { return lhs.awaitingApproval }
+            if lhs.isLive != rhs.isLive { return lhs.isLive }
+            if lhs.isBusy != rhs.isBusy { return lhs.isBusy }
+            return lhs.updatedAtMs > rhs.updatedAtMs
+        }
+    }
+
+    public static func sortPlannerChats(_ items: [FleetPlannerChatItem]) -> [FleetPlannerChatItem] {
+        items.sorted { lhs, rhs in
+            if lhs.pinned != rhs.pinned { return lhs.pinned }
+            if lhs.awaitingApproval != rhs.awaitingApproval { return lhs.awaitingApproval }
+            if lhs.isBusy != rhs.isBusy { return lhs.isBusy }
+            return lhs.lastActivityAtMs > rhs.lastActivityAtMs
+        }
+    }
+}

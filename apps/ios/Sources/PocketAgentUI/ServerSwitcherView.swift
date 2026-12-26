@@ -25,6 +25,7 @@ public struct ServerSwitcherView: View {
     public let onOpenOfflineReader: (() -> Void)?
     public let onOpenDiagnostics: (() -> Void)?
     public let onOpenMeetingRecorder: (() -> Void)?
+    public let fastPathRouter: FastPathRouter?
 
     @State private var copiedURL = false
     @State private var isClearingWebCache = false
@@ -43,7 +44,8 @@ public struct ServerSwitcherView: View {
         onOpenCommandPalette: (() -> Void)? = nil,
         onOpenOfflineReader: (() -> Void)? = nil,
         onOpenDiagnostics: (() -> Void)? = nil,
-        onOpenMeetingRecorder: (() -> Void)? = nil
+        onOpenMeetingRecorder: (() -> Void)? = nil,
+        fastPathRouter: FastPathRouter? = nil
     ) {
         self.store = store
         self.appLock = appLock
@@ -57,6 +59,7 @@ public struct ServerSwitcherView: View {
         self.onOpenOfflineReader = onOpenOfflineReader
         self.onOpenDiagnostics = onOpenDiagnostics
         self.onOpenMeetingRecorder = onOpenMeetingRecorder
+        self.fastPathRouter = fastPathRouter
     }
 
     /// Profile currently displayed by the hosting window (pinned iPad window server, or
@@ -320,6 +323,17 @@ public struct ServerSwitcherView: View {
                             .accessibilityIdentifier("switcher.otherServersCapturesNote")
                         }
                     }
+                }
+
+                if let fastPathRouter {
+                    ServerSwitcherFastPathSection(
+                        router: fastPathRouter,
+                        isLocked: appLock.isLocked,
+                        onReturnToNativeHome: {
+                            fastPathRouter.returnToNativeHome()
+                            onDismiss()
+                        }
+                    )
                 }
 
                 Section {
@@ -683,6 +697,45 @@ public struct ServerSwitcherView: View {
             webCacheCleared = true
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             webCacheCleared = false
+        }
+    }
+}
+
+private struct ServerSwitcherFastPathSection: View {
+    @ObservedObject var router: FastPathRouter
+    let isLocked: Bool
+    let onReturnToNativeHome: () -> Void
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { router.isFastPathEnabled },
+                set: { newValue in
+                    router.setFastPathEnabled(newValue)
+                }
+            )) {
+                Label("Native Fast-Path Home & Chat", systemImage: "bolt.horizontal.circle")
+                    .foregroundStyle(PocketTheme.text)
+            }
+            .tint(PocketTheme.accent)
+            .disabled(isLocked)
+            .accessibilityIdentifier("switcher.fastPathToggle")
+
+            if router.canReturnToNativeHome {
+                Button {
+                    onReturnToNativeHome()
+                } label: {
+                    Label("Return to Native Home", systemImage: "rectangle.grid.1x2")
+                        .foregroundStyle(PocketTheme.accent)
+                        .font(.body.weight(.medium))
+                }
+                .disabled(isLocked)
+                .accessibilityIdentifier("switcher.returnToNativeHomeButton")
+            }
+        } header: {
+            Text("Native Fast-Path")
+        } footer: {
+            Text("Opt-in. Launches directly into a pure SwiftUI Home/Fleet browser and 120 Hz streaming Chat while pre-warming the full WebView silently in the background for terminals, Notes, Ink, and /code/. Chat transcripts stay strictly in memory and clear on lock, logout, or server switch.")
         }
     }
 }
