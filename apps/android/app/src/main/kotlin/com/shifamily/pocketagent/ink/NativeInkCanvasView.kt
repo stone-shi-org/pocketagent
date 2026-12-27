@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -141,6 +142,19 @@ class NativeInkCanvasController(
 
     internal fun currentStrokes(): List<CapturedInkStroke> = history.currentItems
 
+    /** Returns an immutable snapshot of all finalized strokes currently on this canvas. */
+    fun snapshotStrokes(): List<CapturedInkStroke> = history.currentItems.toList()
+
+    /** Replaces the canvas strokes & resets history (used when paging multi-page PDF markup). */
+    fun replaceStrokes(strokes: List<CapturedInkStroke>) {
+        history.clearAll()
+        if (strokes.isNotEmpty()) {
+            history.commit(strokes)
+        }
+        syncMetrics()
+        hostView?.cancelActiveInputAndRefresh()
+    }
+
     internal fun commitStrokes(next: List<CapturedInkStroke>) {
         history.commit(next)
         syncMetrics()
@@ -219,9 +233,11 @@ class NativeInkCanvasController(
 class NativeInkCanvasView(
     context: Context,
     private val controller: NativeInkCanvasController,
+    private val transparentBackground: Boolean = false,
 ) : FrameLayout(context) {
 
     private val density: Float = resources.displayMetrics.density.coerceAtLeast(1f)
+    var inputEnabled: Boolean = true
     private val guideView = GuideOverlayView(context)
     private val dryInkView = DryInkLayerView(context)
     private val inProgressStrokesView = InProgressStrokesView(context)
@@ -271,9 +287,11 @@ class NativeInkCanvasView(
     }
 
     init {
-        setBackgroundColor(Color.WHITE)
+        setBackgroundColor(if (transparentBackground) Color.TRANSPARENT else Color.WHITE)
         val matchParent = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        addView(guideView, matchParent)
+        if (!transparentBackground) {
+            addView(guideView, matchParent)
+        }
         addView(dryInkView, matchParent)
         addView(inProgressStrokesView, matchParent)
 
@@ -293,14 +311,27 @@ class NativeInkCanvasView(
     }
 
     fun invalidateDryLayer() {
-        dryInkView.invalidate()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dryInkView.invalidate()
+        } else {
+            dryInkView.postInvalidate()
+        }
     }
 
     fun cancelActiveInputAndRefresh() {
-        inProgressStrokesView.cancelUnfinishedStrokes()
-        strokeInkTypeById.clear()
-        resetActiveGesture()
-        dryInkView.invalidate()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            inProgressStrokesView.cancelUnfinishedStrokes()
+            strokeInkTypeById.clear()
+            resetActiveGesture()
+            dryInkView.invalidate()
+        } else {
+            post {
+                inProgressStrokesView.cancelUnfinishedStrokes()
+                strokeInkTypeById.clear()
+                resetActiveGesture()
+                dryInkView.invalidate()
+            }
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -334,6 +365,7 @@ class NativeInkCanvasView(
     }
 
     private fun handleInkTouchEvent(view: View, event: MotionEvent): Boolean {
+        if (!inputEnabled) return false
         motionEventPredictor.record(event)
         val action = event.actionMasked
         val actionIndex = event.actionIndex

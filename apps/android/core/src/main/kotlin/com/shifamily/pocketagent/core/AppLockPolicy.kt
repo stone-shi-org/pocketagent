@@ -163,6 +163,7 @@ object AppLockPolicy {
             BridgeMessage.OpenServerSwitcher,
             is BridgeMessage.OpenNativeInkSheet,
             is BridgeMessage.OpenDocumentScanner,
+            is BridgeMessage.OpenQuickLook,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
             is BridgeMessage.ShowToast,
@@ -313,4 +314,13 @@ object AppLockPolicy {
         isAppLockEnabled: Boolean,
         isAppLocked: Boolean,
     ): Boolean = isAppLockEnabled && isAppLocked
+
+    /**
+     * Fail-closed App Lock gate for headless Android App Actions / Tasker intents:
+     * refuses all headless execution whenever App Lock is enabled and locked.
+     */
+    fun allowsHeadlessExecution(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = !(isAppLockEnabled && isAppLocked)
 }

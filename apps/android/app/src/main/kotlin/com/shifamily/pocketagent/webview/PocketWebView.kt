@@ -75,6 +75,8 @@ import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackDecision
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
+import com.shifamily.pocketagent.core.QuickLookCancelReason
+import com.shifamily.pocketagent.core.QuickLookResultPayload
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.TerminalPinchQuantizer
 import com.shifamily.pocketagent.core.TerminalZoomEventPayload
@@ -663,6 +665,34 @@ class PocketWebViewController(
     }
 
     /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-quicklook-result` `CustomEvent`
+     * to the active main frame carrying an in-memory marked-up PDF/image (`<= 12 MiB`) or
+     * cancellation reason (PA-378).
+     */
+    fun dispatchNativeQuickLookResult(payload: QuickLookResultPayload): Boolean {
+        if (isDestroyed) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-quicklook-result', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
      * Queues and (when unlocked, enabled, and loaded on the allowed origin) dispatches an
      * `OriginGuard`-checked `pocketagent:native-spotlight-resync` `CustomEvent` to the web app.
      */
@@ -1055,7 +1085,7 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase3D(
+            capabilities = BridgeCapabilities.forAndroidPhase4B(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
@@ -1063,6 +1093,7 @@ class PocketWebViewController(
                 supportsNativeChrome = true,
                 supportsDocumentScanner = true,
                 supportsSpotlight = true,
+                supportsQuickLook = true,
             ),
         )
 
@@ -1143,6 +1174,14 @@ class PocketWebViewController(
                             DocumentScanResultPayload.cancelled(
                                 requestId = decodedMessage.request.requestId,
                                 reason = DocumentScanCancelReason.LOCKED,
+                            ),
+                        )
+                    } else if (decodedMessage is BridgeMessage.OpenQuickLook) {
+                        // Resolve the caller's pending Promise cleanly without downloading or opening while locked.
+                        dispatchNativeQuickLookResult(
+                            QuickLookResultPayload.cancelled(
+                                requestId = decodedMessage.request.requestId,
+                                reason = QuickLookCancelReason.LOCKED,
                             ),
                         )
                     }

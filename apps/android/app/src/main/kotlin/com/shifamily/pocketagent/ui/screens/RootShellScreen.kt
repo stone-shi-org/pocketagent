@@ -69,6 +69,7 @@ import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.capture.NativeQuickCaptureSheet
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.BridgeMessage
@@ -98,6 +99,12 @@ import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
+import com.shifamily.pocketagent.core.QuickAction
+import com.shifamily.pocketagent.core.QuickLookCancelReason
+import com.shifamily.pocketagent.core.QuickLookLimits
+import com.shifamily.pocketagent.core.QuickLookRequest
+import com.shifamily.pocketagent.core.QuickLookResultPayload
+import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
@@ -122,6 +129,7 @@ import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
+import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
@@ -132,10 +140,12 @@ import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
+import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
+import java.io.File
 import java.util.UUID
 
 /** Callbacks exposing live key-handling & layout state to the hosting [FragmentActivity]. */
@@ -170,6 +180,10 @@ fun RootShellScreen(
     appSearchIndexManager: AppSearchIndexManager,
     connectivityObserver: ConnectivityObserver,
     keepAwakeManager: KeepAwakeManager,
+    sessionCookieMirror: EncryptedSessionCookieMirror = remember(activity) { EncryptedSessionCookieMirror(activity) },
+    quickLookTempStaging: QuickLookTempStaging = remember(activity) {
+        QuickLookTempStaging(File(activity.cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME))
+    },
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -207,9 +221,12 @@ fun RootShellScreen(
 
     var showingSwitcher by remember { mutableStateOf(false) }
     var showingShortcutHud by remember { mutableStateOf(false) }
+    var showingQuickCapture by remember { mutableStateOf(false) }
+    var quickCaptureInitialHostId by remember { mutableStateOf<String?>(null) }
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
     var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
+    var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var windowTitleMachine by remember {
         mutableStateOf(WindowTitleStateMachine(isLocked = appLockManager.isLocked))
     }
@@ -218,6 +235,7 @@ fun RootShellScreen(
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var previousActiveProfileId by remember { mutableStateOf<String?>(null) }
+    var previousActiveProfileUrl by remember { mutableStateOf<String?>(null) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
 
@@ -264,8 +282,10 @@ fun RootShellScreen(
     val hasNativeModalNow = onboardingMode != null ||
         showingSwitcher ||
         showingShortcutHud ||
+        showingQuickCapture ||
         inAppSheetUrl != null ||
-        activeInkRequest != null
+        activeInkRequest != null ||
+        activeQuickLookRequest != null
     val latestHasNativeModal by rememberUpdatedState(hasNativeModalNow)
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -391,12 +411,15 @@ fun RootShellScreen(
             }
         }
 
-        val actionWire = when (action) {
-            // Phase 1 maps native-capture gracefully onto the web Quick Capture dialog until Wave 2 adds Compose capture.
-            DeepLinkAction.NATIVE_CAPTURE -> DeepLinkAction.QUICK_CAPTURE.wireName
-            null -> null
-            else -> action.wireName
+        if (action == DeepLinkAction.NATIVE_CAPTURE) {
+            if (!appLockManager.isLocked) {
+                quickCaptureInitialHostId = DeepLinkRouter.extractHostId(hashRoute)
+                showingQuickCapture = true
+            }
+            return
         }
+
+        val actionWire = action?.wireName
 
         val dispatched = webControllerRef?.dispatchNavigateEvent(
             route = hashRoute.ifEmpty { null },
@@ -458,6 +481,13 @@ fun RootShellScreen(
             is PocketAgentDeepLink.OpenRoute,
             is PocketAgentDeepLink.RunQuickAction,
             -> {
+                if (link is PocketAgentDeepLink.RunQuickAction && link.action == QuickAction.NATIVE_CAPTURE) {
+                    if (!appLockManager.isLocked) {
+                        quickCaptureInitialHostId = link.hostId
+                        showingQuickCapture = true
+                    }
+                    return
+                }
                 val profile = latestActiveProfile ?: return
                 val ctx = lastRouteStore.contextFor(profile)
                 val resolved = DeepLinkRouter.resolve(link, ctx) ?: return
@@ -616,6 +646,7 @@ fun RootShellScreen(
                 store.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
                 val loadedProfile = store.profile(profileId) ?: latestActiveProfile
                 if (loadedProfile != null) {
+                    loadedProfile.origin?.let { sessionCookieMirror.syncFromCookieManager(it) }
                     nativePushCoordinator.onActiveProfileChanged(loadedProfile)
                 }
             },
@@ -679,9 +710,11 @@ fun RootShellScreen(
 
                             showingSwitcher ||
                                 showingShortcutHud ||
+                                showingQuickCapture ||
                                 onboardingMode != null ||
                                 inAppSheetUrl != null ||
                                 activeInkRequest != null ||
+                                activeQuickLookRequest != null ||
                                 documentScannerLauncher.isActive -> {
                                 webControllerRef?.dispatchNativeScanResult(
                                     DocumentScanResultPayload.cancelled(
@@ -693,6 +726,40 @@ fun RootShellScreen(
 
                             else -> {
                                 documentScannerLauncher.launch(req)
+                            }
+                        }
+                    }
+
+                    is BridgeMessage.OpenQuickLook -> {
+                        val req = message.request
+                        when {
+                            appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativeQuickLookResult(
+                                    QuickLookResultPayload.cancelled(
+                                        req.requestId,
+                                        QuickLookCancelReason.LOCKED,
+                                    ),
+                                )
+                            }
+
+                            showingSwitcher ||
+                                showingShortcutHud ||
+                                showingQuickCapture ||
+                                onboardingMode != null ||
+                                inAppSheetUrl != null ||
+                                activeInkRequest != null ||
+                                activeQuickLookRequest != null ||
+                                documentScannerLauncher.isActive -> {
+                                webControllerRef?.dispatchNativeQuickLookResult(
+                                    QuickLookResultPayload.cancelled(
+                                        req.requestId,
+                                        QuickLookCancelReason.BUSY,
+                                    ),
+                                )
+                            }
+
+                            else -> {
+                                activeQuickLookRequest = req
                             }
                         }
                     }
@@ -859,8 +926,10 @@ fun RootShellScreen(
                     onboardingMode != null ||
                         showingSwitcher ||
                         showingShortcutHud ||
+                        showingQuickCapture ||
                         inAppSheetUrl != null ||
-                        activeInkRequest != null
+                        activeInkRequest != null ||
+                        activeQuickLookRequest != null
                 },
                 isShowingShortcutHud = { showingShortcutHud },
                 dismissShortcutHud = { showingShortcutHud = false },
@@ -908,27 +977,43 @@ fun RootShellScreen(
         }
     }
 
-    // Dismiss active ink/scan sheets and sync Background Live Connection, Live Updates, widgets,
-    // AppSearch buffers, and capture queue counts when active server changes.
+    // Dismiss active ink/scan/capture/viewer sheets and sync Background Live Connection, Live Updates,
+    // widgets, AppSearch buffers, and capture queue counts when the active server actually changes
+    // (never clobbering a cold-start pocketagent://native-capture sheet on initial composition).
     LaunchedEffect(activeProfile?.id, activeProfile?.urlString) {
         val prevId = previousActiveProfileId
-        if (prevId != null && prevId != activeProfile?.id) {
-            appSearchIndexManager.handleServerSwitched(prevId)
-            keepAwakeManager.handleServerSwitched(previousProfileId = prevId)
-            windowTitleMachine = windowTitleMachine.resetForServerSwitch()
-            toastPresenter.dismiss()
-            controller.clearPendingNetworkChange()
-        }
+        val prevUrl = previousActiveProfileUrl
+        val serverChanged = prevId != null &&
+            (prevId != activeProfile?.id || prevUrl != activeProfile.urlString)
         previousActiveProfileId = activeProfile?.id
-        if (activeInkRequest != null) {
-            activeInkRequest = null
+        previousActiveProfileUrl = activeProfile?.urlString
+
+        if (serverChanged) {
+            if (prevId != activeProfile?.id) {
+                appSearchIndexManager.handleServerSwitched(prevId)
+                keepAwakeManager.handleServerSwitched(previousProfileId = prevId)
+                windowTitleMachine = windowTitleMachine.resetForServerSwitch()
+                toastPresenter.dismiss()
+                controller.clearPendingNetworkChange()
+            }
+            if (activeInkRequest != null) {
+                activeInkRequest = null
+            }
+            val openQl = activeQuickLookRequest
+            if (openQl != null) {
+                activeQuickLookRequest = null
+                controller.dispatchNativeQuickLookResult(
+                    QuickLookResultPayload.cancelled(openQl.requestId, QuickLookCancelReason.DISMISSED),
+                )
+            }
+            showingQuickCapture = false
+            documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
+            chromeStore.resetStateOnLogoutOrServerSwitch()
+            liveUpdateNotificationManager.clearAll()
+            widgetCoordinator.onServerSwitchedOrCleared()
         }
-        documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
-        chromeStore.resetStateOnLogoutOrServerSwitch()
-        liveUpdateNotificationManager.clearAll()
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
         captureQueueCoordinator.onActiveProfileChanged(activeProfile)
-        widgetCoordinator.onServerSwitchedOrCleared()
     }
 
     LaunchedEffect(appSearchIndexManager, controller) {
@@ -977,6 +1062,14 @@ fun RootShellScreen(
                     NativeInkResultPayload.cancelled(openInk.requestId, NativeInkCancelReason.DISMISSED),
                 )
             }
+            val openQl = activeQuickLookRequest
+            activeQuickLookRequest = null
+            if (openQl != null) {
+                controller.dispatchNativeQuickLookResult(
+                    QuickLookResultPayload.cancelled(openQl.requestId, QuickLookCancelReason.LOCKED),
+                )
+            }
+            showingQuickCapture = false
             showingSwitcher = false
             showingShortcutHud = false
             onboardingMode = null
@@ -1007,8 +1100,10 @@ fun RootShellScreen(
     val hasNativeModal = onboardingMode != null ||
         showingSwitcher ||
         showingShortcutHud ||
+        showingQuickCapture ||
         inAppSheetUrl != null ||
-        activeInkRequest != null
+        activeInkRequest != null ||
+        activeQuickLookRequest != null
     val activeOriginGuard = remember(activeProfile?.urlString) {
         activeProfile?.urlString?.let { OriginGuard.fromUrlString(it) }
     }
@@ -1105,7 +1200,13 @@ fun RootShellScreen(
             .fillMaxSize()
             .background(backgroundColor)
             .onPreviewKeyEvent { keyEvent ->
-                if (onboardingMode != null || showingSwitcher || showingShortcutHud || activeInkRequest != null) {
+                if (onboardingMode != null ||
+                    showingSwitcher ||
+                    showingShortcutHud ||
+                    showingQuickCapture ||
+                    activeInkRequest != null ||
+                    activeQuickLookRequest != null
+                ) {
                     false
                 } else {
                     hardwareKeyRouter.handleComposeKeyEvent(
@@ -1156,8 +1257,9 @@ fun RootShellScreen(
                 }
             }
             val handleDockQuickCaptureTap: () -> Unit = {
-                chromeStore.dock.actionForQuickCapture()?.let { action ->
-                    controller.dispatchNativeChromeAction(action)
+                if (!appLockManager.isLocked) {
+                    quickCaptureInitialHostId = null
+                    showingQuickCapture = true
                 }
             }
             val handleDockSwitcherTap: () -> Unit = {
@@ -1348,6 +1450,12 @@ fun RootShellScreen(
                                 onSwitchServer = {
                                     if (!appLockManager.isLocked) {
                                         showingSwitcher = true
+                                    }
+                                },
+                                onQuickCapture = {
+                                    if (!appLockManager.isLocked) {
+                                        quickCaptureInitialHostId = null
+                                        showingQuickCapture = true
                                     }
                                 },
                             )
@@ -1696,6 +1804,53 @@ fun RootShellScreen(
                             NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
                         )
                     }
+                },
+            )
+        }
+
+        val qlRequest = activeQuickLookRequest
+        val qlOriginGuard = activeProfile?.urlString?.let { OriginGuard.fromUrlString(it) }
+        if (qlRequest != null && qlOriginGuard != null && !appLockState.isLocked) {
+            NativeArtifactViewerScreen(
+                request = qlRequest,
+                originGuard = qlOriginGuard,
+                staging = quickLookTempStaging,
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+                isLocked = appLockState.isLocked,
+                onResult = { payload ->
+                    if (activeQuickLookRequest?.requestId == qlRequest.requestId) {
+                        activeQuickLookRequest = null
+                        controller.dispatchNativeQuickLookResult(payload)
+                    }
+                },
+            )
+        }
+
+        if (showingQuickCapture && !appLockState.isLocked) {
+            NativeQuickCaptureSheet(
+                activity = activity,
+                profile = activeProfile,
+                initialHostId = quickCaptureInitialHostId,
+                isLocked = appLockState.isLocked,
+                isOfflineHintInitial = shellState.loadError != null,
+                captureQueueCoordinator = captureQueueCoordinator,
+                audioFocusManager = audioFocusManager,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingQuickCapture = false },
+                onCompleted = { toastMessage ->
+                    showingQuickCapture = false
+                    toastPresenter.show(
+                        NativeToastPayload(NativeToastKind.SUCCESS, toastMessage),
+                        isLocked = appLockManager.isLocked,
+                    )
                 },
             )
         }

@@ -22,6 +22,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.min
@@ -434,7 +435,7 @@ class OfflineCaptureQueueStore(
     val lockFile: File = File(queueDir, "queue.lock")
     val attachmentsDir: File = File(queueDir, "attachments")
 
-    private val processLock = ReentrantLock()
+    private val processLock: ReentrantLock = processLockFor(queueDir)
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -1064,6 +1065,19 @@ class OfflineCaptureQueueStore(
             channel.lock().use {
                 block()
             }
+        }
+    }
+
+    companion object {
+        private val processLocksByPath = ConcurrentHashMap<String, ReentrantLock>()
+
+        private fun processLockFor(dir: File): ReentrantLock {
+            val key = try {
+                dir.canonicalPath
+            } catch (_: Exception) {
+                dir.absolutePath
+            }
+            return processLocksByPath.computeIfAbsent(key) { ReentrantLock() }
         }
     }
 }

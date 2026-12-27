@@ -54,6 +54,11 @@ import com.shifamily.pocketagent.core.NativeNavRouteKind
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
+import com.shifamily.pocketagent.core.QuickLookCancelReason
+import com.shifamily.pocketagent.core.QuickLookLimits
+import com.shifamily.pocketagent.core.QuickLookRequest
+import com.shifamily.pocketagent.core.QuickLookResultPayload
+import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
 import com.shifamily.pocketagent.core.WindowTitlePayload
@@ -63,10 +68,13 @@ import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
+import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
+import java.io.File
 import java.util.UUID
 
 /**
@@ -100,13 +108,18 @@ fun InAppWebSheet(
     val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
     var reloadToken by remember(targetUrl) { mutableIntStateOf(0) }
     var activeInkRequest by remember(targetUrl) { mutableStateOf<NativeInkRequest?>(null) }
+    var activeQuickLookRequest by remember(targetUrl) { mutableStateOf<QuickLookRequest?>(null) }
     var sheetControllerRef by remember(targetUrl) { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember(targetUrl) { mutableStateOf<PredictiveBackProgressState?>(null) }
     var navRouteKind by remember(targetUrl) { mutableStateOf(NativeNavRouteKind.OTHER) }
     var windowTitleMachine by remember(targetUrl) {
         mutableStateOf(WindowTitleStateMachine(isLocked = isLockedProvider()))
     }
-    val latestHasNativeModal by rememberUpdatedState(activeInkRequest != null)
+    val sheetQuickLookStaging = remember(context) {
+        QuickLookTempStaging(File(context.cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME))
+    }
+    val sheetCookieMirror = remember(context) { EncryptedSessionCookieMirror(context) }
+    val latestHasNativeModal by rememberUpdatedState(activeInkRequest != null || activeQuickLookRequest != null)
     val hostActivity = context as? FragmentActivity
     val documentScannerLauncher = if (hostActivity != null) {
         rememberDocumentScannerLauncher(
@@ -183,7 +196,7 @@ fun InAppWebSheet(
                             )
                         }
 
-                        activeInkRequest != null || launcher.isActive -> {
+                        activeInkRequest != null || activeQuickLookRequest != null || launcher.isActive -> {
                             sheetControllerRef?.dispatchNativeScanResult(
                                 DocumentScanResultPayload.cancelled(req.requestId, DocumentScanCancelReason.BUSY),
                             )
@@ -191,6 +204,25 @@ fun InAppWebSheet(
 
                         else -> {
                             launcher.launch(req)
+                        }
+                    }
+                } else if (message is BridgeMessage.OpenQuickLook) {
+                    val req = message.request
+                    when {
+                        isLockedProvider() -> {
+                            sheetControllerRef?.dispatchNativeQuickLookResult(
+                                QuickLookResultPayload.cancelled(req.requestId, QuickLookCancelReason.LOCKED),
+                            )
+                        }
+
+                        activeInkRequest != null || activeQuickLookRequest != null -> {
+                            sheetControllerRef?.dispatchNativeQuickLookResult(
+                                QuickLookResultPayload.cancelled(req.requestId, QuickLookCancelReason.BUSY),
+                            )
+                        }
+
+                        else -> {
+                            activeQuickLookRequest = req
                         }
                     }
                 } else if (message is BridgeMessage.Haptic) {
@@ -236,6 +268,7 @@ fun InAppWebSheet(
             keepAwakeManager?.releaseWebOwner(sheetOwnerId)
             sheetControllerRef = null
             activeInkRequest = null
+            activeQuickLookRequest = null
             sheetController.destroy()
         }
     }
@@ -257,6 +290,7 @@ fun InAppWebSheet(
     }
     val sheetBackDecision = remember(
         activeInkRequest,
+        activeQuickLookRequest,
         sheetState.loadError,
         sheetState.swipeBackEnabled,
         sheetState.currentUrl,
@@ -266,7 +300,7 @@ fun InAppWebSheet(
             isLocked = isLockedProvider(),
             hasActiveServer = true,
             hasLoadError = sheetState.loadError != null,
-            hasNativeModal = activeInkRequest != null,
+            hasNativeModal = activeInkRequest != null || activeQuickLookRequest != null,
             swipeBackEnabledFromWeb = sheetState.swipeBackEnabled,
             currentUrl = sheetState.currentUrl ?: targetUrl,
             originGuard = sheetOriginGuard,
@@ -274,6 +308,7 @@ fun InAppWebSheet(
     }
     val sheetExcludeEdgeGestures = remember(
         activeInkRequest,
+        activeQuickLookRequest,
         sheetState.loadError,
         sheetState.swipeBackEnabled,
         sheetState.currentUrl,
@@ -283,7 +318,7 @@ fun InAppWebSheet(
             isLocked = isLockedProvider(),
             hasActiveServer = true,
             hasLoadError = sheetState.loadError != null,
-            hasNativeModal = activeInkRequest != null,
+            hasNativeModal = activeInkRequest != null || activeQuickLookRequest != null,
             swipeBackEnabledFromWeb = sheetState.swipeBackEnabled,
             currentUrl = sheetState.currentUrl ?: targetUrl,
             originGuard = sheetOriginGuard,
@@ -297,7 +332,7 @@ fun InAppWebSheet(
         hapticsManager = effectiveHaptics,
         isLockedProvider = isLockedProvider,
         onProgressChange = { predictiveBackProgress = it },
-        fallbackDismissHandler = if (activeInkRequest == null) {
+        fallbackDismissHandler = if (activeInkRequest == null && activeQuickLookRequest == null) {
             {
                 if (!sheetController.goBackIfPossible()) {
                     onDismiss()
@@ -415,7 +450,26 @@ fun InAppWebSheet(
                     )
                 }
 
-                if (!isLockedProvider() && activeInkRequest == null) {
+                val qlRequest = activeQuickLookRequest
+                if (qlRequest != null && sheetOriginGuard != null && !isLockedProvider()) {
+                    NativeArtifactViewerScreen(
+                        request = qlRequest,
+                        originGuard = sheetOriginGuard,
+                        staging = sheetQuickLookStaging,
+                        cookieHeaderProvider = { origin ->
+                            sheetCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                        isLocked = isLockedProvider(),
+                        onResult = { payload ->
+                            if (activeQuickLookRequest?.requestId == qlRequest.requestId) {
+                                activeQuickLookRequest = null
+                                sheetController.dispatchNativeQuickLookResult(payload)
+                            }
+                        },
+                    )
+                }
+
+                if (!isLockedProvider() && activeInkRequest == null && activeQuickLookRequest == null) {
                     ToastOverlay(
                         toast = toastPresenter.currentToast,
                         isDarkSurface = sheetState.themeSurface.prefersLightStatusBarContent,

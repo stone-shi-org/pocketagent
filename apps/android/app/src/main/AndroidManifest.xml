@@ -13,6 +13,9 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Optional camera hardware for Native Quick Capture; app remains installable on devices without cameras. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
     <application
         android:name=".PocketAgentApplication"
         android:allowBackup="false"
@@ -45,6 +48,11 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="pocketagent" />
             </intent-filter>
+
+            <!-- PA-378: Static Launcher App Shortcuts & Android App Actions capability bindings. -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
 
         <!-- Secondary Split-Screen / Breakout window for Notes, Ink, and Agent sessions on tablets & foldables. -->
@@ -113,6 +121,57 @@
         <receiver
             android:name=".notifications.LiveUpdateDismissReceiver"
             android:exported="false" />
+
+        <!-- PA-378: Scoped FileProvider for artifact viewer Share / Open-With and camera capture temp files. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_provider_paths" />
+        </provider>
+
+        <!-- PA-378: Quick Settings Tile opening zero-load Native Quick Capture (App Lock deferred). -->
+        <service
+            android:name=".capture.QuickCaptureTileService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/tile_quick_capture_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-378: Headless App Actions & Tasker explicit-intent Activity (zero WebView boot, fail-closed App Lock). -->
+        <activity
+            android:name=".actions.PocketAgentAppActionsActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/app_actions_label"
+            android:theme="@style/Theme.PocketAgent.ShareSheet">
+            <intent-filter>
+                <action android:name="com.shifamily.pocketagent.action.CAPTURE" />
+                <action android:name="com.shifamily.pocketagent.action.CHECK_STATUS" />
+                <action android:name="com.shifamily.pocketagent.action.ASK_POCKET_AGENT" />
+                <action android:name="com.shifamily.pocketagent.action.OPEN_QUICK_CAPTURE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- PA-378: Headless Tasker / automation BroadcastReceiver (zero UI, fail-closed App Lock, never auto-approves). -->
+        <receiver
+            android:name=".actions.PocketAgentAppActionsReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.shifamily.pocketagent.action.CAPTURE" />
+                <action android:name="com.shifamily.pocketagent.action.CHECK_STATUS" />
+                <action android:name="com.shifamily.pocketagent.action.ASK_POCKET_AGENT" />
+                <action android:name="com.shifamily.pocketagent.action.OPEN_QUICK_CAPTURE" />
+            </intent-filter>
+        </receiver>
 
         <!-- PA-372: Small (2x2) Jetpack Glance Home Screen widget. -->
         <receiver

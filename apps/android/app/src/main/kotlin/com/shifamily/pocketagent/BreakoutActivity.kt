@@ -85,6 +85,9 @@ import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
+import com.shifamily.pocketagent.core.QuickLookCancelReason
+import com.shifamily.pocketagent.core.QuickLookRequest
+import com.shifamily.pocketagent.core.QuickLookResultPayload
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
@@ -123,6 +126,7 @@ import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
 import com.shifamily.pocketagent.ui.theme.applyWindowTaskTitle
+import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
@@ -346,6 +350,7 @@ private fun BreakoutShellScreen(
 
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
+    var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var showingShortcutHud by remember { mutableStateOf(false) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
@@ -354,7 +359,9 @@ private fun BreakoutShellScreen(
         mutableStateOf(WindowTitleStateMachine(isLocked = app.appLockManager.isLocked))
     }
     val appSearchState by app.appSearchIndexManager.uiState.collectAsState()
-    val latestHasNativeModal by rememberUpdatedState(activeInkRequest != null || showingShortcutHud)
+    val latestHasNativeModal by rememberUpdatedState(
+        activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud,
+    )
 
     val documentScannerLauncher = rememberDocumentScannerLauncher(
         activity = activity,
@@ -515,6 +522,7 @@ private fun BreakoutShellScreen(
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { profileId, epochMs ->
                 app.serverStore.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
+                profile.origin?.let { app.sessionCookieMirror.syncFromCookieManager(it) }
             },
             onBridgeMessage = { message ->
                 when (message) {
@@ -558,7 +566,7 @@ private fun BreakoutShellScreen(
                                 )
                             }
 
-                            activeInkRequest != null || showingShortcutHud || documentScannerLauncher.isActive -> {
+                            activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud || documentScannerLauncher.isActive -> {
                                 webControllerRef?.dispatchNativeScanResult(
                                     DocumentScanResultPayload.cancelled(
                                         req.requestId,
@@ -569,6 +577,33 @@ private fun BreakoutShellScreen(
 
                             else -> {
                                 documentScannerLauncher.launch(req)
+                            }
+                        }
+                    }
+
+                    is BridgeMessage.OpenQuickLook -> {
+                        val req = message.request
+                        when {
+                            app.appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativeQuickLookResult(
+                                    QuickLookResultPayload.cancelled(
+                                        req.requestId,
+                                        QuickLookCancelReason.LOCKED,
+                                    ),
+                                )
+                            }
+
+                            activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud || documentScannerLauncher.isActive -> {
+                                webControllerRef?.dispatchNativeQuickLookResult(
+                                    QuickLookResultPayload.cancelled(
+                                        req.requestId,
+                                        QuickLookCancelReason.BUSY,
+                                    ),
+                                )
+                            }
+
+                            else -> {
+                                activeQuickLookRequest = req
                             }
                         }
                     }
@@ -727,7 +762,7 @@ private fun BreakoutShellScreen(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
                 supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
                 isTerminalFocused = { shellState.isTerminalFocused },
-                isShowingNativeModal = { activeInkRequest != null || showingShortcutHud },
+                isShowingNativeModal = { activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud },
                 isShowingShortcutHud = { showingShortcutHud },
                 dismissShortcutHud = { showingShortcutHud = false },
             ),
@@ -793,6 +828,13 @@ private fun BreakoutShellScreen(
                     NativeInkResultPayload.cancelled(openInk.requestId, NativeInkCancelReason.DISMISSED),
                 )
             }
+            val openQl = activeQuickLookRequest
+            activeQuickLookRequest = null
+            if (openQl != null) {
+                controller.dispatchNativeQuickLookResult(
+                    QuickLookResultPayload.cancelled(openQl.requestId, QuickLookCancelReason.LOCKED),
+                )
+            }
             showingShortcutHud = false
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
@@ -810,6 +852,7 @@ private fun BreakoutShellScreen(
         appLockState.isLocked,
         shellState.loadError,
         activeInkRequest,
+        activeQuickLookRequest,
         showingShortcutHud,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
@@ -819,7 +862,7 @@ private fun BreakoutShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = true,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = activeInkRequest != null || showingShortcutHud,
+            hasNativeModal = activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -829,6 +872,7 @@ private fun BreakoutShellScreen(
         appLockState.isLocked,
         shellState.loadError,
         activeInkRequest,
+        activeQuickLookRequest,
         showingShortcutHud,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
@@ -838,7 +882,7 @@ private fun BreakoutShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = true,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = activeInkRequest != null || showingShortcutHud,
+            hasNativeModal = activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -889,7 +933,7 @@ private fun BreakoutShellScreen(
             .fillMaxSize()
             .background(backgroundColor)
             .onPreviewKeyEvent { keyEvent ->
-                if (activeInkRequest != null || showingShortcutHud) {
+                if (activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud) {
                     false
                 } else {
                     hardwareKeyRouter.handleComposeKeyEvent(
@@ -1190,6 +1234,25 @@ private fun BreakoutShellScreen(
                         controller.dispatchNativeInkResult(
                             NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
                         )
+                    }
+                },
+            )
+        }
+
+        val qlRequest = activeQuickLookRequest
+        if (qlRequest != null && breakoutOriginGuard != null && !appLockState.isLocked) {
+            NativeArtifactViewerScreen(
+                request = qlRequest,
+                originGuard = breakoutOriginGuard,
+                staging = app.quickLookTempStaging,
+                cookieHeaderProvider = { origin ->
+                    app.sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+                isLocked = appLockState.isLocked,
+                onResult = { payload ->
+                    if (activeQuickLookRequest?.requestId == qlRequest.requestId) {
+                        activeQuickLookRequest = null
+                        controller.dispatchNativeQuickLookResult(payload)
                     }
                 },
             )

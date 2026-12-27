@@ -91,6 +91,8 @@ class MainActivity : AppCompatActivity() {
                     appSearchIndexManager = app.appSearchIndexManager,
                     connectivityObserver = app.connectivityObserver,
                     keepAwakeManager = app.keepAwakeManager,
+                    sessionCookieMirror = app.sessionCookieMirror,
+                    quickLookTempStaging = app.quickLookTempStaging,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,

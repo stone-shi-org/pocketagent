@@ -107,6 +107,27 @@ class DeepLinkAndAppLockPolicyTest {
             AppLockAction.ALLOW,
             AppLockPolicy.evaluate(BridgeMessage.OpenNativeInkSheet(NativeInkRequest("ink_lock_1")), isLocked = false),
         )
+        assertEquals(
+            AppLockAction.DENY,
+            AppLockPolicy.evaluate(
+                BridgeMessage.OpenQuickLook(
+                    QuickLookRequest("ql_lock_1", "https://hub.example.com/a.pdf", "a.pdf", "application/pdf", true),
+                ),
+                isLocked = true,
+            ),
+        )
+        assertEquals(
+            AppLockAction.ALLOW,
+            AppLockPolicy.evaluate(
+                BridgeMessage.OpenQuickLook(
+                    QuickLookRequest("ql_lock_1", "https://hub.example.com/a.pdf", "a.pdf", "application/pdf", true),
+                ),
+                isLocked = false,
+            ),
+        )
+        assertFalse(AppLockPolicy.allowsHeadlessExecution(isAppLockEnabled = true, isAppLocked = true))
+        assertTrue(AppLockPolicy.allowsHeadlessExecution(isAppLockEnabled = true, isAppLocked = false))
+        assertTrue(AppLockPolicy.allowsHeadlessExecution(isAppLockEnabled = false, isAppLocked = false))
         assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.ShowToast(NativeToastPayload(NativeToastKind.INFO, "hi")), isLocked = true))
         assertEquals(AppLockAction.DEFER_UNTIL_UNLOCKED, AppLockPolicy.evaluate(BridgeMessage.SetKeepAwake(true), isLocked = true))
         assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(BridgeMessage.SetKeepAwake(false), isLocked = true))

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Per-preview isolated artifact files for NativeArtifactViewerScreen Share / Open-With (wiped on dismiss/lock). -->
+    <cache-path
+        name="quicklook"
+        path="PocketAgentQuickLook/" />
+    <!-- Transient per-shot camera temp JPEGs for NativeQuickCaptureSheet (deleted immediately after reading into RAM). -->
+    <cache-path
+        name="quick_capture_camera"
+        path="quick-capture-camera/" />
+</paths>

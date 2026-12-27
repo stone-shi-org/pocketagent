@@ -9,7 +9,11 @@ import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.QuickLookLimits
+import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.VoiceMemoLimits
+import com.shifamily.pocketagent.core.VoiceMemoStagingStore
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.network.ConnectivityObserver
@@ -20,11 +24,13 @@ import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
+import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Application container owning the encrypted [ServerStore], process-scoped [AppLockManager],
@@ -82,12 +88,22 @@ class PocketAgentApplication : Application() {
     lateinit var connectivityObserver: ConnectivityObserver
         private set
 
+    lateinit var sessionCookieMirror: EncryptedSessionCookieMirror
+        private set
+
+    lateinit var quickLookTempStaging: QuickLookTempStaging
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
         hapticsManager = HapticsManager(this)
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
+        sessionCookieMirror = EncryptedSessionCookieMirror(this)
+        quickLookTempStaging = QuickLookTempStaging(
+            baseDirectory = File(cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME),
+        )
         appLockManager = AppLockManager(this)
         keepAwakeManager = KeepAwakeManager(
             initialState = KeepAwakeState(isLocked = appLockManager.isLocked),
@@ -97,6 +113,14 @@ class PocketAgentApplication : Application() {
             scope = appScope,
             onOnlineStateChanged = { isOnline ->
                 keepAwakeManager.setNetworkConnected(isOnline)
+                if (isOnline && !appLockManager.isLocked && ::captureQueueCoordinator.isInitialized) {
+                    appScope.launch(Dispatchers.IO) {
+                        val active = serverStore.activeProfile
+                        if (active != null && captureQueueCoordinator.store.pendingCount(active.id) > 0) {
+                            captureQueueCoordinator.flushProfileNow(active)
+                        }
+                    }
+                }
             },
         ).also { it.start() }
         appSearchIndexManager = AppSearchIndexManager(this)
@@ -115,6 +139,7 @@ class PocketAgentApplication : Application() {
         captureQueueCoordinator = CaptureQueueCoordinator(
             context = this,
             serverStore = serverStore,
+            cookieMirror = sessionCookieMirror,
         )
         nativePushCoordinator = NativePushCoordinator(
             context = this,
@@ -127,14 +152,28 @@ class PocketAgentApplication : Application() {
         )
         lastRouteStore = LastRouteStore()
 
-        // Immediately abandon AudioFocus, clear Live Updates, redact Glance widgets,
-        // release FLAG_KEEP_SCREEN_ON, gate local AppSearch indexing, and pause/redact live SSE
-        // notifications whenever App Lock engages.
+        // Sweep stale orphaned voice memo staging files, camera temp files, and Quick Look
+        // preview dirs left behind if the process was killed unexpectedly.
+        appScope.launch(Dispatchers.IO) {
+            VoiceMemoStagingStore(
+                stagingDirectory = File(noBackupFilesDir, "capture-queue/${VoiceMemoLimits.STAGING_SUBDIRECTORY_NAME}"),
+            ).pruneStaleFiles()
+            quickLookTempStaging.pruneStaleDirectories()
+            File(cacheDir, "quick-capture-camera").deleteRecursively()
+        }
+
+        // Immediately abandon AudioFocus, clear Live Updates, wipe transient artifact preview
+        // temp files, redact Glance widgets, release FLAG_KEEP_SCREEN_ON, gate local AppSearch
+        // indexing, and pause/redact live SSE notifications whenever App Lock engages.
         appScope.launch {
             appLockManager.uiState.collect { state ->
                 if (state.isLocked) {
                     audioFocusManager.releaseAll()
                     liveUpdateNotificationManager.clearAll()
+                    appScope.launch(Dispatchers.IO) {
+                        quickLookTempStaging.cleanupAll()
+                        File(cacheDir, "quick-capture-camera").deleteRecursively()
+                    }
                 }
                 keepAwakeManager.setLocked(state.isLocked)
                 nativePushCoordinator.onAppLockChanged(state.isLocked)

@@ -8,6 +8,9 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import com.shifamily.pocketagent.core.CaptureAttachmentPayload
+import com.shifamily.pocketagent.core.CaptureDeliveryResult
+import com.shifamily.pocketagent.core.CaptureDestination
 import com.shifamily.pocketagent.core.CaptureDraft
 import com.shifamily.pocketagent.core.CaptureFlushReport
 import com.shifamily.pocketagent.core.CaptureHostOption
@@ -16,7 +19,10 @@ import com.shifamily.pocketagent.core.CaptureRequestBuilder
 import com.shifamily.pocketagent.core.CaptureTargetMetadataParser
 import com.shifamily.pocketagent.core.CaptureVaultOption
 import com.shifamily.pocketagent.core.EnqueueCaptureResult
+import com.shifamily.pocketagent.core.HeadlessTargetHints
+import com.shifamily.pocketagent.core.HeadlessTargetHintsProvider
 import com.shifamily.pocketagent.core.HttpCaptureTransport
+import com.shifamily.pocketagent.core.HttpRequest
 import com.shifamily.pocketagent.core.OfflineCaptureQueueStore
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.PushCookieFilter
@@ -24,7 +30,14 @@ import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.ServerURLNormalizer
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
+import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -51,12 +64,27 @@ data class CaptureBatchFlushOutcome(
  * All files live under `context.noBackupFilesDir` (excluded from Android Auto Backup and
  * device transfer). Never logs note text, URLs, prompts, or session cookies.
  */
+/** Live, memory-only Pocket Agent chat option shown in NativeQuickCaptureSheet (never persisted). */
+data class NativeCaptureChatOption(
+    val id: String,
+    val label: String,
+)
+
+/** Outcome of zero-load NativeQuickCaptureSheet direct-upload-or-offline-queue submission. */
+sealed class DirectCaptureSubmitOutcome {
+    data class Sent(val toastMessage: String, val deduplicated: Boolean) : DirectCaptureSubmitOutcome()
+    data class QueuedOffline(val toastMessage: String, val needsAuth: Boolean) : DirectCaptureSubmitOutcome()
+    data class Failed(val errorMessage: String) : DirectCaptureSubmitOutcome()
+}
+
 class CaptureQueueCoordinator(
     context: Context,
     private val serverStore: ServerStore,
+    private val cookieMirror: EncryptedSessionCookieMirror = EncryptedSessionCookieMirror(context),
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val json = Json { ignoreUnknownKeys = true }
 
     val store = OfflineCaptureQueueStore(
         queueDir = File(appContext.noBackupFilesDir, "capture-queue"),
@@ -64,6 +92,16 @@ class CaptureQueueCoordinator(
     val metadataCache = CaptureTargetMetadataCache(
         cacheFile = File(appContext.noBackupFilesDir, "capture-targets.json"),
     )
+
+    val headlessTargetHintsProvider: HeadlessTargetHintsProvider = HeadlessTargetHintsProvider { profileId ->
+        val cached = metadataCache.get(profileId)
+        HeadlessTargetHints(
+            hosts = cached.hosts,
+            vaultsByHostKey = cached.vaultsByHostKey,
+            lastHostId = cached.lastHostId,
+            lastVaultIdByHostKey = cached.lastVaultIdByHostKey,
+        )
+    }
 
     private val httpTransport = OkHttpSameOriginTransport()
     private val captureTransport = HttpCaptureTransport(
@@ -81,13 +119,171 @@ class CaptureQueueCoordinator(
         _queueCounts.value = store.scopedCounts(serverStore.activeProfileId)
     }
 
-    fun sessionCookieHeaderFor(origin: Origin): String? {
-        val raw = try {
-            CookieManager.getInstance().getCookie(origin.serialized)
-        } catch (_: Exception) {
-            null
+    fun sessionCookieHeaderFor(origin: Origin): String? =
+        cookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+
+    /**
+     * Zero-load direct upload via OkHttp (`SameOriginRedirect`, Keystore-mirrored cookies)
+     * when online, falling back seamlessly to atomic [OfflineCaptureQueueStore] + WorkManager
+     * when offline, unreachable, transiently failing, or awaiting sign-in.
+     *
+     * Preserves any partial upload progress (`uploadedAttachmentIds`, `resolvedPlannerChatId`)
+     * into the queued item so retries remain strictly idempotent.
+     */
+    suspend fun submitDirectlyOrQueue(
+        profile: ServerProfile,
+        hostId: String?,
+        vaultId: String?,
+        plannerChatId: String?,
+        destination: CaptureDestination,
+        urlString: String?,
+        text: String,
+        title: String?,
+        attachments: List<CaptureAttachmentPayload>,
+    ): DirectCaptureSubmitOutcome = withContext(Dispatchers.IO) {
+        val captureUuid = java.util.UUID.randomUUID().toString()
+        val captureId = "android-${captureUuid.lowercase()}"
+        metadataCache.rememberSelection(profile.id, hostId, vaultId)
+
+        val delivery = captureTransport.send(
+            profile = profile,
+            hostId = hostId,
+            vaultId = vaultId,
+            plannerChatId = plannerChatId,
+            destination = destination,
+            captureId = captureId,
+            urlString = urlString,
+            text = text,
+            title = title,
+            attachments = attachments,
+        )
+
+        when (delivery) {
+            CaptureDeliveryResult.Succeeded -> {
+                DirectCaptureSubmitOutcome.Sent(
+                    toastMessage = destination.shortSuccessToast,
+                    deduplicated = false,
+                )
+            }
+
+            CaptureDeliveryResult.Deduplicated -> {
+                val toast = if (destination == CaptureDestination.NOTES_CLIP) {
+                    "Already clipped in Notes"
+                } else {
+                    "Already saved"
+                }
+                DirectCaptureSubmitOutcome.Sent(
+                    toastMessage = toast,
+                    deduplicated = true,
+                )
+            }
+
+            is CaptureDeliveryResult.ConnectivityFailure,
+            is CaptureDeliveryResult.Retryable,
+            is CaptureDeliveryResult.NeedsAuth,
+            -> {
+                val isNeedsAuth = delivery is CaptureDeliveryResult.NeedsAuth
+                val progress = when (delivery) {
+                    is CaptureDeliveryResult.ConnectivityFailure -> delivery.progress
+                    is CaptureDeliveryResult.Retryable -> delivery.progress
+                    is CaptureDeliveryResult.NeedsAuth -> delivery.progress
+                }
+                val queuedAttachments = attachments.mapIndexed { idx, att ->
+                    val uploadedId = if (progress.clearStagedAttachmentIds) {
+                        null
+                    } else {
+                        progress.uploadedAttachmentIds[idx] ?: att.uploadedAttachmentId
+                    }
+                    att.copy(uploadedAttachmentId = uploadedId)
+                }
+                val draft = CaptureDraft(
+                    id = captureUuid,
+                    captureId = captureId,
+                    profileId = profile.id,
+                    hostId = hostId,
+                    vaultId = vaultId,
+                    plannerChatId = progress.resolvedPlannerChatId ?: plannerChatId,
+                    destination = destination,
+                    urlString = urlString,
+                    text = text,
+                    title = title,
+                    attachments = queuedAttachments,
+                    originSerialized = profile.origin?.serialized,
+                    serverLabel = profile.name,
+                )
+                when (val enq = enqueueAndSchedule(draft)) {
+                    is EnqueueCaptureResult.Enqueued -> DirectCaptureSubmitOutcome.QueuedOffline(
+                        toastMessage = if (isNeedsAuth) {
+                            "Saved offline — sign in to sync"
+                        } else {
+                            "Saved offline — will send when online"
+                        },
+                        needsAuth = isNeedsAuth,
+                    )
+
+                    is EnqueueCaptureResult.Deduplicated -> DirectCaptureSubmitOutcome.QueuedOffline(
+                        toastMessage = "Already queued offline",
+                        needsAuth = isNeedsAuth,
+                    )
+
+                    is EnqueueCaptureResult.Rejected -> DirectCaptureSubmitOutcome.Failed(
+                        errorMessage = enq.reason.userMessage,
+                    )
+                }
+            }
+
+            is CaptureDeliveryResult.PermanentFailure -> {
+                DirectCaptureSubmitOutcome.Failed(errorMessage = delivery.message)
+            }
         }
-        return PushCookieFilter.extractSessionCookieHeader(raw)
+    }
+
+    /**
+     * Loads live Pocket Agent chats strictly in memory for optional existing-chat targeting
+     * in `NativeQuickCaptureSheet`. Never persisted to disk.
+     */
+    suspend fun loadLivePlannerChats(
+        profile: ServerProfile,
+        hostId: String?,
+    ): List<NativeCaptureChatOption> = withContext(Dispatchers.IO) {
+        val origin = profile.origin ?: return@withContext emptyList()
+        val cookie = sessionCookieHeaderFor(origin) ?: return@withContext emptyList()
+        val base = try {
+            ServerURLNormalizer.normalize(profile.urlString)
+        } catch (_: Exception) {
+            return@withContext emptyList()
+        }
+        val req = HttpRequest(
+            url = "$base${CaptureRequestBuilder.hostPrefix(hostId)}/api/planner/chats",
+            method = "GET",
+            headers = mapOf(
+                "Accept" to "application/json",
+                "Cookie" to cookie,
+            ),
+        )
+        try {
+            val resp = httpTransport.execute(req)
+            if (resp.statusCode !in 200..299) return@withContext emptyList()
+            val root = json.parseToJsonElement(resp.body.toString(Charsets.UTF_8))
+            val arr = when (root) {
+                is JsonArray -> root
+                is JsonObject -> (root["chats"] as? JsonArray) ?: return@withContext emptyList()
+                else -> return@withContext emptyList()
+            }
+            arr.take(15).mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim()?.ifEmpty { null }
+                    ?: return@mapNotNull null
+                val title = (obj["title"] as? JsonPrimitive)?.contentOrNull?.trim()?.ifEmpty { null }
+                val wsName = (obj["workspaceName"] as? JsonPrimitive)?.contentOrNull?.trim()?.ifEmpty { null }
+                NativeCaptureChatOption(
+                    id = id,
+                    label = (title ?: wsName ?: "Pocket Agent Chat").take(80),
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     /**
@@ -167,53 +363,66 @@ class CaptureQueueCoordinator(
     }
 
     /** Loads Hub hosts live (updating backup-excluded cache) or falls back to cached labels when offline. */
-    suspend fun loadHubHosts(profile: ServerProfile): List<CaptureHostOption> = withContext(Dispatchers.IO) {
-        if (profile.kind != ServerKind.HUB) return@withContext emptyList()
-        val cached = metadataCache.get(profile.id).hosts
-        val origin = profile.origin ?: return@withContext cached
-        val cookie = sessionCookieHeaderFor(origin) ?: return@withContext cached
-        val req = CaptureRequestBuilder.listHubHostsRequest(profile.urlString, cookie) ?: return@withContext cached
-        try {
-            val resp = httpTransport.execute(req)
-            if (resp.statusCode in 200..299) {
-                val parsed = CaptureTargetMetadataParser.parseHubHosts(resp.body.toString(Charsets.UTF_8))
-                metadataCache.updateHosts(profile.id, parsed)
-                parsed
-            } else {
-                cached
-            }
-        } catch (_: Exception) {
-            cached
-        }
-    }
+    suspend fun loadHubHosts(profile: ServerProfile): List<CaptureHostOption> =
+        loadHubHostsWithStatus(profile).first
 
-    /** Loads Notes vaults live (updating backup-excluded cache) or falls back to cached vaults when offline. */
-    suspend fun loadVaults(profile: ServerProfile, hostId: String?): List<CaptureVaultOption> =
+    /** Loads Hub hosts returning `(hosts, fetchedLive)` so callers know whether the server responded live. */
+    suspend fun loadHubHostsWithStatus(profile: ServerProfile): Pair<List<CaptureHostOption>, Boolean> =
         withContext(Dispatchers.IO) {
-            val cached = metadataCache.get(profile.id).vaultsByHostKey[hostId.orEmpty()].orEmpty()
-            val origin = profile.origin ?: return@withContext cached
-            val cookie = sessionCookieHeaderFor(origin) ?: return@withContext cached
-            val req = CaptureRequestBuilder.listVaultsRequest(profile.urlString, hostId, cookie)
-                ?: return@withContext cached
+            if (profile.kind != ServerKind.HUB) return@withContext emptyList<CaptureHostOption>() to true
+            val cached = metadataCache.get(profile.id).hosts
+            val origin = profile.origin ?: return@withContext cached to false
+            val cookie = sessionCookieHeaderFor(origin) ?: return@withContext cached to false
+            val req = CaptureRequestBuilder.listHubHostsRequest(profile.urlString, cookie)
+                ?: return@withContext cached to false
             try {
                 val resp = httpTransport.execute(req)
                 if (resp.statusCode in 200..299) {
-                    val parsed = CaptureTargetMetadataParser.parseVaults(resp.body.toString(Charsets.UTF_8))
-                    metadataCache.updateVaults(profile.id, hostId, parsed)
-                    parsed
+                    val parsed = CaptureTargetMetadataParser.parseHubHosts(resp.body.toString(Charsets.UTF_8))
+                    metadataCache.updateHosts(profile.id, parsed)
+                    parsed to true
                 } else {
-                    cached
+                    cached to false
                 }
             } catch (_: Exception) {
-                cached
+                cached to false
             }
         }
+
+    /** Loads Notes vaults live (updating backup-excluded cache) or falls back to cached vaults when offline. */
+    suspend fun loadVaults(profile: ServerProfile, hostId: String?): List<CaptureVaultOption> =
+        loadVaultsWithStatus(profile, hostId).first
+
+    /** Loads Notes vaults returning `(vaults, fetchedLive)` so callers know whether the server responded live. */
+    suspend fun loadVaultsWithStatus(
+        profile: ServerProfile,
+        hostId: String?,
+    ): Pair<List<CaptureVaultOption>, Boolean> = withContext(Dispatchers.IO) {
+        val cached = metadataCache.get(profile.id).vaultsByHostKey[hostId.orEmpty()].orEmpty()
+        val origin = profile.origin ?: return@withContext cached to false
+        val cookie = sessionCookieHeaderFor(origin) ?: return@withContext cached to false
+        val req = CaptureRequestBuilder.listVaultsRequest(profile.urlString, hostId, cookie)
+            ?: return@withContext cached to false
+        try {
+            val resp = httpTransport.execute(req)
+            if (resp.statusCode in 200..299) {
+                val parsed = CaptureTargetMetadataParser.parseVaults(resp.body.toString(Charsets.UTF_8))
+                metadataCache.updateVaults(profile.id, hostId, parsed)
+                parsed to true
+            } else {
+                cached to false
+            }
+        } catch (_: Exception) {
+            cached to false
+        }
+    }
 
     fun onAuthenticated(authenticated: Boolean, profile: ServerProfile?) {
         val target = profile ?: serverStore.activeProfile
         if (authenticated && target != null) {
+            target.origin?.let { cookieMirror.syncFromCookieManager(it) }
             scope.launch {
-                // Warm non-secret vault/host targets for instant offline Share Sheet capture.
+                // Warm non-secret vault/host targets for instant offline Share Sheet & Quick Capture.
                 if (target.kind == ServerKind.HUB) {
                     val hosts = loadHubHosts(target)
                     val preferredHost = hosts.firstOrNull { it.online }?.hostId ?: hosts.firstOrNull()?.hostId
@@ -229,6 +438,7 @@ class CaptureQueueCoordinator(
                 }
             }
         } else if (!authenticated && target != null) {
+            target.origin?.let { cookieMirror.clearOrigin(it) }
             scope.launch {
                 metadataCache.clearProfile(target.id)
                 refreshCounts()
@@ -248,6 +458,14 @@ class CaptureQueueCoordinator(
     }
 
     fun onServerOriginChanged(previousProfile: ServerProfile) {
+        previousProfile.origin?.let { prevOrigin ->
+            val stillReferenced = serverStore.profiles.any {
+                it.id != previousProfile.id && it.origin == prevOrigin
+            }
+            if (!stillReferenced) {
+                cookieMirror.clearOrigin(prevOrigin)
+            }
+        }
         scope.launch {
             store.detachItemsFromServer(
                 profileId = previousProfile.id,
@@ -261,6 +479,14 @@ class CaptureQueueCoordinator(
     }
 
     fun onServerDeleted(profile: ServerProfile) {
+        profile.origin?.let { deletedOrigin ->
+            val stillReferenced = serverStore.profiles.any {
+                it.id != profile.id && it.origin == deletedOrigin
+            }
+            if (!stillReferenced) {
+                cookieMirror.clearOrigin(deletedOrigin)
+            }
+        }
         scope.launch {
             store.detachItemsFromServer(
                 profileId = profile.id,

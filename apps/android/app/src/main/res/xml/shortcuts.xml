@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="native_quick_capture"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_quick_capture_short"
+        android:shortcutLongLabel="@string/shortcut_quick_capture_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.shifamily.pocketagent"
+            android:targetClass="com.shifamily.pocketagent.MainActivity"
+            android:data="pocketagent://native-capture" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="open_agents"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_agents_short"
+        android:shortcutLongLabel="@string/shortcut_agents_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.shifamily.pocketagent"
+            android:targetClass="com.shifamily.pocketagent.MainActivity"
+            android:data="pocketagent://agents" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="open_notes"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_notes_short"
+        android:shortcutLongLabel="@string/shortcut_notes_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.shifamily.pocketagent"
+            android:targetClass="com.shifamily.pocketagent.MainActivity"
+            android:data="pocketagent://notes" />
+    </shortcut>
+
+    <!-- Android App Actions: Create a note headlessly into PocketAgent Daily Note / Inbox / Clip. -->
+    <capability android:name="actions.intent.CREATE_NOTE">
+        <intent
+            android:action="com.shifamily.pocketagent.action.CAPTURE"
+            android:targetPackage="com.shifamily.pocketagent"
+            android:targetClass="com.shifamily.pocketagent.actions.PocketAgentAppActionsActivity">
+            <parameter
+                android:name="note.text"
+                android:key="text" />
+        </intent>
+    </capability>
+
+    <!-- Android App Actions: Open PocketAgent instant Quick Capture. -->
+    <capability android:name="actions.intent.OPEN_APP_FEATURE">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.shifamily.pocketagent"
+            android:targetClass="com.shifamily.pocketagent.MainActivity"
+            android:data="pocketagent://native-capture" />
+    </capability>
+</shortcuts>

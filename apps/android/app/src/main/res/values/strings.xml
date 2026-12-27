@@ -5,4 +5,12 @@
     <string name="widget_small_description">Shows pending approvals and running agents at a glance.</string>
     <string name="widget_medium_label">PocketAgent Status (Medium)</string>
     <string name="widget_medium_description">Shows agent counts, host status, and quick links to Agents and Capture.</string>
+    <string name="tile_quick_capture_label">Quick Capture</string>
+    <string name="shortcut_quick_capture_short">Quick Capture</string>
+    <string name="shortcut_quick_capture_long">Quick Capture &amp; Voice Memo</string>
+    <string name="shortcut_agents_short">Agents</string>
+    <string name="shortcut_agents_long">Open PocketAgent Agents</string>
+    <string name="shortcut_notes_short">Notes</string>
+    <string name="shortcut_notes_long">Open PocketAgent Notes</string>
+    <string name="app_actions_label">PocketAgent Actions</string>
 </resources>

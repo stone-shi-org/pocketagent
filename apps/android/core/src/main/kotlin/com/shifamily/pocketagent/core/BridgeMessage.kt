@@ -124,6 +124,31 @@ data class BridgeCapabilities(
             documentScanner = supportsDocumentScanner,
             spotlight = supportsSpotlight,
         )
+
+        /**
+         * Capabilities active in Android Phase 4B (PA-378): adds in-app PDF/Image Viewer +
+         * Jetpack Ink Markup (`quickLook = true`).
+         */
+        fun forAndroidPhase4B(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+            supportsDocumentScanner: Boolean = true,
+            supportsSpotlight: Boolean = true,
+            supportsQuickLook: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase3D(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+            supportsNativeChrome = supportsNativeChrome,
+            supportsDocumentScanner = supportsDocumentScanner,
+            supportsSpotlight = supportsSpotlight,
+        ).copy(
+            quickLook = supportsQuickLook,
+        )
     }
 }
 
@@ -200,6 +225,7 @@ enum class BridgeMessageKind(val wireType: String) {
     SYNC_VOICE_STATE("syncVoiceState"),
     OPEN_DOCUMENT_SCANNER("openDocumentScanner"),
     SYNC_SPOTLIGHT_ITEMS("syncSpotlightItems"),
+    OPEN_QUICK_LOOK("openQuickLook"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -288,6 +314,10 @@ sealed class BridgeMessage {
 
     data class SyncSpotlightItems(val request: AppSearchSyncRequest) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_SPOTLIGHT_ITEMS
+    }
+
+    data class OpenQuickLook(val request: QuickLookRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_QUICK_LOOK
     }
 }
 
@@ -762,6 +792,16 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.SyncSpotlightItems(AppSearchRequestValidator.decodeRequest(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.OPEN_QUICK_LOOK.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.OpenQuickLook(QuickLookRequestValidator.decode(obj, originGuard)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

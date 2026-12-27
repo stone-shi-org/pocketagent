@@ -305,6 +305,8 @@ data class CaptureSubmissionInput(
     val noteText: String = "",
     val titleText: String = "",
     val attachments: List<ShareAttachmentInput> = emptyList(),
+    val isExistingChat: Boolean = false,
+    val isRecordingVoiceMemo: Boolean = false,
 )
 
 /** Explicit reason a Share Capture submission cannot proceed without dropping or violating data. */
@@ -370,14 +372,25 @@ object CaptureDestinationPolicy {
         -> true
     }
 
-    fun supportsDedicatedTitle(destination: CaptureDestination): Boolean = when (destination) {
-        CaptureDestination.INBOX_NOTE,
-        CaptureDestination.POCKET_AGENT,
-        -> true
-
+    fun supportsDedicatedTitle(
+        destination: CaptureDestination,
+        isExistingChat: Boolean = false,
+    ): Boolean = when (destination) {
+        CaptureDestination.INBOX_NOTE -> true
+        CaptureDestination.POCKET_AGENT -> !isExistingChat
         CaptureDestination.DAILY_NOTE,
         CaptureDestination.NOTES_CLIP,
         -> false
+    }
+
+    fun remainingAttachmentSlots(
+        stagedFileCount: Int,
+        hasVoiceMemo: Boolean,
+        destination: CaptureDestination,
+    ): Int {
+        if (!supportsAttachments(destination)) return 0
+        val used = maxOf(0, stagedFileCount) + if (hasVoiceMemo) 1 else 0
+        return maxOf(0, SharePayloadExtractor.MAX_ATTACHMENTS - used)
     }
 
     fun validate(input: CaptureSubmissionInput): CaptureSubmissionValidation {
@@ -387,18 +400,19 @@ object CaptureDestinationPolicy {
         if (!input.hasServerProfile) {
             return CaptureSubmissionValidation.Blocked(CaptureSubmissionBlocker.NoServerConfigured)
         }
-        if (!supportsAttachments(input.destination) && input.attachments.isNotEmpty()) {
+        val effectiveAttachmentCount = input.attachments.size + if (input.isRecordingVoiceMemo) 1 else 0
+        if (!supportsAttachments(input.destination) && effectiveAttachmentCount > 0) {
             return CaptureSubmissionValidation.Blocked(
                 CaptureSubmissionBlocker.AttachmentsUnsupportedByDestination(
                     destination = input.destination,
-                    attachmentCount = input.attachments.size,
+                    attachmentCount = effectiveAttachmentCount,
                 ),
             )
         }
-        if (input.attachments.size > SharePayloadExtractor.MAX_ATTACHMENTS) {
+        if (effectiveAttachmentCount > SharePayloadExtractor.MAX_ATTACHMENTS) {
             return CaptureSubmissionValidation.Blocked(
                 CaptureSubmissionBlocker.TooManyAttachments(
-                    count = input.attachments.size,
+                    count = effectiveAttachmentCount,
                     maxAllowed = SharePayloadExtractor.MAX_ATTACHMENTS,
                 ),
             )
@@ -455,7 +469,11 @@ object CaptureDestinationPolicy {
             CaptureDestination.INBOX_NOTE,
             CaptureDestination.POCKET_AGENT,
             -> {
-                val dedicatedTitle = if (supportsDedicatedTitle(input.destination)) normalizedTitle else null
+                val dedicatedTitle = if (supportsDedicatedTitle(input.destination, input.isExistingChat)) {
+                    normalizedTitle
+                } else {
+                    null
+                }
                 val composedBody = if (resolvedUrl != null) {
                     SharePayloadExtractor.composeBodyText(
                         urlString = resolvedUrl,
@@ -463,13 +481,16 @@ object CaptureDestinationPolicy {
                         userNote = trimmedNote,
                         title = normalizedTitle,
                     )
-                } else if (!supportsDedicatedTitle(input.destination) && normalizedTitle != null) {
+                } else if (!supportsDedicatedTitle(input.destination, input.isExistingChat) && normalizedTitle != null) {
                     if (trimmedNote.isEmpty()) normalizedTitle else "$normalizedTitle\n\n$trimmedNote"
                 } else {
                     trimmedNote
                 }
 
-                val hasAny = composedBody.isNotEmpty() || resolvedUrl != null || input.attachments.isNotEmpty()
+                val hasAny = composedBody.isNotEmpty() ||
+                    resolvedUrl != null ||
+                    input.attachments.isNotEmpty() ||
+                    input.isRecordingVoiceMemo
                 if (!hasAny) {
                     return CaptureSubmissionValidation.Blocked(CaptureSubmissionBlocker.EmptyContent)
                 }
@@ -480,7 +501,7 @@ object CaptureDestinationPolicy {
                         urlString = resolvedUrl,
                         bodyText = composedBody,
                         title = dedicatedTitle,
-                        attachmentCount = input.attachments.size,
+                        attachmentCount = effectiveAttachmentCount,
                     ),
                 )
             }

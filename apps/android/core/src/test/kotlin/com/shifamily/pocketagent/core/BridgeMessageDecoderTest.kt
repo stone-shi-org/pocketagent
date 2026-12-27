@@ -187,6 +187,45 @@ class BridgeMessageDecoderTest {
             BridgeDecodeResult.Failure(BridgeMessageError.PayloadTooLarge),
             BridgeMessageDecoder.decode(huge, allowedFrame, guard),
         )
+
+        // Valid Phase 4B openQuickLook message & strict validation
+        val validQl = BridgeMessageDecoder.decode(
+            """{"type":"openQuickLook","requestId":"ql_1","url":"/api/attachments/att_1","filename":"slides.pdf","mimeType":"application/pdf","allowMarkup":true}""",
+            allowedFrame,
+            guard,
+        )
+        assertEquals(
+            BridgeDecodeResult.Success(
+                BridgeMessage.OpenQuickLook(
+                    QuickLookRequest(
+                        requestId = "ql_1",
+                        url = "https://hub.example.com/api/attachments/att_1",
+                        filename = "slides.pdf",
+                        mimeType = "application/pdf",
+                        allowMarkup = true,
+                    ),
+                ),
+            ),
+            validQl,
+        )
+        // Cross-origin openQuickLook rejected
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.UnauthorizedOrigin),
+            BridgeMessageDecoder.decode(
+                """{"type":"openQuickLook","requestId":"ql_2","url":"https://evil.example.com/x.pdf","filename":"x.pdf","mimeType":"application/pdf"}""",
+                allowedFrame,
+                guard,
+            ),
+        )
+        // Disallowed MIME openQuickLook rejected
+        assertEquals(
+            BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("mimeType")),
+            BridgeMessageDecoder.decode(
+                """{"type":"openQuickLook","requestId":"ql_3","url":"/api/x.html","filename":"x.html","mimeType":"text/html"}""",
+                allowedFrame,
+                guard,
+            ),
+        )
     }
 
     @Test

@@ -6,6 +6,7 @@
     <cloud-backup disableIfNoEncryptionCapabilities="true">
         <exclude domain="sharedpref" path="pocketagent_tink_keyset_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_push_tink_keyset_prefs.xml" />
+        <exclude domain="sharedpref" path="pocketagent_cookie_tink_keyset_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_applock_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_appsearch_prefs.xml" />
         <exclude domain="file" path="." />
@@ -16,6 +17,7 @@
     <device-transfer>
         <exclude domain="sharedpref" path="pocketagent_tink_keyset_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_push_tink_keyset_prefs.xml" />
+        <exclude domain="sharedpref" path="pocketagent_cookie_tink_keyset_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_applock_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_appsearch_prefs.xml" />
         <exclude domain="file" path="." />
