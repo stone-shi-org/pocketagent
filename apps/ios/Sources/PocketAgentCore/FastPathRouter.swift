@@ -79,6 +79,11 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
         name: String,
         initialNotePath: String? = nil
     )
+    case docWorkspace(
+        workspaceID: String,
+        hostID: String?,
+        name: String
+    )
 
     public var id: String {
         switch self {
@@ -92,6 +97,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
             return "conv:\(hostID ?? "local"):\(conversationID)"
         case .notesVault(let vaultID, let hostID, _, _):
             return "vault:\(hostID ?? "local"):\(vaultID)"
+        case .docWorkspace(let workspaceID, let hostID, _):
+            return "docws:\(hostID ?? "local"):\(workspaceID)"
         }
     }
 
@@ -101,7 +108,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
              .codingSession(_, let hostID, _, _, _, _, _),
              .terminalSession(_, let hostID, _, _, _, _, _, _),
              .conversation(_, let hostID, _, _, _),
-             .notesVault(_, let hostID, _, _):
+             .notesVault(_, let hostID, _, _),
+             .docWorkspace(_, let hostID, _):
             return hostID
         }
     }
@@ -123,6 +131,9 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
         case .notesVault(_, _, let name, _):
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "Notes Vault" : trimmed
+        case .docWorkspace(_, _, let name):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Document Workspace" : trimmed
         }
     }
 
@@ -144,6 +155,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
             return hostID.map { "\($0) · \(base)" } ?? base
         case .notesVault(_, let hostID, _, _):
             return hostID.map { "\($0) · Notes Vault" } ?? "Notes Vault"
+        case .docWorkspace(_, let hostID, _):
+            return hostID.map { "\($0) · Document Workspace" } ?? "Document Workspace"
         }
     }
 
@@ -166,6 +179,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
                 )
             }
             return FastPathRouteBuilder.notesVaultHash(vaultID: vaultID, hostID: hostID)
+        case .docWorkspace(_, let hostID, _):
+            return FastPathRouteBuilder.homeHash(hostID: hostID)
         }
     }
 
@@ -201,7 +216,7 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
                 kind: .plannerChat,
                 initialTab: .artifacts
             )
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .docWorkspace:
             return nil
         }
     }
@@ -218,6 +233,11 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
 
     public var isNotesVault: Bool {
         if case .notesVault = self { return true }
+        return false
+    }
+
+    public var isDocWorkspace: Bool {
+        if case .docWorkspace = self { return true }
         return false
     }
 

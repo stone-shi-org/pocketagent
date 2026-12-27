@@ -2543,6 +2543,37 @@ public final class NativeNotesBrowserStore: ObservableObject {
         errorMessage = nil
     }
 
+    /// Synchronizes an in-memory quick-editor save (`PA-402`) back into the currently
+    /// open `activeDocument` and updates the opt-in offline cache if enabled.
+    public func applyQuickEditorSave(
+        path: String,
+        content: String,
+        version: String,
+        size: Int,
+        mtimeMs: Double,
+        profile: ServerProfile
+    ) {
+        guard !isLocked, var current = activeDocument, current.path == path else { return }
+        let parsedFM = NativeNoteMarkdownParser.parseFrontmatter(from: content).frontmatter
+        current.content = content
+        current.version = version
+        current.size = size
+        current.mtimeMs = mtimeMs
+        current.frontmatter = parsedFM
+        current.title = parsedFM.title ?? NativeNotesPathPolicy.displayTitle(for: path)
+        current.mastery = parsedFM.mastery ?? current.mastery
+        current.lastReviewed = parsedFM.lastReviewed ?? current.lastReviewed
+        current.nextReview = parsedFM.nextReview ?? current.nextReview
+        current.track = parsedFM.track ?? current.track
+        current.trackTitle = parsedFM.trackTitle ?? current.trackTitle
+        current.isOfflineFallback = false
+        activeDocument = current
+        conflictBannerMessage = nil
+        errorMessage = nil
+        statusBannerMessage = "Saved \(current.name)."
+        persistToOptInCacheIfEnabled(current, profile: profile)
+    }
+
     // MARK: - Open Vault & Load Tree (Online with Seamless Offline Fallback)
 
     public func openVault(

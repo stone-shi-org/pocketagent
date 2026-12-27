@@ -29,6 +29,8 @@ public struct AttentionInboxView: View {
     public let onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)?
     public let onOpenDeviceApproval: (() -> Void)?
     public let onStartFlashcardStudy: ((String, String, String?, String?) -> Void)?
+    public let onOpenImportTriage: ((String, String, String?) -> Void)?
+    public let defaultImportVault: (vaultID: String, vaultName: String, hostID: String?)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
 
@@ -47,6 +49,8 @@ public struct AttentionInboxView: View {
         onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)? = nil,
         onOpenDeviceApproval: (() -> Void)? = nil,
         onStartFlashcardStudy: ((String, String, String?, String?) -> Void)? = nil,
+        onOpenImportTriage: ((String, String, String?) -> Void)? = nil,
+        defaultImportVault: (vaultID: String, vaultName: String, hostID: String?)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
     ) {
@@ -61,6 +65,8 @@ public struct AttentionInboxView: View {
         self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenDeviceApproval = onOpenDeviceApproval
         self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenImportTriage = onOpenImportTriage
+        self.defaultImportVault = defaultImportVault
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
     }
@@ -111,6 +117,22 @@ public struct AttentionInboxView: View {
                         .disabled(appLock.isLocked || profile == nil)
                         .accessibilityLabel("Approve Device (PA-224)")
                         .accessibilityIdentifier("inbox.approveDeviceButton")
+                    }
+
+                    if let onOpenImportTriage,
+                       let firstVault = (inboxStore.dueReviews.first.map { ($0.vaultID, $0.vaultName, $0.hostID) }
+                           ?? inboxStore.digest.map { ($0.vaultID, $0.vaultName, $0.hostID) }
+                           ?? defaultImportVault.map { ($0.vaultID, $0.vaultName, $0.hostID) }) {
+                        Button {
+                            guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenImportTriage(firstVault.0, firstVault.1, firstVault.2)
+                        } label: {
+                            Image(systemName: "tray.and.arrow.down")
+                        }
+                        .disabled(appLock.isLocked || profile == nil)
+                        .accessibilityLabel("Knowledge Studio Import Triage")
+                        .accessibilityIdentifier("inbox.importTriageButton")
                     }
 
                     if let onOpenOpsConsole {

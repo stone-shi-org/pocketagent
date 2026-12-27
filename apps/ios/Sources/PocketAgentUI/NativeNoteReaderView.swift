@@ -617,6 +617,8 @@ public struct NativeNoteMarkdownView: View {
 /// (or `OfflineCaptureQueueStore` when offline).
 public struct NativeNoteReaderView: View {
     @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject public var editorStore: NativeNoteEditorStore
+    @ObservedObject public var annotationsStore: NativeAnnotationsStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
     @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
@@ -629,6 +631,7 @@ public struct NativeNoteReaderView: View {
     public let onStartFlashcardStudy: (() -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onTapTag: ((String) -> Void)?
+    public let onAskVaultAI: ((String, String, String?) -> Void)?
 
     @State private var showingSummarySheet = false
     @State private var dictationBaseText = ""
@@ -636,15 +639,20 @@ public struct NativeNoteReaderView: View {
 
     public init(
         notesStore: NativeNotesBrowserStore,
+        editorStore: NativeNoteEditorStore,
+        annotationsStore: NativeAnnotationsStore,
         appLock: AppLockManager,
         profile: ServerProfile,
         isOnline: Bool,
         onOpenFullEditor: @escaping (String) -> Void,
         onStartFlashcardStudy: (() -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
-        onTapTag: ((String) -> Void)? = nil
+        onTapTag: ((String) -> Void)? = nil,
+        onAskVaultAI: ((String, String, String?) -> Void)? = nil
     ) {
         self.notesStore = notesStore
+        self.editorStore = editorStore
+        self.annotationsStore = annotationsStore
         self.appLock = appLock
         self.profile = profile
         self.isOnline = isOnline
@@ -652,6 +660,7 @@ public struct NativeNoteReaderView: View {
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onShareRouteQR = onShareRouteQR
         self.onTapTag = onTapTag
+        self.onAskVaultAI = onAskVaultAI
     }
 
     private var resolvedColorBadge: HostColorBadgeInfo? {
@@ -664,104 +673,139 @@ public struct NativeNoteReaderView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let doc = notesStore.activeDocument, !appLock.isLocked {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            documentHeader(doc)
+                if editorStore.isEditing && editorStore.notePath == doc.path {
+                    NativeNoteEditorView(
+                        editorStore: editorStore,
+                        notesStore: notesStore,
+                        appLock: appLock,
+                        profile: profile,
+                        onSaved: { savedContent, savedVersion, savedSize, savedMtime in
+                            notesStore.applyQuickEditorSave(
+                                path: doc.path,
+                                content: savedContent,
+                                version: savedVersion,
+                                size: savedSize,
+                                mtimeMs: savedMtime,
+                                profile: profile
+                            )
+                        },
+                        onExitEditMode: {},
+                        onOpenFullWebEditor: {
+                            onOpenFullEditor(doc.fullWebHashRoute)
+                        }
+                    )
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                documentHeader(doc)
 
-                            if let conflict = notesStore.conflictBannerMessage {
-                                bannerCard(
-                                    icon: "exclamationmark.triangle.fill",
-                                    tint: PocketTheme.warn,
-                                    message: conflict,
-                                    identifier: "nativeNotes.conflictBanner"
-                                )
-                            } else if let err = notesStore.errorMessage ?? speechRecognizer.errorMessage ?? voiceRecorder.errorMessage {
-                                bannerCard(
-                                    icon: "exclamationmark.circle.fill",
-                                    tint: PocketTheme.danger,
-                                    message: err,
-                                    identifier: "nativeNotes.errorBanner"
-                                )
-                            } else if let status = notesStore.statusBannerMessage {
-                                bannerCard(
-                                    icon: notesStore.isOfflineMode ? "wifi.slash" : "checkmark.circle.fill",
-                                    tint: notesStore.isOfflineMode ? PocketTheme.warn : PocketTheme.ok,
-                                    message: status,
-                                    identifier: "nativeNotes.statusBanner"
-                                )
-                            }
+                                if let conflict = notesStore.conflictBannerMessage {
+                                    bannerCard(
+                                        icon: "exclamationmark.triangle.fill",
+                                        tint: PocketTheme.warn,
+                                        message: conflict,
+                                        identifier: "nativeNotes.conflictBanner"
+                                    )
+                                } else if let err = notesStore.errorMessage ?? speechRecognizer.errorMessage ?? voiceRecorder.errorMessage {
+                                    bannerCard(
+                                        icon: "exclamationmark.circle.fill",
+                                        tint: PocketTheme.danger,
+                                        message: err,
+                                        identifier: "nativeNotes.errorBanner"
+                                    )
+                                } else if let status = notesStore.statusBannerMessage {
+                                    bannerCard(
+                                        icon: notesStore.isOfflineMode ? "wifi.slash" : "checkmark.circle.fill",
+                                        tint: notesStore.isOfflineMode ? PocketTheme.warn : PocketTheme.ok,
+                                        message: status,
+                                        identifier: "nativeNotes.statusBanner"
+                                    )
+                                }
 
-                            if doc.truncated {
-                                bannerCard(
-                                    icon: "info.circle.fill",
-                                    tint: PocketTheme.warn,
-                                    message: "Long note truncated to fit offline cache limits. Reconnect or open Full Editor to view all content.",
-                                    identifier: "nativeNotes.truncatedBanner"
-                                )
-                            }
+                                if doc.truncated {
+                                    bannerCard(
+                                        icon: "info.circle.fill",
+                                        tint: PocketTheme.warn,
+                                        message: "Long note truncated to fit offline cache limits. Reconnect or open Full Editor to view all content.",
+                                        identifier: "nativeNotes.truncatedBanner"
+                                    )
+                                }
 
-                            if !doc.frontmatter.isEmpty {
-                                frontmatterStrip(doc.frontmatter)
-                            }
+                                if !doc.frontmatter.isEmpty {
+                                    frontmatterStrip(doc.frontmatter)
+                                }
 
-                            NativeNoteMarkdownView(
-                                markdown: doc.content,
-                                inFlightCheckboxLines: notesStore.inFlightCheckboxLines,
-                                isInteractiveCheckboxesEnabled: !appLock.isLocked && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path),
-                                isLocked: appLock.isLocked,
-                                onToggleCheckbox: { line in
-                                    Task {
-                                        let outcome = await notesStore.toggleCheckbox(line: line, profile: profile)
-                                        if case .toggled = outcome {
-                                            HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                                        } else if case .versionConflict = outcome {
-                                            HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                                NativeNoteMarkdownView(
+                                    markdown: doc.content,
+                                    inFlightCheckboxLines: notesStore.inFlightCheckboxLines,
+                                    isInteractiveCheckboxesEnabled: !appLock.isLocked && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path),
+                                    isLocked: appLock.isLocked,
+                                    onToggleCheckbox: { line in
+                                        Task {
+                                            let outcome = await notesStore.toggleCheckbox(line: line, profile: profile)
+                                            if case .toggled = outcome {
+                                                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                                            } else if case .versionConflict = outcome {
+                                                HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                                            }
                                         }
-                                    }
-                                },
-                                onTapWikilink: { rawInner in
-                                    Task {
-                                        let resolved = await notesStore.handleWikilinkTap(
-                                            rawInner: rawInner,
-                                            profile: profile,
-                                            isOnline: isOnline
-                                        )
-                                        if case .resolved(let targetPath, let isMarkdown, _, _, _, _) = resolved,
-                                           (!isMarkdown || NativeNotesPathPolicy.prefersFullWebEditor(targetPath)) {
-                                            let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
-                                                vaultID: doc.vaultID,
-                                                notePath: targetPath,
-                                                hostID: doc.hostID
+                                    },
+                                    onTapWikilink: { rawInner in
+                                        Task {
+                                            let resolved = await notesStore.handleWikilinkTap(
+                                                rawInner: rawInner,
+                                                profile: profile,
+                                                isOnline: isOnline
                                             )
-                                            onOpenFullEditor(route)
+                                            if case .resolved(let targetPath, let isMarkdown, _, _, _, _) = resolved,
+                                               (!isMarkdown || NativeNotesPathPolicy.prefersFullWebEditor(targetPath)) {
+                                                let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
+                                                    vaultID: doc.vaultID,
+                                                    notePath: targetPath,
+                                                    hostID: doc.hostID
+                                                )
+                                                onOpenFullEditor(route)
+                                            }
+                                        }
+                                    },
+                                    onTapTag: onTapTag
+                                )
+                                .padding(16)
+                                .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(PocketTheme.border, lineWidth: 1)
+                                )
+
+                                NativeAnnotationsSectionView(
+                                    annotationsStore: annotationsStore,
+                                    appLock: appLock,
+                                    document: doc,
+                                    profile: profile,
+                                    onAskVaultAI: onAskVaultAI.map { handler in
+                                        { promptText in
+                                            handler(doc.vaultID, promptText, doc.hostID)
                                         }
                                     }
-                                },
-                                onTapTag: onTapTag
-                            )
+                                )
+                            }
                             .padding(16)
-                            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(PocketTheme.border, lineWidth: 1)
-                            )
+                            .frame(maxWidth: 820, alignment: .leading)
+                            .frame(maxWidth: .infinity)
                         }
-                        .padding(16)
-                        .frame(maxWidth: 820, alignment: .leading)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .background(PocketTheme.elevated)
-                    .onChange(of: notesStore.activeHeadingAnchor) { _, newAnchor in
-                        if let anchor = newAnchor {
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                proxy.scrollTo(anchor, anchor: .top)
+                        .background(PocketTheme.elevated)
+                        .onChange(of: notesStore.activeHeadingAnchor) { _, newAnchor in
+                            if let anchor = newAnchor {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    proxy.scrollTo(anchor, anchor: .top)
+                                }
                             }
                         }
                     }
-                }
 
-                quickAppendBar(for: doc)
+                    quickAppendBar(for: doc)
+                }
             } else if notesStore.isLoadingNote {
                 VStack(spacing: 12) {
                     ProgressView()
@@ -777,6 +821,20 @@ public struct NativeNoteReaderView: View {
         }
         .preferredColorScheme(.light)
         .accessibilityIdentifier("nativeNotes.readerView")
+        .task(id: "\(profile.id.uuidString):\(notesStore.activeDocument?.id ?? ""):\(notesStore.activeDocument?.version ?? "")") {
+            guard !appLock.isLocked,
+                  let doc = notesStore.activeDocument,
+                  !doc.isOfflineFallback else {
+                annotationsStore.clearAll()
+                return
+            }
+            await annotationsStore.load(
+                profile: profile,
+                vaultID: doc.vaultID,
+                path: doc.path,
+                hostID: doc.hostID
+            )
+        }
         .onAppear {
             speechRecognizer.onTranscriptChanged = { recognized, _ in
                 guard !appLock.isLocked else { return }
@@ -867,6 +925,26 @@ public struct NativeNoteReaderView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                // Toggle Read -> Native Markdown Quick Edit (PA-402)
+                if !doc.isOfflineFallback
+                    && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path)
+                    && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                    Button {
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        _ = editorStore.beginEditing(document: doc)
+                    } label: {
+                        Label("Quick Edit", systemImage: "square.and.pencil")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(PocketTheme.accent.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .pocketPointerEffect(.lift, in: Capsule())
+                    .accessibilityIdentifier("nativeNotes.quickEditButton")
+                }
 
                 // Persistent 1-tap Full Editor / Ink handoff to exact note path in pre-warmed WebView
                 Button {

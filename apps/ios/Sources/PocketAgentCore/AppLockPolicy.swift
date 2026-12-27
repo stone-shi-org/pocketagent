@@ -400,6 +400,54 @@ public enum AppLockPolicy {
         allows(.modalPresentation, isLocked: isLocked)
     }
 
+    /// Native Markdown Quick-Editor (`PA-402`) must stay hidden and strictly clear
+    /// unsaved drafts & conflict buffers from memory while App Lock is active.
+    public static func allowsNoteEditorPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Markdown Quick-Editor saves (`PUT .../note`) are strictly refused
+    /// while App Lock is active (`PA-402`).
+    public static func allowsNoteEditorMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Personal Note Annotations (`PA-402`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsAnnotationsPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Personal Note Annotation mutations (`POST`/`PATCH`/`DELETE .../annotations`)
+    /// are strictly refused while App Lock is active (`PA-402`).
+    public static func allowsAnnotationsMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Knowledge Studio Import Triage Queue (`PA-402`) must stay hidden and wiped
+    /// from memory while App Lock is active.
+    public static func allowsImportTriagePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Import Triage sync, batch updates, AI classify, and materialization calls
+    /// are strictly refused while App Lock is active (`PA-402`).
+    public static func allowsImportTriageMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Document Workspaces Browser & Quick Look preview (`PA-402`) must stay
+    /// hidden, dismiss any active Quick Look temp dir, and wipe memory on App Lock.
+    public static func allowsDocWorkspacesPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Document Workspaces listing, search, preview, and download requests are
+    /// strictly refused while App Lock is active (`PA-402`).
+    public static func allowsDocWorkspacesNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

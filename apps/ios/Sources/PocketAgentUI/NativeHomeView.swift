@@ -19,6 +19,9 @@ public struct NativeHomeView: View {
     @ObservedObject public var homeStore: NativeHomeStore
     @ObservedObject public var chatStore: NativeChatStore
     @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject public var noteEditorStore: NativeNoteEditorStore
+    @ObservedObject public var annotationsStore: NativeAnnotationsStore
+    @ObservedObject public var docWorkspacesStore: NativeDocWorkspacesStore
     @ObservedObject public var terminalStore: NativeTerminalStore
     @ObservedObject public var missionControlStore: NativeMissionControlStore
     @ObservedObject public var usageStore: NativeUsageStore
@@ -43,6 +46,8 @@ public struct NativeHomeView: View {
     public let onOpenCommandPalette: () -> Void
     public let onOpenVoiceMode: () -> Void
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
+    public let onOpenImportTriage: (String, String, String?) -> Void
+    public let onAskVaultAI: (String, String, String?) -> Void
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -57,6 +62,9 @@ public struct NativeHomeView: View {
         homeStore: NativeHomeStore,
         chatStore: NativeChatStore,
         notesStore: NativeNotesBrowserStore,
+        noteEditorStore: NativeNoteEditorStore,
+        annotationsStore: NativeAnnotationsStore,
+        docWorkspacesStore: NativeDocWorkspacesStore,
         terminalStore: NativeTerminalStore,
         missionControlStore: NativeMissionControlStore,
         usageStore: NativeUsageStore,
@@ -79,6 +87,8 @@ public struct NativeHomeView: View {
         onOpenCommandPalette: @escaping () -> Void,
         onOpenVoiceMode: @escaping () -> Void,
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void = { _, _, _, _ in },
+        onOpenImportTriage: @escaping (String, String, String?) -> Void = { _, _, _ in },
+        onAskVaultAI: @escaping (String, String, String?) -> Void = { _, _, _ in },
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
     ) {
         self.profileStore = profileStore
@@ -87,6 +97,9 @@ public struct NativeHomeView: View {
         self.homeStore = homeStore
         self.chatStore = chatStore
         self.notesStore = notesStore
+        self.noteEditorStore = noteEditorStore
+        self.annotationsStore = annotationsStore
+        self.docWorkspacesStore = docWorkspacesStore
         self.terminalStore = terminalStore
         self.missionControlStore = missionControlStore
         self.usageStore = usageStore
@@ -109,6 +122,8 @@ public struct NativeHomeView: View {
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenVoiceMode = onOpenVoiceMode
         self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenImportTriage = onOpenImportTriage
+        self.onAskVaultAI = onAskVaultAI
         self.onShareRouteQR = onShareRouteQR
     }
 
@@ -182,16 +197,33 @@ public struct NativeHomeView: View {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
                 homeStore.clearAll()
                 usageStore.clearAll()
+                docWorkspacesStore.clearAll()
                 return
             }
             await homeStore.refresh(for: profile)
             await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+            await docWorkspacesStore.refreshWorkspaces(
+                profile: profile,
+                hostID: profile.kind == .hub ? homeStore.selectedHostID : nil,
+                hostLabel: homeStore.selectedHostLabel
+            )
+        }
+        .onChange(of: homeStore.selectedHostID) { _, newHostID in
+            guard !appLock.isLocked, profile.kind == .hub else { return }
+            Task {
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: newHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
+            }
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 sessionPendingStop = nil
                 expandedApprovalIDs.removeAll()
                 usageStore.clearAll()
+                docWorkspacesStore.clearAll()
             }
         }
     }
@@ -270,11 +302,15 @@ public struct NativeHomeView: View {
                 notesVaultsSection
             }
 
+            if !filteredDocWorkspaces.isEmpty {
+                docWorkspacesSection
+            }
+
             if !homeStore.filteredProjects.isEmpty {
                 projectsSection
             }
 
-            if homeStore.hasLoadedOnce && homeStore.isEffectivelyEmpty && homeStore.errorMessage == nil {
+            if homeStore.hasLoadedOnce && homeStore.isEffectivelyEmpty && filteredDocWorkspaces.isEmpty && homeStore.errorMessage == nil {
                 Section {
                     emptyStateCard
                 }
@@ -301,6 +337,11 @@ public struct NativeHomeView: View {
             HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
             await homeStore.refresh(for: profile)
             await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+            await docWorkspacesStore.refreshWorkspaces(
+                profile: profile,
+                hostID: profile.kind == .hub ? homeStore.selectedHostID : nil,
+                hostLabel: homeStore.selectedHostLabel
+            )
         }
         .searchable(
             text: $homeStore.searchQuery,
@@ -1411,6 +1452,11 @@ public struct NativeHomeView: View {
                         Label("Flashcard Study Mode", systemImage: "rectangle.stack.fill")
                     }
                     Button {
+                        onOpenImportTriage(vault.vaultID, vault.name, vault.hostID)
+                    } label: {
+                        Label("Knowledge Import Triage", systemImage: "tray.and.arrow.down")
+                    }
+                    Button {
                         onOpenWebRoute(vault.hashRoute, .notes)
                     } label: {
                         Label("Open Full Editor / Ink", systemImage: "pencil.and.scribble")
@@ -1428,6 +1474,56 @@ public struct NativeHomeView: View {
         } header: {
             Text("Notes Vaults")
                 .accessibilityIdentifier("nativeHome.section.vaults")
+        }
+    }
+
+    private var filteredDocWorkspaces: [NativeDocWorkspace] {
+        docWorkspacesStore.filteredWorkspaces(matching: homeStore.searchQuery)
+    }
+
+    private var docWorkspacesSection: some View {
+        Section {
+            ForEach(filteredDocWorkspaces) { ws in
+                let target = FastPathTargetSelection.docWorkspace(
+                    workspaceID: ws.workspaceID,
+                    hostID: ws.hostID,
+                    name: ws.name
+                )
+                let isSelected = router.selectedTarget?.id == target.id
+                let primaryColor: Color = isSelected ? .white : PocketTheme.text
+                let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
+
+                NavigationLink(value: target) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "doc.on.doc.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(isSelected ? .white : PocketTheme.accent)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ws.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(primaryColor)
+                                .lineLimit(1)
+                            if !ws.path.isEmpty {
+                                Text(ws.path)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(secondaryColor)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        Spacer()
+                        Text("Quick Look")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(secondaryColor)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .accessibilityIdentifier("nativeHome.docWorkspace.\(ws.workspaceID)")
+            }
+        } header: {
+            Text("Document Workspaces")
+                .accessibilityIdentifier("nativeHome.section.docWorkspaces")
         }
     }
 
@@ -1615,6 +1711,8 @@ public struct NativeHomeView: View {
             case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
                 NativeNotesBrowserView(
                     notesStore: notesStore,
+                    editorStore: noteEditorStore,
+                    annotationsStore: annotationsStore,
                     appLock: appLock,
                     profile: profile,
                     vaultID: vaultID,
@@ -1625,7 +1723,22 @@ public struct NativeHomeView: View {
                         onOpenWebRoute(hashRoute, .notes)
                     },
                     onStartFlashcardStudy: onStartFlashcardStudy,
+                    onOpenImportTriage: onOpenImportTriage,
+                    onAskVaultAI: onAskVaultAI,
                     onShareRouteQR: onShareRouteQR
+                )
+                .id(target.id)
+            case .docWorkspace(let workspaceID, let hostID, let name):
+                NativeDocWorkspacesView(
+                    docsStore: docWorkspacesStore,
+                    appLock: appLock,
+                    profile: profile,
+                    workspaceID: workspaceID,
+                    workspaceName: name,
+                    hostID: hostID,
+                    onOpenWebHome: {
+                        onOpenWebRoute(FastPathRouteBuilder.homeHash(hostID: hostID), .fullWebView)
+                    }
                 )
                 .id(target.id)
             case .terminalSession(

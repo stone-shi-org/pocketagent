@@ -71,6 +71,18 @@ public struct RootShellView: View {
     @StateObject private var fleetAdminStore = NativeFleetAdminStore(
         service: NativeFleetAdminClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var noteEditorStore = NativeNoteEditorStore(
+        service: NativeNoteEditorClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var annotationsStore = NativeAnnotationsStore(
+        service: NativeAnnotationsClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var importTriageStore = NativeImportTriageStore(
+        service: NativeImportTriageClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var docWorkspacesStore = NativeDocWorkspacesStore(
+        service: NativeDocWorkspacesClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -122,6 +134,13 @@ public struct RootShellView: View {
         let hostID: String?
     }
 
+    private struct ImportTriageRequest: Identifiable, Equatable {
+        let id = UUID()
+        let vaultID: String
+        let vaultName: String
+        let hostID: String?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -142,6 +161,7 @@ public struct RootShellView: View {
         case usageDetail
         case deviceApproval
         case fleetAdmin(FleetAdminRequest)
+        case importTriage(ImportTriageRequest)
     }
 
     @State private var showingSwitcher = false
@@ -167,6 +187,7 @@ public struct RootShellView: View {
     @State private var showingUsageDetail = false
     @State private var showingDeviceApproval = false
     @State private var activeFleetAdminRequest: FleetAdminRequest?
+    @State private var activeImportTriageRequest: ImportTriageRequest?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -502,6 +523,24 @@ public struct RootShellView: View {
         )
     }
 
+    private var importTriageBinding: Binding<ImportTriageRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked)
+                    ? activeImportTriageRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeImportTriageRequest = nil
+                    importTriageStore.clearAll()
+                } else {
+                    activeImportTriageRequest = newValue
+                }
+            }
+        )
+    }
+
     private var showReturnToNativeHomeBar: Bool {
         !isShowingNativeFastPath
             && !appLock.isLocked
@@ -617,6 +656,10 @@ public struct RootShellView: View {
                                         usageStore.setAuthenticated(authenticated)
                                         deviceApprovalStore.setAuthenticated(authenticated)
                                         fleetAdminStore.setAuthenticated(authenticated)
+                                        noteEditorStore.setAuthenticated(authenticated)
+                                        annotationsStore.setAuthenticated(authenticated)
+                                        importTriageStore.setAuthenticated(authenticated)
+                                        docWorkspacesStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -634,6 +677,7 @@ public struct RootShellView: View {
                                             showingUsageDetail = false
                                             showingDeviceApproval = false
                                             activeFleetAdminRequest = nil
+                                            activeImportTriageRequest = nil
                                             diffViewerStore.clearAll()
                                             fileBrowserStore.clearAll()
                                             ciLogStore.clearAll()
@@ -643,11 +687,20 @@ public struct RootShellView: View {
                                             usageStore.clearAll()
                                             deviceApprovalStore.clearAll()
                                             fleetAdminStore.clearAll()
+                                            noteEditorStore.clearAll()
+                                            annotationsStore.clearAll()
+                                            importTriageStore.clearAll()
+                                            docWorkspacesStore.clearAll()
                                         } else if fastPathRouter.shouldShowNativeSurface {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
                                                 await nativeHomeStore.refresh(for: activeProfile)
                                                 await usageStore.refresh(for: activeProfile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                                await docWorkspacesStore.refreshWorkspaces(
+                                                    profile: activeProfile,
+                                                    hostID: activeProfile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                                                    hostLabel: nativeHomeStore.selectedHostLabel
+                                                )
                                             }
                                         }
                                     },
@@ -775,6 +828,9 @@ public struct RootShellView: View {
                             homeStore: nativeHomeStore,
                             chatStore: nativeChatStore,
                             notesStore: nativeNotesStore,
+                            noteEditorStore: noteEditorStore,
+                            annotationsStore: annotationsStore,
+                            docWorkspacesStore: docWorkspacesStore,
                             terminalStore: nativeTerminalStore,
                             missionControlStore: missionControlStore,
                             usageStore: usageStore,
@@ -854,6 +910,21 @@ public struct RootShellView: View {
                                     vaultName: vaultName,
                                     hostID: hostID,
                                     focusPath: focusPath
+                                )
+                            },
+                            onOpenImportTriage: { vaultID, vaultName, hostID in
+                                openImportTriageIfUnlocked(
+                                    vaultID: vaultID,
+                                    vaultName: vaultName,
+                                    hostID: hostID
+                                )
+                            },
+                            onAskVaultAI: { vaultID, promptText, hostID in
+                                handleAskVaultAI(
+                                    vaultID: vaultID,
+                                    promptText: promptText,
+                                    hostID: hostID,
+                                    profile: activeProfile
                                 )
                             },
                             onShareRouteQR: { payload, serverName, badge in
@@ -1236,6 +1307,14 @@ public struct RootShellView: View {
                         focusPath: focusPath
                     )
                 },
+                onOpenImportTriage: { vaultID, vaultName, hostID in
+                    openImportTriageIfUnlocked(
+                        vaultID: vaultID,
+                        vaultName: vaultName,
+                        hostID: hostID
+                    )
+                },
+                defaultImportVault: nativeHomeStore.vaults.first.map { ($0.vaultID, $0.name, $0.hostID) },
                 onInboxWebEvent: { payload in
                     inboxEventCommand = WebAttentionInboxEventCommand(payload: payload)
                     if let approvalID = payload.approvalId, payload.kind == .approvalResolved {
@@ -1544,6 +1623,42 @@ public struct RootShellView: View {
             .modifier(DiffViewerSheetSizingModifier())
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: importTriageBinding, onDismiss: {
+            importTriageStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { triageReq in
+            NativeImportTriageView(
+                triageStore: importTriageStore,
+                appLock: appLock,
+                profile: activeProfile,
+                vaultID: triageReq.vaultID,
+                vaultName: triageReq.vaultName,
+                hostID: triageReq.hostID,
+                onOpenLandedNote: { landedPath in
+                    if fastPathRouter.isFastPathEnabled {
+                        fastPathRouter.selectNativeTarget(.notesVault(
+                            vaultID: triageReq.vaultID,
+                            hostID: triageReq.hostID,
+                            name: triageReq.vaultName,
+                            initialNotePath: landedPath
+                        ))
+                    } else if let profile = activeProfile {
+                        let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
+                            vaultID: triageReq.vaultID,
+                            notePath: landedPath,
+                            hostID: triageReq.hostID
+                        )
+                        handoffFromFastPathToWebView(hashRoute: route, reason: .notes, profile: profile)
+                    }
+                },
+                onDismiss: {
+                    activeImportTriageRequest = nil
+                    importTriageStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
         .onOpenURL { url in
             handleDeepLink(url)
         }
@@ -1590,6 +1705,10 @@ public struct RootShellView: View {
             usageStore.setLocked(newLocked)
             deviceApprovalStore.setLocked(newLocked)
             fleetAdminStore.setLocked(newLocked)
+            noteEditorStore.setLocked(newLocked)
+            annotationsStore.setLocked(newLocked)
+            importTriageStore.setLocked(newLocked)
+            docWorkspacesStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1636,6 +1755,11 @@ public struct RootShellView: View {
                             if fastPathRouter.shouldShowNativeSurface {
                                 await nativeHomeStore.refresh(for: profile)
                                 await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                await docWorkspacesStore.refreshWorkspaces(
+                                    profile: profile,
+                                    hostID: profile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                                    hostLabel: nativeHomeStore.selectedHostLabel
+                                )
                             }
                         }
                     }
@@ -1655,6 +1779,10 @@ public struct RootShellView: View {
                 nativeHomeStore.clearAll()
                 nativeChatStore.clearAll()
                 nativeNotesStore.clearAll()
+                noteEditorStore.clearAll()
+                annotationsStore.clearAll()
+                importTriageStore.clearAll()
+                docWorkspacesStore.clearAll()
                 nativeTerminalStore.disconnectAndWipe()
                 sessionLauncherStore.clearAll()
                 missionControlStore.clearAll()
@@ -1663,6 +1791,11 @@ public struct RootShellView: View {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
                     await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    await docWorkspacesStore.refreshWorkspaces(
+                        profile: profile,
+                        hostID: profile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                        hostLabel: nativeHomeStore.selectedHostLabel
+                    )
                 }
             }
         }
@@ -1695,6 +1828,10 @@ public struct RootShellView: View {
                 usageStore.handleServerSwitched()
                 deviceApprovalStore.handleServerSwitched()
                 fleetAdminStore.handleServerSwitched()
+                noteEditorStore.handleServerSwitched()
+                annotationsStore.handleServerSwitched()
+                importTriageStore.handleServerSwitched()
+                docWorkspacesStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1747,6 +1884,10 @@ public struct RootShellView: View {
                 usageStore.handleServerDeleted()
                 deviceApprovalStore.handleServerDeleted()
                 fleetAdminStore.handleServerDeleted()
+                noteEditorStore.handleServerDeleted()
+                annotationsStore.handleServerDeleted()
+                importTriageStore.handleServerDeleted()
+                docWorkspacesStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -1878,6 +2019,23 @@ public struct RootShellView: View {
             usageStore.setLocked(appLock.isLocked)
             deviceApprovalStore.setLocked(appLock.isLocked)
             fleetAdminStore.setLocked(appLock.isLocked)
+            noteEditorStore.setLocked(appLock.isLocked)
+            annotationsStore.setLocked(appLock.isLocked)
+            importTriageStore.setLocked(appLock.isLocked)
+            docWorkspacesStore.setLocked(appLock.isLocked)
+            noteEditorStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            annotationsStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            importTriageStore.onUnauthorized = {
+                activeImportTriageRequest = nil
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            docWorkspacesStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
             nativeHomeStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
@@ -2260,6 +2418,7 @@ public struct RootShellView: View {
             || showingUsageDetail
             || showingDeviceApproval
             || activeFleetAdminRequest != nil
+            || activeImportTriageRequest != nil
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -2292,6 +2451,7 @@ public struct RootShellView: View {
         showingUsageDetail = false
         showingDeviceApproval = false
         activeFleetAdminRequest = nil
+        activeImportTriageRequest = nil
         diffViewerStore.clearAll()
         fileBrowserStore.clearAll()
         ciLogStore.clearAll()
@@ -2300,6 +2460,7 @@ public struct RootShellView: View {
         sessionLauncherStore.clearAll()
         deviceApprovalStore.clearAll()
         fleetAdminStore.clearAll()
+        importTriageStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -2360,6 +2521,8 @@ public struct RootShellView: View {
         case .deviceApproval where showingDeviceApproval:
             return
         case .fleetAdmin(let req) where activeFleetAdminRequest?.tab == req.tab && activeFleetAdminRequest?.hostID == req.hostID:
+            return
+        case .importTriage(let req) where activeImportTriageRequest?.vaultID == req.vaultID && activeImportTriageRequest?.hostID == req.hostID:
             return
         default:
             break
@@ -2465,6 +2628,59 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             activeFleetAdminRequest = req
+        case .importTriage(let req):
+            guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeImportTriageRequest = req
+        }
+    }
+
+    private func openImportTriageIfUnlocked(vaultID: String, vaultName: String, hostID: String?) {
+        guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.importTriage(ImportTriageRequest(
+            vaultID: vaultID,
+            vaultName: vaultName,
+            hostID: hostID
+        )))
+    }
+
+    /// Pre-fills a Vault AI / Pocket Agent chat composer with a quoted annotation anchor
+    /// (strictly memory-only, NEVER auto-sending).
+    private func handleAskVaultAI(
+        vaultID: String,
+        promptText: String,
+        hostID: String?,
+        profile: ServerProfile
+    ) {
+        guard AppLockPolicy.allowsAnnotationsPresentation(isLocked: appLock.isLocked),
+              AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
+            return
+        }
+        let matchingPlanner = nativeHomeStore.plannerChats.first(where: {
+            $0.hostID == hostID && $0.workspaceID == vaultID
+        }) ?? nativeHomeStore.plannerChats.first(where: { $0.hostID == hostID })
+            ?? nativeHomeStore.plannerChats.first
+
+        if let planner = matchingPlanner {
+            let target = planner.nativeChatTarget
+            nativeChatStore.prefillDraftInMemory(
+                promptText,
+                profileID: profile.id,
+                targetID: target.id
+            )
+            fastPathRouter.selectNativeTarget(target)
+            toastPresenter.show(
+                NativeToastPayload(kind: .success, message: "Pre-filled Vault AI composer (not sent)"),
+                isLocked: appLock.isLocked
+            )
+        } else {
+            UIPasteboard.general.string = promptText
+            openNewSessionLauncherIfUnlocked(kind: .pocketAgent, hostID: hostID, prefillCwd: nil)
+            toastPresenter.show(
+                NativeToastPayload(kind: .info, message: "Copied quoted anchor — start a Pocket Agent chat"),
+                isLocked: appLock.isLocked
+            )
         }
     }
 
@@ -2798,7 +3014,7 @@ public struct RootShellView: View {
                 matchesTarget = false
             case .plannerChat(let cid, let hid, _, _, _):
                 matchesTarget = payload.kind == .plannerChat && cid == payload.sessionId && hid == payload.hostId
-            case .conversation, .notesVault:
+            case .conversation, .notesVault, .docWorkspace:
                 matchesTarget = false
             }
             if matchesTarget {

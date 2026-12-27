@@ -16,6 +16,8 @@ import SwiftUI
 public struct NativeNotesBrowserView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject public var editorStore: NativeNoteEditorStore
+    @ObservedObject public var annotationsStore: NativeAnnotationsStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var networkObserver = NetworkPathObserver.shared
 
@@ -26,6 +28,8 @@ public struct NativeNotesBrowserView: View {
     public let initialNotePath: String?
     public let onOpenFullWebView: (String) -> Void
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
+    public let onOpenImportTriage: ((String, String, String?) -> Void)?
+    public let onAskVaultAI: ((String, String, String?) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
 
     @State private var expandedFolderPaths: Set<String> = []
@@ -34,6 +38,8 @@ public struct NativeNotesBrowserView: View {
 
     public init(
         notesStore: NativeNotesBrowserStore,
+        editorStore: NativeNoteEditorStore,
+        annotationsStore: NativeAnnotationsStore,
         appLock: AppLockManager,
         profile: ServerProfile,
         vaultID: String,
@@ -42,9 +48,13 @@ public struct NativeNotesBrowserView: View {
         initialNotePath: String? = nil,
         onOpenFullWebView: @escaping (String) -> Void,
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void,
+        onOpenImportTriage: ((String, String, String?) -> Void)? = nil,
+        onAskVaultAI: ((String, String, String?) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
     ) {
         self.notesStore = notesStore
+        self.editorStore = editorStore
+        self.annotationsStore = annotationsStore
         self.appLock = appLock
         self.profile = profile
         self.vaultID = vaultID
@@ -53,6 +63,8 @@ public struct NativeNotesBrowserView: View {
         self.initialNotePath = initialNotePath
         self.onOpenFullWebView = onOpenFullWebView
         self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenImportTriage = onOpenImportTriage
+        self.onAskVaultAI = onAskVaultAI
         self.onShareRouteQR = onShareRouteQR
     }
 
@@ -103,6 +115,17 @@ public struct NativeNotesBrowserView: View {
                 }
                 .accessibilityLabel(showingReaderInSinglePane ? "Show folder tree" : "Toggle folder tree")
                 .accessibilityIdentifier("nativeNotes.toggleTreeButton")
+
+                if let onOpenImportTriage {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenImportTriage(vaultID, notesStore.activeVault?.name ?? vaultName, hostID)
+                    } label: {
+                        Label("Imports", systemImage: "tray.and.arrow.down")
+                    }
+                    .accessibilityLabel("Knowledge Studio Import Triage")
+                    .accessibilityIdentifier("nativeNotes.toolbarImportsButton")
+                }
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -216,6 +239,8 @@ public struct NativeNotesBrowserView: View {
 
             NativeNoteReaderView(
                 notesStore: notesStore,
+                editorStore: editorStore,
+                annotationsStore: annotationsStore,
                 appLock: appLock,
                 profile: profile,
                 isOnline: networkObserver.isOnline,
@@ -233,7 +258,8 @@ public struct NativeNotesBrowserView: View {
                     notesStore.searchQuery = "#\(tag)"
                     showingReaderInSinglePane = false
                     showTreeSidebarOnWide = true
-                }
+                },
+                onAskVaultAI: onAskVaultAI
             )
         }
     }
@@ -297,6 +323,26 @@ public struct NativeNotesBrowserView: View {
                 .buttonStyle(.plain)
                 .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .accessibilityIdentifier("nativeNotes.launchStudyButton")
+
+                if let onOpenImportTriage {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenImportTriage(vaultID, notesStore.activeVault?.name ?? vaultName, hostID)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "tray.and.arrow.down")
+                                .font(.caption.weight(.semibold))
+                            Text("Imports")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(PocketTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(PocketTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nativeNotes.importTriageButton")
+                }
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -540,6 +586,9 @@ public struct NativeNotesBrowserView: View {
     private func openFile(path: String) {
         guard !appLock.isLocked else { return }
         HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+        if editorStore.isEditing && editorStore.notePath != path {
+            editorStore.exitEditMode()
+        }
         if NativeNotesPathPolicy.prefersFullWebEditor(path) {
             let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
                 vaultID: vaultID,
