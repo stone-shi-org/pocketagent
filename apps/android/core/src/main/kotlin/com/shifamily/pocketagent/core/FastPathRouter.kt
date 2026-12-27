@@ -162,6 +162,20 @@ sealed class FastPathTargetSelection {
 
     val isNotesVault: Boolean
         get() = this is NotesVault
+
+    /**
+     * Returns true strictly when this native target matches [payload]'s session, host, and kind
+     * identity (building on PA-388's `DiffViewerUiState.matchesRequest`), preventing cross-session
+     * Ask Agent delivery.
+     */
+    fun matchesDiffAskAgentPayload(payload: DiffViewerAskAgentPayload): Boolean {
+        val req = diffViewerRequest ?: return false
+        return req.sessionId == payload.sessionId &&
+            normalizeHostId(req.hostId) == normalizeHostId(payload.hostId) &&
+            req.kind == payload.kind
+    }
+
+    private fun normalizeHostId(raw: String?): String? = raw?.trim()?.ifEmpty { null }
 }
 
 /** Pure hash-route builders matching `apps/web/src/hooks/useHashRoute.ts`. */
@@ -526,5 +540,99 @@ class FastPathRouter(
     companion object {
         const val PREFS_FILE_NAME: String = "pocketagent_fast_path_prefs"
         const val PREF_KEY_ENABLED: String = "fast_path_enabled_v1"
+    }
+}
+
+/**
+ * Pure-JVM routing outcome for a line-level Diff Viewer **Ask Agent** action (`PA-387` + `PA-388`).
+ * Never auto-sends; never routes into a mismatched chat or a hidden off-screen WebView.
+ */
+sealed class FastPathAskAgentResolution {
+    /** Active native chat matches the diff's `(sessionId, hostId, kind)` -> pre-fill in place. */
+    data object PrefillActiveNativeComposer : FastPathAskAgentResolution()
+
+    /**
+     * Fast-Path native surface is active, the matching chat is not currently open, and a matching
+     * native structured session / Pocket Agent chat exists in Home -> select it and stage a
+     * single-use target-bound pre-fill (never auto-sending).
+     */
+    data class OpenMatchingNativeTargetAndPrefill(
+        val target: FastPathTargetSelection,
+    ) : FastPathAskAgentResolution()
+
+    /** Fast-Path native surface is not shown (WebView is visible) -> dispatch to WebView. */
+    data object DispatchToVisibleWebView : FastPathAskAgentResolution()
+
+    /** Locked, or Fast-Path is showing and no matching native composer can be opened. */
+    data class Unavailable(val reason: String) : FastPathAskAgentResolution()
+}
+
+/**
+ * Pure-JVM matcher deciding how `NativeDiffViewerScreen`'s **Ask Agent** action should be
+ * delivered without ever pre-filling the wrong chat or dispatching to a hidden WebView.
+ */
+object FastPathAskAgentRouter {
+    fun resolve(
+        isLocked: Boolean,
+        fastPathState: FastPathRouterState,
+        chatTarget: FastPathTargetSelection?,
+        homeState: NativeHomeUiState,
+        payload: DiffViewerAskAgentPayload,
+    ): FastPathAskAgentResolution {
+        if (isLocked || !AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLocked)) {
+            return FastPathAskAgentResolution.Unavailable("Unlock PocketAgent to ask the agent.")
+        }
+        if (!fastPathState.shouldShowNativeSurface) {
+            return FastPathAskAgentResolution.DispatchToVisibleWebView
+        }
+        val selected = fastPathState.selectedTarget
+        if (selected != null &&
+            chatTarget != null &&
+            selected.id == chatTarget.id &&
+            selected.matchesDiffAskAgentPayload(payload) &&
+            chatTarget.matchesDiffAskAgentPayload(payload)
+        ) {
+            return FastPathAskAgentResolution.PrefillActiveNativeComposer
+        }
+        val matchingTarget = findMatchingNativeTarget(homeState, payload)
+        if (matchingTarget != null) {
+            return FastPathAskAgentResolution.OpenMatchingNativeTargetAndPrefill(matchingTarget)
+        }
+        return FastPathAskAgentResolution.Unavailable(
+            "Open this session's chat first to pre-fill Ask Agent — or copy the line.",
+        )
+    }
+
+    fun findMatchingNativeTarget(
+        homeState: NativeHomeUiState,
+        payload: DiffViewerAskAgentPayload,
+    ): FastPathTargetSelection? {
+        if (homeState.isLocked) return null
+        val targetHost = payload.hostId?.trim()?.ifEmpty { null }
+        return when (payload.kind) {
+            DiffViewerTargetKind.SESSION -> {
+                homeState.sessions.firstOrNull { s ->
+                    s.sessionId == payload.sessionId &&
+                        s.hostId?.trim()?.ifEmpty { null } == targetHost &&
+                        !s.isTerminal
+                }?.nativeChatTarget ?: homeState.projects.asSequence()
+                    .flatMap { project ->
+                        project.chats.asSequence() +
+                            project.worktrees.asSequence().flatMap { wt -> wt.chats.asSequence() }
+                    }
+                    .firstOrNull { c ->
+                        c.sessionId == payload.sessionId &&
+                            c.hostId?.trim()?.ifEmpty { null } == targetHost &&
+                            !c.isTerminal
+                    }?.nativeChatTarget
+            }
+
+            DiffViewerTargetKind.PLANNER_CHAT -> {
+                homeState.plannerChats.firstOrNull { c ->
+                    c.chatId == payload.sessionId &&
+                        c.hostId?.trim()?.ifEmpty { null } == targetHost
+                }?.nativeChatTarget
+            }
+        }
     }
 }

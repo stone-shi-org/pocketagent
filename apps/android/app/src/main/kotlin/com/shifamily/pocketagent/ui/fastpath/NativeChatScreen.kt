@@ -293,6 +293,14 @@ fun NativeChatScreen(
                         )
                         onHaptic(NativeHapticStyle.SUCCESS)
                     }
+                } else if (bytes != null && bytes.size > SharePayloadExtractor.MAX_ATTACHMENT_BYTES) {
+                    withContext(Dispatchers.Main) {
+                        chatStore.reportTransientError("Captured photo exceeds the attachment upload limit.")
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        chatStore.reportTransientError("Could not read captured photo.")
+                    }
                 }
             }
         } else {
@@ -303,18 +311,19 @@ fun NativeChatScreen(
     fun launchCameraNow() {
         if (isLocked) return
         wipePendingCameraTemp()
-        val dir = File(context.cacheDir, "fastpath-camera").apply { mkdirs() }
-        val temp = File(dir, "capture-${UUID.randomUUID()}.jpg")
-        pendingCameraFile = temp
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${BuildConfig.APPLICATION_ID}.fileprovider",
-            temp,
-        )
         try {
+            val dir = File(context.cacheDir, "fastpath-camera").apply { mkdirs() }
+            val temp = File(dir, "capture-${UUID.randomUUID()}.jpg")
+            pendingCameraFile = temp
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${BuildConfig.APPLICATION_ID}.fileprovider",
+                temp,
+            )
             cameraCaptureLauncher.launch(uri)
         } catch (_: Exception) {
             wipePendingCameraTemp()
+            chatStore.reportTransientError("Could not launch camera. Try Photo Library instead.")
         }
     }
 

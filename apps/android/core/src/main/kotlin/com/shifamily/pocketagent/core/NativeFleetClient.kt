@@ -59,10 +59,31 @@ data class FleetHostItem(
 }
 
 /**
+ * Pure-JVM safety gate ensuring the compact Home approval card NEVER enables inline
+ * **Allow** when any part of a command / tool input could be clipped or hidden from view.
+ *
+ * Commands that exceed [MAX_INLINE_LINES] or [MAX_INLINE_CHARS] (as well as server-truncated,
+ * un-enriched, or multi-question approvals) strictly disable inline **Allow** on Home and offer
+ * only **Deny** + **Inspect / Full View**. Never auto-approves; zero timers.
+ */
+object HomeApprovalPreviewPolicy {
+    const val MAX_INLINE_LINES: Int = 5
+    const val MAX_INLINE_CHARS: Int = 280
+
+    fun fitsInlineWithoutClipping(inputPreview: String?): Boolean {
+        if (inputPreview.isNullOrEmpty()) return true
+        if (inputPreview.length > MAX_INLINE_CHARS) return false
+        val normalized = inputPreview.replace("\r\n", "\n").replace('\r', '\n')
+        val lineCount = normalized.count { it == '\n' } + 1
+        return lineCount <= MAX_INLINE_LINES
+    }
+}
+
+/**
  * Pending approval row surfaced at the top of `NativeHomeScreen`.
  * Fail-closed: `isPreviewLoaded` defaults to `false` so un-enriched, failed-enrichment,
- * over-budget, truncated, or multi-question rows strictly disable inline Allow
- * (leaving only Deny + Full View).
+ * over-budget, truncated, clipped/multi-line, or multi-question rows strictly disable inline Allow
+ * (leaving only Deny + Inspect/Full View).
  */
 data class FleetPendingApprovalItem(
     val approvalId: String?,
@@ -87,13 +108,22 @@ data class FleetPendingApprovalItem(
     val canDecideDirectly: Boolean
         get() = approvalId != null
 
+    /** True when the entire `inputPreview` fits comfortably on the Home card without clipping/ellipsis. */
+    val fitsHomeInlinePreview: Boolean
+        get() = HomeApprovalPreviewPolicy.fitsInlineWithoutClipping(inputPreview)
+
     /**
-     * True ONLY when an inline Allow button is safe:
+     * True ONLY when an inline Allow button is safe on the Home card:
      * actionable `approvalId`, loaded inline preview, zero interactive multi-choice questions,
-     * and non-truncated tool input. Never allows approving an unseen command.
+     * non-truncated tool input, AND fits completely within [HomeApprovalPreviewPolicy] bounds.
+     * Never allows approving an unseen or clipped command.
      */
     val allowsInlineApproval: Boolean
-        get() = canDecideDirectly && isPreviewLoaded && !hasQuestions && !isInputTruncated
+        get() = canDecideDirectly &&
+            isPreviewLoaded &&
+            !hasQuestions &&
+            !isInputTruncated &&
+            fitsHomeInlinePreview
 
     val decisionTarget: ApprovalDecisionTarget?
         get() {

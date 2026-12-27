@@ -15,13 +15,16 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -805,24 +808,41 @@ private fun HomePendingApprovalRow(
 
             val inputPrev = item.inputPreview
             if (!inputPrev.isNullOrBlank()) {
-                Text(
-                    text = inputPrev,
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.ConsoleText,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 160.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(PocketColors.Console)
+                        .verticalScroll(rememberScrollState())
                         .padding(8.dp),
-                )
-            } else if (!item.isPreviewLoaded) {
+                ) {
+                    Text(
+                        text = inputPrev,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.ConsoleText,
+                    )
+                }
+            }
+
+            if (!item.allowsInlineApproval) {
+                val inspectReason = when {
+                    !item.isPreviewLoaded ->
+                        "Open chat or Full View to inspect command before allowing."
+                    item.hasQuestions ->
+                        "Interactive prompt — tap Inspect to answer in Full View."
+                    item.isInputTruncated ->
+                        "Command was truncated (${item.inputTotalChars ?: 0} chars) — tap Inspect to review in Full View before allowing."
+                    !item.fitsHomeInlinePreview ->
+                        "Command is too long for quick Home approval — tap Inspect to review in full before allowing."
+                    else ->
+                        "Tap Inspect to review this approval before allowing."
+                }
                 Text(
-                    text = "Open chat or Full View to inspect command before allowing.",
+                    text = inspectReason,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = PocketColors.Warn,
                 )
             }
 

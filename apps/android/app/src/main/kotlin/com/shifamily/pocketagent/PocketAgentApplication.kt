@@ -416,6 +416,7 @@ class PocketAgentApplication : Application() {
             ).pruneStaleFiles()
             quickLookTempStaging.pruneStaleDirectories()
             File(cacheDir, "quick-capture-camera").deleteRecursively()
+            File(cacheDir, "fastpath-camera").deleteRecursively()
         }
 
         // Collector A (full UI lock): abandon AudioFocus, wipe transient Quick Look / Quick Capture

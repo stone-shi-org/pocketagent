@@ -454,8 +454,15 @@ class NativeChatStore(
     private var hasAttachedStructuredOnce: Boolean = false
     private var isNetworkOnline: Boolean = true
     private var isStreamClosedForSessionEnd: Boolean = false
+    private var pendingAskAgentPrefill: PendingAskAgentPrefill? = null
 
     // ---- Draft & Staged Attachments (Strictly RAM, Never Auto-Sending) ----
+
+    fun reportTransientError(message: String) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || message.isBlank()) return@synchronized
+        _state.value = cur.copy(errorMessage = message)
+    }
 
     fun updateDraftText(text: String) = synchronized(lock) {
         val cur = _state.value
@@ -471,6 +478,53 @@ class NativeChatStore(
         if (trimmed.isEmpty()) return@synchronized
         val next = if (cur.draftText.trim().isEmpty()) trimmed else "${cur.draftText}\n$trimmed"
         _state.value = cur.copy(draftText = next)
+    }
+
+    /**
+     * Pre-fills the active native composer ONLY when the open target's `(sessionId, hostId, kind)`
+     * strictly matches [payload]. Never modifies a different chat's draft and never auto-sends.
+     */
+    fun prefillAskAgentForMatchingTarget(payload: DiffViewerAskAgentPayload): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !AppLockPolicy.allowsDiffViewerPresentation(isLocked = cur.isLocked)) {
+            return@synchronized false
+        }
+        val activeTarget = cur.target ?: return@synchronized false
+        if (!activeTarget.matchesDiffAskAgentPayload(payload)) {
+            return@synchronized false
+        }
+        val trimmed = payload.promptText.trim()
+        if (trimmed.isEmpty()) return@synchronized false
+        val next = if (cur.draftText.trim().isEmpty()) trimmed else "${cur.draftText}\n$trimmed"
+        _state.value = cur.copy(draftText = next)
+        true
+    }
+
+    /**
+     * Stages a strictly memory-only, single-use Ask Agent pre-fill bound to `(profileId, target.id)`
+     * so opening [target] pre-fills ONLY that matching chat's composer (never auto-sending).
+     * Wiped immediately on App Lock, logout, server switch, or server delete.
+     */
+    fun stageAskAgentPrefillForTarget(
+        profileId: String,
+        target: FastPathTargetSelection,
+        payload: DiffViewerAskAgentPayload,
+    ): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !AppLockPolicy.allowsDiffViewerPresentation(isLocked = cur.isLocked)) {
+            return@synchronized false
+        }
+        if (!target.matchesDiffAskAgentPayload(payload)) {
+            return@synchronized false
+        }
+        val trimmed = payload.promptText.trim()
+        if (trimmed.isEmpty()) return@synchronized false
+        pendingAskAgentPrefill = PendingAskAgentPrefill(
+            profileId = profileId,
+            targetId = target.id,
+            payload = payload,
+        )
+        true
     }
 
     fun addAttachment(attachment: NativeChatComposerAttachment) = synchronized(lock) {
@@ -502,32 +556,12 @@ class NativeChatStore(
     // ---- Lifecycle & Memory-Only Wipes ----
 
     fun clearAll() = synchronized(lock) {
-        stateGeneration += 1
-        activeConnectionId += 1
-        teardownStreamsLocked()
-        activeProfile = null
-        seenEventKeys.clear()
-        activePlannerPostStreams = 0
-        lastStructuredSeq = 0
-        lastStructuredEpoch = null
-        hasAttachedStructuredOnce = false
-        isStreamClosedForSessionEnd = false
-        _state.value = NativeChatUiState(isLocked = _state.value.isLocked)
+        clearLocked(locked = _state.value.isLocked)
     }
 
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
-            stateGeneration += 1
-            activeConnectionId += 1
-            teardownStreamsLocked()
-            activeProfile = null
-            seenEventKeys.clear()
-            activePlannerPostStreams = 0
-            lastStructuredSeq = 0
-            lastStructuredEpoch = null
-            hasAttachedStructuredOnce = false
-            isStreamClosedForSessionEnd = false
-            _state.value = NativeChatUiState(isLocked = true)
+            clearLocked(locked = true)
         } else {
             _state.value = _state.value.copy(isLocked = false)
         }
@@ -535,20 +569,7 @@ class NativeChatStore(
 
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
-            stateGeneration += 1
-            activeConnectionId += 1
-            teardownStreamsLocked()
-            activeProfile = null
-            seenEventKeys.clear()
-            activePlannerPostStreams = 0
-            lastStructuredSeq = 0
-            lastStructuredEpoch = null
-            hasAttachedStructuredOnce = false
-            isStreamClosedForSessionEnd = false
-            _state.value = NativeChatUiState(
-                isLocked = _state.value.isLocked,
-                requiresWebLogin = true,
-            )
+            clearLocked(locked = _state.value.isLocked, requiresWebLogin = true)
         } else {
             _state.value = _state.value.copy(requiresWebLogin = false)
         }
@@ -558,15 +579,23 @@ class NativeChatStore(
 
     fun handleServerDeleted() = clearAll()
 
+    /**
+     * Tears down live streams and clears the active native chat [target] (and transient RAM state)
+     * when leaving or disposing the chat screen so stale targets can never receive subsequent
+     * Ask Agent or composer actions. Preserves a pending Ask Agent pre-fill strictly if it was
+     * staged for a DIFFERENT incoming target.
+     */
     fun disconnectStreamsForDisappear(targetId: String) = synchronized(lock) {
         if (_state.value.target?.id != targetId) return@synchronized
-        activeConnectionId += 1
-        teardownStreamsLocked()
-        _state.value = _state.value.copy(
-            isConnectedStream = false,
-            isReconnecting = false,
-            reconnectAttempt = 0,
-        )
+        val preservedPrefill = pendingAskAgentPrefill?.takeIf { it.targetId != targetId }
+        clearLocked(locked = _state.value.isLocked)
+        pendingAskAgentPrefill = preservedPrefill
+    }
+
+    /** Explicitly clears the active native chat target and transient RAM state when navigating back to Home. */
+    fun closeActiveTarget() = synchronized(lock) {
+        if (_state.value.target == null && pendingAskAgentPrefill == null) return@synchronized
+        clearLocked(locked = _state.value.isLocked)
     }
 
     fun handleNetworkPathChanged(isOnline: Boolean, profile: ServerProfile?) {
@@ -640,11 +669,18 @@ class NativeChatStore(
                 is FastPathTargetSelection.NotesVault,
                 -> false
             }
+            val matchedPrefill = pendingAskAgentPrefill?.takeIf { pending ->
+                pending.profileId == resolvedProfile.id &&
+                    pending.targetId == target.id &&
+                    target.matchesDiffAskAgentPayload(pending.payload)
+            }
+            pendingAskAgentPrefill = null
             _state.value = NativeChatUiState(
                 target = target,
                 isLoadingHistory = true,
                 sessionIsLive = live,
                 isLocked = cur.isLocked,
+                draftText = matchedPrefill?.payload?.promptText?.trim().orEmpty(),
             )
             stateGeneration
         }
@@ -2066,6 +2102,7 @@ class NativeChatStore(
         lastStructuredEpoch = null
         hasAttachedStructuredOnce = false
         isStreamClosedForSessionEnd = false
+        pendingAskAgentPrefill = null
         _state.value = NativeChatUiState(
             isLocked = locked,
             requiresWebLogin = requiresWebLogin,
@@ -2113,5 +2150,11 @@ class NativeChatStore(
         val text: String,
         val attachments: List<NativeChatComposerAttachment>,
         val generation: Long,
+    )
+
+    private data class PendingAskAgentPrefill(
+        val profileId: String,
+        val targetId: String,
+        val payload: DiffViewerAskAgentPayload,
     )
 }

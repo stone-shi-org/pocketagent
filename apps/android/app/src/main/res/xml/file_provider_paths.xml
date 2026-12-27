@@ -12,4 +12,8 @@
     <cache-path
         name="meeting_export"
         path="meeting-export/" />
+    <!-- PA-387: Transient per-shot camera temp JPEGs for NativeChatScreen (deleted immediately after reading into RAM). -->
+    <cache-path
+        name="fastpath_camera"
+        path="fastpath-camera/" />
 </paths>

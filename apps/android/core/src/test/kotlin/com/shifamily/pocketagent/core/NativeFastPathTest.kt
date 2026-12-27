@@ -682,6 +682,290 @@ class NativeFastPathTest {
         assertEquals(10_000L, policy.delayMillis(20))
     }
 
+    // ---- 7. Rework Round 1: Home Approval Preview Safety Policy (Finding 2) ----
+
+    @Test
+    fun homeApprovalDisablesInlineAllowWhenPreviewExceedsLineOrCharBounds() = runTest {
+        val shortItem = FleetPendingApprovalItem(
+            approvalId = "ap-short",
+            sessionId = "s-short",
+            agentKind = NativeApprovalAgentKind.CODING,
+            title = "Short command",
+            subtitle = "Claude Code",
+            route = "#/s/s-short",
+            toolName = "Bash",
+            inputPreview = "echo line1\necho line2\necho line3",
+            isPreviewLoaded = true,
+        )
+        // 6 lines (> 5 line cap) even though total chars is well under 280 and 16 KiB!
+        val sixLineHiddenTail = FleetPendingApprovalItem(
+            approvalId = "ap-multiline",
+            sessionId = "s-multi",
+            agentKind = NativeApprovalAgentKind.CODING,
+            title = "Multi-line script",
+            subtitle = "Claude Code",
+            route = "#/s/s-multi",
+            toolName = "Bash",
+            inputPreview = "echo 1\necho 2\necho 3\necho 4\necho 5\nrm -rf /important",
+            isPreviewLoaded = true,
+            isInputTruncated = false,
+        )
+        // Single long line > 280 chars (still well under 16 KiB)
+        val longSingleLine = FleetPendingApprovalItem(
+            approvalId = "ap-longline",
+            sessionId = "s-long",
+            agentKind = NativeApprovalAgentKind.CODING,
+            title = "Long one-liner",
+            subtitle = "Claude Code",
+            route = "#/s/s-long",
+            toolName = "Bash",
+            inputPreview = "echo " + "a".repeat(HomeApprovalPreviewPolicy.MAX_INLINE_CHARS),
+            isPreviewLoaded = true,
+            isInputTruncated = false,
+        )
+
+        assertTrue(shortItem.fitsHomeInlinePreview)
+        assertTrue(shortItem.allowsInlineApproval)
+
+        assertFalse(sixLineHiddenTail.fitsHomeInlinePreview)
+        assertFalse(sixLineHiddenTail.allowsInlineApproval)
+
+        assertFalse(longSingleLine.fitsHomeInlinePreview)
+        assertFalse(longSingleLine.allowsInlineApproval)
+
+        val store = NativeHomeStore(
+            service = FakeFleetService(
+                snapshot = NativeFleetSnapshot(
+                    pendingApprovals = listOf(shortItem, sixLineHiddenTail, longSingleLine),
+                ),
+            ),
+        )
+        store.refresh(standaloneProfile)
+
+        // Short command allows inline Allow (strictly with explicitUserAction = true)
+        assertTrue(
+            store.resolveApproval(
+                shortItem.id,
+                allow = true,
+                explicitUserAction = true,
+                profile = standaloneProfile,
+            ) is AttentionApprovalActionOutcome.Resolved,
+        )
+
+        // Multi-line command refuses inline Allow -> RequiresInApp (Inspect/Full View)
+        val allowMulti = store.resolveApproval(
+            sixLineHiddenTail.id,
+            allow = true,
+            explicitUserAction = true,
+            profile = standaloneProfile,
+        )
+        assertEquals(AttentionApprovalActionOutcome.RequiresInApp("#/s/s-multi"), allowMulti)
+
+        // Long one-liner refuses inline Allow -> RequiresInApp
+        val allowLong = store.resolveApproval(
+            longSingleLine.id,
+            allow = true,
+            explicitUserAction = true,
+            profile = standaloneProfile,
+        )
+        assertEquals(AttentionApprovalActionOutcome.RequiresInApp("#/s/s-long"), allowLong)
+
+        // Explicit Deny remains available immediately for oversized commands
+        assertTrue(
+            store.resolveApproval(
+                sixLineHiddenTail.id,
+                allow = false,
+                explicitUserAction = true,
+                profile = standaloneProfile,
+            ) is AttentionApprovalActionOutcome.Resolved,
+        )
+    }
+
+    // ---- 8. Rework Round 1: Ask Agent Target Identity Matching & Leave Clearing (Finding 3) ----
+
+    @Test
+    fun askAgentRouterMatchesExactSessionHostKindAndClearsTargetOnLeave() = runTest {
+        val router = FastPathRouter(preferenceStore = InMemoryFastPathPreferenceStore(initialEnabled = true))
+        val chatService = FakeChatService()
+        val chatStore = NativeChatStore(service = chatService, scope = backgroundScope)
+
+        val targetA = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-A",
+            hostId = "host-1",
+            title = "Session A",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo-a",
+            isLive = true,
+        )
+        val sessionBItem = FleetSessionItem(
+            sessionId = "sess-B",
+            hostId = "host-1",
+            title = "Session B",
+            agent = "claude",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo-b",
+            workspaceLabel = "repo-b",
+            transport = FleetSessionTransport.STRUCTURED,
+            status = "running",
+            isLive = true,
+            isBusy = false,
+        )
+        val terminalCItem = FleetSessionItem(
+            sessionId = "term-C",
+            hostId = "host-1",
+            title = "zsh",
+            agent = "shell",
+            agentDisplayName = "Shell",
+            cwd = "/repo-c",
+            workspaceLabel = "repo-c",
+            transport = FleetSessionTransport.TERMINAL,
+            status = "running",
+            isLive = true,
+            isBusy = false,
+        )
+        val homeStore = NativeHomeStore(
+            service = FakeFleetService(
+                snapshot = NativeFleetSnapshot(
+                    sessions = listOf(sessionBItem),
+                    shells = listOf(terminalCItem),
+                ),
+            ),
+        )
+        homeStore.refresh(standaloneProfile)
+
+        // Open Chat A
+        router.selectNativeTarget(targetA)
+        chatStore.open(target = targetA, profile = standaloneProfile)
+        assertEquals(targetA, chatStore.currentState.target)
+
+        // Exact match on A (sessionId + hostId + kind) -> PrefillActiveNativeComposer
+        val payloadA = DiffViewerAskAgentPayload(
+            sessionId = "sess-A",
+            hostId = "host-1",
+            kind = DiffViewerTargetKind.SESSION,
+            filePath = "src/A.kt",
+            lineNumber = 10,
+            promptText = "Explain src/A.kt:10",
+        )
+        assertEquals(
+            FastPathAskAgentResolution.PrefillActiveNativeComposer,
+            FastPathAskAgentRouter.resolve(
+                isLocked = false,
+                fastPathState = router.currentState,
+                chatTarget = chatStore.currentState.target,
+                homeState = homeStore.currentState,
+                payload = payloadA,
+            ),
+        )
+        assertTrue(chatStore.prefillAskAgentForMatchingTarget(payloadA))
+        assertEquals("Explain src/A.kt:10", chatStore.currentState.draftText)
+        assertEquals(0, chatService.sentMessagesCount)
+
+        // Wrong hostId (same sessionId "sess-A" on "host-2") MUST NOT match Chat A
+        val wrongHostPayload = payloadA.copy(hostId = "host-2", promptText = "Wrong host prompt")
+        assertFalse(targetA.matchesDiffAskAgentPayload(wrongHostPayload))
+        assertFalse(chatStore.prefillAskAgentForMatchingTarget(wrongHostPayload))
+        assertEquals("Explain src/A.kt:10", chatStore.currentState.draftText)
+
+        // Wrong kind (PLANNER_CHAT with same ID "sess-A") MUST NOT match CodingSession A
+        val wrongKindPayload = payloadA.copy(kind = DiffViewerTargetKind.PLANNER_CHAT)
+        assertFalse(targetA.matchesDiffAskAgentPayload(wrongKindPayload))
+        assertFalse(chatStore.prefillAskAgentForMatchingTarget(wrongKindPayload))
+
+        // Leaving Chat A clears nativeChatStore.target and draft immediately!
+        chatStore.disconnectStreamsForDisappear(targetA.id)
+        router.selectNativeTarget(null)
+        assertNull(chatStore.currentState.target)
+        assertEquals("", chatStore.currentState.draftText)
+
+        // Open Session B's diff from Home, tap Ask Agent:
+        // Must NEVER deliver to A; resolves to opening matching structured Session B & prefilling B only
+        val payloadB = DiffViewerAskAgentPayload(
+            sessionId = "sess-B",
+            hostId = "host-1",
+            kind = DiffViewerTargetKind.SESSION,
+            filePath = "src/B.kt",
+            lineNumber = 42,
+            promptText = "Explain src/B.kt:42",
+        )
+        val resB = FastPathAskAgentRouter.resolve(
+            isLocked = false,
+            fastPathState = router.currentState,
+            chatTarget = chatStore.currentState.target,
+            homeState = homeStore.currentState,
+            payload = payloadB,
+        )
+        assertTrue(resB is FastPathAskAgentResolution.OpenMatchingNativeTargetAndPrefill)
+        val matchedTargetB = (resB as FastPathAskAgentResolution.OpenMatchingNativeTargetAndPrefill).target
+        assertTrue(chatStore.stageAskAgentPrefillForTarget(standaloneProfile.id, matchedTargetB, payloadB))
+
+        // Opening Session B consumes the staged pre-fill into B's draft without auto-sending
+        router.selectNativeTarget(matchedTargetB)
+        chatStore.open(target = matchedTargetB, profile = standaloneProfile)
+        assertEquals(matchedTargetB, chatStore.currentState.target)
+        assertEquals("Explain src/B.kt:42", chatStore.currentState.draftText)
+        assertEquals(0, chatService.sentMessagesCount)
+
+        // Terminal session diff while Fast-Path is visible -> Unavailable (never dispatches to hidden WebView)
+        val payloadTermC = DiffViewerAskAgentPayload(
+            sessionId = "term-C",
+            hostId = "host-1",
+            kind = DiffViewerTargetKind.SESSION,
+            filePath = "src/C.kt",
+            lineNumber = 7,
+            promptText = "Explain src/C.kt:7",
+        )
+        val resTerm = FastPathAskAgentRouter.resolve(
+            isLocked = false,
+            fastPathState = router.currentState,
+            chatTarget = chatStore.currentState.target,
+            homeState = homeStore.currentState,
+            payload = payloadTermC,
+        )
+        assertTrue(resTerm is FastPathAskAgentResolution.Unavailable)
+
+        // App Lock wipes staged Ask Agent pre-fill and reports Unavailable
+        assertTrue(chatStore.stageAskAgentPrefillForTarget(standaloneProfile.id, matchedTargetB, payloadB))
+        chatStore.setLocked(true)
+        assertTrue(
+            FastPathAskAgentRouter.resolve(
+                isLocked = true,
+                fastPathState = router.currentState,
+                chatTarget = chatStore.currentState.target,
+                homeState = homeStore.currentState,
+                payload = payloadB,
+            ) is FastPathAskAgentResolution.Unavailable,
+        )
+        chatStore.setLocked(false)
+        chatStore.open(target = matchedTargetB, profile = standaloneProfile)
+        assertEquals("", chatStore.currentState.draftText)
+
+        // WebView mode (Fast-Path disabled or handed off) -> DispatchToVisibleWebView
+        router.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+        assertEquals(
+            FastPathAskAgentResolution.DispatchToVisibleWebView,
+            FastPathAskAgentRouter.resolve(
+                isLocked = false,
+                fastPathState = router.currentState,
+                chatTarget = null,
+                homeState = homeStore.currentState,
+                payload = payloadB,
+            ),
+        )
+    }
+
+    @Test
+    fun chatStoreReportTransientErrorSurfacesUnlockedAndIgnoresLocked() {
+        val store = NativeChatStore(service = FakeChatService())
+        store.reportTransientError("Could not launch camera.")
+        assertEquals("Could not launch camera.", store.currentState.errorMessage)
+
+        store.setLocked(true)
+        assertNull(store.currentState.errorMessage)
+        store.reportTransientError("Should not show while locked")
+        assertNull(store.currentState.errorMessage)
+    }
+
     // ---- Test Fakes ----
 
     private class FakeHeadlessTransport(

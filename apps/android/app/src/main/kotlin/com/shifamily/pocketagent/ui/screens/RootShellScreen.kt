@@ -112,6 +112,8 @@ import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
+import com.shifamily.pocketagent.core.FastPathAskAgentResolution
+import com.shifamily.pocketagent.core.FastPathAskAgentRouter
 import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
@@ -2758,6 +2760,9 @@ fun RootShellScreen(
                                 isLocked = appLockState.isLocked,
                                 audioFocusManager = audioFocusManager,
                                 onSelectTarget = { target ->
+                                    if (target == null) {
+                                        nativeChatStore.closeActiveTarget()
+                                    }
                                     fastPathRouter.selectNativeTarget(target)
                                 },
                                 onOpenServerSwitcher = {
@@ -4069,23 +4074,54 @@ fun RootShellScreen(
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
                 onAskAgent = { payload ->
-                    val nativeTarget = nativeChatStore.currentState.target
-                    val matchesNativeTarget = nativeTarget?.diffViewerRequest?.let { req ->
-                        req.sessionId == payload.sessionId &&
-                            req.hostId == payload.hostId &&
-                            req.kind == payload.kind
-                    } == true
-                    if (fastPathState.shouldShowNativeSurface && matchesNativeTarget && !appLockManager.isLocked) {
-                        nativeChatStore.appendCapturedText(payload.promptText)
-                        DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer
-                    } else {
-                        val dispatched = controller.dispatchDiffAskAgent(payload)
-                        if (dispatched) {
-                            DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView
-                        } else {
-                            DiffViewerAskAgentDeliveryOutcome.Unavailable(
-                                "Session composer is not open right now — copy the line or open the session first.",
-                            )
+                    when (
+                        val decision = FastPathAskAgentRouter.resolve(
+                            isLocked = appLockManager.isLocked,
+                            fastPathState = fastPathRouter.currentState,
+                            chatTarget = nativeChatStore.currentState.target,
+                            homeState = nativeHomeStore.currentState,
+                            payload = payload,
+                        )
+                    ) {
+                        FastPathAskAgentResolution.PrefillActiveNativeComposer -> {
+                            if (nativeChatStore.prefillAskAgentForMatchingTarget(payload)) {
+                                DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer
+                            } else {
+                                DiffViewerAskAgentDeliveryOutcome.Unavailable(
+                                    "Session composer is not open right now — copy the line or open the session first.",
+                                )
+                            }
+                        }
+
+                        is FastPathAskAgentResolution.OpenMatchingNativeTargetAndPrefill -> {
+                            if (nativeChatStore.stageAskAgentPrefillForTarget(
+                                    profileId = activeProfile.id,
+                                    target = decision.target,
+                                    payload = payload,
+                                )
+                            ) {
+                                fastPathRouter.selectNativeTarget(decision.target)
+                                DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer
+                            } else {
+                                DiffViewerAskAgentDeliveryOutcome.Unavailable(
+                                    "Session composer is not open right now — copy the line or open the session first.",
+                                )
+                            }
+                        }
+
+                        FastPathAskAgentResolution.DispatchToVisibleWebView -> {
+                            val dispatched = controller.dispatchDiffAskAgent(payload)
+                            if (dispatched) {
+                                DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView
+                            } else {
+                                DiffViewerAskAgentDeliveryOutcome.Unavailable(
+                                    "Session composer is not open right now — copy the line or open the session first.",
+                                )
+                            }
+                        }
+
+                        is FastPathAskAgentResolution.Unavailable -> {
+                            DiffViewerAskAgentDeliveryOutcome.Unavailable(decision.reason)
                         }
                     }
                 },
