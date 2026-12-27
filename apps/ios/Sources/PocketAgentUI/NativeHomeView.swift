@@ -237,6 +237,7 @@ public struct NativeHomeView: View {
             )
         }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
+            noteEditorStore.handleHostChanged(newHostID)
             guard !appLock.isLocked, profile.kind == .hub else { return }
             Task {
                 await docWorkspacesStore.refreshWorkspaces(

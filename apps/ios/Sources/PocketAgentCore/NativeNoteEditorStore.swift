@@ -46,13 +46,81 @@ public struct NativeNoteEditorConflict: Equatable, Sendable {
     }
 }
 
+/// Exact payload persisted by a successful `PUT /api/notes/vaults/:id/note` save,
+/// carrying the vault/host/path identity and exact text bytes sent on the wire so
+/// concurrent typing during an in-flight save is never misreported as saved (`PA-402`).
+public struct NativeNoteSavedSnapshot: Equatable, Sendable {
+    public let vaultID: String
+    public let hostID: String?
+    public let path: String
+    public let content: String
+    public let version: String
+    public let size: Int
+    public let mtimeMs: Double
+    public let unchanged: Bool
+
+    public init(
+        vaultID: String,
+        hostID: String?,
+        path: String,
+        content: String,
+        version: String,
+        size: Int,
+        mtimeMs: Double,
+        unchanged: Bool
+    ) {
+        self.vaultID = vaultID
+        self.hostID = hostID
+        self.path = path
+        self.content = content
+        self.version = version
+        self.size = size
+        self.mtimeMs = mtimeMs
+        self.unchanged = unchanged
+    }
+}
+
 public enum NativeNoteSaveOutcome: Equatable, Sendable {
-    case saved(path: String, version: String, size: Int, mtimeMs: Double, unchanged: Bool)
+    case saved(NativeNoteSavedSnapshot)
     case versionConflict(NativeNoteEditorConflict)
     case forbiddenPath(String)
     case unauthorized
     case offline(String)
     case failed(String)
+}
+
+/// Pure decision rules keeping CJK / IME marked-text composition intact inside
+/// `SyntaxTintedMarkdownTextView` (`PA-402`).
+public enum NativeMarkdownIMESyncPolicy {
+    /// Returns `true` only when `updateUIView` may safely replace `UITextView`
+    /// text from SwiftUI's `@Binding` without clobbering active IME marked text.
+    public static func shouldApplyBindingTextUpdate(
+        hasMarkedText: Bool,
+        uiViewText: String,
+        bindingText: String
+    ) -> Bool {
+        guard !hasMarkedText else { return false }
+        return uiViewText != bindingText
+    }
+
+    /// Returns `true` only when `updateUIView` may safely write selection back to
+    /// `UITextView` without disturbing active IME composition or internal edits.
+    public static func shouldApplyBindingSelection(
+        hasMarkedText: Bool,
+        isEditingInternally: Bool
+    ) -> Bool {
+        !hasMarkedText && !isEditingInternally
+    }
+
+    /// Returns `true` only when `textViewDidChangeSelection` should publish the
+    /// selection back to SwiftUI's `@Binding`. Skipping write-back during active
+    /// IME composition prevents mid-composition `updateUIView` clobbers.
+    public static func shouldPublishSelectionChange(
+        hasMarkedText: Bool,
+        isEditingInternally: Bool
+    ) -> Bool {
+        !hasMarkedText && !isEditingInternally
+    }
 }
 
 /// Formatting actions exposed by `NativeNoteEditorView`'s quick toolbar.
@@ -556,13 +624,16 @@ public struct NativeNoteEditorClient: NativeNoteEditorService, Sendable {
                 let errEnv = try? JSONDecoder().decode(NativeEditorErrorEnvelopeDTO.self, from: data)
                 return .failed(errEnv?.error?.message ?? "Could not save note (HTTP \(http.statusCode)).")
             }
-            return .saved(
+            return .saved(NativeNoteSavedSnapshot(
+                vaultID: vaultID,
+                hostID: hostID,
                 path: dto.path,
+                content: content,
                 version: dto.version,
                 size: dto.size ?? content.utf8.count,
                 mtimeMs: dto.mtimeMs ?? Date().timeIntervalSince1970 * 1000,
                 unchanged: dto.unchanged ?? false
-            )
+            ))
         } catch let err as HeadlessClientError {
             switch err {
             case .crossOriginRedirectRefused:
@@ -637,6 +708,38 @@ public final class NativeNoteEditorStore: ObservableObject {
         isEditing && draftText != originalContent
     }
 
+    public var hasUnsavedChanges: Bool {
+        isEditing && (isDirty || parkedConflict != nil)
+    }
+
+    /// True strictly when the editor is currently editing the exact `(vaultID, hostID, path)`
+    /// tuple so drafts and 409 conflicts never bleed across vaults or Hub hosts.
+    public func matches(vaultID: String, hostID: String?, path: String) -> Bool {
+        guard isEditing else { return false }
+        let normalized = NativeNotesPathPolicy.normalizeSafeVaultPath(path) ?? path
+        return self.vaultID == vaultID && self.hostID == hostID && self.notePath == normalized
+    }
+
+    public func matches(document: NativeNoteDocument) -> Bool {
+        matches(vaultID: document.vaultID, hostID: document.hostID, path: document.path)
+    }
+
+    /// Clears the shared editor store whenever the active vault or Hub host changes.
+    public func handleVaultScopeChanged(vaultID: String, hostID: String?) {
+        guard isEditing else { return }
+        if self.vaultID != vaultID || self.hostID != hostID {
+            clearAll()
+        }
+    }
+
+    /// Clears the shared editor store when the user switches Hub hosts.
+    public func handleHostChanged(_ newHostID: String?) {
+        guard isEditing else { return }
+        if self.hostID != newHostID {
+            clearAll()
+        }
+    }
+
     public var canSave: Bool {
         !isLocked
             && isAuthenticated
@@ -701,10 +804,23 @@ public final class NativeNoteEditorStore: ObservableObject {
     // MARK: - Enter Edit Mode
 
     @discardableResult
-    public func beginEditing(document: NativeNoteDocument) -> Bool {
+    public func beginEditing(
+        document: NativeNoteDocument,
+        discardExistingDirtyDraft: Bool = false
+    ) -> Bool {
         guard AppLockPolicy.allowsNoteEditorPresentation(isLocked: isLocked),
               isAuthenticated else {
             clearAll()
+            return false
+        }
+        // Re-opening Quick Edit on the exact same (vault, host, path) preserves the active draft.
+        if matches(document: document) {
+            return true
+        }
+        // Never silently replace a dirty draft or parked 409 conflict on another note.
+        if isEditing && hasUnsavedChanges && !discardExistingDirtyDraft {
+            let existingTitle = notePath.map(NativeNotesPathPolicy.displayTitle(for:)) ?? "another note"
+            errorMessage = "Unsaved edits in \"\(existingTitle)\" must be saved or explicitly discarded before editing another note."
             return false
         }
         guard !document.isOfflineFallback else {
@@ -838,6 +954,9 @@ public final class NativeNoteEditorStore: ObservableObject {
               let conflict = parkedConflict else {
             return .failed("No active version conflict to resolve.")
         }
+        guard !isSaving else {
+            return .failed("Save already in progress.")
+        }
 
         let startGen = stateGeneration
         var refreshedVersion = conflict.resolvedServerVersion
@@ -895,11 +1014,15 @@ public final class NativeNoteEditorStore: ObservableObject {
         isSaving = false
 
         switch outcome {
-        case .saved(_, let newVersion, _, _, _):
-            baseVersion = newVersion
-            originalContent = content
+        case .saved(let snapshot):
+            baseVersion = snapshot.version
+            // Record strictly the exact text sent in the PUT so keystrokes typed
+            // while the request was in flight keep `isDirty == true`.
+            originalContent = snapshot.content
             parkedConflict = nil
-            statusMessage = "Saved."
+            statusMessage = draftText == snapshot.content
+                ? "Saved."
+                : "Saved earlier snapshot — newer edits not yet saved."
 
         case .versionConflict(var conflict):
             parkedConflict = conflict

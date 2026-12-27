@@ -636,6 +636,7 @@ public struct NativeNoteReaderView: View {
     @State private var showingSummarySheet = false
     @State private var dictationBaseText = ""
     @State private var showCloudSpeechAlert = false
+    @State private var pendingQuickEditDocument: NativeNoteDocument?
 
     public init(
         notesStore: NativeNotesBrowserStore,
@@ -673,19 +674,21 @@ public struct NativeNoteReaderView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let doc = notesStore.activeDocument, !appLock.isLocked {
-                if editorStore.isEditing && editorStore.notePath == doc.path {
+                if editorStore.matches(document: doc) {
                     NativeNoteEditorView(
                         editorStore: editorStore,
                         notesStore: notesStore,
                         appLock: appLock,
                         profile: profile,
-                        onSaved: { savedContent, savedVersion, savedSize, savedMtime in
+                        onSaved: { snapshot in
                             notesStore.applyQuickEditorSave(
-                                path: doc.path,
-                                content: savedContent,
-                                version: savedVersion,
-                                size: savedSize,
-                                mtimeMs: savedMtime,
+                                vaultID: snapshot.vaultID,
+                                hostID: snapshot.hostID,
+                                path: snapshot.path,
+                                content: snapshot.content,
+                                version: snapshot.version,
+                                size: snapshot.size,
+                                mtimeMs: snapshot.mtimeMs,
                                 profile: profile
                             )
                         },
@@ -852,6 +855,7 @@ public struct NativeNoteReaderView: View {
                 speechRecognizer.handleAppLock()
                 voiceRecorder.discardRecording()
                 showingSummarySheet = false
+                pendingQuickEditDocument = nil
                 summaryManager.clearAll()
             }
         }
@@ -871,6 +875,26 @@ public struct NativeNoteReaderView: View {
             }
         } message: {
             Text(speechRecognizer.cloudDisclosureMessage ?? "On-device speech recognition is unavailable on this device.")
+        }
+        .alert(
+            "Discard Unsaved Edits?",
+            isPresented: Binding(
+                get: { pendingQuickEditDocument != nil && !appLock.isLocked },
+                set: { if !$0 { pendingQuickEditDocument = nil } }
+            )
+        ) {
+            Button("Discard & Quick Edit", role: .destructive) {
+                if let targetDoc = pendingQuickEditDocument {
+                    pendingQuickEditDocument = nil
+                    _ = editorStore.beginEditing(document: targetDoc, discardExistingDirtyDraft: true)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingQuickEditDocument = nil
+            }
+        } message: {
+            let existing = editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:)) ?? "another note"
+            Text("You have unsaved edits in \"\(existing)\". Discard them to quick-edit this note?")
         }
         .sheet(
             isPresented: Binding(
@@ -932,7 +956,11 @@ public struct NativeNoteReaderView: View {
                     && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
                     Button {
                         HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                        _ = editorStore.beginEditing(document: doc)
+                        if editorStore.isEditing && !editorStore.matches(document: doc) && editorStore.hasUnsavedChanges {
+                            pendingQuickEditDocument = doc
+                        } else {
+                            _ = editorStore.beginEditing(document: doc)
+                        }
                     } label: {
                         Label("Quick Edit", systemImage: "square.and.pencil")
                             .font(.caption.weight(.semibold))

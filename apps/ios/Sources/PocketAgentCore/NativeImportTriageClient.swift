@@ -1333,7 +1333,8 @@ public final class NativeImportTriageStore: ObservableObject {
         profile: ServerProfile?,
         vaultID: String,
         vaultName: String,
-        hostID: String?
+        hostID: String?,
+        preserveErrorMessage: Bool = false
     ) async {
         guard AppLockPolicy.allowsImportTriagePresentation(isLocked: isLocked),
               isAuthenticated,
@@ -1353,7 +1354,9 @@ public final class NativeImportTriageStore: ObservableObject {
         self.vaultName = vaultName
         self.hostID = hostID
         isLoading = true
-        errorMessage = nil
+        if !preserveErrorMessage {
+            errorMessage = nil
+        }
 
         do {
             let list = try await service.listImports(
@@ -1383,9 +1386,18 @@ public final class NativeImportTriageStore: ObservableObject {
         }
     }
 
-    public func refresh(profile: ServerProfile?) async {
+    public func refresh(
+        profile: ServerProfile?,
+        preserveErrorMessage: Bool = false
+    ) async {
         guard let vaultID, let vaultName else { return }
-        await load(profile: profile, vaultID: vaultID, vaultName: vaultName, hostID: hostID)
+        await load(
+            profile: profile,
+            vaultID: vaultID,
+            vaultName: vaultName,
+            hostID: hostID,
+            preserveErrorMessage: preserveErrorMessage
+        )
     }
 
     @discardableResult
@@ -1560,7 +1572,7 @@ public final class NativeImportTriageStore: ObservableObject {
             } else {
                 statusMessage = "Synced \(sourceID): \(res.insertedCount) new, \(res.dedupedCount) existing."
             }
-            await refresh(profile: profile)
+            await refresh(profile: profile, preserveErrorMessage: errorMessage != nil)
         } catch let err as NativeNotesError where err == .unauthorized {
             guard !isLocked, stateGeneration == startGen else { return }
             clearAll()
@@ -1598,7 +1610,7 @@ public final class NativeImportTriageStore: ObservableObject {
             if let firstErr = res.errors.first {
                 errorMessage = firstErr
             }
-            await refresh(profile: profile)
+            await refresh(profile: profile, preserveErrorMessage: errorMessage != nil)
         } catch let err as NativeNotesError where err == .unauthorized {
             guard !isLocked, stateGeneration == startGen else { return }
             clearAll()
@@ -1682,7 +1694,7 @@ public final class NativeImportTriageStore: ObservableObject {
                         } else {
                             self.errorMessage = progress.errors.first?.message ?? "Materialization job failed."
                         }
-                        await self.refresh(profile: profile)
+                        await self.refresh(profile: profile, preserveErrorMessage: self.errorMessage != nil)
                         return
                     }
                 } catch {

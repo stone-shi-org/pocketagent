@@ -2544,8 +2544,11 @@ public final class NativeNotesBrowserStore: ObservableObject {
     }
 
     /// Synchronizes an in-memory quick-editor save (`PA-402`) back into the currently
-    /// open `activeDocument` and updates the opt-in offline cache if enabled.
+    /// open `activeDocument` strictly when `(vaultID, hostID, path)` all match, and
+    /// updates the opt-in offline cache if enabled.
     public func applyQuickEditorSave(
+        vaultID: String,
+        hostID: String?,
         path: String,
         content: String,
         version: String,
@@ -2553,7 +2556,13 @@ public final class NativeNotesBrowserStore: ObservableObject {
         mtimeMs: Double,
         profile: ServerProfile
     ) {
-        guard !isLocked, var current = activeDocument, current.path == path else { return }
+        guard !isLocked,
+              var current = activeDocument,
+              current.vaultID == vaultID,
+              current.hostID == hostID,
+              current.path == path else {
+            return
+        }
         let parsedFM = NativeNoteMarkdownParser.parseFrontmatter(from: content).frontmatter
         current.content = content
         current.version = version

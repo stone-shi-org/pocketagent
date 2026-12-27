@@ -35,6 +35,7 @@ public struct NativeNotesBrowserView: View {
     @State private var expandedFolderPaths: Set<String> = []
     @State private var showTreeSidebarOnWide: Bool = true
     @State private var showingReaderInSinglePane: Bool = false
+    @State private var pendingOpenFilePath: String?
 
     public init(
         notesStore: NativeNotesBrowserStore,
@@ -150,6 +151,7 @@ public struct NativeNotesBrowserView: View {
         .accessibilityIdentifier("nativeNotes.browserView")
         .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? "")") {
             guard !appLock.isLocked else { return }
+            editorStore.handleVaultScopeChanged(vaultID: vaultID, hostID: hostID)
             await notesStore.openVault(
                 profile: profile,
                 vaultID: vaultID,
@@ -169,7 +171,29 @@ public struct NativeNotesBrowserView: View {
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 showingReaderInSinglePane = false
+                pendingOpenFilePath = nil
             }
+        }
+        .alert(
+            "Discard Unsaved Edits?",
+            isPresented: Binding(
+                get: { pendingOpenFilePath != nil && !appLock.isLocked },
+                set: { if !$0 { pendingOpenFilePath = nil } }
+            )
+        ) {
+            Button("Discard & Open", role: .destructive) {
+                if let nextPath = pendingOpenFilePath {
+                    pendingOpenFilePath = nil
+                    editorStore.exitEditMode()
+                    performOpenFile(path: nextPath)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingOpenFilePath = nil
+            }
+        } message: {
+            let existing = editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:)) ?? "this note"
+            Text("You have unsaved edits in \"\(existing)\". Discard them and open another note?")
         }
     }
 
@@ -586,9 +610,17 @@ public struct NativeNotesBrowserView: View {
     private func openFile(path: String) {
         guard !appLock.isLocked else { return }
         HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-        if editorStore.isEditing && editorStore.notePath != path {
+        if editorStore.isEditing && !editorStore.matches(vaultID: vaultID, hostID: hostID, path: path) {
+            if editorStore.hasUnsavedChanges {
+                pendingOpenFilePath = path
+                return
+            }
             editorStore.exitEditMode()
         }
+        performOpenFile(path: path)
+    }
+
+    private func performOpenFile(path: String) {
         if NativeNotesPathPolicy.prefersFullWebEditor(path) {
             let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
                 vaultID: vaultID,

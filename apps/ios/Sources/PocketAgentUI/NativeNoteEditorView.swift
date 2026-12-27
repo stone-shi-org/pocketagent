@@ -6,7 +6,7 @@ import UIKit
 
 // MARK: - Syntax-Tinted Markdown UITextView (120 Hz Native Quick-Editor)
 
-private struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
+struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var selectionLocationUTF16: Int
     @Binding var selectionLengthUTF16: Int
@@ -38,9 +38,38 @@ private struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UITextView, context: Context) {
         context.coordinator.parent = self
+        Self.syncFromBinding(
+            uiView: uiView,
+            coordinator: context.coordinator,
+            text: text,
+            selectionLocationUTF16: selectionLocationUTF16,
+            selectionLengthUTF16: selectionLengthUTF16,
+            isEditable: isEditable
+        )
+    }
+
+    @MainActor
+    static func syncFromBinding(
+        uiView: UITextView,
+        coordinator: Coordinator,
+        text: String,
+        selectionLocationUTF16: Int,
+        selectionLengthUTF16: Int,
+        isEditable: Bool
+    ) {
         uiView.isEditable = isEditable
-        if uiView.text != text {
-            context.coordinator.applySyntaxTinting(to: uiView, rawText: text, preserveSelection: true)
+        let hasMarkedText = uiView.markedTextRange != nil
+        // Never overwrite text or selection while CJK / IME marked-text composition is active.
+        guard !hasMarkedText else { return }
+
+        if NativeMarkdownIMESyncPolicy.shouldApplyBindingTextUpdate(
+            hasMarkedText: hasMarkedText,
+            uiViewText: uiView.text ?? "",
+            bindingText: text
+        ) {
+            coordinator.isEditingInternally = true
+            defer { coordinator.isEditingInternally = false }
+            coordinator.applySyntaxTinting(to: uiView, rawText: text, preserveSelection: true)
             let total = (uiView.text as NSString).length
             let clampedLoc = max(0, min(total, selectionLocationUTF16))
             let clampedLen = max(0, min(total - clampedLoc, selectionLengthUTF16))
@@ -48,12 +77,17 @@ private struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
             if uiView.selectedRange != desired {
                 uiView.selectedRange = desired
             }
-        } else {
+        } else if NativeMarkdownIMESyncPolicy.shouldApplyBindingSelection(
+            hasMarkedText: hasMarkedText,
+            isEditingInternally: coordinator.isEditingInternally
+        ) {
             let total = (uiView.text as NSString).length
             let clampedLoc = max(0, min(total, selectionLocationUTF16))
             let clampedLen = max(0, min(total - clampedLoc, selectionLengthUTF16))
             let desired = NSRange(location: clampedLoc, length: clampedLen)
-            if !context.coordinator.isEditingInternally && uiView.selectedRange != desired {
+            if uiView.selectedRange != desired {
+                coordinator.isEditingInternally = true
+                defer { coordinator.isEditingInternally = false }
                 uiView.selectedRange = desired
             }
         }
@@ -81,7 +115,10 @@ private struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
-            guard !isEditingInternally else { return }
+            guard NativeMarkdownIMESyncPolicy.shouldPublishSelectionChange(
+                hasMarkedText: textView.markedTextRange != nil,
+                isEditingInternally: isEditingInternally
+            ) else { return }
             let sel = textView.selectedRange
             if parent.selectionLocationUTF16 != sel.location || parent.selectionLengthUTF16 != sel.length {
                 parent.selectionLocationUTF16 = sel.location
@@ -194,7 +231,7 @@ public struct NativeNoteEditorView: View {
     @StateObject private var speechRecognizer = OnDeviceSpeechRecognizer()
 
     public let profile: ServerProfile
-    public let onSaved: (String, String, Int, Double) -> Void
+    public let onSaved: (NativeNoteSavedSnapshot) -> Void
     public let onExitEditMode: () -> Void
     public let onOpenFullWebEditor: () -> Void
 
@@ -211,7 +248,7 @@ public struct NativeNoteEditorView: View {
         notesStore: NativeNotesBrowserStore,
         appLock: AppLockManager,
         profile: ServerProfile,
-        onSaved: @escaping (String, String, Int, Double) -> Void,
+        onSaved: @escaping (NativeNoteSavedSnapshot) -> Void,
         onExitEditMode: @escaping () -> Void,
         onOpenFullWebEditor: @escaping () -> Void
     ) {
@@ -363,7 +400,7 @@ public struct NativeNoteEditorView: View {
             Button {
                 guard !appLock.isLocked else { return }
                 if speechRecognizer.isListening { speechRecognizer.stop() }
-                if editorStore.isDirty {
+                if editorStore.hasUnsavedChanges {
                     showingDiscardAlert = true
                 } else {
                     editorStore.exitEditMode()
@@ -610,7 +647,16 @@ public struct NativeNoteEditorView: View {
                 Button {
                     Task {
                         if let latest = await editorStore.resolveConflictReloadServer(profile: profile) {
-                            onSaved(latest.content, latest.version, latest.size, latest.mtimeMs)
+                            onSaved(NativeNoteSavedSnapshot(
+                                vaultID: latest.vaultID,
+                                hostID: latest.hostID,
+                                path: latest.path,
+                                content: latest.content,
+                                version: latest.version,
+                                size: latest.size,
+                                mtimeMs: latest.mtimeMs,
+                                unchanged: false
+                            ))
                             HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                         }
                     }
@@ -670,7 +716,16 @@ public struct NativeNoteEditorView: View {
                             showingConflictCompareSheet = false
                             Task {
                                 if let latest = await editorStore.resolveConflictReloadServer(profile: profile) {
-                                    onSaved(latest.content, latest.version, latest.size, latest.mtimeMs)
+                                    onSaved(NativeNoteSavedSnapshot(
+                                        vaultID: latest.vaultID,
+                                        hostID: latest.hostID,
+                                        path: latest.path,
+                                        content: latest.content,
+                                        version: latest.version,
+                                        size: latest.size,
+                                        mtimeMs: latest.mtimeMs,
+                                        unchanged: false
+                                    ))
                                     HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                                 }
                             }
@@ -687,8 +742,8 @@ public struct NativeNoteEditorView: View {
                                     profile: profile,
                                     explicitConfirmation: true
                                 )
-                                if case .saved(_, let version, let size, let mtimeMs, _) = outcome {
-                                    onSaved(editorStore.draftText, version, size, mtimeMs)
+                                if case .saved(let snapshot) = outcome {
+                                    onSaved(snapshot)
                                     HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                                 }
                             }
@@ -759,9 +814,9 @@ public struct NativeNoteEditorView: View {
         Task {
             let outcome = await editorStore.save(profile: profile)
             switch outcome {
-            case .saved(_, let version, let size, let mtimeMs, _):
+            case .saved(let snapshot):
                 HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                onSaved(editorStore.draftText, version, size, mtimeMs)
+                onSaved(snapshot)
             case .versionConflict:
                 HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
             case .forbiddenPath, .unauthorized, .offline, .failed:

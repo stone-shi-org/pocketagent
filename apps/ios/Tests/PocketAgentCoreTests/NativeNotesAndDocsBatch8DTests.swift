@@ -1,6 +1,11 @@
 import Foundation
 import XCTest
 @testable import PocketAgentCore
+#if canImport(UIKit)
+import SwiftUI
+import UIKit
+@testable import PocketAgentUI
+#endif
 
 final class NativeNotesAndDocsBatch8DTests: XCTestCase {
     private let sampleProfile = try! ServerProfile(
@@ -241,11 +246,14 @@ final class NativeNotesAndDocsBatch8DTests: XCTestCase {
 
         // Explicit confirmation uses refreshed `server_v2_sha256_9999` as `baseVersion` and persists cleanly.
         let confirmed = await store.resolveConflictKeepMine(profile: sampleProfile, explicitConfirmation: true)
-        guard case .saved(let savedPath, let newVersion, _, _, _) = confirmed else {
+        guard case .saved(let snapshot) = confirmed else {
             return XCTFail("Expected saved outcome after explicit confirmation, got \(confirmed)")
         }
-        XCTAssertEqual(savedPath, "notes/plan.md")
-        XCTAssertEqual(newVersion, "merged_v3_sha256_1111")
+        XCTAssertEqual(snapshot.vaultID, "v1")
+        XCTAssertNil(snapshot.hostID)
+        XCTAssertEqual(snapshot.path, "notes/plan.md")
+        XCTAssertEqual(snapshot.content, "# Local Phone Edit")
+        XCTAssertEqual(snapshot.version, "merged_v3_sha256_1111")
         let parkedAfterResolve = await MainActor.run { store.parkedConflict }
         XCTAssertNil(parkedAfterResolve)
 
@@ -789,9 +797,611 @@ final class NativeNotesAndDocsBatch8DTests: XCTestCase {
             return XCTFail("Expected locked editor save to fail")
         }
     }
+
+    // MARK: - 7. Round 1 Regression: Cross-Vault & Cross-Host Draft Isolation + Offline Cache Guard
+
+    func testCrossVaultAndCrossHostDraftIsolationAndOfflineCacheGuard() async {
+        let profile = sampleProfile
+        // 1. Editor store matches strictly on (vaultID, hostID, path) and clears on vault/host changes.
+        let editorStore = await MainActor.run { NativeNoteEditorStore(service: MockNoteEditorService()) }
+        let vaultADoc = NativeNoteDocument(
+            vaultID: "vaultA",
+            vaultName: "Vault A",
+            hostID: "host-1",
+            path: "welcome.md",
+            content: "# Vault A Original",
+            version: "va_version_12345678"
+        )
+        let vaultBDocSamePath = NativeNoteDocument(
+            vaultID: "vaultB",
+            vaultName: "Vault B",
+            hostID: "host-1",
+            path: "welcome.md",
+            content: "# Vault B Original",
+            version: "vb_version_12345678"
+        )
+        let host2SameVaultSamePath = NativeNoteDocument(
+            vaultID: "vaultA",
+            vaultName: "Vault A",
+            hostID: "host-2",
+            path: "welcome.md",
+            content: "# Host 2 Original",
+            version: "h2_version_12345678"
+        )
+
+        let started = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        XCTAssertTrue(started)
+        await MainActor.run {
+            editorStore.draftText = "# Vault A Secret Draft"
+            XCTAssertTrue(editorStore.matches(document: vaultADoc))
+            XCTAssertFalse(editorStore.matches(document: vaultBDocSamePath))
+            XCTAssertFalse(editorStore.matches(document: host2SameVaultSamePath))
+            XCTAssertFalse(editorStore.matches(vaultID: "vaultA", hostID: nil, path: "welcome.md"))
+
+            // Matching vault & host scope change is a no-op (draft preserved).
+            editorStore.handleVaultScopeChanged(vaultID: "vaultA", hostID: "host-1")
+            XCTAssertTrue(editorStore.isEditing)
+            XCTAssertEqual(editorStore.draftText, "# Vault A Secret Draft")
+
+            // Switching to Vault B clears Vault A's draft immediately.
+            editorStore.handleVaultScopeChanged(vaultID: "vaultB", hostID: "host-1")
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertEqual(editorStore.draftText, "")
+            XCTAssertNil(editorStore.vaultID)
+            XCTAssertNil(editorStore.hostID)
+            XCTAssertNil(editorStore.notePath)
+        }
+
+        // Switching Hub host also clears active draft.
+        _ = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        await MainActor.run {
+            editorStore.draftText = "# Host 1 Draft"
+            editorStore.handleHostChanged("host-1")
+            XCTAssertTrue(editorStore.isEditing)
+            editorStore.handleHostChanged("host-2")
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertEqual(editorStore.draftText, "")
+            XCTAssertNil(editorStore.hostID)
+        }
+
+        // 2. NativeNotesBrowserStore.applyQuickEditorSave refuses cross-vault and cross-host writes
+        //    to BOTH activeDocument and OfflineNotesCache.
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pa402-cross-vault-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "pa402.crossvault.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        let offlineCache = OfflineNotesCache(
+            rootDirectoryURL: tempRoot,
+            defaults: defaults,
+            enabledKey: "offline_enabled"
+        )
+        offlineCache.setEnabled(true)
+
+        let notesService = StubNativeNotesService(
+            vault: NativeNoteVault(vaultID: "vaultB", name: "Vault B", hostID: "host-1"),
+            entries: [NativeVaultTreeEntry(path: "welcome.md", name: "welcome.md", isDir: false, size: 23, mtimeMs: 1000)],
+            document: NativeNoteDocument(
+                vaultID: "vaultB",
+                vaultName: "Vault B",
+                hostID: "host-1",
+                path: "welcome.md",
+                content: "# Vault B Authoritative",
+                version: "vb_v1_1234567890",
+                size: 23,
+                mtimeMs: 1000
+            )
+        )
+        let notesStore = await MainActor.run {
+            NativeNotesBrowserStore(service: notesService, offlineCache: offlineCache)
+        }
+        await notesStore.openVault(
+            profile: profile,
+            vaultID: "vaultB",
+            vaultName: "Vault B",
+            hostID: "host-1",
+            initialNotePath: "welcome.md"
+        )
+
+        let loadedBefore = await MainActor.run { notesStore.activeDocument }
+        XCTAssertEqual(loadedBefore?.vaultID, "vaultB")
+        XCTAssertEqual(loadedBefore?.hostID, "host-1")
+        XCTAssertEqual(loadedBefore?.content, "# Vault B Authoritative")
+
+        // Attempt to apply a save from Vault A with the exact same path -> MUST be ignored!
+        await MainActor.run {
+            notesStore.applyQuickEditorSave(
+                vaultID: "vaultA",
+                hostID: "host-1",
+                path: "welcome.md",
+                content: "# Vault A Bleed Attempt",
+                version: "va_v2_9999999999",
+                size: 23,
+                mtimeMs: 2000,
+                profile: profile
+            )
+            // Attempt to apply a save from same vaultID but different Hub host -> MUST be ignored!
+            notesStore.applyQuickEditorSave(
+                vaultID: "vaultB",
+                hostID: "host-2",
+                path: "welcome.md",
+                content: "# Host 2 Bleed Attempt",
+                version: "h2_v2_9999999999",
+                size: 22,
+                mtimeMs: 2000,
+                profile: profile
+            )
+            // Attempt with hostID == nil vs "host-1" -> MUST be ignored!
+            notesStore.applyQuickEditorSave(
+                vaultID: "vaultB",
+                hostID: nil,
+                path: "welcome.md",
+                content: "# Local Bleed Attempt",
+                version: "loc_v2_999999999",
+                size: 21,
+                mtimeMs: 2000,
+                profile: profile
+            )
+        }
+
+        let afterBleedAttempts = await MainActor.run { notesStore.activeDocument }
+        XCTAssertEqual(afterBleedAttempts?.content, "# Vault B Authoritative")
+        XCTAssertEqual(afterBleedAttempts?.version, "vb_v1_1234567890")
+        let cachedAfterBleed = offlineCache.notes(forServerID: profile.id.uuidString)
+        XCTAssertEqual(cachedAfterBleed.count, 1)
+        XCTAssertEqual(cachedAfterBleed.first?.vaultId, "vaultB")
+        XCTAssertEqual(cachedAfterBleed.first?.markdown, "# Vault B Authoritative")
+
+        // Exact matching (vaultB, host-1, welcome.md) DOES update activeDocument and offline cache.
+        await MainActor.run {
+            notesStore.applyQuickEditorSave(
+                vaultID: "vaultB",
+                hostID: "host-1",
+                path: "welcome.md",
+                content: "# Vault B Updated",
+                version: "vb_v2_8888888888",
+                size: 17,
+                mtimeMs: 3000,
+                profile: profile
+            )
+        }
+        let afterMatchingSave = await MainActor.run { notesStore.activeDocument }
+        XCTAssertEqual(afterMatchingSave?.content, "# Vault B Updated")
+        XCTAssertEqual(afterMatchingSave?.version, "vb_v2_8888888888")
+        let cachedAfterMatch = offlineCache.notes(forServerID: profile.id.uuidString)
+        XCTAssertEqual(cachedAfterMatch.first?.markdown, "# Vault B Updated")
+    }
+
+    // MARK: - 8. Round 1 Regression: Dirty Draft & Parked Conflict Protection in beginEditing
+
+    func testBeginEditingRefusesSilentlyReplacingDirtyDraftOrParkedConflict() async {
+        let store = await MainActor.run { NativeNoteEditorStore(service: MockNoteEditorService()) }
+        let noteA = NativeNoteDocument(
+            vaultID: "v1",
+            path: "notes/alpha.md",
+            content: "# Alpha",
+            version: "alpha_v1_12345678"
+        )
+        let noteB = NativeNoteDocument(
+            vaultID: "v1",
+            path: "notes/beta.md",
+            content: "# Beta",
+            version: "beta_v1_12345678"
+        )
+
+        // Start editing Note A and make it dirty.
+        let enteredA = await MainActor.run { store.beginEditing(document: noteA) }
+        XCTAssertTrue(enteredA)
+        await MainActor.run { store.draftText = "# Alpha Unsaved Local Work" }
+
+        // Opening Quick Edit on Note B WITHOUT explicit discard confirmation MUST refuse!
+        let silentSwitch = await MainActor.run { store.beginEditing(document: noteB) }
+        XCTAssertFalse(silentSwitch)
+        await MainActor.run {
+            XCTAssertEqual(store.notePath, "notes/alpha.md")
+            XCTAssertEqual(store.draftText, "# Alpha Unsaved Local Work")
+            XCTAssertTrue(store.isDirty)
+            XCTAssertNotNil(store.errorMessage)
+        }
+
+        // Re-opening Quick Edit on the SAME Note A preserves the active dirty draft without clobbering it.
+        let reopenSame = await MainActor.run { store.beginEditing(document: noteA) }
+        XCTAssertTrue(reopenSame)
+        let preservedDraft = await MainActor.run { store.draftText }
+        XCTAssertEqual(preservedDraft, "# Alpha Unsaved Local Work")
+
+        // Explicit discard confirmation allows switching to Note B cleanly.
+        let confirmedSwitch = await MainActor.run {
+            store.beginEditing(document: noteB, discardExistingDirtyDraft: true)
+        }
+        XCTAssertTrue(confirmedSwitch)
+        await MainActor.run {
+            XCTAssertEqual(store.notePath, "notes/beta.md")
+            XCTAssertEqual(store.draftText, "# Beta")
+            XCTAssertFalse(store.isDirty)
+            XCTAssertNil(store.errorMessage)
+        }
+
+        // Clean draft (not dirty, no conflict) can switch directly back to Note A without discard flag.
+        let cleanSwitch = await MainActor.run { store.beginEditing(document: noteA) }
+        XCTAssertTrue(cleanSwitch)
+        let activeAfterCleanSwitch = await MainActor.run { store.notePath }
+        XCTAssertEqual(activeAfterCleanSwitch, "notes/alpha.md")
+
+        // Parked 409 conflict on Note A also blocks silently switching to Note B.
+        let conflictTransport = RecordingHTTPTransport()
+        conflictTransport.enqueue(
+            status: 409,
+            json: """
+            {
+              "error": {
+                "code": "version_conflict",
+                "message": "Changed remotely",
+                "conflict": { "currentVersion": "server_v9_123456", "actorLabel": "Desktop" }
+              }
+            }
+            """
+        )
+        conflictTransport.enqueue(
+            status: 200,
+            json: """
+            {
+              "path": "notes/alpha.md",
+              "name": "alpha.md",
+              "content": "# Server Alpha",
+              "version": "server_v9_123456",
+              "size": 14,
+              "mtimeMs": 5000
+            }
+            """
+        )
+        let conflictStore = await MainActor.run {
+            NativeNoteEditorStore(
+                service: NativeNoteEditorClient(
+                    transport: conflictTransport,
+                    cookieProvider: StaticCookieProvider("pocketagent_sid=ok")
+                )
+            )
+        }
+        _ = await MainActor.run { conflictStore.beginEditing(document: noteA) }
+        await MainActor.run { conflictStore.draftText = "# Local Edit" }
+        _ = await conflictStore.save(profile: sampleProfile)
+        // Even if user reverts draftText to originalContent, parkedConflict still guards against silent replacement.
+        await MainActor.run { conflictStore.draftText = "# Alpha" }
+        let blockedByConflict = await MainActor.run { conflictStore.beginEditing(document: noteB) }
+        XCTAssertFalse(blockedByConflict)
+        await MainActor.run {
+            XCTAssertNotNil(conflictStore.parkedConflict)
+            XCTAssertEqual(conflictStore.notePath, "notes/alpha.md")
+        }
+    }
+
+    // MARK: - 9. Round 1 Regression: In-Flight Keystrokes During Save & Keep-Mine Stay Dirty
+
+    func testInFlightKeystrokesDuringSaveAndConflictKeepMineStayDirty() async {
+        let profile = sampleProfile
+        // Part A: Regular save(profile:) with concurrent typing while PUT is in flight.
+        let gatedService = GatedNoteEditorService()
+        let store = await MainActor.run { NativeNoteEditorStore(service: gatedService) }
+        let doc = NativeNoteDocument(
+            vaultID: "v1",
+            hostID: "host-a",
+            path: "notes/live.md",
+            content: "Initial",
+            version: "ver_1_1234567890"
+        )
+        _ = await MainActor.run { store.beginEditing(document: doc) }
+        await MainActor.run { store.draftText = "Saved Part" }
+
+        let saveTask = Task { @MainActor in
+            await store.save(profile: profile)
+        }
+        let sentPayload = await gatedService.waitForNextSaveStart()
+        XCTAssertEqual(sentPayload.content, "Saved Part")
+
+        // User keeps typing while the PUT is still in flight on the network!
+        await MainActor.run {
+            store.draftText = "Saved Part + Unsent Keystrokes"
+        }
+
+        await gatedService.resumeNextSave(
+            with: .saved(NativeNoteSavedSnapshot(
+                vaultID: sentPayload.vaultID,
+                hostID: sentPayload.hostID,
+                path: sentPayload.path,
+                content: sentPayload.content,
+                version: "ver_2_1234567890",
+                size: sentPayload.content.utf8.count,
+                mtimeMs: 2000,
+                unchanged: false
+            ))
+        )
+
+        let saveOutcome = await saveTask.value
+        guard case .saved(let snapshot) = saveOutcome else {
+            return XCTFail("Expected .saved snapshot, got \(saveOutcome)")
+        }
+        XCTAssertEqual(snapshot.content, "Saved Part", "Snapshot MUST contain exact sent bytes, not later keystrokes")
+        XCTAssertEqual(snapshot.vaultID, "v1")
+        XCTAssertEqual(snapshot.hostID, "host-a")
+        await MainActor.run {
+            XCTAssertEqual(store.originalContent, "Saved Part")
+            XCTAssertEqual(store.draftText, "Saved Part + Unsent Keystrokes")
+            XCTAssertTrue(store.isDirty, "Store MUST stay dirty when live draftText differs from saved snapshot")
+            XCTAssertTrue(store.canSave)
+            XCTAssertEqual(store.baseVersion, "ver_2_1234567890")
+        }
+
+        // Part B: Conflict Keep Mine path with concurrent typing while PUT is in flight.
+        let conflictSaveTask = Task { @MainActor in
+            await store.save(profile: profile)
+        }
+        let conflictAttempt = await gatedService.waitForNextSaveStart()
+        XCTAssertEqual(conflictAttempt.content, "Saved Part + Unsent Keystrokes")
+        await gatedService.resumeNextSave(
+            with: .versionConflict(NativeNoteEditorConflict(
+                path: "notes/live.md",
+                expectedBaseVersion: "ver_2_1234567890",
+                currentVersion: "server_v3_999999",
+                actorLabel: "Desktop",
+                message: "Note changed on disk.",
+                localDraft: conflictAttempt.content,
+                serverContent: "# Server",
+                serverVersion: "server_v3_999999"
+            ))
+        )
+        let conflictOutcome = await conflictSaveTask.value
+        guard case .versionConflict = conflictOutcome else {
+            return XCTFail("Expected versionConflict, got \(conflictOutcome)")
+        }
+
+        let keepMineTask = Task { @MainActor in
+            await store.resolveConflictKeepMine(profile: profile, explicitConfirmation: true)
+        }
+        let keepMinePayload = await gatedService.waitForNextSaveStart()
+        XCTAssertEqual(keepMinePayload.content, "Saved Part + Unsent Keystrokes")
+        XCTAssertEqual(keepMinePayload.baseVersion, "server_v3_999999")
+
+        // User types MORE characters while the Keep-Mine PUT is in flight!
+        await MainActor.run {
+            store.draftText = "Saved Part + Unsent Keystrokes + Even Newer"
+        }
+
+        await gatedService.resumeNextSave(
+            with: .saved(NativeNoteSavedSnapshot(
+                vaultID: keepMinePayload.vaultID,
+                hostID: keepMinePayload.hostID,
+                path: keepMinePayload.path,
+                content: keepMinePayload.content,
+                version: "ver_4_1234567890",
+                size: keepMinePayload.content.utf8.count,
+                mtimeMs: 4000,
+                unchanged: false
+            ))
+        )
+
+        let keepMineOutcome = await keepMineTask.value
+        guard case .saved(let keepMineSnapshot) = keepMineOutcome else {
+            return XCTFail("Expected .saved snapshot from Keep Mine, got \(keepMineOutcome)")
+        }
+        XCTAssertEqual(keepMineSnapshot.content, "Saved Part + Unsent Keystrokes")
+        await MainActor.run {
+            XCTAssertNil(store.parkedConflict)
+            XCTAssertEqual(store.originalContent, "Saved Part + Unsent Keystrokes")
+            XCTAssertEqual(store.draftText, "Saved Part + Unsent Keystrokes + Even Newer")
+            XCTAssertTrue(store.isDirty, "Keep Mine MUST preserve isDirty when user typed during the overwrite PUT")
+            XCTAssertTrue(store.canSave)
+        }
+    }
+
+    // MARK: - 10. Round 1 Regression: CJK / IME Marked-Text Composition Protection
+
+    @MainActor
+    func testMarkdownIMESyncPolicyAndUITextViewMarkedTextPreservation() {
+        // Pure Foundation policy checks (runs on both macOS and iOS).
+        XCTAssertFalse(
+            NativeMarkdownIMESyncPolicy.shouldApplyBindingTextUpdate(
+                hasMarkedText: true,
+                uiViewText: "Hello ni",
+                bindingText: "Hello "
+            )
+        )
+        XCTAssertTrue(
+            NativeMarkdownIMESyncPolicy.shouldApplyBindingTextUpdate(
+                hasMarkedText: false,
+                uiViewText: "Hello ni",
+                bindingText: "Hello "
+            )
+        )
+        XCTAssertFalse(
+            NativeMarkdownIMESyncPolicy.shouldApplyBindingTextUpdate(
+                hasMarkedText: false,
+                uiViewText: "Same",
+                bindingText: "Same"
+            )
+        )
+        XCTAssertFalse(
+            NativeMarkdownIMESyncPolicy.shouldApplyBindingSelection(
+                hasMarkedText: true,
+                isEditingInternally: false
+            )
+        )
+        XCTAssertTrue(
+            NativeMarkdownIMESyncPolicy.shouldApplyBindingSelection(
+                hasMarkedText: false,
+                isEditingInternally: false
+            )
+        )
+        XCTAssertFalse(
+            NativeMarkdownIMESyncPolicy.shouldPublishSelectionChange(
+                hasMarkedText: true,
+                isEditingInternally: false
+            )
+        )
+        XCTAssertTrue(
+            NativeMarkdownIMESyncPolicy.shouldPublishSelectionChange(
+                hasMarkedText: false,
+                isEditingInternally: false
+            )
+        )
+        XCTAssertFalse(
+            NativeMarkdownIMESyncPolicy.shouldPublishSelectionChange(
+                hasMarkedText: false,
+                isEditingInternally: true
+            )
+        )
+
+        #if canImport(UIKit)
+        // Real UITextView CJK/IME marked-text regression test.
+        let box = IMEBindingBox()
+
+        let representable = SyntaxTintedMarkdownTextView(
+            text: Binding(get: { box.text }, set: { box.text = $0 }),
+            selectionLocationUTF16: Binding(get: { box.selLoc }, set: { box.selLoc = $0 }),
+            selectionLengthUTF16: Binding(get: { box.selLen }, set: { box.selLen = $0 }),
+            isEditable: true
+        )
+        let coordinator = representable.makeCoordinator()
+        let textView = UITextView()
+        textView.delegate = coordinator
+        coordinator.applySyntaxTinting(to: textView, rawText: box.text, preserveSelection: false)
+        textView.selectedRange = NSRange(location: 6, length: 0)
+
+        // Start CJK pinyin composition ("ni") -> markedTextRange becomes non-nil.
+        textView.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+        XCTAssertNotNil(textView.markedTextRange, "UITextView should hold active markedTextRange during IME composition")
+        XCTAssertEqual(textView.text, "Hello ni")
+
+        // Selection change during composition MUST NOT write back to SwiftUI binding.
+        coordinator.textViewDidChangeSelection(textView)
+        XCTAssertEqual(box.selLoc, 6)
+        XCTAssertEqual(box.text, "Hello ")
+
+        // SwiftUI updateUIView / syncFromBinding with stale binding MUST NOT clobber marked text!
+        SyntaxTintedMarkdownTextView.syncFromBinding(
+            uiView: textView,
+            coordinator: coordinator,
+            text: box.text,
+            selectionLocationUTF16: box.selLoc,
+            selectionLengthUTF16: box.selLen,
+            isEditable: true
+        )
+        XCTAssertNotNil(textView.markedTextRange, "updateUIView must preserve active IME markedTextRange")
+        XCTAssertEqual(textView.text, "Hello ni", "updateUIView must not overwrite marked IME text with stale binding")
+
+        // Commit candidate "你": unmark text and notify delegate.
+        if let marked = textView.markedTextRange {
+            textView.replace(marked, withText: "你")
+        }
+        textView.unmarkText()
+        XCTAssertNil(textView.markedTextRange)
+        coordinator.textViewDidChange(textView)
+        XCTAssertEqual(box.text, "Hello 你")
+
+        // Once composition ends, external binding edits (e.g. toolbar button) apply cleanly.
+        box.text = "## Hello 你"
+        box.selLoc = 10
+        SyntaxTintedMarkdownTextView.syncFromBinding(
+            uiView: textView,
+            coordinator: coordinator,
+            text: box.text,
+            selectionLocationUTF16: box.selLoc,
+            selectionLengthUTF16: box.selLen,
+            isEditable: true
+        )
+        XCTAssertEqual(textView.text, "## Hello 你")
+        #endif
+    }
+
+    // MARK: - 11. Round 1 Regression (Non-Blocking): Preserve Import Sync & Classify Errors Across Refresh
+
+    func testImportTriagePreservesSyncAndClassifyErrorsAcrossRefresh() async {
+        let transport = RecordingHTTPTransport()
+        let emptyListJSON = """
+        {
+          "vaultId": "v1",
+          "total": 0,
+          "limit": 100,
+          "offset": 0,
+          "hasMore": false,
+          "items": [],
+          "byStatus": { "pending": 0, "approved": 0, "imported": 0, "skipped": 0, "deleted_upstream": 0 },
+          "byCollection": {},
+          "byCategory": {},
+          "cursors": []
+        }
+        """
+        // 1: Initial GET /imports
+        transport.enqueue(status: 200, json: emptyListJSON)
+        // 2: POST /imports/sync -> returns error
+        transport.enqueue(
+            status: 200,
+            json: """
+            {
+              "ok": false,
+              "vaultId": "v1",
+              "sourceId": "zhihu",
+              "authRequired": false,
+              "error": "Upstream cookie expired (401)",
+              "insertedCount": 0,
+              "dedupedCount": 0,
+              "deletedCount": 0
+            }
+            """
+        )
+        // 3: Follow-up refresh GET /imports succeeds
+        transport.enqueue(status: 200, json: emptyListJSON)
+        // 4: POST /imports/classify -> returns errors array
+        transport.enqueue(
+            status: 200,
+            json: """
+            {
+              "ok": true,
+              "vaultId": "v1",
+              "classifiedCount": 0,
+              "failedCount": 1,
+              "errors": ["Classifier rate limited"]
+            }
+            """
+        )
+        // 5: Follow-up refresh GET /imports succeeds
+        transport.enqueue(status: 200, json: emptyListJSON)
+        // 6: Explicit user refresh clears previous error
+        transport.enqueue(status: 200, json: emptyListJSON)
+
+        let client = NativeImportTriageClient(
+            transport: transport,
+            cookieProvider: StaticCookieProvider("pocketagent_sid=ok")
+        )
+        let store = await MainActor.run { NativeImportTriageStore(service: client) }
+        await store.load(profile: sampleProfile, vaultID: "v1", vaultName: "Knowledge", hostID: nil)
+
+        await store.syncSource(sourceID: "zhihu", profile: sampleProfile)
+        let syncErr = await MainActor.run { store.errorMessage }
+        XCTAssertEqual(syncErr, "Upstream cookie expired (401)", "Sync error must stay visible after follow-up refresh")
+
+        await store.classifyPending(profile: sampleProfile)
+        let classifyErr = await MainActor.run { store.errorMessage }
+        XCTAssertEqual(classifyErr, "Classifier rate limited", "Classify error must stay visible after follow-up refresh")
+
+        await store.refresh(profile: sampleProfile)
+        let afterManualRefreshErr = await MainActor.run { store.errorMessage }
+        XCTAssertNil(afterManualRefreshErr, "Explicit refresh should clear prior errorMessage")
+    }
 }
 
 // MARK: - Test Doubles
+
+#if canImport(UIKit)
+private final class IMEBindingBox: @unchecked Sendable {
+    var text = "Hello "
+    var selLoc = 6
+    var selLen = 0
+}
+#endif
 
 private struct StaticCookieProvider: SessionCookieProvider {
     let header: String
@@ -838,6 +1448,61 @@ private final class RecordingHTTPTransport: HeadlessHTTPTransport, @unchecked Se
     }
 }
 
+private struct StubNativeNotesService: NativeNotesService {
+    let vault: NativeNoteVault
+    let entries: [NativeVaultTreeEntry]
+    let document: NativeNoteDocument
+
+    func fetchVaults(profile: ServerProfile, hostID: String?) async throws -> [NativeNoteVault] {
+        [vault]
+    }
+
+    func fetchVaultTree(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeVaultTreeSnapshot {
+        NativeVaultTreeSnapshot(vault: vault, entries: entries)
+    }
+
+    func readNote(
+        profile: ServerProfile,
+        vaultID: String,
+        vaultName: String?,
+        path: String,
+        hostID: String?
+    ) async throws -> NativeNoteDocument {
+        document
+    }
+
+    func toggleTask(
+        profile: ServerProfile,
+        vaultID: String,
+        path: String,
+        line: Int,
+        baseVersion: String,
+        hostID: String?
+    ) async -> NativeTaskToggleOutcome {
+        .failed("unused")
+    }
+
+    func captureQuickBullet(
+        profile: ServerProfile,
+        vaultID: String,
+        text: String,
+        captureID: String,
+        attachmentIDs: [String]?,
+        hostID: String?
+    ) async -> NativeQuickAppendOutcome {
+        .failed("unused")
+    }
+
+    func searchNotes(
+        profile: ServerProfile,
+        vaultID: String,
+        query: String,
+        hostID: String?
+    ) async throws -> [NativeNoteSearchResult] {
+        []
+    }
+}
+
 private struct MockNoteEditorService: NativeNoteEditorService {
     func saveNote(
         profile: ServerProfile,
@@ -847,7 +1512,16 @@ private struct MockNoteEditorService: NativeNoteEditorService {
         baseVersion: String,
         hostID: String?
     ) async -> NativeNoteSaveOutcome {
-        .saved(path: path, version: "new_version_12345678", size: content.utf8.count, mtimeMs: 1, unchanged: false)
+        .saved(NativeNoteSavedSnapshot(
+            vaultID: vaultID,
+            hostID: hostID,
+            path: path,
+            content: content,
+            version: "new_version_12345678",
+            size: content.utf8.count,
+            mtimeMs: 1,
+            unchanged: false
+        ))
     }
 
     func fetchLatestNote(
@@ -857,6 +1531,78 @@ private struct MockNoteEditorService: NativeNoteEditorService {
         path: String,
         hostID: String?
     ) async throws -> NativeNoteDocument {
-        NativeNoteDocument(vaultID: vaultID, path: path, content: "", version: "new_version_12345678")
+        NativeNoteDocument(vaultID: vaultID, hostID: hostID, path: path, content: "", version: "new_version_12345678")
+    }
+}
+
+private actor GatedNoteEditorService: NativeNoteEditorService {
+    struct SaveCall: Sendable {
+        let vaultID: String
+        let hostID: String?
+        let path: String
+        let content: String
+        let baseVersion: String
+    }
+
+    private var pendingCall: SaveCall?
+    private var startWaiter: CheckedContinuation<SaveCall, Never>?
+    private var outcomeContinuation: CheckedContinuation<NativeNoteSaveOutcome, Never>?
+
+    func saveNote(
+        profile: ServerProfile,
+        vaultID: String,
+        path: String,
+        content: String,
+        baseVersion: String,
+        hostID: String?
+    ) async -> NativeNoteSaveOutcome {
+        let call = SaveCall(
+            vaultID: vaultID,
+            hostID: hostID,
+            path: path,
+            content: content,
+            baseVersion: baseVersion
+        )
+        if let waiter = startWaiter {
+            startWaiter = nil
+            waiter.resume(returning: call)
+        } else {
+            pendingCall = call
+        }
+        return await withCheckedContinuation { continuation in
+            self.outcomeContinuation = continuation
+        }
+    }
+
+    func waitForNextSaveStart() async -> SaveCall {
+        if let existing = pendingCall {
+            pendingCall = nil
+            return existing
+        }
+        return await withCheckedContinuation { continuation in
+            self.startWaiter = continuation
+        }
+    }
+
+    func resumeNextSave(with outcome: NativeNoteSaveOutcome) {
+        let cont = outcomeContinuation
+        outcomeContinuation = nil
+        cont?.resume(returning: outcome)
+    }
+
+    func fetchLatestNote(
+        profile: ServerProfile,
+        vaultID: String,
+        vaultName: String?,
+        path: String,
+        hostID: String?
+    ) async throws -> NativeNoteDocument {
+        NativeNoteDocument(
+            vaultID: vaultID,
+            hostID: hostID,
+            path: path,
+            content: "# Server",
+            version: "server_v3_999999"
+        )
     }
 }
