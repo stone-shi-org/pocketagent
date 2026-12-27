@@ -626,6 +626,7 @@ data class NativePushRegistrationState(
     val registeredServerUrl: String? = null,
     val registeredDeviceToken: String? = null,
     val registeredRelayUrl: String? = null,
+    val registrationConfirmed: Boolean = false,
     val lastRegisteredAtEpochMs: Long? = null,
     val serverIdsByUrl: Map<String, String> = emptyMap(),
     val pendingUnregisters: List<PendingNativePushUnregister> = emptyList(),
@@ -673,6 +674,7 @@ data class NativePushRegistrationState(
         relayUrl: String? = null,
         serverId: String? = null,
         provider: RemotePushProvider = if (!relayUrl.isNullOrBlank()) RemotePushProvider.UNIFIED_PUSH else activeRemoteProvider,
+        confirmed: Boolean = true,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): NativePushRegistrationState {
         val normalized = normalizeUrl(serverUrl)
@@ -691,9 +693,19 @@ data class NativePushRegistrationState(
             registeredServerUrl = normalized,
             registeredDeviceToken = trimmedToken,
             registeredRelayUrl = relayUrl?.trim()?.ifEmpty { null },
-            lastRegisteredAtEpochMs = nowEpochMs,
+            registrationConfirmed = confirmed,
+            lastRegisteredAtEpochMs = if (confirmed) nowEpochMs else null,
             serverIdsByUrl = nextIds,
             pendingUnregisters = nextPending,
+        )
+    }
+
+    fun withRegistrationUnconfirmed(serverUrl: String): NativePushRegistrationState {
+        val normalized = normalizeUrl(serverUrl)
+        if (registeredServerUrl != normalized) return this
+        return copy(
+            registrationConfirmed = false,
+            lastRegisteredAtEpochMs = null,
         )
     }
 
@@ -720,6 +732,7 @@ data class NativePushRegistrationState(
             registeredServerUrl = if (clearCurrent) null else registeredServerUrl,
             registeredDeviceToken = if (clearCurrent) null else registeredDeviceToken,
             registeredRelayUrl = if (clearCurrent) null else registeredRelayUrl,
+            registrationConfirmed = if (clearCurrent) false else registrationConfirmed,
             lastRegisteredAtEpochMs = if (clearCurrent) null else lastRegisteredAtEpochMs,
             pendingUnregisters = updatedPending,
         )

@@ -30,6 +30,7 @@ interface SubscriptionRow {
 interface PendingHubApprovalEntry {
   readonly hostId: string;
   readonly targetId: string;
+  readonly chatId?: string;
   readonly kind: 'approval' | 'browser-help';
   readonly payload: PushPayload;
 }
@@ -213,6 +214,7 @@ export class HubPushService {
       this.pendingApprovals.set(key, {
         hostId,
         targetId: normalizedTarget,
+        ...(payload.sessionId ? { chatId: payload.sessionId } : {}),
         kind,
         payload: storedPayload,
       });
@@ -244,9 +246,21 @@ export class HubPushService {
     if (!isResolved) return;
 
     this.pendingApprovals.delete(`${hostId}|approval|${update.targetId}`);
-    if (update.labelKind === 'browser-help') {
+
+    let matchedBrowserHelpByChatOrTarget = false;
+    for (const [key, entry] of this.pendingApprovals.entries()) {
+      if (
+        entry.hostId === hostId &&
+        entry.kind === 'browser-help' &&
+        (entry.chatId === update.targetId || entry.targetId === update.targetId)
+      ) {
+        this.pendingApprovals.delete(key);
+        matchedBrowserHelpByChatOrTarget = true;
+      }
+    }
+    if (update.labelKind === 'browser-help' && !matchedBrowserHelpByChatOrTarget) {
       for (const [key, entry] of this.pendingApprovals.entries()) {
-        if (entry.hostId === hostId && entry.kind === 'browser-help') {
+        if (entry.hostId === hostId && entry.kind === 'browser-help' && !entry.chatId) {
           this.pendingApprovals.delete(key);
         }
       }

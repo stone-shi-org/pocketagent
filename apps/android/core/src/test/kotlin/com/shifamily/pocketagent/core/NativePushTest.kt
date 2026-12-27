@@ -544,6 +544,30 @@ class NativePushTest {
             deviceToken = token,
             relayUrl = "https://ntfy.example.com/up-1",
             serverId = "srv_aaaa111122223333",
+            confirmed = false,
+            nowEpochMs = 1_000L,
+        )
+        assertFalse(state.registrationConfirmed)
+        assertNull(state.lastRegisteredAtEpochMs)
+        state = state.withRegistration(
+            serverUrl = "https://hub-a.example.com/",
+            deviceToken = token,
+            relayUrl = "https://ntfy.example.com/up-1",
+            serverId = "srv_aaaa111122223333",
+            confirmed = true,
+            nowEpochMs = 1_000L,
+        )
+        assertTrue(state.registrationConfirmed)
+        assertEquals(1_000L, state.lastRegisteredAtEpochMs)
+        state = state.withRegistrationUnconfirmed("https://hub-a.example.com")
+        assertFalse(state.registrationConfirmed)
+        assertNull(state.lastRegisteredAtEpochMs)
+        state = state.withRegistration(
+            serverUrl = "https://hub-a.example.com/",
+            deviceToken = token,
+            relayUrl = "https://ntfy.example.com/up-1",
+            serverId = "srv_aaaa111122223333",
+            confirmed = true,
             nowEpochMs = 1_000L,
         )
         assertEquals("https://hub-a.example.com", state.registeredServerUrl)

@@ -654,4 +654,122 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
     readerB.releaseLock();
     readerC.releaseLock();
   });
+
+  it('PA-371 review round 2: replays pending browser-help requests on Hub SSE connect and evicts them on resolve and turn_complete/abort', async () => {
+    hub = await createTestHub();
+
+    const readReplay = async (waitForToken?: string): Promise<string> => {
+      const ctrl = new AbortController();
+      const res = await fetch(`${hub!.baseUrl}/api/push/events`, {
+        headers: { cookie: hub!.cookie, accept: 'text/event-stream' },
+        signal: ctrl.signal,
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = '';
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        const step = await Promise.race([
+          reader.read().then((r) => ({ kind: 'read' as const, r })),
+          new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 150)),
+        ]);
+        if (step.kind === 'timeout') {
+          if (!waitForToken && text.includes('event: ready')) break;
+          continue;
+        }
+        if (step.r.done) break;
+        text += decoder.decode(step.r.value, { stream: true });
+        if (waitForToken && text.includes(waitForToken)) break;
+      }
+      ctrl.abort();
+      reader.releaseLock();
+      return text;
+    };
+
+    // 1) Request browser help on chat-1 (br-1) and chat-2 (br-2) on host mac02.
+    await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — your help is needed in a browser',
+        body: 'Chat 1 is waiting for you to finish something in its browser.',
+        url: '/#/h/mac02/browser/br-1',
+        tag: 'mac02-browser-help-br-1',
+        sessionId: 'chat-1',
+      },
+      { hostId: 'mac02' },
+    );
+    await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — your help is needed in a browser',
+        body: 'Chat 2 is waiting for you to finish something in its browser.',
+        url: '/#/h/mac02/browser/br-2',
+        tag: 'mac02-browser-help-br-2',
+        sessionId: 'chat-2',
+      },
+      { hostId: 'mac02' },
+    );
+
+    const replay1 = await readReplay('browser-help-br-2');
+    expect(replay1).toContain('mac02-browser-help-br-1');
+    expect(replay1).toContain('mac02-browser-help-br-2');
+
+    // 2) Resolve br-1 via browser_help_resolved live-activity (labelKind: 'browser-help') -> evicts ONLY br-1.
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'chat-1',
+        phase: 'running',
+        pendingApprovals: 0,
+        labelKind: 'browser-help',
+      },
+      { hostId: 'mac02' },
+    );
+
+    const replay2 = await readReplay('browser-help-br-2');
+    expect(replay2).not.toContain('mac02-browser-help-br-1');
+    expect(replay2).toContain('mac02-browser-help-br-2');
+
+    // 3) Turn completes/aborts while br-2 is still pending -> evicts br-2.
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'chat-2',
+        phase: 'completed',
+        pendingApprovals: 0,
+        labelKind: 'browser-help',
+      },
+      { hostId: 'mac02' },
+    );
+
+    const replay3 = await readReplay();
+    expect(replay3).toContain('event: ready');
+    expect(replay3).not.toContain('mac02-browser-help-br-1');
+    expect(replay3).not.toContain('mac02-browser-help-br-2');
+
+    // 4) Legacy browser-help payload (without sessionId) is also evicted on abort/failed with labelKind: 'browser-help'.
+    await hub.context.push.send(
+      {
+        title: '[dev01] PocketAgent — your help is needed in a browser',
+        body: 'Legacy chat waiting',
+        url: '/#/h/dev01/browser/br-legacy',
+        tag: 'dev01-browser-help-br-legacy',
+      },
+      { hostId: 'dev01' },
+    );
+    expect(await readReplay('browser-help-br-legacy')).toContain('dev01-browser-help-br-legacy');
+
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'chat-legacy',
+        phase: 'failed',
+        pendingApprovals: 0,
+        labelKind: 'browser-help',
+      },
+      { hostId: 'dev01' },
+    );
+    const replay4 = await readReplay();
+    expect(replay4).toContain('event: ready');
+    expect(replay4).not.toContain('dev01-browser-help-br-legacy');
+  });
 });

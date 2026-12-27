@@ -487,6 +487,98 @@ class Phase2APushReviewFixesInstrumentedTest {
         composeRule.onNodeWithTag("switcher.fcmToggle").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
     }
 
+    @Test
+    fun round2_unifiedPushUiReflectsServerRejectionInsteadOfReportingRegistered() {
+        val registerStatus = AtomicInteger(400)
+        val firstAttemptLatch = CountDownLatch(1)
+        val secondAttemptLatch = CountDownLatch(1)
+
+        val stubTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequest): HttpResponse {
+                if (request.url.endsWith("/api/push/native/register")) {
+                    val code = registerStatus.get()
+                    if (code == 400) firstAttemptLatch.countDown() else secondAttemptLatch.countDown()
+                    return HttpResponse(code, """{"error":{"code":"bad_request"}}""".toByteArray())
+                }
+                if (request.url.endsWith("/api/push/status")) {
+                    return HttpResponse(
+                        200,
+                        """{"enabled":true,"subscriptions":0,"native":{"enabled":true,"mode":"relay","devices":1,"serverId":"srv_rej_0123456789"}}""".toByteArray(),
+                    )
+                }
+                return HttpResponse(200, """{"ok":true}""".toByteArray())
+            }
+        }
+        val fakeUpBridge = object : UnifiedPushBridge {
+            var saved: String? = null
+            override fun getDistributors(context: Context): List<String> = listOf("io.heckel.ntfy")
+            override fun getSavedDistributor(context: Context): String? = saved
+            override fun saveDistributor(context: Context, distributorPackage: String) {
+                saved = distributorPackage
+            }
+
+            override fun register(context: Context, instance: String) {}
+            override fun unregister(context: Context, instance: String) {}
+            override fun removeDistributor(context: Context) {
+                saved = null
+            }
+        }
+
+        val store = ServerStore()
+        val profile = store.add(
+            name = "Reject Test",
+            urlString = "https://pa-reject.example.com",
+            id = "srv-rej-1",
+            kind = ServerKind.STANDALONE,
+            select = true,
+        )
+        val coordinator = NativePushCoordinator(
+            context = context,
+            serverStore = store,
+            appLockManager = AppLockManager(context),
+            localNotificationManager = LocalNotificationManager(context).apply { ensureChannels() },
+            persistence = InMemoryNativePushStatePersistence(),
+            unifiedPushManager = UnifiedPushManager(context, fakeUpBridge),
+            fcmPushBridge = FcmPushManager,
+            customTransport = stubTransport,
+            cookieHeaderOverride = { "pocketagent_sid=rej_cookie_1" },
+        )
+
+        coordinator.setUnifiedPushEnabled(true)
+        coordinator.onUnifiedPushEndpointReceived("https://ntfy.example.com/up-reject-test?up=1")
+        assertTrue(firstAttemptLatch.await(5, TimeUnit.SECONDS))
+
+        // Wait briefly for coordinator state update after HTTP 400.
+        val rejectDeadline = System.currentTimeMillis() + 3_000L
+        while (coordinator.remotePushState.value.lastError == null && System.currentTimeMillis() < rejectDeadline) {
+            Thread.sleep(50)
+        }
+        val rejectedState = coordinator.remotePushState.value
+        assertFalse("Rejected registration must NOT report isRegisteredOnActiveServer=true", rejectedState.isRegisteredOnActiveServer)
+        assertFalse("Status summary must NOT claim 'UnifiedPush registered'", rejectedState.statusSummary().contains("registered", ignoreCase = true))
+        assertTrue("Expected HTTP 400 error in status summary: ${rejectedState.statusSummary()}", rejectedState.statusSummary().contains("400"))
+        assertEquals(
+            com.shifamily.pocketagent.core.DiagnosticsPluggablePushState.TokenPendingSync,
+            coordinator.pluggablePushStateFor(profile),
+        )
+
+        // When server later accepts with HTTP 200, state transitions honestly to registered.
+        registerStatus.set(200)
+        coordinator.onUnifiedPushEndpointReceived("https://ntfy.example.com/up-reject-test?up=1")
+        assertTrue(secondAttemptLatch.await(5, TimeUnit.SECONDS))
+
+        val okDeadline = System.currentTimeMillis() + 3_000L
+        while (!coordinator.remotePushState.value.isRegisteredOnActiveServer && System.currentTimeMillis() < okDeadline) {
+            Thread.sleep(50)
+        }
+        assertTrue(coordinator.remotePushState.value.isRegisteredOnActiveServer)
+        assertEquals("UnifiedPush registered", coordinator.remotePushState.value.statusSummary())
+        assertEquals(
+            com.shifamily.pocketagent.core.DiagnosticsPluggablePushState.Registered,
+            coordinator.pluggablePushStateFor(profile),
+        )
+    }
+
     private fun waitForActiveNotification(
         timeoutMs: Long = 5_000L,
         predicate: (Notification) -> Boolean,

@@ -56,12 +56,13 @@ export function pendingPlannerApprovalPayloads(db: Db, plannerChats: PlannerChat
  * Hub the PA-73 relay rewrites it to `/#/h/<host>/browser/<id>`. Same payload
  * discipline: it never carries the agent's reason or the page's address.
  */
-export function browserHelpPayload(browserId: string, chatTitle: string): PushPayload {
+export function browserHelpPayload(browserId: string, chatTitle: string, chatId?: string): PushPayload {
   return {
     title: 'PocketAgent — your help is needed in a browser',
     body: `${chatTitle} is waiting for you to finish something in its browser.`,
     url: `/#/browser/${encodeURIComponent(browserId)}`,
     tag: `browser-help-${browserId}`,
+    ...(chatId ? { sessionId: chatId } : {}),
   };
 }
 
@@ -69,11 +70,11 @@ export function wireBrowserHelpPush(plannerChats: PlannerChatService, push: Push
   return plannerChats.observeAll((chatId, event) => {
     if (event.kind !== 'browser_help_request') return;
     const chat = plannerChats.get(chatId);
-    void push.send(browserHelpPayload(event.browserId, chat?.title ?? 'A Pocket Agent chat')).catch(() => undefined);
+    void push.send(browserHelpPayload(event.browserId, chat?.title ?? 'A Pocket Agent chat', chatId)).catch(() => undefined);
   });
 }
 
 /** The same payloads for handoffs still parked, replayed to a Hub on connect. */
 export function pendingBrowserHelpPayloads(plannerChats: PlannerChatService): PushPayload[] {
-  return plannerChats.pendingBrowserHelp().map((p) => browserHelpPayload(p.browserId, p.chatTitle));
+  return plannerChats.pendingBrowserHelp().map((p) => browserHelpPayload(p.browserId, p.chatTitle, p.chatId));
 }

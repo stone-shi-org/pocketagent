@@ -174,7 +174,7 @@ class NativePushCoordinator(
             return@synchronized DiagnosticsPluggablePushState.NotRegistered
         }
         val activeNorm = profile?.urlString?.let(::normalizeUrl)
-        if (activeNorm != null && regUrl == activeNorm) {
+        if (activeNorm != null && regUrl == activeNorm && state.registrationConfirmed) {
             DiagnosticsPluggablePushState.Registered
         } else {
             DiagnosticsPluggablePushState.TokenPendingSync
@@ -184,7 +184,11 @@ class NativePushCoordinator(
     /** Last confirmed push registration timestamp for [profile] (never leaks across servers). */
     fun lastRegisteredAtEpochMsFor(profile: ServerProfile?): Long? = synchronized(stateLock) {
         val activeNorm = profile?.urlString?.let(::normalizeUrl) ?: return@synchronized null
-        if (state.registeredServerUrl == activeNorm) state.lastRegisteredAtEpochMs else null
+        if (state.registeredServerUrl == activeNorm && state.registrationConfirmed) {
+            state.lastRegisteredAtEpochMs
+        } else {
+            null
+        }
     }
 
     /** Returns a point-in-time snapshot of known opaque server IDs keyed by normalized server URL. */
@@ -585,9 +589,11 @@ class NativePushCoordinator(
                 deviceToken = deviceToken,
                 relayUrl = relayUrl,
                 provider = provider,
+                confirmed = false,
             )
             persistStateLocked()
         }
+        lastRemotePushError = null
         refreshRemotePushStatus()
         scope.launch {
             performRegister(profile.urlString, deviceToken, relayUrl, provider)
@@ -893,7 +899,9 @@ class NativePushCoordinator(
     private fun reconcileRemotePushProvidersForActiveServer() {
         val snapshot = synchronized(stateLock) { state }
         val activeUrl = (activeProfile ?: serverStore.activeProfile)?.urlString?.let(::normalizeUrl) ?: return
-        val alreadyRegisteredHere = snapshot.registeredServerUrl == activeUrl && !snapshot.registeredDeviceToken.isNullOrBlank()
+        val alreadyRegisteredHere = snapshot.registeredServerUrl == activeUrl &&
+            !snapshot.registeredDeviceToken.isNullOrBlank() &&
+            snapshot.registrationConfirmed
         if (alreadyRegisteredHere) return
 
         if (snapshot.unifiedPushEnabled) {
@@ -934,7 +942,8 @@ class NativePushCoordinator(
         val activeNorm = (activeProfile ?: serverStore.activeProfile)?.urlString?.let(::normalizeUrl)
         val registeredHere = activeNorm != null &&
             snapshot.registeredServerUrl == activeNorm &&
-            !snapshot.registeredDeviceToken.isNullOrBlank()
+            !snapshot.registeredDeviceToken.isNullOrBlank() &&
+            snapshot.registrationConfirmed
         return RemotePushUiState(
             unifiedPushEnabled = snapshot.unifiedPushEnabled,
             unifiedPushDistributorPackage = snapshot.unifiedPushDistributor ?: unifiedPushManager.savedDistributor(),
@@ -953,8 +962,18 @@ class NativePushCoordinator(
         relayUrl: String?,
         provider: RemotePushProvider = if (!relayUrl.isNullOrBlank()) RemotePushProvider.UNIFIED_PUSH else RemotePushProvider.FCM,
     ) {
+        val norm = normalizeUrl(serverUrlString)
         val origin = Origin.fromUrlString(serverUrlString) ?: return
-        val cookieHeader = sessionCookieHeaderFor(origin) ?: return
+        val cookieHeader = sessionCookieHeaderFor(origin)
+        if (cookieHeader == null) {
+            synchronized(stateLock) {
+                state = state.withRegistrationUnconfirmed(norm)
+                persistStateLocked()
+            }
+            lastRemotePushError = "Sign in required"
+            refreshRemotePushStatus()
+            return
+        }
         val env = if (BuildConfig.DEBUG) NativePushEnvironment.SANDBOX else NativePushEnvironment.PRODUCTION
         val req = NativePushRequestBuilder.registerRequest(
             baseUrlString = serverUrlString,
@@ -967,7 +986,6 @@ class NativePushCoordinator(
         try {
             val res = transport.execute(req)
             if (res.statusCode in 200..299) {
-                val norm = normalizeUrl(serverUrlString)
                 deletedServerUrlsPendingPrune.remove(norm)
                 detachingServerUrls.remove(norm)
                 val sid = fetchAndStoreServerId(serverUrlString)
@@ -978,12 +996,31 @@ class NativePushCoordinator(
                         relayUrl = relayUrl,
                         serverId = sid,
                         provider = provider,
+                        confirmed = true,
                     )
                     persistStateLocked()
+                }
+                lastRemotePushError = null
+                refreshRemotePushStatus()
+            } else {
+                synchronized(stateLock) {
+                    state = state.withRegistrationUnconfirmed(norm)
+                    persistStateLocked()
+                }
+                lastRemotePushError = if (res.statusCode == 401 || res.statusCode == 403) {
+                    "Sign in required (HTTP ${res.statusCode})"
+                } else {
+                    "Server rejected registration (HTTP ${res.statusCode})"
                 }
                 refreshRemotePushStatus()
             }
         } catch (_: Exception) {
+            synchronized(stateLock) {
+                state = state.withRegistrationUnconfirmed(norm)
+                persistStateLocked()
+            }
+            lastRemotePushError = "Registration failed (network error)"
+            refreshRemotePushStatus()
         }
     }
 

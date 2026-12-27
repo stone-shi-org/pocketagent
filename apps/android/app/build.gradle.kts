@@ -23,9 +23,13 @@ android {
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
   var fcmAppId = providers.environmentVariable("POCKETAGENT_FCM_APP_ID").orNull?.trim().orEmpty()
+    .ifEmpty { providers.gradleProperty("pocketagent.fcmAppId").orNull?.trim().orEmpty() }
   var fcmApiKey = providers.environmentVariable("POCKETAGENT_FCM_API_KEY").orNull?.trim().orEmpty()
+    .ifEmpty { providers.gradleProperty("pocketagent.fcmApiKey").orNull?.trim().orEmpty() }
   var fcmProjectId = providers.environmentVariable("POCKETAGENT_FCM_PROJECT_ID").orNull?.trim().orEmpty()
+    .ifEmpty { providers.gradleProperty("pocketagent.fcmProjectId").orNull?.trim().orEmpty() }
   var fcmSenderId = providers.environmentVariable("POCKETAGENT_FCM_SENDER_ID").orNull?.trim().orEmpty()
+    .ifEmpty { providers.gradleProperty("pocketagent.fcmSenderId").orNull?.trim().orEmpty() }
 
   val localGoogleServices = file("google-services.json")
   if (localGoogleServices.isFile && (fcmAppId.isEmpty() || fcmApiKey.isEmpty() || fcmProjectId.isEmpty() || fcmSenderId.isEmpty())) {
@@ -69,10 +73,6 @@ android {
     buildConfigField("String", "FCM_API_KEY", escapeBuildConfig(fcmApiKey))
     buildConfigField("String", "FCM_PROJECT_ID", escapeBuildConfig(fcmProjectId))
     buildConfigField("String", "FCM_SENDER_ID", escapeBuildConfig(fcmSenderId))
-    if (fcmAppId.isNotEmpty() && fcmSenderId.isNotEmpty()) {
-      resValue("string", "google_app_id", fcmAppId)
-      resValue("string", "gcm_defaultSenderId", fcmSenderId)
-    }
   }
 
   buildTypes {
