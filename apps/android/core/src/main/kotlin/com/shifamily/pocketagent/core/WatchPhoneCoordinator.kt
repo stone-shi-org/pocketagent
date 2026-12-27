@@ -1,8 +1,12 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.net.URLEncoder
@@ -140,9 +144,26 @@ sealed class WatchRefreshResult {
     val wasAbandoned: Boolean
         get() = this is Abandoned
 
-    data class Refreshed(override val summary: WatchSummaryPayload) : WatchRefreshResult()
+    data class Refreshed(
+        override val summary: WatchSummaryPayload,
+        val approvalsAuthoritative: Boolean = true,
+    ) : WatchRefreshResult()
+
     data class Abandoned(override val summary: WatchSummaryPayload) : WatchRefreshResult()
 }
+
+private sealed class HostApprovalsFetchResult {
+    data class Complete(val items: List<WatchTrackedApproval>) : HostApprovalsFetchResult()
+    data class Failed(val partialItems: List<WatchTrackedApproval>) : HostApprovalsFetchResult()
+    data object Unauthenticated : HostApprovalsFetchResult()
+    data object Abandoned : HostApprovalsFetchResult()
+}
+
+private data class InFlightWatchRefresh(
+    val profileId: String,
+    val generation: Long,
+    val deferred: CompletableDeferred<WatchRefreshResult>,
+)
 
 // ---- Minimal Private Decoders (strictly discard titles, prompts, transcripts, commands, paths) ----
 
@@ -230,6 +251,7 @@ class WatchPhoneCoordinator(
     private val hintsProvider: HeadlessTargetHintsProvider = HeadlessTargetHintsProvider { null },
     private val serverIdentityProvider: WatchServerIdentityProvider,
     private val hintsUpdater: WatchVaultHintsUpdater? = null,
+    private val coldStartRefreshTimeoutMs: Long = DEFAULT_COLD_START_REFRESH_TIMEOUT_MS,
 ) {
     private val stateMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
@@ -237,6 +259,8 @@ class WatchPhoneCoordinator(
     private var stateGeneration: Long = 0L
     private var activeProfile: ServerProfile? = null
     private var isAuthenticated: Boolean = false
+    private var hydratedProfileId: String? = null
+    private var inFlightRefresh: InFlightWatchRefresh? = null
     private val trackedApprovals = LinkedHashMap<String, WatchTrackedApproval>()
     private val replayTracker = WatchNonceReplayTracker()
     private val inFlightNonces = HashSet<String>()
@@ -508,9 +532,16 @@ class WatchPhoneCoordinator(
         profile: ServerProfile? = null,
         nowEpochSec: Long = currentEpochSec(),
     ): WatchRefreshResult {
-        val (active, origin, originGuard, startGeneration) = stateMutex.withLock {
+        val existingToJoin: CompletableDeferred<WatchRefreshResult>?
+        val ownedRefresh: InFlightWatchRefresh?
+        val active: ServerProfile
+        val origin: Origin
+        val originGuard: OriginGuard
+        val startGeneration: Long
+
+        stateMutex.withLock {
             if (isLockedFailClosed()) {
-                return WatchRefreshResult.Refreshed(wipeForLockLocked(nowEpochSec))
+                return WatchRefreshResult.Refreshed(wipeForLockLocked(nowEpochSec), approvalsAuthoritative = true)
             }
             val effective = profile ?: activeProfile
             if (profile != null) {
@@ -527,20 +558,80 @@ class WatchPhoneCoordinator(
                 latestWidgetSnapshot = null
                 return WatchRefreshResult.Refreshed(
                     recordOutboundSummaryLocked(WatchSummaryPayload.unconfigured(nowEpochSec)),
+                    approvalsAuthoritative = true,
                 )
             }
             val effOrigin = effective.origin
             val guard = OriginGuard.fromUrlString(effective.urlString)
             if (effOrigin == null || guard == null) {
                 return WatchRefreshResult.Refreshed(
-                    recordOutboundSummaryLocked(
-                        WatchSummaryPayload.offline(serverLabel = effective.name, nowEpochSec = nowEpochSec),
-                    ),
+                    recordOfflinePreservingTrackedLocked(effective, nowEpochSec),
+                    approvalsAuthoritative = false,
                 )
             }
-            Quad(effective, effOrigin, guard, stateGeneration)
+            active = effective
+            origin = effOrigin
+            originGuard = guard
+            startGeneration = stateGeneration
+
+            val currentInFlight = inFlightRefresh
+            if (currentInFlight != null &&
+                currentInFlight.profileId == active.id &&
+                currentInFlight.generation == startGeneration &&
+                !currentInFlight.deferred.isCompleted
+            ) {
+                existingToJoin = currentInFlight.deferred
+                ownedRefresh = null
+            } else {
+                existingToJoin = null
+                val created = InFlightWatchRefresh(
+                    profileId = active.id,
+                    generation = startGeneration,
+                    deferred = CompletableDeferred(),
+                )
+                inFlightRefresh = created
+                ownedRefresh = created
+            }
         }
 
+        if (existingToJoin != null) {
+            return existingToJoin.await()
+        }
+
+        val mine = ownedRefresh!!
+        var completedResult: WatchRefreshResult? = null
+        try {
+            val result = executeRefreshFromServer(
+                active = active,
+                origin = origin,
+                originGuard = originGuard,
+                startGeneration = startGeneration,
+                nowEpochSec = nowEpochSec,
+            )
+            completedResult = result
+            return result
+        } finally {
+            stateMutex.withLock {
+                if (inFlightRefresh === mine) {
+                    inFlightRefresh = null
+                }
+            }
+            if (completedResult != null) {
+                mine.deferred.complete(completedResult)
+            } else {
+                // Cancelled (e.g. caller timeout): cancel waiter deferred so joiners never hang.
+                mine.deferred.cancel()
+            }
+        }
+    }
+
+    private suspend fun executeRefreshFromServer(
+        active: ServerProfile,
+        origin: Origin,
+        originGuard: OriginGuard,
+        startGeneration: Long,
+        nowEpochSec: Long,
+    ): WatchRefreshResult {
         val rawCookie = cookieProvider.cookieHeader(origin)
         val cookieHeader: String = stateMutex.withLock {
             abandonedSummaryIfInvalidLocked(startGeneration, nowEpochSec)?.let {
@@ -555,6 +646,7 @@ class WatchPhoneCoordinator(
                     recordOutboundSummaryLocked(
                         WatchSummaryPayload.unauthenticated(serverLabel = active.name, nowEpochSec = nowEpochSec),
                     ),
+                    approvalsAuthoritative = true,
                 )
             }
         }
@@ -568,9 +660,8 @@ class WatchPhoneCoordinator(
                 return@withLock WatchRefreshResult.Abandoned(it)
             }
             WatchRefreshResult.Refreshed(
-                recordOutboundSummaryLocked(
-                    WatchSummaryPayload.offline(serverLabel = active.name, nowEpochSec = nowEpochSec),
-                ),
+                recordOfflinePreservingTrackedLocked(active, nowEpochSec),
+                approvalsAuthoritative = false,
             )
         }
 
@@ -584,9 +675,8 @@ class WatchPhoneCoordinator(
                     return@withLock WatchRefreshResult.Abandoned(it)
                 }
                 WatchRefreshResult.Refreshed(
-                    recordOutboundSummaryLocked(
-                        WatchSummaryPayload.offline(serverLabel = active.name, nowEpochSec = nowEpochSec),
-                    ),
+                    recordOfflinePreservingTrackedLocked(active, nowEpochSec),
+                    approvalsAuthoritative = false,
                 )
             }
         }
@@ -604,13 +694,13 @@ class WatchPhoneCoordinator(
                     recordOutboundSummaryLocked(
                         WatchSummaryPayload.unauthenticated(serverLabel = active.name, nowEpochSec = nowEpochSec),
                     ),
+                    approvalsAuthoritative = true,
                 )
             }
             if (summaryResponse.statusCode !in 200..299) {
                 return WatchRefreshResult.Refreshed(
-                    recordOutboundSummaryLocked(
-                        WatchSummaryPayload.offline(serverLabel = active.name, nowEpochSec = nowEpochSec),
-                    ),
+                    recordOfflinePreservingTrackedLocked(active, nowEpochSec),
+                    approvalsAuthoritative = false,
                 )
             }
         }
@@ -640,6 +730,7 @@ class WatchPhoneCoordinator(
                 }
 
                 val freshApprovals = LinkedHashMap<String, WatchTrackedApproval>()
+                var anyApprovalsFetchFailed = false
                 if (hubDto.totals.needYou > 0) {
                     val candidateHosts = hubDto.hosts
                         .filter { it.online && it.status == "ok" && (it.summary?.needYou ?: 0) > 0 }
@@ -652,23 +743,60 @@ class WatchPhoneCoordinator(
                         }
                         val codingNeed = host.summary?.byKind?.coding?.needYou ?: 0
                         val pocketNeed = host.summary?.byKind?.pocket?.needYou ?: 0
-                        val hostItems = fetchMinimalApprovalsForHost(
-                            profile = active,
-                            origin = origin,
-                            originGuard = originGuard,
-                            cookieHeader = cookieHeader,
-                            hostId = host.hostId,
-                            hostLabel = host.label,
-                            serverId = boundServerId,
-                            includeCoding = codingNeed > 0,
-                            includePocket = pocketNeed > 0,
-                            expectedGeneration = startGeneration,
-                            nowEpochSec = nowEpochSec,
-                        ) ?: return stateMutex.withLock {
-                            WatchRefreshResult.Abandoned(currentSafeSummaryAfterCheckLocked(nowEpochSec))
-                        }
-                        for (item in hostItems) {
-                            freshApprovals[item.approvalId] = item
+                        when (
+                            val fetchResult = fetchMinimalApprovalsForHost(
+                                profile = active,
+                                origin = origin,
+                                originGuard = originGuard,
+                                cookieHeader = cookieHeader,
+                                hostId = host.hostId,
+                                hostLabel = host.label,
+                                serverId = boundServerId,
+                                includeCoding = codingNeed > 0,
+                                includePocket = pocketNeed > 0,
+                                expectedGeneration = startGeneration,
+                                nowEpochSec = nowEpochSec,
+                            )
+                        ) {
+                            HostApprovalsFetchResult.Abandoned -> {
+                                return stateMutex.withLock {
+                                    WatchRefreshResult.Abandoned(currentSafeSummaryAfterCheckLocked(nowEpochSec))
+                                }
+                            }
+
+                            HostApprovalsFetchResult.Unauthenticated -> {
+                                return stateMutex.withLock {
+                                    abandonedSummaryIfInvalidLocked(startGeneration, nowEpochSec)?.let {
+                                        return@withLock WatchRefreshResult.Abandoned(it)
+                                    }
+                                    bumpGenerationLocked()
+                                    isAuthenticated = false
+                                    trackedApprovals.clear()
+                                    latestWidgetSnapshot = null
+                                    WatchRefreshResult.Refreshed(
+                                        recordOutboundSummaryLocked(
+                                            WatchSummaryPayload.unauthenticated(
+                                                serverLabel = active.name,
+                                                nowEpochSec = nowEpochSec,
+                                            ),
+                                        ),
+                                        approvalsAuthoritative = true,
+                                    )
+                                }
+                            }
+
+                            is HostApprovalsFetchResult.Failed -> {
+                                anyApprovalsFetchFailed = true
+                                for (item in fetchResult.partialItems) {
+                                    freshApprovals[item.approvalId] = item
+                                }
+                            }
+
+                            is HostApprovalsFetchResult.Complete -> {
+                                for (item in fetchResult.items) {
+                                    freshApprovals[item.approvalId] = item
+                                }
+                            }
                         }
                     }
                 }
@@ -678,20 +806,30 @@ class WatchPhoneCoordinator(
                         return@withLock WatchRefreshResult.Abandoned(it)
                     }
                     isAuthenticated = true
-                    reconcileTrackedApprovalsLocked(freshApprovals, active.id)
+                    val authoritative = !anyApprovalsFetchFailed
+                    if (authoritative) {
+                        reconcileTrackedApprovalsLocked(freshApprovals, active.id)
+                        hydratedProfileId = active.id
+                    } else {
+                        mergePreservingExistingApprovalsLocked(freshApprovals, active.id)
+                    }
+                    val cards = projectedWatchCardsLocked()
                     val payload = WatchSummaryPayload.create(
                         reachability = reachability,
                         serverLabel = active.name,
-                        pendingApprovalsCount = hubDto.totals.needYou,
+                        pendingApprovalsCount = maxOf(hubDto.totals.needYou, cards.size),
                         runningAgentsCount = hubDto.totals.running,
                         codingAgentsCount = hubDto.totals.byKind.coding.running,
                         pocketAgentsCount = hubDto.totals.byKind.pocket.running,
                         onlineHosts = onlineHosts,
                         totalHosts = totalHosts,
-                        pendingApprovals = projectedWatchCardsLocked(),
+                        pendingApprovals = cards,
                         updatedAtEpochSec = nowEpochSec,
                     )
-                    WatchRefreshResult.Refreshed(recordOutboundSummaryLocked(payload))
+                    WatchRefreshResult.Refreshed(
+                        summary = recordOutboundSummaryLocked(payload),
+                        approvalsAuthoritative = authoritative,
+                    )
                 }
             }
         }
@@ -704,32 +842,69 @@ class WatchPhoneCoordinator(
                     return@withLock WatchRefreshResult.Abandoned(it)
                 }
                 WatchRefreshResult.Refreshed(
-                    recordOutboundSummaryLocked(
-                        WatchSummaryPayload.offline(serverLabel = active.name, nowEpochSec = nowEpochSec),
-                    ),
+                    recordOfflinePreservingTrackedLocked(active, nowEpochSec),
+                    approvalsAuthoritative = false,
                 )
             }
         }
 
         val freshApprovals = LinkedHashMap<String, WatchTrackedApproval>()
+        var anyApprovalsFetchFailed = false
         if (standaloneDto.needYou > 0) {
-            val items = fetchMinimalApprovalsForHost(
-                profile = active,
-                origin = origin,
-                originGuard = originGuard,
-                cookieHeader = cookieHeader,
-                hostId = null,
-                hostLabel = active.name,
-                serverId = boundServerId,
-                includeCoding = standaloneDto.byKind.coding.needYou > 0,
-                includePocket = standaloneDto.byKind.pocket.needYou > 0,
-                expectedGeneration = startGeneration,
-                nowEpochSec = nowEpochSec,
-            ) ?: return stateMutex.withLock {
-                WatchRefreshResult.Abandoned(currentSafeSummaryAfterCheckLocked(nowEpochSec))
-            }
-            for (item in items) {
-                freshApprovals[item.approvalId] = item
+            when (
+                val fetchResult = fetchMinimalApprovalsForHost(
+                    profile = active,
+                    origin = origin,
+                    originGuard = originGuard,
+                    cookieHeader = cookieHeader,
+                    hostId = null,
+                    hostLabel = active.name,
+                    serverId = boundServerId,
+                    includeCoding = standaloneDto.byKind.coding.needYou > 0,
+                    includePocket = standaloneDto.byKind.pocket.needYou > 0,
+                    expectedGeneration = startGeneration,
+                    nowEpochSec = nowEpochSec,
+                )
+            ) {
+                HostApprovalsFetchResult.Abandoned -> {
+                    return stateMutex.withLock {
+                        WatchRefreshResult.Abandoned(currentSafeSummaryAfterCheckLocked(nowEpochSec))
+                    }
+                }
+
+                HostApprovalsFetchResult.Unauthenticated -> {
+                    return stateMutex.withLock {
+                        abandonedSummaryIfInvalidLocked(startGeneration, nowEpochSec)?.let {
+                            return@withLock WatchRefreshResult.Abandoned(it)
+                        }
+                        bumpGenerationLocked()
+                        isAuthenticated = false
+                        trackedApprovals.clear()
+                        latestWidgetSnapshot = null
+                        WatchRefreshResult.Refreshed(
+                            recordOutboundSummaryLocked(
+                                WatchSummaryPayload.unauthenticated(
+                                    serverLabel = active.name,
+                                    nowEpochSec = nowEpochSec,
+                                ),
+                            ),
+                            approvalsAuthoritative = true,
+                        )
+                    }
+                }
+
+                is HostApprovalsFetchResult.Failed -> {
+                    anyApprovalsFetchFailed = true
+                    for (item in fetchResult.partialItems) {
+                        freshApprovals[item.approvalId] = item
+                    }
+                }
+
+                is HostApprovalsFetchResult.Complete -> {
+                    for (item in fetchResult.items) {
+                        freshApprovals[item.approvalId] = item
+                    }
+                }
             }
         }
 
@@ -738,20 +913,30 @@ class WatchPhoneCoordinator(
                 return@withLock WatchRefreshResult.Abandoned(it)
             }
             isAuthenticated = true
-            reconcileTrackedApprovalsLocked(freshApprovals, active.id)
+            val authoritative = !anyApprovalsFetchFailed
+            if (authoritative) {
+                reconcileTrackedApprovalsLocked(freshApprovals, active.id)
+                hydratedProfileId = active.id
+            } else {
+                mergePreservingExistingApprovalsLocked(freshApprovals, active.id)
+            }
+            val cards = projectedWatchCardsLocked()
             val payload = WatchSummaryPayload.create(
                 reachability = WatchReachability.ONLINE,
                 serverLabel = active.name,
-                pendingApprovalsCount = standaloneDto.needYou,
+                pendingApprovalsCount = maxOf(standaloneDto.needYou, cards.size),
                 runningAgentsCount = standaloneDto.running,
                 codingAgentsCount = standaloneDto.byKind.coding.running,
                 pocketAgentsCount = standaloneDto.byKind.pocket.running,
                 onlineHosts = 1,
                 totalHosts = 1,
-                pendingApprovals = projectedWatchCardsLocked(),
+                pendingApprovals = cards,
                 updatedAtEpochSec = nowEpochSec,
             )
-            WatchRefreshResult.Refreshed(recordOutboundSummaryLocked(payload))
+            WatchRefreshResult.Refreshed(
+                summary = recordOutboundSummaryLocked(payload),
+                approvalsAuthoritative = authoritative,
+            )
         }
     }
 
@@ -826,6 +1011,11 @@ class WatchPhoneCoordinator(
                 return resp to summary
             }
 
+            if (activeProfile == null) {
+                // Anchor cold-start profile before releasing stateMutex so a concurrent
+                // syncInitialState/handleAppLockChanged for the same profile does not bump generation.
+                activeProfile = resolved
+            }
             val gen = stateGeneration
             inFlightNonces.add(request.nonce)
             Quad(resolved, profOrigin, guard, gen)
@@ -834,7 +1024,7 @@ class WatchPhoneCoordinator(
         try {
             val rawCookie = cookieProvider.cookieHeader(origin)
 
-            val (cookieHeader, tracked) = stateMutex.withLock {
+            val (cookieHeader, initialTracked, shouldRefreshForColdStart) = stateMutex.withLock {
                 abortedDecisionIfInvalidLocked(request, startGeneration, nowEpochSec)?.let { return it }
 
                 val validCookie = PushCookieFilter.extractSessionCookieHeader(rawCookie)
@@ -857,16 +1047,131 @@ class WatchPhoneCoordinator(
 
                 // 5. Validate `approvalId` against the authoritative currently pending set.
                 val found = trackedApprovals[request.approvalId]
-                if (found == null || found.profileId != profile.id || found.origin != profile.origin) {
-                    val resp = WatchApprovalDecisionResponse.create(
-                        approvalId = request.approvalId,
-                        nonce = request.nonce,
-                        status = WatchApprovalResultStatus.EXPIRED,
-                        message = "Approval is no longer pending.",
-                    )
-                    return resp to rebuildCurrentSummaryLocked(nowEpochSec)
+                    ?.takeIf { it.profileId == profile.id && it.origin == profile.origin }
+                if (found != null) {
+                    Triple(validCookie, found, false)
+                } else {
+                    val hasInFlightForProfile = inFlightRefresh?.let {
+                        it.profileId == profile.id &&
+                            it.generation == startGeneration &&
+                            !it.deferred.isCompleted
+                    } == true
+                    val needsBoundedRefresh = (trackedApprovals.isEmpty() && hydratedProfileId != profile.id) ||
+                        hasInFlightForProfile
+                    if (!needsBoundedRefresh) {
+                        val resp = WatchApprovalDecisionResponse.create(
+                            approvalId = request.approvalId,
+                            nonce = request.nonce,
+                            status = WatchApprovalResultStatus.EXPIRED,
+                            message = "Approval is no longer pending.",
+                        )
+                        return resp to rebuildCurrentSummaryLocked(nowEpochSec)
+                    }
+                    Triple(validCookie, null, true)
                 }
-                validCookie to found
+            }
+
+            val tracked: WatchTrackedApproval = if (initialTracked != null) {
+                initialTracked
+            } else {
+                // Cold-start / unhydrated approval list: await one bounded refresh (fail-closed on lock/timeout/error).
+                check(shouldRefreshForColdStart)
+                val refreshOutcome = awaitBoundedRefreshForDecision(
+                    profile = profile,
+                    startGeneration = startGeneration,
+                    nowEpochSec = nowEpochSec,
+                )
+
+                stateMutex.withLock {
+                    abortedDecisionIfInvalidLocked(request, startGeneration, nowEpochSec)?.let { return it }
+
+                    if (refreshOutcome == null) {
+                        val resp = WatchApprovalDecisionResponse.create(
+                            approvalId = request.approvalId,
+                            nonce = request.nonce,
+                            status = WatchApprovalResultStatus.ERROR,
+                            message = "Timed out refreshing approvals. Try again.",
+                        )
+                        return resp to currentSafeSummaryAfterCheckLocked(nowEpochSec)
+                    }
+
+                    when (refreshOutcome) {
+                        is WatchRefreshResult.Abandoned -> {
+                            val summary = currentSafeSummaryAfterCheckLocked(nowEpochSec)
+                            val (status, msg) = when (summary.reachability) {
+                                WatchReachability.LOCKED ->
+                                    WatchApprovalResultStatus.REFUSED_LOCKED to "Unlock PocketAgent on phone to continue."
+
+                                WatchReachability.UNAUTHENTICATED,
+                                WatchReachability.UNCONFIGURED,
+                                -> WatchApprovalResultStatus.REFUSED_SIGNED_OUT to "Sign in to PocketAgent on phone."
+
+                                else -> WatchApprovalResultStatus.ERROR to "Could not verify approval. Try again."
+                            }
+                            val resp = WatchApprovalDecisionResponse.create(
+                                approvalId = request.approvalId,
+                                nonce = request.nonce,
+                                status = status,
+                                message = msg,
+                            )
+                            return resp to summary
+                        }
+
+                        is WatchRefreshResult.Refreshed -> {
+                            when (refreshOutcome.summary.reachability) {
+                                WatchReachability.LOCKED -> {
+                                    val resp = WatchApprovalDecisionResponse.create(
+                                        approvalId = request.approvalId,
+                                        nonce = request.nonce,
+                                        status = WatchApprovalResultStatus.REFUSED_LOCKED,
+                                        message = "Unlock PocketAgent on phone to continue.",
+                                    )
+                                    return resp to refreshOutcome.summary
+                                }
+
+                                WatchReachability.UNAUTHENTICATED,
+                                WatchReachability.UNCONFIGURED,
+                                -> {
+                                    val resp = WatchApprovalDecisionResponse.create(
+                                        approvalId = request.approvalId,
+                                        nonce = request.nonce,
+                                        status = WatchApprovalResultStatus.REFUSED_SIGNED_OUT,
+                                        message = "Sign in to PocketAgent on phone.",
+                                    )
+                                    return resp to refreshOutcome.summary
+                                }
+
+                                WatchReachability.ONLINE,
+                                WatchReachability.DEGRADED,
+                                WatchReachability.OFFLINE,
+                                -> Unit
+                            }
+
+                            val refreshedTracked = trackedApprovals[request.approvalId]
+                                ?.takeIf { it.profileId == profile.id && it.origin == profile.origin }
+                            if (refreshedTracked != null) {
+                                refreshedTracked
+                            } else if (!refreshOutcome.approvalsAuthoritative) {
+                                // Fail closed WITHOUT dropping the card on watch when refresh failed.
+                                val resp = WatchApprovalDecisionResponse.create(
+                                    approvalId = request.approvalId,
+                                    nonce = request.nonce,
+                                    status = WatchApprovalResultStatus.ERROR,
+                                    message = "Could not verify approval with server. Try again.",
+                                )
+                                return resp to currentSafeSummaryAfterCheckLocked(nowEpochSec)
+                            } else {
+                                val resp = WatchApprovalDecisionResponse.create(
+                                    approvalId = request.approvalId,
+                                    nonce = request.nonce,
+                                    status = WatchApprovalResultStatus.EXPIRED,
+                                    message = "Approval is no longer pending.",
+                                )
+                                return resp to rebuildCurrentSummaryLocked(nowEpochSec)
+                            }
+                        }
+                    }
+                }
             }
 
             // 6. Server identity (`serverId` + origin + non-detaching) verification matching PA-371.
@@ -1276,6 +1581,57 @@ class WatchPhoneCoordinator(
 
     private fun bumpGenerationLocked() {
         stateGeneration += 1L
+        hydratedProfileId = null
+        inFlightRefresh = null
+    }
+
+    private fun recordOfflinePreservingTrackedLocked(
+        profile: ServerProfile,
+        nowEpochSec: Long,
+    ): WatchSummaryPayload {
+        val cards = projectedWatchCardsLocked()
+        val offlinePayload = WatchSummaryPayload.create(
+            reachability = WatchReachability.OFFLINE,
+            serverLabel = profile.name,
+            pendingApprovalsCount = if (cards.isEmpty()) 0 else maxOf(latestSummary.pendingApprovalsCount, cards.size),
+            runningAgentsCount = if (cards.isEmpty()) 0 else latestSummary.runningAgentsCount,
+            codingAgentsCount = if (cards.isEmpty()) 0 else latestSummary.codingAgentsCount,
+            pocketAgentsCount = if (cards.isEmpty()) 0 else latestSummary.pocketAgentsCount,
+            onlineHosts = 0,
+            totalHosts = if (profile.kind == ServerKind.HUB) latestSummary.totalHosts else 1,
+            pendingApprovals = cards,
+            updatedAtEpochSec = nowEpochSec,
+        )
+        return recordOutboundSummaryLocked(offlinePayload)
+    }
+
+    private suspend fun awaitBoundedRefreshForDecision(
+        profile: ServerProfile,
+        startGeneration: Long,
+        nowEpochSec: Long,
+    ): WatchRefreshResult? {
+        val timeoutMs = maxOf(1L, coldStartRefreshTimeoutMs)
+        val existing = stateMutex.withLock {
+            inFlightRefresh?.takeIf {
+                it.profileId == profile.id &&
+                    it.generation == startGeneration &&
+                    !it.deferred.isCompleted
+            }?.deferred
+        }
+        return withTimeoutOrNull(timeoutMs) {
+            if (existing != null) {
+                try {
+                    existing.await()
+                } catch (ce: CancellationException) {
+                    if (!currentCoroutineContext().isActive) {
+                        throw ce
+                    }
+                    null
+                }
+            } else {
+                refreshFromServerOutcome(profile = profile, nowEpochSec = nowEpochSec)
+            }
+        }
     }
 
     private fun wipeForLockLocked(nowEpochSec: Long): WatchSummaryPayload {
@@ -1433,6 +1789,27 @@ class WatchPhoneCoordinator(
         trackedApprovals.putAll(merged)
     }
 
+    private fun mergePreservingExistingApprovalsLocked(
+        partialFresh: Map<String, WatchTrackedApproval>,
+        profileId: String,
+    ) {
+        val iter = trackedApprovals.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value.profileId != profileId) {
+                iter.remove()
+            }
+        }
+        for ((id, item) in partialFresh) {
+            val existing = trackedApprovals[id]
+            val mergedItem = if (existing != null && existing.profileId == profileId) {
+                item.copy(createdAtEpochSec = existing.createdAtEpochSec)
+            } else {
+                item
+            }
+            upsertTrackedApprovalLocked(mergedItem)
+        }
+    }
+
     private fun projectedWatchCardsLocked(): List<WatchPendingApprovalCard> =
         trackedApprovals.values
             .sortedWith(
@@ -1559,9 +1936,10 @@ class WatchPhoneCoordinator(
         includePocket: Boolean,
         expectedGeneration: Long,
         nowEpochSec: Long,
-    ): List<WatchTrackedApproval>? {
+    ): HostApprovalsFetchResult {
         val found = ArrayList<WatchTrackedApproval>()
         val prefix = CaptureRequestBuilder.hostPrefix(hostId)
+        var hadFailure = false
 
         if (includeCoding) {
             val req = makeAuthenticatedGet(
@@ -1569,7 +1947,9 @@ class WatchPhoneCoordinator(
                 path = "$prefix/api/sessions",
                 cookieHeader = cookieHeader,
             )
-            if (req != null) {
+            if (req == null) {
+                hadFailure = true
+            } else {
                 val resp = try {
                     transport.execute(req, originGuard)
                 } catch (ce: CancellationException) {
@@ -1580,15 +1960,20 @@ class WatchPhoneCoordinator(
                 val stillValid = stateMutex.withLock {
                     stateGeneration == expectedGeneration && !isLockedFailClosed()
                 }
-                if (!stillValid) return null
+                if (!stillValid) return HostApprovalsFetchResult.Abandoned
 
+                if (resp != null && (resp.statusCode == 401 || resp.statusCode == 403)) {
+                    return HostApprovalsFetchResult.Unauthenticated
+                }
                 if (resp != null && resp.statusCode in 200..299) {
                     val decoded = try {
                         json.decodeFromString<WatchMinimalSessionsResponseDto>(resp.body.toString(Charsets.UTF_8))
                     } catch (_: Exception) {
                         null
                     }
-                    if (decoded != null) {
+                    if (decoded == null) {
+                        hadFailure = true
+                    } else {
                         for (session in decoded.sessions) {
                             if ((session.pendingApprovalsCount ?: 0) <= 0) continue
                             val approvalId = NativePushRoutingPayload.sanitizeOpaqueId(session.pendingApprovalId) ?: continue
@@ -1611,6 +1996,8 @@ class WatchPhoneCoordinator(
                             )
                         }
                     }
+                } else {
+                    hadFailure = true
                 }
             }
         }
@@ -1619,14 +2006,16 @@ class WatchPhoneCoordinator(
             val stillValidBefore = stateMutex.withLock {
                 stateGeneration == expectedGeneration && !isLockedFailClosed()
             }
-            if (!stillValidBefore) return null
+            if (!stillValidBefore) return HostApprovalsFetchResult.Abandoned
 
             val req = makeAuthenticatedGet(
                 baseUrlString = profile.urlString,
                 path = "$prefix/api/planner/chats",
                 cookieHeader = cookieHeader,
             )
-            if (req != null) {
+            if (req == null) {
+                hadFailure = true
+            } else {
                 val resp = try {
                     transport.execute(req, originGuard)
                 } catch (ce: CancellationException) {
@@ -1637,15 +2026,20 @@ class WatchPhoneCoordinator(
                 val stillValidAfter = stateMutex.withLock {
                     stateGeneration == expectedGeneration && !isLockedFailClosed()
                 }
-                if (!stillValidAfter) return null
+                if (!stillValidAfter) return HostApprovalsFetchResult.Abandoned
 
+                if (resp != null && (resp.statusCode == 401 || resp.statusCode == 403)) {
+                    return HostApprovalsFetchResult.Unauthenticated
+                }
                 if (resp != null && resp.statusCode in 200..299) {
                     val decoded = try {
                         json.decodeFromString<WatchMinimalPlannerChatsResponseDto>(resp.body.toString(Charsets.UTF_8))
                     } catch (_: Exception) {
                         null
                     }
-                    if (decoded != null) {
+                    if (decoded == null) {
+                        hadFailure = true
+                    } else {
                         for (chat in decoded.chats) {
                             if (chat.awaitingApproval != true) continue
                             val approvalId = NativePushRoutingPayload.sanitizeOpaqueId(chat.pendingApprovalId) ?: continue
@@ -1668,11 +2062,17 @@ class WatchPhoneCoordinator(
                             )
                         }
                     }
+                } else {
+                    hadFailure = true
                 }
             }
         }
 
-        return found
+        return if (hadFailure) {
+            HostApprovalsFetchResult.Failed(found)
+        } else {
+            HostApprovalsFetchResult.Complete(found)
+        }
     }
 
     private suspend fun resolveHostAndVaultForCapture(
@@ -1797,6 +2197,7 @@ class WatchPhoneCoordinator(
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     companion object {
+        const val DEFAULT_COLD_START_REFRESH_TIMEOUT_MS: Long = 5_000L
         private const val MAX_TRACKED_APPROVALS_IN_MEMORY: Int =
             WatchCompanionLimits.MAX_PENDING_APPROVAL_CARDS * 4
         private const val MAX_HUB_HOSTS_TO_QUERY: Int = 8

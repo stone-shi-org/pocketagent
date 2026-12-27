@@ -164,10 +164,10 @@ if [[ "${SKIP_TESTS}" -eq 0 ]]; then
   GRADLE_TASKS+=(":core:test")
 fi
 if [[ "${BUILD_APK}" -eq 1 ]]; then
-  GRADLE_TASKS+=(":app:assembleRelease")
+  GRADLE_TASKS+=(":app:assembleRelease" ":wear:assembleRelease")
 fi
 if [[ "${BUILD_AAB}" -eq 1 ]]; then
-  GRADLE_TASKS+=(":app:bundleRelease")
+  GRADLE_TASKS+=(":app:bundleRelease" ":wear:bundleRelease")
 fi
 
 MODE_LABEL="signed"
@@ -191,39 +191,61 @@ if [[ "${BUILD_APK}" -eq 1 ]]; then
   if [[ "${UNSIGNED}" -eq 1 ]]; then
     APK_SRC="${ANDROID_DIR}/app/build/outputs/apk/release/app-release-unsigned.apk"
     APK_DEST="${OUT_DIR}/pocketagent-${VERSION_NAME}-${VERSION_CODE}-unsigned.apk"
+    WEAR_APK_SRC="${ANDROID_DIR}/wear/build/outputs/apk/release/wear-release-unsigned.apk"
+    WEAR_APK_DEST="${OUT_DIR}/pocketagent-wear-${VERSION_NAME}-${VERSION_CODE}-unsigned.apk"
   else
     APK_SRC="${ANDROID_DIR}/app/build/outputs/apk/release/app-release.apk"
     APK_DEST="${OUT_DIR}/pocketagent-${VERSION_NAME}-${VERSION_CODE}-release.apk"
+    WEAR_APK_SRC="${ANDROID_DIR}/wear/build/outputs/apk/release/wear-release.apk"
+    WEAR_APK_DEST="${OUT_DIR}/pocketagent-wear-${VERSION_NAME}-${VERSION_CODE}-release.apk"
   fi
   if [[ ! -f "${APK_SRC}" ]]; then
     echo "error: expected release APK not found at ${APK_SRC}" >&2
     exit 1
   fi
+  if [[ ! -f "${WEAR_APK_SRC}" ]]; then
+    echo "error: expected release Wear APK not found at ${WEAR_APK_SRC}" >&2
+    exit 1
+  fi
   cp -f "${APK_SRC}" "${APK_DEST}"
-  COPIED+=("${APK_DEST}")
+  cp -f "${WEAR_APK_SRC}" "${WEAR_APK_DEST}"
+  COPIED+=("${APK_DEST}" "${WEAR_APK_DEST}")
 
   if [[ "${UNSIGNED}" -eq 0 ]]; then
     APKSIGNER="$(command -v apksigner 2>/dev/null || true)"
     if [[ -n "${APKSIGNER}" ]]; then
-      echo "==> Verifying APK signature via apksigner"
-      "${APKSIGNER}" verify --verbose "${APK_DEST}" >/dev/null
+      echo "==> Verifying phone and Wear APK signatures via apksigner"
+      PHONE_CERT="$("${APKSIGNER}" verify --print-certs "${APK_DEST}" | grep -i 'certificate SHA-256 digest:' || true)"
+      WEAR_CERT="$("${APKSIGNER}" verify --print-certs "${WEAR_APK_DEST}" | grep -i 'certificate SHA-256 digest:' || true)"
+      if [[ -z "${PHONE_CERT}" || "${PHONE_CERT}" != "${WEAR_CERT}" ]]; then
+        echo "error: phone and Wear APKs do not share the same release signing certificate." >&2
+        exit 1
+      fi
     fi
   fi
 fi
 
 if [[ "${BUILD_AAB}" -eq 1 ]]; then
   AAB_SRC="${ANDROID_DIR}/app/build/outputs/bundle/release/app-release.aab"
+  WEAR_AAB_SRC="${ANDROID_DIR}/wear/build/outputs/bundle/release/wear-release.aab"
   if [[ "${UNSIGNED}" -eq 1 ]]; then
     AAB_DEST="${OUT_DIR}/pocketagent-${VERSION_NAME}-${VERSION_CODE}-unsigned.aab"
+    WEAR_AAB_DEST="${OUT_DIR}/pocketagent-wear-${VERSION_NAME}-${VERSION_CODE}-unsigned.aab"
   else
     AAB_DEST="${OUT_DIR}/pocketagent-${VERSION_NAME}-${VERSION_CODE}-release.aab"
+    WEAR_AAB_DEST="${OUT_DIR}/pocketagent-wear-${VERSION_NAME}-${VERSION_CODE}-release.aab"
   fi
   if [[ ! -f "${AAB_SRC}" ]]; then
     echo "error: expected release AAB not found at ${AAB_SRC}" >&2
     exit 1
   fi
+  if [[ ! -f "${WEAR_AAB_SRC}" ]]; then
+    echo "error: expected release Wear AAB not found at ${WEAR_AAB_SRC}" >&2
+    exit 1
+  fi
   cp -f "${AAB_SRC}" "${AAB_DEST}"
-  COPIED+=("${AAB_DEST}")
+  cp -f "${WEAR_AAB_SRC}" "${WEAR_AAB_DEST}"
+  COPIED+=("${AAB_DEST}" "${WEAR_AAB_DEST}")
 fi
 
 if [[ "${#COPIED[@]}" -gt 0 ]]; then

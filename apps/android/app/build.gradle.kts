@@ -75,35 +75,12 @@ android {
     }
   }
 
-  val keystorePath = providers.environmentVariable("POCKETAGENT_KEYSTORE_PATH").orNull?.trim()?.takeIf { it.isNotEmpty() }
-  val keystorePassword = providers.environmentVariable("POCKETAGENT_KEYSTORE_PASSWORD").orNull?.takeIf { it.isNotEmpty() }
-  val keyAlias = providers.environmentVariable("POCKETAGENT_KEY_ALIAS").orNull?.trim()?.takeIf { it.isNotEmpty() }
-  val keyPassword = providers.environmentVariable("POCKETAGENT_KEY_PASSWORD").orNull?.takeIf { it.isNotEmpty() } ?: keystorePassword
-  val hasReleaseSigning = keystorePath != null && keystorePassword != null && keyAlias != null && keyPassword != null
-
-  signingConfigs {
-    if (hasReleaseSigning) {
-      create("release") {
-        storeFile = file(keystorePath)
-        storePassword = keystorePassword
-        this.keyAlias = keyAlias
-        this.keyPassword = keyPassword
-        enableV1Signing = false
-        enableV2Signing = true
-        enableV3Signing = true
-        enableV4Signing = true
-      }
-    }
-  }
-
   buildTypes {
     release {
-      isMinifyEnabled = providers.environmentVariable("POCKETAGENT_RELEASE_MINIFY").orNull
-        ?.equals("true", ignoreCase = true) == true
+      // Shared signingConfigs.release and isMinifyEnabled are configured in root build.gradle.kts
+      // strictly from POCKETAGENT_KEYSTORE_* / POCKETAGENT_RELEASE_MINIFY env vars so :app and
+      // :wear always share the exact same release signing certificate.
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      if (hasReleaseSigning) {
-        signingConfig = signingConfigs.getByName("release")
-      }
     }
   }
 

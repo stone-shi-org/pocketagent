@@ -26,8 +26,9 @@ android {
 
   buildTypes {
     release {
-      isMinifyEnabled = providers.environmentVariable("POCKETAGENT_RELEASE_MINIFY").orNull
-        ?.equals("true", ignoreCase = true) == true
+      // Shared signingConfigs.release and isMinifyEnabled are configured in root build.gradle.kts
+      // strictly from POCKETAGENT_KEYSTORE_* / POCKETAGENT_RELEASE_MINIFY env vars so :wear and
+      // :app always share the exact same release signing certificate for Wearable Data Layer pairing.
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }

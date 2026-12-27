@@ -277,13 +277,21 @@ class PocketAgentApplication : Application() {
         }
 
         appScope.launch {
+            var seenInitialWidgetSnapshot = false
             widgetCoordinator.effectiveSnapshotState.collect { snapshot ->
                 pipStatusCoordinator.applyWidgetSummarySnapshot(snapshot)
-                watchDataLayerBridge.handleSummarySnapshotUpdated(
-                    snapshot = snapshot,
-                    profile = serverStore.activeProfile,
-                    isLocked = appLockManager.isLocked,
-                )
+                // Skip the unhydrated cold-start fallback emission (when widget-summary.json
+                // has never been written) so it cannot clobber Watch cold-start refresh with
+                // a phantom UNAUTHENTICATED wipe; WatchDataLayerBridge.syncInitialState handles startup.
+                if (seenInitialWidgetSnapshot) {
+                    watchDataLayerBridge.handleSummarySnapshotUpdated(
+                        snapshot = snapshot,
+                        profile = serverStore.activeProfile,
+                        isLocked = appLockManager.isLocked,
+                    )
+                } else {
+                    seenInitialWidgetSnapshot = true
+                }
             }
         }
 

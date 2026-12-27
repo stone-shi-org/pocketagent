@@ -1794,4 +1794,380 @@ class WatchCompanionTest {
             assertTrue(coord.currentTrackedApprovalIds().isEmpty())
         }
     }
+
+    // ---- 10. Cold-Start Wrist Approve/Deny & Fetch-Failure Preservation (PA-381 Review Round 1) ----
+
+    @Test
+    fun coldStartApprovalDecisionRefreshesAndForwardsExactlyOnce() = runTest {
+        withTempDirSuspend { dir ->
+            val nowSec = 1_750_000_000L
+            val profile = makeProfile(name = "Home Server", url = "https://pa.example.com", kind = ServerKind.STANDALONE)
+            val summaryJson = """
+            {
+              "needYou": 1,
+              "running": 1,
+              "unread": 0,
+              "idle": 0,
+              "queued": 0,
+              "byKind": {
+                "coding": { "needYou": 1, "running": 1, "unread": 0, "idle": 0 },
+                "pocket": { "needYou": 0, "running": 0, "unread": 0 }
+              },
+              "computedAt": 1750000000000
+            }
+            """.trimIndent()
+            val sessionsJson = """
+            {
+              "sessions": [
+                {
+                  "id": "sess-cold-1",
+                  "pendingApprovalsCount": 1,
+                  "pendingApprovalId": "apr-cold-1"
+                }
+              ]
+            }
+            """.trimIndent()
+
+            val postPaths = CopyOnWriteArrayList<String>()
+            val transport = MockHeadlessTransport(
+                executeHandler = { req, _ ->
+                    when (req.method to pathOf(req.url)) {
+                        "GET" to "/api/agents/summary" -> HttpResponse(200, summaryJson.toByteArray(Charsets.UTF_8))
+                        "GET" to "/api/sessions" -> HttpResponse(200, sessionsJson.toByteArray(Charsets.UTF_8))
+                        "POST" to "/api/sessions/sess-cold-1/permissions/apr-cold-1" -> {
+                            postPaths.add(pathOf(req.url))
+                            val bodyObj = Json.parseToJsonElement(req.body!!.toString(Charsets.UTF_8)).jsonObject
+                            assertEquals("allow", (bodyObj["decision"] as JsonPrimitive).contentOrNull)
+                            HttpResponse(200, """{"ok":true}""".toByteArray(Charsets.UTF_8))
+                        }
+
+                        else -> {
+                            fail("Unexpected request ${req.method} ${req.url}")
+                            HttpResponse(404, ByteArray(0))
+                        }
+                    }
+                },
+            )
+
+            // Fresh coordinator: empty in-memory trackedApprovals (phone app just started by watch).
+            val coordinator = WatchPhoneCoordinator(
+                transport = transport,
+                cookieProvider = StaticWatchSessionCookieProvider("pocketagent_sid=valid"),
+                lockChecker = StaticHeadlessAppLockChecker(locked = false),
+                queueStore = OfflineCaptureQueueStore(File(dir, "q-cold-ok")),
+                serverIdentityProvider = StaticWatchServerIdentityProvider(
+                    WatchServerIdentitySnapshot(
+                        profiles = listOf(profile),
+                        serverIdsByUrl = mapOf(profile.urlString to "srv-cold-1"),
+                    ),
+                ),
+            )
+            assertTrue(coordinator.currentTrackedApprovalIds().isEmpty())
+
+            val req = WatchApprovalDecisionRequest(
+                approvalId = "apr-cold-1",
+                decision = WatchApprovalDecision.ALLOW,
+                nonce = "w-nonce-cold-ok-1",
+                sentAtEpochSec = nowSec,
+            )
+            val (resp, updatedSummary) = coordinator.handleApprovalDecision(
+                request = req,
+                fallbackProfile = profile,
+                nowEpochSec = nowSec,
+            )
+
+            assertEquals(WatchApprovalResultStatus.RESOLVED, resp.status)
+            assertEquals("Allowed.", resp.message)
+            assertEquals(listOf("/api/sessions/sess-cold-1/permissions/apr-cold-1"), postPaths.toList())
+            assertTrue(updatedSummary.pendingApprovals.isEmpty())
+            assertTrue(coordinator.isNonceRecorded("w-nonce-cold-ok-1", nowSec))
+
+            // Replay of the same nonce is still rejected without forwarding a second POST
+            val (replayResp, _) = coordinator.handleApprovalDecision(
+                request = req,
+                fallbackProfile = profile,
+                nowEpochSec = nowSec + 2L,
+            )
+            assertEquals(WatchApprovalResultStatus.DUPLICATE, replayResp.status)
+            assertEquals(1, postPaths.size)
+        }
+    }
+
+    @Test
+    fun coldStartApprovalDecisionCoalescesWithInFlightInitialRefresh() = runTest {
+        withTempDirSuspend { dir ->
+            val nowSec = 1_750_000_000L
+            val profile = makeProfile(name = "Home Server", url = "https://pa.example.com", kind = ServerKind.STANDALONE)
+            val summaryJson = """{"needYou":1,"running":1,"unread":0,"idle":0,"queued":0,"byKind":{"coding":{"needYou":1,"running":1,"unread":0,"idle":0},"pocket":{"needYou":0,"running":0,"unread":0}},"computedAt":1750000000000}"""
+            val sessionsJson = """{"sessions":[{"id":"sess-race-cold","pendingApprovalsCount":1,"pendingApprovalId":"apr-race-cold"}]}"""
+
+            val summaryGate = AsyncBarrierGate()
+            val summaryGetCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val postCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+            val transport = MockHeadlessTransport(
+                executeHandler = { req, _ ->
+                    when (req.method to pathOf(req.url)) {
+                        "GET" to "/api/agents/summary" -> {
+                            summaryGetCount.incrementAndGet()
+                            summaryGate.arriveAndWaitForRelease()
+                            HttpResponse(200, summaryJson.toByteArray(Charsets.UTF_8))
+                        }
+
+                        "GET" to "/api/sessions" -> HttpResponse(200, sessionsJson.toByteArray(Charsets.UTF_8))
+                        "POST" to "/api/sessions/sess-race-cold/permissions/apr-race-cold" -> {
+                            postCount.incrementAndGet()
+                            HttpResponse(200, """{"ok":true}""".toByteArray(Charsets.UTF_8))
+                        }
+
+                        else -> HttpResponse(404, ByteArray(0))
+                    }
+                },
+            )
+
+            val coord = WatchPhoneCoordinator(
+                transport = transport,
+                cookieProvider = StaticWatchSessionCookieProvider("pocketagent_sid=valid"),
+                lockChecker = StaticHeadlessAppLockChecker(locked = false),
+                queueStore = OfflineCaptureQueueStore(File(dir, "q-cold-coalesce")),
+                serverIdentityProvider = StaticWatchServerIdentityProvider(
+                    WatchServerIdentitySnapshot(
+                        profiles = listOf(profile),
+                        serverIdsByUrl = mapOf(profile.urlString to "srv-1"),
+                    ),
+                ),
+            )
+            // Simulate PocketAgentApplication.onCreate() -> syncInitialState starting refresh
+            coord.handleAppLockChanged(isLocked = false, activeProfile = profile, nowEpochSec = nowSec)
+            val initialRefreshTask = async { coord.refreshFromServerOutcome(profile = profile, nowEpochSec = nowSec) }
+            summaryGate.waitUntilArrived()
+
+            // Watch decision arrives while initial refresh is still in flight
+            val decisionTask = async {
+                coord.handleApprovalDecision(
+                    request = WatchApprovalDecisionRequest(
+                        approvalId = "apr-race-cold",
+                        decision = WatchApprovalDecision.DENY,
+                        nonce = "w-nonce-cold-coalesce",
+                        sentAtEpochSec = nowSec,
+                    ),
+                    fallbackProfile = profile,
+                    nowEpochSec = nowSec,
+                )
+            }
+            summaryGate.release()
+
+            initialRefreshTask.await()
+            val (resp, _) = decisionTask.await()
+            assertEquals(WatchApprovalResultStatus.RESOLVED, resp.status)
+            assertEquals("Denied.", resp.message)
+            assertEquals(1, summaryGetCount.get())
+            assertEquals(1, postCount.get())
+        }
+    }
+
+    @Test
+    fun coldStartApprovalDecisionFailsClosedWithoutDroppingCardOnRefreshFailureTimeoutOrLock() = runTest {
+        withTempDirSuspend { dir ->
+            val nowSec = 1_750_000_000L
+            val profile = makeProfile(name = "Home Server", url = "https://pa.example.com", kind = ServerKind.STANDALONE)
+            val card = WatchPendingApprovalCard.sanitized(
+                approvalId = "apr-cold-fail",
+                agentKind = WatchAgentKind.CODING,
+                hostLabel = "Home Server",
+                createdAtEpochSec = nowSec,
+            )
+
+            // 1. Refresh failure (HTTP 503): fail closed with ERROR (clearsPendingCardLocally == false) & nonce unburned
+            run {
+                val failingTransport = MockHeadlessTransport(
+                    executeHandler = { req, _ ->
+                        assertEquals("GET", req.method)
+                        HttpResponse(503, ByteArray(0))
+                    },
+                )
+                val coord = WatchPhoneCoordinator(
+                    transport = failingTransport,
+                    cookieProvider = StaticWatchSessionCookieProvider("pocketagent_sid=valid"),
+                    lockChecker = StaticHeadlessAppLockChecker(locked = false),
+                    queueStore = OfflineCaptureQueueStore(File(dir, "q-cold-503")),
+                    serverIdentityProvider = StaticWatchServerIdentityProvider(
+                        WatchServerIdentitySnapshot(profiles = listOf(profile)),
+                    ),
+                )
+                val (resp, _) = coord.handleApprovalDecision(
+                    request = WatchApprovalDecisionRequest(
+                        approvalId = "apr-cold-fail",
+                        decision = WatchApprovalDecision.ALLOW,
+                        nonce = "w-nonce-cold-503",
+                        sentAtEpochSec = nowSec,
+                    ),
+                    fallbackProfile = profile,
+                    nowEpochSec = nowSec,
+                )
+                assertEquals(WatchApprovalResultStatus.ERROR, resp.status)
+                assertFalse("Must NOT drop pending card on watch after refresh failure", resp.status.clearsPendingCardLocally)
+                assertFalse("Nonce must remain unburned when refresh fails", coord.isNonceRecorded("w-nonce-cold-503", nowSec))
+                // Verify watch state preserves the card when applying this response
+                val watchState = WatchCompanionState().applySummary(
+                    WatchSummaryPayload.create(
+                        reachability = WatchReachability.ONLINE,
+                        serverLabel = "Home Server",
+                        pendingApprovalsCount = 1,
+                        pendingApprovals = listOf(card),
+                        updatedAtEpochSec = nowSec,
+                    ),
+                ).applyApprovalResponse(resp, nowEpochSec = nowSec)
+                assertEquals(listOf("apr-cold-fail"), watchState.summary.pendingApprovals.map { it.approvalId })
+            }
+
+            // 2. Refresh timeout: bounded timeout aborts refresh, fails closed without dropping card or burning nonce
+            run {
+                val neverCompleting = CompletableDeferred<HttpResponse>()
+                val slowTransport = MockHeadlessTransport(
+                    executeHandler = { req, _ ->
+                        assertEquals("GET", req.method)
+                        neverCompleting.await()
+                    },
+                )
+                val coord = WatchPhoneCoordinator(
+                    transport = slowTransport,
+                    cookieProvider = StaticWatchSessionCookieProvider("pocketagent_sid=valid"),
+                    lockChecker = StaticHeadlessAppLockChecker(locked = false),
+                    queueStore = OfflineCaptureQueueStore(File(dir, "q-cold-timeout")),
+                    serverIdentityProvider = StaticWatchServerIdentityProvider(
+                        WatchServerIdentitySnapshot(profiles = listOf(profile)),
+                    ),
+                    coldStartRefreshTimeoutMs = 200L,
+                )
+                val (resp, _) = coord.handleApprovalDecision(
+                    request = WatchApprovalDecisionRequest(
+                        approvalId = "apr-cold-fail",
+                        decision = WatchApprovalDecision.ALLOW,
+                        nonce = "w-nonce-cold-timeout",
+                        sentAtEpochSec = nowSec,
+                    ),
+                    fallbackProfile = profile,
+                    nowEpochSec = nowSec,
+                )
+                assertEquals(WatchApprovalResultStatus.ERROR, resp.status)
+                assertFalse("Must NOT drop pending card on watch after refresh timeout", resp.status.clearsPendingCardLocally)
+                assertFalse("Nonce must remain unburned on timeout", coord.isNonceRecorded("w-nonce-cold-timeout", nowSec))
+                assertTrue(slowTransport.recordedRequests.none { it.method == "POST" })
+            }
+
+            // 3. Locked on cold start: denied immediately WITHOUT calling refresh or POST
+            run {
+                val noCallTransport = MockHeadlessTransport(
+                    executeHandler = { _, _ ->
+                        fail("Refresh and POST must NEVER run while App Lock is active")
+                        HttpResponse(500, ByteArray(0))
+                    },
+                )
+                val coord = WatchPhoneCoordinator(
+                    transport = noCallTransport,
+                    cookieProvider = StaticWatchSessionCookieProvider("pocketagent_sid=valid"),
+                    lockChecker = StaticHeadlessAppLockChecker(locked = true),
+                    queueStore = OfflineCaptureQueueStore(File(dir, "q-cold-locked")),
+                    serverIdentityProvider = StaticWatchServerIdentityProvider(
+                        WatchServerIdentitySnapshot(profiles = listOf(profile)),
+                    ),
+                )
+                val (resp, summary) = coord.handleApprovalDecision(
+                    request = WatchApprovalDecisionRequest(
+                        approvalId = "apr-cold-fail",
+                        decision = WatchApprovalDecision.ALLOW,
+                        nonce = "w-nonce-cold-locked",
+                        sentAtEpochSec = nowSec,
+                    ),
+                    fallbackProfile = profile,
+                    nowEpochSec = nowSec,
+                )
+                assertEquals(WatchApprovalResultStatus.REFUSED_LOCKED, resp.status)
+                assertEquals(WatchReachability.LOCKED, summary.reachability)
+                assertTrue(noCallTransport.recordedRequests.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun failedApprovalsFetchPreservesPreviousTrackedListAndStillEnforcesExpiry() = runTest {
+        withTempDirSuspend { dir ->
+            val nowSec = 1_750_000_000L
+            val profile = makeProfile(name = "Home Server", url = "https://pa.example.com", kind = ServerKind.STANDALONE)
+            val summaryJson = """{"needYou":1,"running":1,"unread":0,"idle":0,"queued":0,"byKind":{"coding":{"needYou":1,"running":1,"unread":0,"idle":0},"pocket":{"needYou":0,"running":0,"unread":0}},"computedAt":1750000000000}"""
+            val sessionsJson = """{"sessions":[{"id":"sess-keep","pendingApprovalsCount":1,"pendingApprovalId":"apr-keep-1"}]}"""
+
+            var failSessionsFetch = false
+            val transport = MockHeadlessTransport(
+                executeHandler = { req, _ ->
+                    when (req.method to pathOf(req.url)) {
+                        "GET" to "/api/agents/summary" -> HttpResponse(200, summaryJson.toByteArray(Charsets.UTF_8))
+                        "GET" to "/api/sessions" -> {
+                            if (failSessionsFetch) {
+                                HttpResponse(502, ByteArray(0))
+                            } else {
+                                HttpResponse(200, sessionsJson.toByteArray(Charsets.UTF_8))
+                            }
+                        }
+
+                        "POST" to "/api/sessions/sess-keep/permissions/apr-keep-1" ->
+                            HttpResponse(200, """{"ok":true}""".toByteArray(Charsets.UTF_8))
+
+                        else -> HttpResponse(404, ByteArray(0))
+                    }
+                },
+            )
+
+            val coord = WatchPhoneCoordinator(
+                transport = transport,
+                cookieProvider = StaticWatchSessionCookieProvider("pocketagent_sid=valid"),
+                lockChecker = StaticHeadlessAppLockChecker(locked = false),
+                queueStore = OfflineCaptureQueueStore(File(dir, "q-preserve")),
+                serverIdentityProvider = StaticWatchServerIdentityProvider(
+                    WatchServerIdentitySnapshot(
+                        profiles = listOf(profile),
+                        serverIdsByUrl = mapOf(profile.urlString to "srv-keep"),
+                    ),
+                ),
+            )
+
+            // Initial authoritative refresh populates apr-keep-1
+            val initial = coord.refreshFromServerOutcome(profile = profile, nowEpochSec = nowSec)
+            assertTrue(initial is WatchRefreshResult.Refreshed && initial.approvalsAuthoritative)
+            assertEquals(setOf("apr-keep-1"), coord.currentTrackedApprovalIds())
+
+            // Next refresh fails on /api/sessions -> previous tracked list MUST be preserved!
+            failSessionsFetch = true
+            val failedRefresh = coord.refreshFromServerOutcome(profile = profile, nowEpochSec = nowSec + 10L)
+            assertTrue(failedRefresh is WatchRefreshResult.Refreshed && !failedRefresh.approvalsAuthoritative)
+            assertEquals(setOf("apr-keep-1"), coord.currentTrackedApprovalIds())
+            assertEquals(listOf("apr-keep-1"), failedRefresh.summary.pendingApprovals.map { it.approvalId })
+
+            // Preserved card is STILL subject to 120 s expiry check
+            val (expiredResp, _) = coord.handleApprovalDecision(
+                request = WatchApprovalDecisionRequest(
+                    approvalId = "apr-keep-1",
+                    decision = WatchApprovalDecision.ALLOW,
+                    nonce = "w-nonce-keep-exp",
+                    sentAtEpochSec = nowSec - 125L,
+                ),
+                nowEpochSec = nowSec + 10L,
+            )
+            assertEquals(WatchApprovalResultStatus.EXPIRED, expiredResp.status)
+
+            // Fresh decision within 120 s still resolves cleanly
+            val (okResp, afterOk) = coord.handleApprovalDecision(
+                request = WatchApprovalDecisionRequest(
+                    approvalId = "apr-keep-1",
+                    decision = WatchApprovalDecision.ALLOW,
+                    nonce = "w-nonce-keep-ok",
+                    sentAtEpochSec = nowSec + 10L,
+                ),
+                nowEpochSec = nowSec + 12L,
+            )
+            assertEquals(WatchApprovalResultStatus.RESOLVED, okResp.status)
+            assertTrue(afterOk.pendingApprovals.isEmpty())
+        }
+    }
 }

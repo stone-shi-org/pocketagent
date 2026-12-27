@@ -103,10 +103,14 @@ class WatchDataLayerBridge(
                 isLocked = isLocked,
                 activeProfile = activeProfile,
             )
-            pushSummaryToWatch(summary)
-            if (!isLocked && activeProfile != null) {
-                handleRefreshOutcome(coordinator.refreshFromServerOutcome(profile = activeProfile))
+            // On cold start while locked or unconfigured, push wipe/neutral state immediately.
+            // When unlocked with an active profile, let the live refresh hydrate approvals first
+            // so we don't briefly overwrite watch cards with an unhydrated cold-start placeholder.
+            if (isLocked || activeProfile == null) {
+                pushSummaryToWatch(summary)
+                return@launch
             }
+            handleRefreshOutcome(coordinator.refreshFromServerOutcome(profile = activeProfile))
         }
     }
 
@@ -116,10 +120,14 @@ class WatchDataLayerBridge(
                 isLocked = isLocked,
                 activeProfile = activeProfile,
             )
-            pushSummaryToWatch(summary)
-            if (!isLocked && activeProfile != null) {
-                handleRefreshOutcome(coordinator.refreshFromServerOutcome(profile = activeProfile))
+            if (isLocked || activeProfile == null) {
+                pushSummaryToWatch(summary)
+                return@launch
             }
+            if (!summary.reachability.isRestricted || summary.pendingApprovals.isNotEmpty()) {
+                pushSummaryToWatch(summary)
+            }
+            handleRefreshOutcome(coordinator.refreshFromServerOutcome(profile = activeProfile))
         }
     }
 
@@ -273,7 +281,14 @@ class WatchDataLayerBridge(
                         request = decoded.payload,
                         fallbackProfile = fallbackProfile,
                     )
-                    pushSummaryToWatch(updatedSummary)
+                    // Always push wipes (locked/signed-out), authoritative resolutions, or non-empty cards;
+                    // avoid pushing an empty unhydrated offline placeholder when a cold-start refresh failed/timed out.
+                    val shouldPushSummary = updatedSummary.reachability.isRestricted ||
+                        response.status.clearsPendingCardLocally ||
+                        updatedSummary.pendingApprovals.isNotEmpty()
+                    if (shouldPushSummary) {
+                        pushSummaryToWatch(updatedSummary)
+                    }
                     sendMessageToNode(
                         nodeId = sourceNodeId,
                         message = WatchWireMessage.ApprovalDecisionResponse(response),
@@ -319,7 +334,16 @@ class WatchDataLayerBridge(
 
     private suspend fun handleRefreshOutcome(outcome: WatchRefreshResult) {
         when (outcome) {
-            is WatchRefreshResult.Refreshed -> pushSummaryToWatch(outcome.summary)
+            is WatchRefreshResult.Refreshed -> {
+                val summary = outcome.summary
+                if (outcome.approvalsAuthoritative ||
+                    summary.reachability.isRestricted ||
+                    summary.pendingApprovals.isNotEmpty()
+                ) {
+                    pushSummaryToWatch(summary)
+                }
+            }
+
             is WatchRefreshResult.Abandoned -> {
                 if (outcome.summary.reachability == WatchReachability.LOCKED) {
                     pushSummaryToWatch(outcome.summary)
