@@ -32,6 +32,7 @@ import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.tiles.QuickSettingsTileHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -82,6 +83,9 @@ class PocketAgentWidgetCoordinator(
 
     @Volatile
     private var isSignedOut: Boolean = false
+
+    @Volatile
+    private var lockTransitionJob: Job? = null
 
     val refreshCoordinator: WidgetSummaryRefreshCoordinator = WidgetSummaryRefreshCoordinator(
         activeProfileProvider = { serverStore.activeProfile },
@@ -199,18 +203,23 @@ class PocketAgentWidgetCoordinator(
     }
 
     fun onAppLockChanged(isLocked: Boolean) {
-        if (AppLockPolicy.shouldRedactWidgetSummary(appLockManager.isEnabled, isLocked)) {
+        val shouldRedact = AppLockPolicy.shouldRedactWidgetSummary(appLockManager.isEnabled, isLocked)
+        lockTransitionJob?.cancel()
+        if (shouldRedact) {
             // Update in-memory StateFlow synchronously so any warm Glance session recomposes immediately.
             _effectiveSnapshotState.value = WidgetSummaryMapper.locked()
             QuickSettingsTileHelper.requestTileUpdates(appContext)
-            scope.launch {
+            lockTransitionJob = scope.launch {
+                if (!AppLockPolicy.shouldRedactWidgetSummary(appLockManager.isEnabled, appLockManager.isLocked)) {
+                    return@launch
+                }
                 snapshotStore.clear()
                 updateAllWidgets()
                 QuickSettingsTileHelper.requestTileUpdates(appContext)
             }
         } else {
             QuickSettingsTileHelper.requestTileUpdates(appContext)
-            scope.launch {
+            lockTransitionJob = scope.launch {
                 refreshNow(force = true)
             }
         }

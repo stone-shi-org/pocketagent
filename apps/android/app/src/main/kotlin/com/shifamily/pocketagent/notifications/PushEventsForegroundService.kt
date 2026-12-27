@@ -25,6 +25,7 @@ import com.shifamily.pocketagent.core.PushSseConnectionPolicy
 import com.shifamily.pocketagent.core.PushSseFrame
 import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
+import com.shifamily.pocketagent.security.AppLockManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,13 +69,19 @@ class PushEventsForegroundService : Service() {
     private val app: PocketAgentApplication
         get() = application as PocketAgentApplication
 
+    private val effectiveAppLockManager: AppLockManager
+        get() = appLockManagerOverride ?: app.appLockManager
+
+    private val effectivePushCoordinator: NativePushCoordinator
+        get() = coordinatorOverride ?: app.nativePushCoordinator
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         app.localNotificationManager.ensureChannels()
         statusObserverJob = serviceScope.launch {
-            app.nativePushCoordinator.liveConnectionState.collect { uiState ->
+            effectivePushCoordinator.liveConnectionState.collect { uiState ->
                 if (uiState.status == LiveConnectionStatus.CONNECTED ||
                     uiState.status == LiveConnectionStatus.CONNECTING ||
                     uiState.status == LiveConnectionStatus.RECONNECTING
@@ -87,22 +94,25 @@ class PushEventsForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
-            app.nativePushCoordinator.setBackgroundLiveConnectionEnabled(false)
+            effectivePushCoordinator.setBackgroundLiveConnectionEnabled(false)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val coordinator = app.nativePushCoordinator
+        val coordinator = effectivePushCoordinator
+        val lockManager = effectiveAppLockManager
         val serverUrl = intent?.getStringExtra(EXTRA_SERVER_URL)
             ?: app.serverStore.activeProfile?.urlString
 
         // Always enter foreground promptly once started via startForegroundService.
         startForegroundWithState(coordinator.liveConnectionState.value)
 
-        if (!coordinator.isBackgroundLiveConnectionEnabled ||
-            AppLockPolicy.shouldPauseLiveConnection(app.appLockManager.isEnabled, app.appLockManager.isLocked) ||
-            serverUrl.isNullOrBlank()
-        ) {
+        if (!coordinator.isBackgroundLiveConnectionEnabled || serverUrl.isNullOrBlank()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (AppLockPolicy.shouldPauseLiveConnection(lockManager.isEnabled, lockManager.isLocked)) {
+            coordinator.updateConnectionStatus(LiveConnectionStatus.PAUSED_APP_LOCK)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -115,11 +125,13 @@ class PushEventsForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        activeCall?.cancel()
-        activeCall = null
+        // Cancel coroutine jobs/scope BEFORE cancelling the OkHttp call so an IOException
+        // from activeCall.cancel() can never overwrite PAUSED_APP_LOCK / OFF with RECONNECTING.
         sseJob?.cancel()
         statusObserverJob?.cancel()
         serviceScope.cancel()
+        activeCall?.cancel()
+        activeCall = null
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
@@ -200,7 +212,8 @@ class PushEventsForegroundService : Service() {
     }
 
     private suspend fun runSseLoop(serverUrl: String) {
-        val coordinator = app.nativePushCoordinator
+        val coordinator = effectivePushCoordinator
+        val lockManager = effectiveAppLockManager
         val originGuard = OriginGuard.fromUrlString(serverUrl)
         val origin = originGuard?.allowedOrigin
         if (originGuard == null || origin == null) {
@@ -219,7 +232,7 @@ class PushEventsForegroundService : Service() {
                 stopSelf()
                 return
             }
-            if (AppLockPolicy.shouldPauseLiveConnection(app.appLockManager.isEnabled, app.appLockManager.isLocked)) {
+            if (AppLockPolicy.shouldPauseLiveConnection(lockManager.isEnabled, lockManager.isLocked)) {
                 coordinator.updateConnectionStatus(LiveConnectionStatus.PAUSED_APP_LOCK)
                 stopSelf()
                 return
@@ -303,10 +316,11 @@ class PushEventsForegroundService : Service() {
                                 while (serviceScope.isActive) {
                                     val line = reader.readLine() ?: break
                                     if (AppLockPolicy.shouldPauseLiveConnection(
-                                            app.appLockManager.isEnabled,
-                                            app.appLockManager.isLocked,
+                                            lockManager.isEnabled,
+                                            lockManager.isLocked,
                                         )
                                     ) {
+                                        coordinator.updateConnectionStatus(LiveConnectionStatus.PAUSED_APP_LOCK)
                                         shouldStopService = true
                                         break
                                     }
@@ -345,7 +359,17 @@ class PushEventsForegroundService : Service() {
                 // Transient network drop (Wi-Fi <-> Tailscale <-> cellular): retry with backoff.
             }
 
-            if (shouldStopService) {
+            if (shouldStopService || !serviceScope.isActive) {
+                stopSelf()
+                return
+            }
+            if (!coordinator.isBackgroundLiveConnectionEnabled) {
+                coordinator.updateConnectionStatus(LiveConnectionStatus.OFF)
+                stopSelf()
+                return
+            }
+            if (AppLockPolicy.shouldPauseLiveConnection(lockManager.isEnabled, lockManager.isLocked)) {
+                coordinator.updateConnectionStatus(LiveConnectionStatus.PAUSED_APP_LOCK)
                 stopSelf()
                 return
             }
@@ -374,6 +398,12 @@ class PushEventsForegroundService : Service() {
 
         @Volatile
         internal var initialBackoffMsOverride: Long? = null
+
+        @Volatile
+        internal var appLockManagerOverride: AppLockManager? = null
+
+        @Volatile
+        internal var coordinatorOverride: NativePushCoordinator? = null
 
         internal fun buildSseHttpClient(readTimeoutOverrideMs: Long? = null): OkHttpClient {
             val readTimeoutMs = PushSseConnectionPolicy.effectiveReadTimeoutMs(readTimeoutOverrideMs)

@@ -138,6 +138,21 @@ class AppLockManager private constructor(
     private val _uiState: MutableStateFlow<AppLockUiState>
     val uiState: StateFlow<AppLockUiState>
 
+    private val _effectiveLockState: MutableStateFlow<Boolean>
+
+    /**
+     * Single observable effective-lock signal (`true` whenever explicit App Lock is engaged OR
+     * an expected-external-activity lease has been consumed on background).
+     *
+     * Emits on explicit lock/unlock/toggle AND on lease background-consume, in-app result
+     * consumption, deadline expiry, boundary clear, and unexpected external intents so
+     * application-scoped coordinators (`NativePushCoordinator`, `OfflineNotesCoordinator`,
+     * `PocketAgentWidgetCoordinator`, `WatchDataLayerBridge`, `SpokenCueService`,
+     * `PocketAgentDeskMonitorDreamService`, Quick Settings tiles) stay synchronized without
+     * breaking in-app Round 1 return flows.
+     */
+    val effectiveLockState: StateFlow<Boolean>
+
     init {
         val enabled = initialEnabledOverride ?: prefs.getBoolean(KEY_ENABLED, false)
         val locked = initialLockedOverride ?: enabled
@@ -149,6 +164,8 @@ class AppLockManager private constructor(
             ),
         )
         uiState = _uiState.asStateFlow()
+        _effectiveLockState = MutableStateFlow(locked)
+        effectiveLockState = _effectiveLockState.asStateFlow()
         refreshAvailability()
     }
 
@@ -297,10 +314,14 @@ class AppLockManager private constructor(
     }
 
     private fun syncBackgroundSurfaceLocked(backgroundLocked: Boolean) {
-        if (_uiState.value.isBackgroundSurfaceLocked != backgroundLocked) {
+        val effective = _uiState.value.isLocked || backgroundLocked
+        if (_uiState.value.isBackgroundSurfaceLocked != effective) {
             _uiState.update { state ->
-                state.copy(isBackgroundSurfaceLocked = state.isLocked || backgroundLocked)
+                state.copy(isBackgroundSurfaceLocked = state.isLocked || effective)
             }
+        }
+        if (_effectiveLockState.value != effective) {
+            _effectiveLockState.value = effective
         }
     }
 
@@ -335,6 +356,7 @@ class AppLockManager private constructor(
         val nowMs = elapsedRealtimeClockMs()
         var leaseActive = false
         var shouldLockNow = false
+        var backgroundLocked = false
         val token: String? = synchronized(leaseLock) {
             val current = _uiState.value
             val deadlineDecision = AppLockPolicy.evaluateLeaseDeadline(
@@ -347,10 +369,12 @@ class AppLockManager private constructor(
             if (deadlineDecision.shouldLock) {
                 clearLeaseTrackingLocked()
                 shouldLockNow = true
+                backgroundLocked = true
                 leaseActive = computeExternalActivityLeaseActiveLocked()
                 return@synchronized null
             }
             if (AppLockPolicy.isEffectivelyLocked(current.isEnabled, current.isLocked, expectedExternalActivity, nowMs)) {
+                backgroundLocked = true
                 leaseActive = computeExternalActivityLeaseActiveLocked()
                 return@synchronized null
             }
@@ -368,12 +392,20 @@ class AppLockManager private constructor(
             expectedExternalActivity = next
             activeExternalActivityTokens.add(issuedToken)
             externalActivityBackgrounded = false
+            backgroundLocked = AppLockPolicy.isEffectivelyLocked(
+                isEnabled = current.isEnabled,
+                isLocked = current.isLocked,
+                expectedActivity = expectedExternalActivity,
+                nowMs = nowMs,
+            )
             leaseActive = computeExternalActivityLeaseActiveLocked()
             issuedToken
         }
         publishExternalActivityLease(leaseActive)
         if (shouldLockNow) {
             engageLockInternal()
+        } else {
+            syncBackgroundSurfaceLocked(backgroundLocked)
         }
         return token
     }
@@ -684,6 +716,9 @@ class AppLockManager private constructor(
                 lastErrorMessage = null,
             )
         }
+        if (!_effectiveLockState.value) {
+            _effectiveLockState.value = true
+        }
     }
 
     /** Prompts BiometricPrompt (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL`) to unlock the app. */
@@ -722,6 +757,9 @@ class AppLockManager private constructor(
                             isAuthenticating = false,
                             lastErrorMessage = null,
                         )
+                    }
+                    if (_effectiveLockState.value) {
+                        _effectiveLockState.value = false
                     }
                 }
 
@@ -819,6 +857,9 @@ class AppLockManager private constructor(
                             isAuthenticating = false,
                             lastErrorMessage = null,
                         )
+                    }
+                    if (_effectiveLockState.value != next.isLocked) {
+                        _effectiveLockState.value = next.isLocked
                     }
                 }
 

@@ -149,6 +149,12 @@ class PocketAgentDeskMonitorDreamService :
                     } else {
                         null
                     }
+                    val effectivelyLocked = if (app != null) {
+                        val effFlow by app.appLockManager.effectiveLockState.collectAsState()
+                        effFlow
+                    } else {
+                        true
+                    }
                     val nowMs = nowEpochMsState.longValue
                     val displayMode = resolvedDisplayModeState.value
                     val model = DeskMonitorWidgetModel.from(
@@ -156,7 +162,7 @@ class PocketAgentDeskMonitorDreamService :
                         displayMode = displayMode,
                         isDockedFullBleed = true,
                         isAppLockEnabled = lockUi?.isEnabled ?: true,
-                        isAppLocked = lockUi?.isBackgroundSurfaceLocked ?: true,
+                        isAppLocked = effectivelyLocked,
                     )
                     val burnInOffset = DeskMonitorBurnInOffset.forMinuteBucket(nowMs / 60_000L)
 
@@ -184,7 +190,7 @@ class PocketAgentDeskMonitorDreamService :
         lockWatcherJob?.cancel()
         if (app != null) {
             lockWatcherJob = dreamScope.launch {
-                app.appLockManager.uiState.collect {
+                app.appLockManager.effectiveLockState.collect {
                     applySecureFlagIfLocked(app)
                 }
             }

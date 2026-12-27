@@ -40,6 +40,7 @@ import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -253,9 +254,10 @@ class PocketAgentApplication : Application() {
             File(cacheDir, "quick-capture-camera").deleteRecursively()
         }
 
-        // Immediately abandon AudioFocus, clear Live Updates, wipe transient artifact preview
-        // temp files, redact Glance widgets, release FLAG_KEEP_SCREEN_ON, gate local AppSearch
-        // indexing, and pause/redact live SSE notifications whenever App Lock engages.
+        // Collector A (full UI lock): abandon AudioFocus, wipe transient Quick Look / Quick Capture
+        // camera temp files, release FLAG_KEEP_SCREEN_ON, and gate in-app UI/search state ONLY on
+        // full lock (so timely in-app camera/scanner/SAF/file-chooser round-trips keep their staging
+        // intact, while lease expiry fires full lock and runs every wipe cleanly).
         appScope.launch {
             appLockManager.uiState
                 .distinctUntilChanged { a, b -> a.isEnabled == b.isEnabled && a.isLocked == b.isLocked }
@@ -269,20 +271,31 @@ class PocketAgentApplication : Application() {
                         }
                     }
                     keepAwakeManager.setLocked(state.isLocked)
-                    spokenCueService.setLocked(state.isLocked)
                     pipStatusCoordinator.setAppLockState(
                         isEnabled = state.isEnabled,
                         isLocked = state.isLocked,
                     )
-                    nativePushCoordinator.onAppLockChanged(state.isLocked)
-                    widgetCoordinator.onAppLockChanged(state.isLocked)
                     appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
                     commandPaletteStore.setLocked(state.isLocked)
                     attentionInboxStore.setLocked(state.isLocked)
-                    offlineNotesCoordinator.setLocked(state.isLocked, serverStore.activeProfile)
-                    watchDataLayerBridge.handleAppLockChanged(state.isLocked, serverStore.activeProfile)
                 }
         }
+
+        // Collector B (effective lock): reacts immediately to both explicit lock/unlock AND
+        // expected-external-activity lease background-consume / timely return consume / expiry
+        // so SSE live connection, OfflineNotesCoordinator, Glance widgets/tiles, Watch bridge,
+        // spoken cues, and Live Updates fail closed while backgrounded AND restore cleanly on return.
+        bindEffectiveLockObservers(
+            scope = appScope,
+            lockManager = appLockManager,
+            activeProfileProvider = { serverStore.activeProfile },
+            liveUpdateManager = liveUpdateNotificationManager,
+            spokenCues = spokenCueService,
+            pushCoordinator = nativePushCoordinator,
+            widgets = widgetCoordinator,
+            offlineNotes = offlineNotesCoordinator,
+            watchBridge = watchDataLayerBridge,
+        )
 
         appScope.launch {
             var seenInitialWidgetSnapshot = false
@@ -339,5 +352,36 @@ class PocketAgentApplication : Application() {
                 }
             },
         )
+    }
+
+    companion object {
+        /**
+         * Connects [AppLockManager.effectiveLockState] to every component that caches lock state
+         * or owns background/external surfaces. Invoked from [PocketAgentApplication.onCreate]
+         * and reused directly by instrumented tests.
+         */
+        internal fun bindEffectiveLockObservers(
+            scope: CoroutineScope,
+            lockManager: AppLockManager,
+            activeProfileProvider: () -> com.shifamily.pocketagent.core.ServerProfile?,
+            liveUpdateManager: LiveUpdateNotificationManager? = null,
+            spokenCues: SpokenCueService? = null,
+            pushCoordinator: NativePushCoordinator? = null,
+            widgets: PocketAgentWidgetCoordinator? = null,
+            offlineNotes: OfflineNotesCoordinator? = null,
+            watchBridge: WatchDataLayerBridge? = null,
+        ): Job = scope.launch {
+            lockManager.effectiveLockState.collect { effectivelyLocked ->
+                if (effectivelyLocked) {
+                    liveUpdateManager?.clearAll()
+                }
+                spokenCues?.setLocked(effectivelyLocked)
+                pushCoordinator?.onAppLockChanged(effectivelyLocked)
+                widgets?.onAppLockChanged(effectivelyLocked)
+                val activeProfile = activeProfileProvider()
+                offlineNotes?.setLocked(effectivelyLocked, activeProfile)
+                watchBridge?.handleAppLockChanged(effectivelyLocked, activeProfile)
+            }
+        }
     }
 }

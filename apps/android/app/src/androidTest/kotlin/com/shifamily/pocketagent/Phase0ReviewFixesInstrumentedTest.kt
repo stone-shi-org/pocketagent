@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -33,16 +34,28 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
+import com.shifamily.pocketagent.core.InMemoryNativePushStatePersistence
+import com.shifamily.pocketagent.core.LiveConnectionStatus
+import com.shifamily.pocketagent.core.OfflineNoteSyncRequest
+import com.shifamily.pocketagent.core.OfflineNotesToggleStore
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.WidgetReachability
+import com.shifamily.pocketagent.notifications.LocalNotificationManager
+import com.shifamily.pocketagent.notifications.NativePushCoordinator
+import com.shifamily.pocketagent.notifications.PushEventsForegroundService
+import com.shifamily.pocketagent.offline.OfflineNotesCoordinator
 import com.shifamily.pocketagent.security.AppLockAwareActivityLauncher
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.AppLockUiState
+import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.security.LeaseDeadlineScheduler
 import com.shifamily.pocketagent.security.LeaseTimerHandle
 import com.shifamily.pocketagent.security.parseFileChooserActivityResult
@@ -50,6 +63,12 @@ import com.shifamily.pocketagent.ui.screens.LockScreenOverlay
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.WebShellState
+import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -59,9 +78,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -663,6 +685,445 @@ class Phase0ReviewFixesInstrumentedTest {
         externalIntentManager.onAppBackgrounded()
         externalIntentManager.onUnexpectedExternalIntent()
         assertTrue("Unexpected external intent during background lease must lock immediately", externalIntentManager.uiState.value.isLocked)
+    }
+
+    @Test
+    fun round3_timelyLeaseReturnRestoresOfflineNotesLiveConnectionAndWidgetsAndExpiryKeepsThemLocked() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                context.packageName,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+        }
+
+        val sseConnections = AtomicInteger(0)
+        val summaryRequests = AtomicInteger(0)
+        val server = LocalSseAndApiServer(
+            onSseConnect = { sseConnections.incrementAndGet() },
+            onSummaryRequest = { summaryRequests.incrementAndGet() },
+        )
+        server.start()
+
+        val baseUrl = "http://127.0.0.1:${server.port}"
+        val testStore = ServerStore()
+        val profile = testStore.add(
+            id = "srv-r3-roundtrip",
+            name = "Round 3 Server",
+            urlString = baseUrl,
+            kind = ServerKind.STANDALONE,
+            select = true,
+        )
+        val origin = profile.origin!!
+        val cookieMirror = EncryptedSessionCookieMirror(context)
+        val notesRootDir = File(context.cacheDir, "r3-offline-notes-${UUID.randomUUID()}")
+        val toggleStore = object : OfflineNotesToggleStore {
+            override var isEnabled: Boolean = false
+        }
+        val testLockManager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+        )
+        val offlineNotes = OfflineNotesCoordinator(
+            context = context,
+            serverStore = testStore,
+            cookieMirror = cookieMirror,
+            rootDirectory = notesRootDir,
+            toggleStore = toggleStore,
+            scheduleWork = false,
+        )
+        val localNotif = LocalNotificationManager(context).apply { ensureChannels() }
+        val pushCoordinator = NativePushCoordinator(
+            context = context,
+            serverStore = testStore,
+            appLockManager = testLockManager,
+            localNotificationManager = localNotif,
+            persistence = InMemoryNativePushStatePersistence(),
+            cookieHeaderOverride = { "pocketagent_sid=r3_live_cookie" },
+        )
+        val widgetCoordinator = PocketAgentWidgetCoordinator(
+            context = context,
+            serverStore = testStore,
+            appLockManager = testLockManager,
+            cookieMirror = cookieMirror,
+            minimumRefreshIntervalMs = 0L,
+        )
+        val observerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+        try {
+            cookieMirror.putCookieHeader(origin, "pocketagent_sid=r3_live_cookie")
+            PushEventsForegroundService.appLockManagerOverride = testLockManager
+            PushEventsForegroundService.coordinatorOverride = pushCoordinator
+
+            // Bind the exact production effective-lock observer used by PocketAgentApplication.
+            PocketAgentApplication.bindEffectiveLockObservers(
+                scope = observerScope,
+                lockManager = testLockManager,
+                activeProfileProvider = { testStore.activeProfile },
+                pushCoordinator = pushCoordinator,
+                widgets = widgetCoordinator,
+                offlineNotes = offlineNotes,
+            )
+
+            // Seed offline notes, start live SSE connection, and hydrate widgets while unlocked.
+            offlineNotes.setEnabled(enabled = true, activeProfile = profile, isLocked = false)
+            offlineNotes.receiveOfflineNote(
+                request = sampleOfflineNote(profile.id, path = "before.md", title = "Before Round Trip"),
+                profile = profile,
+                isLocked = false,
+            )
+            assertEquals(1, offlineNotes.uiState.value.cachedNotes.size)
+
+            pushCoordinator.setAuthenticated(true, profile)
+            pushCoordinator.setBackgroundLiveConnectionEnabled(true)
+            waitUntilCondition(timeoutMs = 10_000L, label = "Initial SSE connection") {
+                pushCoordinator.liveConnectionState.value.status == LiveConnectionStatus.CONNECTED &&
+                    sseConnections.get() >= 1
+            }
+
+            runBlocking { widgetCoordinator.refreshNow(force = true) }
+            assertEquals(WidgetReachability.ONLINE, widgetCoordinator.effectiveSnapshotState.value.reachability)
+            assertEquals(3, widgetCoordinator.effectiveSnapshotState.value.activeAgents)
+            assertEquals(2, widgetCoordinator.effectiveSnapshotState.value.pendingApprovals)
+
+            // ---- A. Timely return within lease window (file picker / camera / scanner / Save As) ----
+            val sseBeforeRoundTrip = sseConnections.get()
+            val summaryBeforeRoundTrip = summaryRequests.get()
+
+            val token = testLockManager.beginExpectedExternalActivity(
+                kind = ExpectedExternalActivityKind.WEB_FILE_CHOOSER,
+                ttlMs = 30_000L,
+            )
+            assertNotNull(token)
+            assertFalse(testLockManager.effectiveLockState.value)
+
+            // ON_STOP: effective lock flips true immediately -> live connection pauses cleanly,
+            // offline notes hides cache & rejects writes, widgets redact.
+            testLockManager.onAppBackgrounded()
+            assertTrue(testLockManager.effectiveLockState.value)
+            assertTrue(testLockManager.isLocked)
+            assertFalse(testLockManager.uiState.value.isLocked)
+
+            waitUntilCondition(timeoutMs = 5_000L, label = "PAUSED_APP_LOCK on ON_STOP") {
+                pushCoordinator.liveConnectionState.value.status == LiveConnectionStatus.PAUSED_APP_LOCK
+            }
+            waitUntilCondition(timeoutMs = 5_000L, label = "Offline notes locked on ON_STOP") {
+                offlineNotes.uiState.value.cachedNotes.isEmpty()
+            }
+            offlineNotes.receiveOfflineNote(
+                request = sampleOfflineNote(profile.id, path = "blocked-bg.md", title = "Blocked While BG"),
+                profile = profile,
+                isLocked = false, // Even if a caller passes false, cached isLockedFlag must refuse!
+            )
+            assertEquals(WidgetReachability.LOCKED, widgetCoordinator.effectiveSnapshotState.value.reachability)
+
+            // Simulate ON_START running BEFORE ActivityResultCallback (the exact sequence from PocketAgentApplication).
+            testLockManager.onAppForegrounded()
+            offlineNotes.onAppForeground(isLocked = testLockManager.isLocked)
+            assertTrue("Offline notes must stay locked during ON_START before result delivery", offlineNotes.uiState.value.cachedNotes.isEmpty())
+
+            // Simulate ActivityResultCallback consuming the matching lease within TTL, followed by onResume.
+            testLockManager.consumeExpectedExternalActivity(token)
+            testLockManager.onActivityResumed()
+            assertFalse(testLockManager.effectiveLockState.value)
+            assertFalse(testLockManager.isLocked)
+
+            // (a) Offline notes coordinator is unlocked again: prior note readable, blocked note absent, new write persists!
+            waitUntilCondition(timeoutMs = 5_000L, label = "Offline notes unlocked after return") {
+                offlineNotes.uiState.value.cachedNotes.any { it.path == "before.md" }
+            }
+            assertFalse(
+                "Note written while backgrounded must not have persisted",
+                offlineNotes.uiState.value.cachedNotes.any { it.path == "blocked-bg.md" },
+            )
+            offlineNotes.receiveOfflineNote(
+                request = sampleOfflineNote(profile.id, path = "after-return.md", title = "After Timely Return"),
+                profile = profile,
+                isLocked = testLockManager.isLocked,
+            )
+            assertTrue(
+                "Write after timely return must persist and be readable",
+                offlineNotes.uiState.value.cachedNotes.any { it.path == "after-return.md" },
+            )
+            assertTrue(offlineNotes.hasCachedNotes(profile, isLocked = false))
+
+            // (b) Live connection / PushEventsForegroundService is reconciled and reconnects cleanly!
+            waitUntilCondition(timeoutMs = 10_000L, label = "SSE reconciled after timely return") {
+                pushCoordinator.liveConnectionState.value.status == LiveConnectionStatus.CONNECTED &&
+                    sseConnections.get() > sseBeforeRoundTrip
+            }
+
+            // (c) Widgets refresh automatically after timely return!
+            waitUntilCondition(timeoutMs = 10_000L, label = "Widgets refreshed after timely return") {
+                summaryRequests.get() > summaryBeforeRoundTrip &&
+                    widgetCoordinator.effectiveSnapshotState.value.reachability == WidgetReachability.ONLINE &&
+                    widgetCoordinator.effectiveSnapshotState.value.activeAgents == 3
+            }
+
+            // ---- B. Expiry while backgrounded (user pressed Home / turned screen off) ----
+            val sseBeforeExpiry = sseConnections.get()
+            val summaryBeforeExpiry = summaryRequests.get()
+
+            val expiringToken = testLockManager.beginExpectedExternalActivity(
+                kind = ExpectedExternalActivityKind.QUICK_CAPTURE_CAMERA,
+                ttlMs = AppLockPolicy.MIN_EXPECTED_ACTIVITY_TTL_MS, // 1_000ms
+            )
+            assertNotNull(expiringToken)
+            testLockManager.onAppBackgrounded()
+
+            // Wait for real deadline timer to fire while still backgrounded.
+            waitUntilCondition(timeoutMs = 5_000L, label = "Lease expiry while backgrounded") {
+                testLockManager.uiState.value.isLocked
+            }
+            assertTrue(testLockManager.effectiveLockState.value)
+
+            // Even if a stale ActivityResult tries to consume after expiry, everything stays locked!
+            testLockManager.consumeExpectedExternalActivity(expiringToken)
+            assertTrue(testLockManager.uiState.value.isLocked)
+            assertTrue(testLockManager.effectiveLockState.value)
+
+            // (a) Offline notes remains locked and drops writes.
+            assertTrue(offlineNotes.uiState.value.cachedNotes.isEmpty())
+            offlineNotes.receiveOfflineNote(
+                request = sampleOfflineNote(profile.id, path = "after-expiry.md", title = "After Expiry"),
+                profile = profile,
+                isLocked = false,
+            )
+            assertFalse(
+                "Note written after expiry must be dropped",
+                offlineNotes.cache.notes(profile.id).any { it.path == "after-expiry.md" },
+            )
+
+            // (b) Live connection stays PAUSED_APP_LOCK and blocked even if reconciled.
+            pushCoordinator.reconcileForegroundService()
+            assertEquals(LiveConnectionStatus.PAUSED_APP_LOCK, pushCoordinator.liveConnectionState.value.status)
+            assertEquals(sseBeforeExpiry, sseConnections.get())
+
+            // (c) Widgets stay redacted with zero new summary requests.
+            assertEquals(WidgetReachability.LOCKED, widgetCoordinator.effectiveSnapshotState.value.reachability)
+            assertEquals(summaryBeforeExpiry, summaryRequests.get())
+        } finally {
+            observerScope.cancel()
+            pushCoordinator.setBackgroundLiveConnectionEnabled(false)
+            context.stopService(Intent(context, PushEventsForegroundService::class.java))
+            PushEventsForegroundService.appLockManagerOverride = null
+            PushEventsForegroundService.coordinatorOverride = null
+            cookieMirror.clearOrigin(origin)
+            widgetCoordinator.refreshCoordinator.clearAllState()
+            notesRootDir.deleteRecursively()
+            server.stop()
+        }
+    }
+
+    @Test
+    fun round3_pushServiceHeartbeatWhileLockedUpdatesStatusToPausedAppLockInsteadOfConnected() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                context.packageName,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+        }
+
+        val server = LocalSseAndApiServer()
+        server.start()
+
+        val baseUrl = "http://127.0.0.1:${server.port}"
+        val testStore = ServerStore()
+        val profile = testStore.add(
+            id = "srv-r3-heartbeat",
+            name = "Heartbeat Lock Test",
+            urlString = baseUrl,
+            kind = ServerKind.STANDALONE,
+            select = true,
+        )
+        val testLockManager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+        )
+        val localNotif = LocalNotificationManager(context).apply { ensureChannels() }
+        val pushCoordinator = NativePushCoordinator(
+            context = context,
+            serverStore = testStore,
+            appLockManager = testLockManager,
+            localNotificationManager = localNotif,
+            persistence = InMemoryNativePushStatePersistence(),
+            cookieHeaderOverride = { "pocketagent_sid=r3_hb_cookie" },
+        )
+
+        try {
+            PushEventsForegroundService.appLockManagerOverride = testLockManager
+            PushEventsForegroundService.coordinatorOverride = pushCoordinator
+
+            // Intentionally do NOT attach PocketAgentApplication's observer here so we directly test
+            // PushEventsForegroundService's own SSE reader loop encountering a heartbeat while locked!
+            pushCoordinator.setAuthenticated(true, profile)
+            pushCoordinator.setBackgroundLiveConnectionEnabled(true)
+            waitUntilCondition(timeoutMs = 10_000L, label = "SSE connected for heartbeat lock check") {
+                pushCoordinator.liveConnectionState.value.status == LiveConnectionStatus.CONNECTED
+            }
+
+            // Consume lease on background -> next server heartbeat line inside PushEventsForegroundService
+            // must update status to PAUSED_APP_LOCK (never leaving it stuck at CONNECTED) and stop itself.
+            val token = testLockManager.beginExpectedExternalActivity(
+                kind = ExpectedExternalActivityKind.WEB_FILE_CHOOSER,
+                ttlMs = 30_000L,
+            )
+            assertNotNull(token)
+            testLockManager.onAppBackgrounded()
+            assertTrue(testLockManager.isLocked)
+
+            waitUntilCondition(timeoutMs = 5_000L, label = "SSE loop updates status to PAUSED_APP_LOCK on heartbeat") {
+                pushCoordinator.liveConnectionState.value.status == LiveConnectionStatus.PAUSED_APP_LOCK
+            }
+        } finally {
+            pushCoordinator.setBackgroundLiveConnectionEnabled(false)
+            context.stopService(Intent(context, PushEventsForegroundService::class.java))
+            PushEventsForegroundService.appLockManagerOverride = null
+            PushEventsForegroundService.coordinatorOverride = null
+            server.stop()
+        }
+    }
+
+    private fun sampleOfflineNote(serverId: String, path: String, title: String): OfflineNoteSyncRequest =
+        OfflineNoteSyncRequest(
+            serverId = serverId,
+            vaultId = "vault-default",
+            vaultName = "Default",
+            path = path,
+            title = title,
+            markdown = "# $title\n\nBody text.",
+            updatedAtMs = System.currentTimeMillis(),
+        )
+
+    private fun waitUntilCondition(
+        timeoutMs: Long,
+        label: String,
+        predicate: () -> Boolean,
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (!predicate() && SystemClock.elapsedRealtime() < deadline) {
+            Thread.sleep(50L)
+        }
+        assertTrue("Timed out waiting for: $label", predicate())
+    }
+
+    private class LocalSseAndApiServer(
+        private val onSseConnect: () -> Unit = {},
+        private val onSummaryRequest: () -> Unit = {},
+    ) {
+        private var socket: ServerSocket? = null
+        private val openClientSockets = CopyOnWriteArrayList<Socket>()
+
+        @Volatile
+        private var running = false
+
+        val port: Int
+            get() = socket?.localPort ?: error("Server not started")
+
+        fun start() {
+            val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+            socket = ss
+            running = true
+            thread(isDaemon = true, name = "r3-sse-api-server") {
+                while (running) {
+                    val client = try {
+                        ss.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    openClientSockets.add(client)
+                    thread(isDaemon = true) {
+                        try {
+                            client.use { s ->
+                                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                                val requestLine = reader.readLine() ?: return@use
+                                val path = requestLine.split(" ").getOrNull(1) ?: "/"
+                                while (true) {
+                                    val line = reader.readLine() ?: break
+                                    if (line.isEmpty()) break
+                                }
+                                val out = s.getOutputStream()
+                                when {
+                                    path.startsWith("/api/push/events") -> {
+                                        onSseConnect()
+                                        val header = (
+                                            "HTTP/1.1 200 OK\r\n" +
+                                                "Content-Type: text/event-stream\r\n" +
+                                                "Cache-Control: no-cache\r\n" +
+                                                "Connection: keep-alive\r\n\r\n"
+                                            ).toByteArray()
+                                        out.write(header)
+                                        out.write("event: ready\ndata: {\"serverId\":\"srv_r3_0123456789\"}\n\n".toByteArray())
+                                        out.flush()
+                                        while (running && !s.isClosed) {
+                                            Thread.sleep(150L)
+                                            out.write(": heartbeat\n\n".toByteArray())
+                                            out.flush()
+                                        }
+                                    }
+
+                                    path.startsWith("/api/push/status") -> {
+                                        writeJson(
+                                            out,
+                                            """{"enabled":true,"subscriptions":0,"native":{"enabled":true,"mode":"direct","devices":1,"serverId":"srv_r3_0123456789"}}""",
+                                        )
+                                    }
+
+                                    path.startsWith("/api/agents/summary") -> {
+                                        onSummaryRequest()
+                                        writeJson(
+                                            out,
+                                            """{"needYou":2,"running":3,"unread":1,"idle":0,"queued":0,"byKind":{"coding":{"needYou":2,"running":3,"unread":1,"idle":0},"pocket":{"needYou":0,"running":0,"unread":0}},"computedAt":1750000000000}""",
+                                        )
+                                    }
+
+                                    path.startsWith("/api/ci/agent-builds") -> {
+                                        writeJson(out, """{"builds":[]}""")
+                                    }
+
+                                    else -> {
+                                        val body = """{"error":"not found"}""".toByteArray()
+                                        out.write(
+                                            ("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray(),
+                                        )
+                                        out.write(body)
+                                        out.flush()
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            openClientSockets.remove(client)
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun writeJson(out: java.io.OutputStream, json: String) {
+            val body = json.toByteArray()
+            out.write(
+                ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray(),
+            )
+            out.write(body)
+            out.flush()
+        }
+
+        fun stop() {
+            running = false
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+            for (c in openClientSockets) {
+                try {
+                    c.close()
+                } catch (_: Exception) {
+                }
+            }
+            openClientSockets.clear()
+        }
     }
 
     private fun dispatchTap(view: View, x: Float, y: Float) {

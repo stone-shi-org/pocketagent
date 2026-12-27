@@ -459,4 +459,93 @@ class AppLockExpectedActivityPolicyTest {
         assertTrue(clearedBg.shouldLock)
         assertNull(clearedBg.nextState.activeLease)
     }
+
+    @Test
+    fun round3_effectiveLockTransitionSequenceForTimelyReturnVsExpiry() {
+        // Track the observable effective-lock signal across a complete timely round-trip:
+        // unlocked foreground -> lease begin -> ON_STOP -> ON_START -> matching ActivityResult consume -> onResume
+        var state = ExpectedExternalActivityState.NONE
+        var uiLocked = false
+
+        fun effectiveLockedAt(nowMs: Long): Boolean =
+            AppLockPolicy.isEffectivelyLocked(
+                isEnabled = true,
+                isLocked = uiLocked,
+                expectedActivity = state,
+                nowMs = nowMs,
+            )
+
+        assertFalse(effectiveLockedAt(1_000L))
+        assertFalse(AppLockPolicy.shouldPauseLiveConnection(true, effectiveLockedAt(1_000L)))
+        assertFalse(AppLockPolicy.shouldRedactWidgetSummary(true, effectiveLockedAt(1_000L)))
+
+        // 1. Begin lease in foreground -> still effectively unlocked
+        state = AppLockPolicy.beginExpectedExternalActivity(
+            isEnabled = true,
+            isLocked = uiLocked,
+            kind = ExpectedExternalActivityKind.WEB_FILE_CHOOSER,
+            token = "r3-file-1",
+            nowMs = 1_000L,
+            ttlMs = 30_000L,
+            currentExpectedActivity = state,
+        )
+        assertFalse(effectiveLockedAt(1_050L))
+
+        // 2. ON_STOP -> effective lock flips FALSE -> TRUE while uiLocked stays FALSE
+        val bg = AppLockPolicy.evaluateBackgroundLock(true, uiLocked, state, nowMs = 1_200L)
+        state = bg.nextState
+        if (bg.shouldLock) uiLocked = true
+        assertFalse(uiLocked)
+        assertTrue(effectiveLockedAt(1_200L))
+        assertTrue(AppLockPolicy.shouldPauseLiveConnection(true, effectiveLockedAt(1_200L)))
+        assertTrue(AppLockPolicy.shouldRedactWidgetSummary(true, effectiveLockedAt(1_200L)))
+        assertEquals(AppLockAction.DENY, AppLockPolicy.evaluateBackgroundApprovalAction(true, effectiveLockedAt(1_200L)))
+
+        // 3. ON_START (runs BEFORE ActivityResultCallback) -> effective lock STILL TRUE
+        val fg = AppLockPolicy.evaluateForegroundReturn(true, uiLocked, state, nowMs = 5_000L)
+        state = fg.nextState
+        if (fg.shouldLock) uiLocked = true
+        assertFalse(uiLocked)
+        assertTrue(effectiveLockedAt(5_000L))
+
+        // 4. ActivityResultCallback consumes matching token within window -> effective lock flips TRUE -> FALSE
+        val consumed = AppLockPolicy.evaluateConsumeExpectedExternalActivity(
+            isEnabled = true,
+            isLocked = uiLocked,
+            expectedActivity = state,
+            token = "r3-file-1",
+            nowMs = 5_010L,
+        )
+        state = consumed.nextState
+        if (consumed.shouldLock) uiLocked = true
+        assertFalse(uiLocked)
+        assertFalse(effectiveLockedAt(5_010L))
+        assertFalse(AppLockPolicy.shouldPauseLiveConnection(true, effectiveLockedAt(5_010L)))
+        assertFalse(AppLockPolicy.shouldRedactWidgetSummary(true, effectiveLockedAt(5_010L)))
+        assertTrue(AppLockPolicy.allowsHeadlessExecution(true, effectiveLockedAt(5_010L)))
+        assertTrue(AppLockPolicy.allowsWatchCompanionExecution(true, effectiveLockedAt(5_010L)))
+        assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluateBackgroundApprovalAction(true, effectiveLockedAt(5_010L)))
+
+        // 5. Expiry path: second lease backgrounded until TTL expires -> effective lock stays TRUE and uiLocked flips TRUE
+        state = AppLockPolicy.beginExpectedExternalActivity(
+            isEnabled = true,
+            isLocked = uiLocked,
+            kind = ExpectedExternalActivityKind.SAF_SAVE_AS,
+            token = "r3-saf-2",
+            nowMs = 10_000L,
+            ttlMs = 30_000L,
+            currentExpectedActivity = state,
+        )
+        val bg2 = AppLockPolicy.evaluateBackgroundLock(true, uiLocked, state, nowMs = 10_100L)
+        state = bg2.nextState
+        assertTrue(effectiveLockedAt(10_100L))
+
+        val expired = AppLockPolicy.evaluateLeaseDeadline(true, uiLocked, state, nowMs = 40_000L)
+        state = expired.nextState
+        if (expired.shouldLock) uiLocked = true
+        assertTrue(uiLocked)
+        assertTrue(effectiveLockedAt(40_000L))
+        assertTrue(AppLockPolicy.shouldPauseLiveConnection(true, effectiveLockedAt(40_000L)))
+        assertTrue(AppLockPolicy.shouldRedactWidgetSummary(true, effectiveLockedAt(40_000L)))
+    }
 }

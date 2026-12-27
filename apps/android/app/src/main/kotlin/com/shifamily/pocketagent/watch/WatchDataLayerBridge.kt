@@ -32,6 +32,7 @@ import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -65,6 +66,9 @@ class WatchDataLayerBridge(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pushSequence = AtomicLong(0L)
+
+    @Volatile
+    private var lockTransitionJob: Job? = null
 
     private val lockChecker = HeadlessAppLockChecker {
         try {
@@ -115,7 +119,8 @@ class WatchDataLayerBridge(
     }
 
     fun handleAppLockChanged(isLocked: Boolean, activeProfile: ServerProfile?) {
-        scope.launch {
+        lockTransitionJob?.cancel()
+        lockTransitionJob = scope.launch {
             val summary = coordinator.handleAppLockChanged(
                 isLocked = isLocked,
                 activeProfile = activeProfile,
