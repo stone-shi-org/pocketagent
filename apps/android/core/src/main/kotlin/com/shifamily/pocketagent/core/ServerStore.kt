@@ -78,6 +78,23 @@ object ServerLifecycleCleanupPolicy {
             clearSessionState = true,
         )
     }
+
+    fun detachedServerReason(
+        previousProfile: ServerProfile,
+        mutation: ServerProfileMutationKind,
+    ): String {
+        val originLabel = previousProfile.origin?.serialized ?: previousProfile.urlString
+        return when (mutation) {
+            ServerProfileMutationKind.DELETED ->
+                "Belongs to \"${previousProfile.name}\" ($originLabel), which was removed. Discard explicitly when no longer needed."
+
+            ServerProfileMutationKind.ORIGIN_CHANGED ->
+                "Belongs to \"${previousProfile.name}\" ($originLabel) — server URL changed. Discard explicitly when no longer needed."
+
+            ServerProfileMutationKind.SAME_ORIGIN_METADATA_OR_PATH_EDIT ->
+                "Server \"${previousProfile.name}\" was updated."
+        }
+    }
 }
 
 @Serializable

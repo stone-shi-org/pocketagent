@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -29,6 +30,8 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -41,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -64,6 +68,7 @@ import com.shifamily.pocketagent.core.LiveConnectionUiState
 import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.display.KeepAwakeUiState
+import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.delay
@@ -87,10 +92,16 @@ fun ServerSwitcherSheet(
     layoutPostureLabel: String? = null,
     appSearchEnabled: Boolean = false,
     keepAwakeState: KeepAwakeUiState = KeepAwakeUiState(),
+    offlineNotesState: OfflineNotesUiState = OfflineNotesUiState(),
     onOpenNewWindow: (() -> Unit)? = null,
+    onOpenCommandPalette: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
     onToggleKeepAwake: (Boolean) -> Unit = {},
+    onToggleOfflineNotes: (Boolean) -> Unit = {},
+    onOpenOfflineReader: (() -> Unit)? = null,
+    onClearOfflineNotes: () -> Unit = {},
+    onDiscardDetachedStudyUpdates: () -> Unit = {},
     onSelectServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onEditServer: (ServerProfile) -> Unit,
@@ -111,6 +122,7 @@ fun ServerSwitcherSheet(
     var copiedUrl by remember { mutableStateOf(false) }
     var isClearingCache by remember { mutableStateOf(false) }
     var cacheCleared by remember { mutableStateOf(false) }
+    var confirmingDiscardDetachedStudy by remember { mutableStateOf(false) }
     val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
     val urlToCopy = currentUrl ?: activeProfile?.urlString
 
@@ -162,6 +174,19 @@ fun ServerSwitcherSheet(
                                 onClick = {
                                     onOpenNewWindow()
                                     onDismiss()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenCommandPalette != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Search,
+                                label = "Command Palette (Ctrl+K)",
+                                enabled = !appLockState.isLocked,
+                                testTag = "switcher.commandPaletteButton",
+                                onClick = {
+                                    onDismiss()
+                                    onOpenCommandPalette()
                                 },
                             )
                             HorizontalDivider(color = PocketColors.Border)
@@ -624,6 +649,152 @@ fun ServerSwitcherSheet(
                         )
                     }
                 }
+            }
+
+            SectionHeader("Offline Notes")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Cache Recent Notes Offline",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Stores up to 50 recent Markdown notes (10 MiB LRU per server) and Knowledge Studio metadata encrypted with Android Keystore + Tink AEAD in backup-excluded private storage — never terminal logs, transcripts, or secrets. Wipes immediately on logout, server deletion, or toggle off.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = offlineNotesState.isEnabled,
+                            onCheckedChange = { requested -> onToggleOfflineNotes(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.offlineNotesToggle")
+                                .semantics { contentDescription = "Cache Recent Notes Offline" },
+                        )
+                    }
+
+                    if (offlineNotesState.isEnabled && !appLockState.isLocked) {
+                        val stats = offlineNotesState.stats
+                        val kb = (stats.totalBytes + 1023) / 1024
+                        Text(
+                            text = "${stats.noteCount} cached note${if (stats.noteCount == 1) "" else "s"} · ${stats.lessonCount} study lesson${if (stats.lessonCount == 1) "" else "s"} · $kb KB" +
+                                if (offlineNotesState.pendingMasteryCount > 0) " · ${offlineNotesState.pendingMasteryCount} study sync pending" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                            modifier = Modifier.testTag("switcher.offlineNotesStats"),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (onOpenOfflineReader != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenOfflineReader()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.openOfflineReaderButton"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Book,
+                                        contentDescription = null,
+                                        tint = PocketColors.Accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open Reader", color = PocketColors.Accent, maxLines = 1)
+                                }
+                            }
+                            if (stats.noteCount > 0) {
+                                OutlinedButton(
+                                    onClick = onClearOfflineNotes,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier.testTag("switcher.clearOfflineNotesButton"),
+                                ) {
+                                    Text("Clear", color = PocketColors.Text)
+                                }
+                            }
+                        }
+                    }
+
+                    if (offlineNotesState.detachedStudyUpdates.isNotEmpty() && !appLockState.isLocked) {
+                        HorizontalDivider(color = PocketColors.Border)
+                        Text(
+                            text = "${offlineNotesState.detachedStudyUpdates.size} unsent study edit(s) belong to a removed or URL-changed server and will not sync automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.Warn,
+                        )
+                        OutlinedButton(
+                            onClick = { confirmingDiscardDetachedStudy = true },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.Danger),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("switcher.discardDetachedStudyButton"),
+                        ) {
+                            Text("Discard Detached Study Edits", color = PocketColors.Danger)
+                        }
+                    }
+                }
+            }
+
+            if (confirmingDiscardDetachedStudy) {
+                AlertDialog(
+                    onDismissRequest = { confirmingDiscardDetachedStudy = false },
+                    title = { Text("Discard Detached Study Edits?") },
+                    text = {
+                        Text(
+                            "Permanently remove ${offlineNotesState.detachedStudyUpdates.size} unsent offline mastery update(s) from removed or URL-changed servers?",
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                confirmingDiscardDetachedStudy = false
+                                onDiscardDetachedStudyUpdates()
+                            },
+                        ) {
+                            Text("Discard", color = PocketColors.Danger)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmingDiscardDetachedStudy = false }) {
+                            Text("Cancel")
+                        }
+                    },
+                )
             }
 
             SectionHeader("Security")

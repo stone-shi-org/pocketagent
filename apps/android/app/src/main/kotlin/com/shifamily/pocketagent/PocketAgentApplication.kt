@@ -20,6 +20,8 @@ import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
+import com.shifamily.pocketagent.offline.OfflineNotesCoordinator
+import com.shifamily.pocketagent.palette.CommandPaletteStore
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
@@ -94,6 +96,12 @@ class PocketAgentApplication : Application() {
     lateinit var quickLookTempStaging: QuickLookTempStaging
         private set
 
+    lateinit var commandPaletteStore: CommandPaletteStore
+        private set
+
+    lateinit var offlineNotesCoordinator: OfflineNotesCoordinator
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
@@ -113,16 +121,25 @@ class PocketAgentApplication : Application() {
             scope = appScope,
             onOnlineStateChanged = { isOnline ->
                 keepAwakeManager.setNetworkConnected(isOnline)
-                if (isOnline && !appLockManager.isLocked && ::captureQueueCoordinator.isInitialized) {
+                if (isOnline && !appLockManager.isLocked) {
                     appScope.launch(Dispatchers.IO) {
                         val active = serverStore.activeProfile
-                        if (active != null && captureQueueCoordinator.store.pendingCount(active.id) > 0) {
+                        if (active != null && ::captureQueueCoordinator.isInitialized && captureQueueCoordinator.store.pendingCount(active.id) > 0) {
                             captureQueueCoordinator.flushProfileNow(active)
+                        }
+                        if (active != null && ::offlineNotesCoordinator.isInitialized && offlineNotesCoordinator.studyQueue.pendingCount(active.id) > 0) {
+                            offlineNotesCoordinator.flushActiveProfileNow(active, isLocked = appLockManager.isLocked)
                         }
                     }
                 }
             },
         ).also { it.start() }
+        commandPaletteStore = CommandPaletteStore(initialLocked = appLockManager.isLocked)
+        offlineNotesCoordinator = OfflineNotesCoordinator(
+            context = this,
+            serverStore = serverStore,
+            cookieMirror = sessionCookieMirror,
+        ).also { it.setLocked(appLockManager.isLocked, serverStore.activeProfile) }
         appSearchIndexManager = AppSearchIndexManager(this)
         audioFocusManager = AudioFocusManager(this)
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
@@ -179,6 +196,8 @@ class PocketAgentApplication : Application() {
                 nativePushCoordinator.onAppLockChanged(state.isLocked)
                 widgetCoordinator.onAppLockChanged(state.isLocked)
                 appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
+                commandPaletteStore.setLocked(state.isLocked)
+                offlineNotesCoordinator.setLocked(state.isLocked, serverStore.activeProfile)
             }
         }
 
@@ -199,6 +218,7 @@ class PocketAgentApplication : Application() {
                     keepAwakeManager.setBackgrounded(false)
                     appLockManager.refreshAvailability()
                     captureQueueCoordinator.onAppForeground()
+                    offlineNotesCoordinator.onAppForeground(isLocked = appLockManager.isLocked)
                     if (!appLockManager.isLocked) {
                         appScope.launch {
                             widgetCoordinator.refreshNow(force = false)

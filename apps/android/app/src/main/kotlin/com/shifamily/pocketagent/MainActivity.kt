@@ -93,6 +93,8 @@ class MainActivity : AppCompatActivity() {
                     keepAwakeManager = app.keepAwakeManager,
                     sessionCookieMirror = app.sessionCookieMirror,
                     quickLookTempStaging = app.quickLookTempStaging,
+                    commandPaletteStore = app.commandPaletteStore,
+                    offlineNotesCoordinator = app.offlineNotesCoordinator,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,

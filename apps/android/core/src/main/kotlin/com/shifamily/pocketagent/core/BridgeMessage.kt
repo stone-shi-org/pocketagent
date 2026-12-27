@@ -149,6 +149,38 @@ data class BridgeCapabilities(
         ).copy(
             quickLook = supportsQuickLook,
         )
+
+        /**
+         * Capabilities active in Android Phase 4C (PA-379): adds Compose `Ctrl+K` Command Palette
+         * (`commandPalette = true`), split-screen drag-and-drop (`nativeDrop = true`), and opt-in
+         * encrypted Offline Notes & Knowledge Studio reader (`offlineNotes = true`).
+         */
+        fun forAndroidPhase4C(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+            supportsDocumentScanner: Boolean = true,
+            supportsSpotlight: Boolean = true,
+            supportsQuickLook: Boolean = true,
+            supportsCommandPalette: Boolean = true,
+            supportsNativeDrop: Boolean = true,
+            supportsOfflineNotes: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase4B(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+            supportsNativeChrome = supportsNativeChrome,
+            supportsDocumentScanner = supportsDocumentScanner,
+            supportsSpotlight = supportsSpotlight,
+            supportsQuickLook = supportsQuickLook,
+        ).copy(
+            commandPalette = supportsCommandPalette,
+            nativeDrop = supportsNativeDrop,
+            offlineNotes = supportsOfflineNotes,
+        )
     }
 }
 
@@ -226,6 +258,8 @@ enum class BridgeMessageKind(val wireType: String) {
     OPEN_DOCUMENT_SCANNER("openDocumentScanner"),
     SYNC_SPOTLIGHT_ITEMS("syncSpotlightItems"),
     OPEN_QUICK_LOOK("openQuickLook"),
+    SYNC_COMMAND_PALETTE_INDEX("syncCommandPaletteIndex"),
+    SYNC_OFFLINE_NOTE("syncOfflineNote"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -318,6 +352,14 @@ sealed class BridgeMessage {
 
     data class OpenQuickLook(val request: QuickLookRequest) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_QUICK_LOOK
+    }
+
+    data class SyncCommandPaletteIndex(val request: CommandPaletteSyncRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_COMMAND_PALETTE_INDEX
+    }
+
+    data class SyncOfflineNote(val request: OfflineNoteSyncRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_OFFLINE_NOTE
     }
 }
 
@@ -802,6 +844,26 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.OpenQuickLook(QuickLookRequestValidator.decode(obj, originGuard)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SYNC_COMMAND_PALETTE_INDEX.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SyncCommandPaletteIndex(CommandPaletteRequestValidator.decodeRequest(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SYNC_OFFLINE_NOTE.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SyncOfflineNote(OfflineNoteRequestValidator.decode(obj)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

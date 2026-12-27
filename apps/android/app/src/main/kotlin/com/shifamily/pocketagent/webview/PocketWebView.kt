@@ -11,6 +11,7 @@ import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.view.DragEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -54,10 +55,13 @@ import com.shifamily.pocketagent.core.BridgeDecodeResult
 import com.shifamily.pocketagent.core.BridgeFrameContext
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.BridgeMessageDecoder
+import com.shifamily.pocketagent.core.CommandPaletteResyncEventPayload
+import com.shifamily.pocketagent.core.CommandPaletteResyncReason
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
+import com.shifamily.pocketagent.core.DropPayloadValidator
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
@@ -65,11 +69,14 @@ import com.shifamily.pocketagent.core.LocalNetworkClassifier
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeChromeActionSource
+import com.shifamily.pocketagent.core.NativeDropEventPayload
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeKeyEventPayload
 import com.shifamily.pocketagent.core.NetworkChangeEventPayload
+import com.shifamily.pocketagent.core.OfflineNotesResyncEventPayload
+import com.shifamily.pocketagent.core.OfflineNotesResyncReason
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
@@ -124,6 +131,8 @@ class PocketWebViewController(
     val shellState: WebShellState,
     private val isLockedProvider: () -> Boolean,
     private val isSpotlightEnabledProvider: () -> Boolean = { false },
+    private val isOfflineNotesEnabledProvider: () -> Boolean = { false },
+    private val isNativeDropEligibleProvider: () -> Boolean = { false },
     private val webCacheManager: WebCacheManager? = null,
     private val hapticsManager: HapticsManager? = null,
     private val isTerminalPinchEligibleProvider: () -> Boolean = { false },
@@ -165,6 +174,8 @@ class PocketWebViewController(
     private var excludeEdgeSystemGestures: Boolean = false
     private var nativeDockInsetVisible: Boolean = false
     private var pendingSpotlightResyncReason: AppSearchResyncReason? = null
+    private var pendingCommandPaletteResyncReason: CommandPaletteResyncReason? = null
+    private var pendingOfflineNotesResyncReason: OfflineNotesResyncReason? = null
     private var pendingNetworkChange: NetworkChangeEventPayload? = null
     private val terminalPinchQuantizer = TerminalPinchQuantizer()
     private var isTerminalPinchInProgress: Boolean = false
@@ -229,7 +240,25 @@ class PocketWebViewController(
             isQuickScaleEnabled = false
         }
 
-        return WebView(context).apply {
+        return PocketDropAwareWebView(
+            context = context,
+            shouldYieldDragToCompose = { event ->
+                if (isLockedProvider()) {
+                    // Never allow drag-and-drop into WebView while App Lock is active.
+                    true
+                } else if (isNativeDropEligibleProvider()) {
+                    val desc = event.clipDescription
+                    val mimes = if (desc != null) {
+                        (0 until desc.mimeTypeCount).mapNotNull { desc.getMimeType(it) }
+                    } else {
+                        emptyList()
+                    }
+                    DropPayloadValidator.supportsAnyClipMimeType(mimes)
+                } else {
+                    false
+                }
+            },
+        ).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -707,6 +736,120 @@ class PocketWebViewController(
     }
 
     /**
+     * Queues and (when unlocked and loaded on the allowed origin) dispatches an
+     * `OriginGuard`-checked `pocketagent:native-command-palette-resync` `CustomEvent`
+     * so `useHostFleet.ts` repopulates the in-memory `Ctrl+K` Command Palette index.
+     */
+    fun requestCommandPaletteResync(reason: CommandPaletteResyncReason) {
+        if (isDestroyed) return
+        pendingCommandPaletteResyncReason = reason
+        flushPendingCommandPaletteResyncIfNeeded()
+    }
+
+    fun clearPendingCommandPaletteResync() {
+        pendingCommandPaletteResyncReason = null
+    }
+
+    fun flushPendingCommandPaletteResyncIfNeeded(): Boolean {
+        if (isDestroyed || isLockedProvider() || !shellState.hasLoadedOnce) return false
+        val reason = pendingCommandPaletteResyncReason ?: return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        pendingCommandPaletteResyncReason = null
+        val detailJson = CommandPaletteResyncEventPayload(reason).toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-command-palette-resync', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Queues and (when enabled, unlocked, and loaded on the allowed origin) dispatches an
+     * `OriginGuard`-checked `pocketagent:native-offline-notes-resync` `CustomEvent` so the
+     * currently open Markdown note caches immediately after enabling or unlocking.
+     */
+    fun requestOfflineNotesResync(reason: OfflineNotesResyncReason) {
+        if (isDestroyed) return
+        pendingOfflineNotesResyncReason = reason
+        flushPendingOfflineNotesResyncIfNeeded()
+    }
+
+    fun clearPendingOfflineNotesResync() {
+        pendingOfflineNotesResyncReason = null
+    }
+
+    fun flushPendingOfflineNotesResyncIfNeeded(): Boolean {
+        if (isDestroyed) return false
+        if (!isOfflineNotesEnabledProvider()) {
+            pendingOfflineNotesResyncReason = null
+            return false
+        }
+        if (isLockedProvider() || !shellState.hasLoadedOnce) return false
+        val reason = pendingOfflineNotesResyncReason ?: return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        pendingOfflineNotesResyncReason = null
+        val detailJson = OfflineNotesResyncEventPayload(reason).toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-offline-notes-resync', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-drop` `CustomEvent`
+     * (`cancelable: true`) to `PromptBox` and `NotesVaultPage`. Strictly denied while
+     * locked, off-origin, or on `/code/`.
+     */
+    fun dispatchNativeDrop(payload: NativeDropEventPayload): Boolean {
+        if (isDestroyed || isLockedProvider() || payload.items.isEmpty()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-drop', {
+                  detail: $detailJson,
+                  cancelable: true
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
      * Handles a debounced online/interface-switch transition from `ConnectivityObserver`.
      *
      * Defers strictly in memory while App Lock is active or before initial page load completes,
@@ -926,6 +1069,8 @@ class PocketWebViewController(
             webView.isFocusable = true
             webView.isFocusableInTouchMode = true
             flushPendingSpotlightResyncIfNeeded()
+            flushPendingCommandPaletteResyncIfNeeded()
+            flushPendingOfflineNotesResyncIfNeeded()
             flushPendingNetworkChangeIfNeeded()
         }
     }
@@ -1085,7 +1230,7 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase4B(
+            capabilities = BridgeCapabilities.forAndroidPhase4C(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
@@ -1094,6 +1239,9 @@ class PocketWebViewController(
                 supportsDocumentScanner = true,
                 supportsSpotlight = true,
                 supportsQuickLook = true,
+                supportsCommandPalette = true,
+                supportsNativeDrop = true,
+                supportsOfflineNotes = true,
             ),
         )
 
@@ -1154,11 +1302,12 @@ class PocketWebViewController(
                     } else if (action == AppLockAction.DEFER_UNTIL_UNLOCKED &&
                         (decodedMessage is BridgeMessage.ShowApprovalBanner ||
                             decodedMessage is BridgeMessage.SyncSpotlightItems ||
+                            decodedMessage is BridgeMessage.SyncCommandPaletteIndex ||
                             decodedMessage is BridgeMessage.SetKeepAwake)
                     ) {
                         // Forward strictly in memory so NativeChromeStore / AppSearchIndexManager /
-                        // KeepAwakeManager buffers without showing UI, triggering haptics, setting
-                        // FLAG_KEEP_SCREEN_ON, or writing to disk while locked.
+                        // CommandPaletteStore / KeepAwakeManager buffers without showing UI,
+                        // triggering haptics, setting FLAG_KEEP_SCREEN_ON, or writing to disk while locked.
                         onBridgeMessage(decodedMessage)
                     } else if (decodedMessage is BridgeMessage.OpenNativeInkSheet) {
                         // Resolve the caller's pending Promise cleanly without ever opening the sheet under App Lock.
@@ -1351,6 +1500,8 @@ class PocketWebViewController(
                 onDidFinishLoad(profile.id, System.currentTimeMillis())
                 scheduleAssetPrefetchIfEligible()
                 flushPendingSpotlightResyncIfNeeded()
+                flushPendingCommandPaletteResyncIfNeeded()
+                flushPendingOfflineNotesResyncIfNeeded()
                 flushPendingNetworkChangeIfNeeded()
             }
             revealAfterFirstPaint()
@@ -1551,6 +1702,24 @@ class PocketWebViewController(
 
         @Volatile
         private var webContentsDebuggingEnabled: Boolean = false
+    }
+}
+
+/**
+ * WebView subclass that yields eligible external drag-and-drop sessions to the wrapping Compose
+ * `Modifier.dragAndDropTarget` (and refuses all drops while App Lock is active) so Chromium's
+ * internal HTML5 drop target never swallows cross-app split-screen drops from Chrome, Files,
+ * Photos, or Gmail.
+ */
+private class PocketDropAwareWebView(
+    context: Context,
+    private val shouldYieldDragToCompose: (DragEvent) -> Boolean,
+) : WebView(context) {
+    override fun onDragEvent(event: DragEvent?): Boolean {
+        if (event != null && event.action == DragEvent.ACTION_DRAG_STARTED && shouldYieldDragToCompose(event)) {
+            return false
+        }
+        return super.onDragEvent(event)
     }
 }
 

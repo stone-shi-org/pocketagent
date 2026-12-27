@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.GppMaybe
 import androidx.compose.material.icons.rounded.Info
@@ -55,6 +56,8 @@ fun ConnectionBanner(
     onRetry: () -> Unit,
     onSwitchServer: () -> Unit,
     onQuickCapture: (() -> Unit)? = null,
+    onOpenOfflineReader: (() -> Unit)? = null,
+    offlineNotesCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val icon = when (failure.kind) {
@@ -211,6 +214,35 @@ fun ConnectionBanner(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Retry", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        if (onOpenOfflineReader != null) {
+                            OutlinedButton(
+                                onClick = onOpenOfflineReader,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("connection.offlineReaderButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Book,
+                                    contentDescription = null,
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (offlineNotesCount > 0) {
+                                        "Open Offline Reader ($offlineNotesCount)"
+                                    } else {
+                                        "Open Offline Reader"
+                                    },
+                                    color = PocketColors.Accent,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
 
                         if (onQuickCapture != null) {

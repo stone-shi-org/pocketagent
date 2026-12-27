@@ -157,6 +157,7 @@ object AppLockPolicy {
 
             is BridgeMessage.ShowApprovalBanner,
             is BridgeMessage.SyncSpotlightItems,
+            is BridgeMessage.SyncCommandPaletteIndex,
             -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
             is BridgeMessage.OpenWindow,
@@ -164,6 +165,7 @@ object AppLockPolicy {
             is BridgeMessage.OpenNativeInkSheet,
             is BridgeMessage.OpenDocumentScanner,
             is BridgeMessage.OpenQuickLook,
+            is BridgeMessage.SyncOfflineNote,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
             is BridgeMessage.ShowToast,

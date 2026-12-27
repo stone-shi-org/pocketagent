@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.FloatingActionButton
@@ -391,6 +392,7 @@ fun NativeNavigationRail(
     onSelectTab: (NativeDockTab) -> Unit,
     onOpenInbox: () -> Unit,
     onTriggerVoice: () -> Unit,
+    onOpenCommandPalette: () -> Unit = {},
     onOpenServerSwitcher: () -> Unit,
     onQuickCapture: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
@@ -563,6 +565,32 @@ fun NativeNavigationRail(
                     },
                     label = {
                         Text(text = "Voice", fontSize = 11.sp, maxLines = 1)
+                    },
+                )
+
+                NavigationRailItem(
+                    selected = false,
+                    onClick = {
+                        if (!state.isLocked) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenCommandPalette()
+                        }
+                    },
+                    enabled = !state.isLocked,
+                    colors = itemColors,
+                    modifier = Modifier
+                        .testTag("rail.searchButton")
+                        .semantics { contentDescription = "Command Palette (Ctrl+K)" },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "Search",
+                            tint = inactiveFg,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                    label = {
+                        Text(text = "Search", fontSize = 11.sp, maxLines = 1)
                     },
                 )
             }

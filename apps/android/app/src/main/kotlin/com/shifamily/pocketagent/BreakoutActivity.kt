@@ -69,10 +69,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.BridgeMessage
+import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
+import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
+import com.shifamily.pocketagent.core.DropEligibilityPolicy
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.NativeApprovalBannerDecision
@@ -82,12 +85,15 @@ import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
+import com.shifamily.pocketagent.core.NativeToastKind
+import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.QuickLookCancelReason
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookResultPayload
+import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
@@ -98,10 +104,15 @@ import com.shifamily.pocketagent.core.WindowTitleStateMachine
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.drop.DropZoneOverlay
+import com.shifamily.pocketagent.drop.NativeDropOverlayState
+import com.shifamily.pocketagent.drop.pocketAgentDropTarget
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
+import com.shifamily.pocketagent.offline.OfflineReaderScreen
+import com.shifamily.pocketagent.palette.CommandPaletteDialog
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
@@ -352,6 +363,9 @@ private fun BreakoutShellScreen(
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var showingShortcutHud by remember { mutableStateOf(false) }
+    var showingCommandPalette by remember { mutableStateOf(false) }
+    var showingOfflineReader by remember { mutableStateOf(false) }
+    val dropOverlayState = remember { NativeDropOverlayState() }
     var reloadToken by remember { mutableIntStateOf(0) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
@@ -359,8 +373,14 @@ private fun BreakoutShellScreen(
         mutableStateOf(WindowTitleStateMachine(isLocked = app.appLockManager.isLocked))
     }
     val appSearchState by app.appSearchIndexManager.uiState.collectAsState()
+    val offlineNotesState by app.offlineNotesCoordinator.uiState.collectAsState()
+    val storeSnapshot by app.serverStore.state.collectAsState()
     val latestHasNativeModal by rememberUpdatedState(
-        activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud,
+        activeInkRequest != null ||
+            activeQuickLookRequest != null ||
+            showingShortcutHud ||
+            showingCommandPalette ||
+            showingOfflineReader,
     )
 
     val documentScannerLauncher = rememberDocumentScannerLauncher(
@@ -455,8 +475,9 @@ private fun BreakoutShellScreen(
             }
 
             HardwareKeyAction.OpenCommandPalette -> {
-                val payload = HardwareKeyCatalog.commandPaletteFallbackWebPayload(shellState.isTerminalFocused)
-                webControllerRef?.dispatchNativeKey(payload) == true
+                showingShortcutHud = false
+                showingCommandPalette = !showingCommandPalette
+                true
             }
 
             HardwareKeyAction.Reload -> {
@@ -497,12 +518,87 @@ private fun BreakoutShellScreen(
         }
     }
 
+    fun canAcceptNativeDropNow(): Boolean {
+        val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+        return DropEligibilityPolicy.canAcceptDrop(
+            isLocked = app.appLockManager.isLocked,
+            hasActiveServer = true,
+            hasLoadError = shellState.loadError != null,
+            hasNativeModal = latestHasNativeModal,
+            currentUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl ?: targetUrl,
+            originGuard = guard,
+        )
+    }
+
+    fun handleCommandPaletteSelection(item: CommandPaletteItem, openInNewWindow: Boolean) {
+        if (app.appLockManager.isLocked) return
+        showingCommandPalette = false
+        when (item.builtInAction) {
+            CommandPaletteBuiltInAction.NEW_WINDOW -> {
+                if (latestLayoutProfile.supportsMultiWindow) {
+                    routeSecondaryNewWindow(shellState.currentUrl ?: targetUrl)
+                }
+                return
+            }
+
+            CommandPaletteBuiltInAction.OPEN_OFFLINE_READER -> {
+                if (app.offlineNotesCoordinator.isEnabled) {
+                    showingOfflineReader = true
+                }
+                return
+            }
+
+            CommandPaletteBuiltInAction.OPEN_APPROVALS -> {
+                val hash = if (profile.kind == ServerKind.HUB) "#/hub/agents" else "#/agents"
+                if (openInNewWindow && latestLayoutProfile.supportsMultiWindow) {
+                    DeepLinkRouter.buildUrl(profile.urlString, hash)?.let { routeSecondaryNewWindow(it) }
+                } else {
+                    webControllerRef?.dispatchNavigateEvent(route = hash)
+                }
+                return
+            }
+
+            CommandPaletteBuiltInAction.QUICK_CAPTURE,
+            CommandPaletteBuiltInAction.SWITCH_SERVER,
+            -> return
+
+            null -> Unit
+        }
+        val targetProfileId = item.serverProfileId
+        if (targetProfileId != null) {
+            val targetProf = app.serverStore.profile(targetProfileId) ?: return
+            if (openInNewWindow && latestLayoutProfile.supportsMultiWindow) {
+                MultiWindowLauncher.launchAdjacentWindow(
+                    activity = activity,
+                    request = WindowLaunchRequest(targetProf.id, targetProf.urlString, isBreakout = false),
+                    originGuard = OriginGuard.fromUrlString(targetProf.urlString),
+                    isLocked = app.appLockManager.isLocked,
+                )
+            } else {
+                app.serverStore.select(targetProf.id)
+            }
+            return
+        }
+        if (openInNewWindow && latestLayoutProfile.supportsMultiWindow) {
+            DeepLinkRouter.buildUrl(profile.urlString, item.route)?.let { routeSecondaryNewWindow(it) }
+        } else {
+            val dispatched = webControllerRef?.dispatchNavigateEvent(route = item.route) == true
+            if (!dispatched) {
+                DeepLinkRouter.buildUrl(profile.urlString, item.route)?.let {
+                    webControllerRef?.loadSameOriginUrl(it)
+                }
+            }
+        }
+    }
+
     val controller = remember(activity, profile.id, targetUrl) {
         PocketWebViewController(
             context = activity,
             shellState = shellState,
             isLockedProvider = { app.appLockManager.isLocked },
             isSpotlightEnabledProvider = { app.appSearchIndexManager.isEnabled },
+            isOfflineNotesEnabledProvider = { app.offlineNotesCoordinator.isEnabled },
+            isNativeDropEligibleProvider = { canAcceptNativeDropNow() },
             webCacheManager = app.webCacheManager,
             hapticsManager = app.hapticsManager,
             isTerminalPinchEligibleProvider = {
@@ -531,15 +627,43 @@ private fun BreakoutShellScreen(
                         windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
                         if (message.authenticated) {
                             app.appSearchIndexManager.handleLogin(profile, isLocked = app.appLockManager.isLocked)
+                            app.commandPaletteStore.handleLogin(profile)
+                            app.offlineNotesCoordinator.handleLogin(profile, isLocked = app.appLockManager.isLocked)
                         } else {
                             toastPresenter.dismiss()
                             webControllerRef?.clearPendingNetworkChange()
+                            webControllerRef?.clearPendingCommandPaletteResync()
+                            webControllerRef?.clearPendingOfflineNotesResync()
                             app.keepAwakeManager.handleLogout(
                                 ownerId = windowInstanceId,
                                 profileId = profile.id,
                             )
                             app.appSearchIndexManager.handleLogout(profile)
+                            app.commandPaletteStore.handleLogout(profile)
+                            app.offlineNotesCoordinator.handleLogout(profile)
+                            showingCommandPalette = false
+                            showingOfflineReader = false
                         }
+                    }
+
+                    is BridgeMessage.SyncCommandPaletteIndex -> {
+                        if (app.appLockManager.isLocked) {
+                            app.commandPaletteStore.deferWebItems(message.request, profile)
+                        } else {
+                            app.commandPaletteStore.syncWebItems(
+                                request = message.request,
+                                profile = profile,
+                                isLockedOverride = app.appLockManager.isLocked,
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.SyncOfflineNote -> {
+                        app.offlineNotesCoordinator.receiveOfflineNote(
+                            request = message.request,
+                            profile = profile,
+                            isLocked = app.appLockManager.isLocked,
+                        )
                     }
 
                     is BridgeMessage.SyncSpotlightItems -> {
@@ -566,7 +690,12 @@ private fun BreakoutShellScreen(
                                 )
                             }
 
-                            activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud || documentScannerLauncher.isActive -> {
+                            activeInkRequest != null ||
+                                activeQuickLookRequest != null ||
+                                showingShortcutHud ||
+                                showingCommandPalette ||
+                                showingOfflineReader ||
+                                documentScannerLauncher.isActive -> {
                                 webControllerRef?.dispatchNativeScanResult(
                                     DocumentScanResultPayload.cancelled(
                                         req.requestId,
@@ -593,7 +722,12 @@ private fun BreakoutShellScreen(
                                 )
                             }
 
-                            activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud || documentScannerLauncher.isActive -> {
+                            activeInkRequest != null ||
+                                activeQuickLookRequest != null ||
+                                showingShortcutHud ||
+                                showingCommandPalette ||
+                                showingOfflineReader ||
+                                documentScannerLauncher.isActive -> {
                                 webControllerRef?.dispatchNativeQuickLookResult(
                                     QuickLookResultPayload.cancelled(
                                         req.requestId,
@@ -657,7 +791,9 @@ private fun BreakoutShellScreen(
                                 )
                             }
 
-                            activeInkRequest != null -> {
+                            activeInkRequest != null ||
+                                showingCommandPalette ||
+                                showingOfflineReader -> {
                                 webControllerRef?.dispatchNativeInkResult(
                                     NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.BUSY),
                                 )
@@ -762,7 +898,13 @@ private fun BreakoutShellScreen(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
                 supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
                 isTerminalFocused = { shellState.isTerminalFocused },
-                isShowingNativeModal = { activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud },
+                isShowingNativeModal = {
+                    activeInkRequest != null ||
+                        activeQuickLookRequest != null ||
+                        showingShortcutHud ||
+                        showingCommandPalette ||
+                        showingOfflineReader
+                },
                 isShowingShortcutHud = { showingShortcutHud },
                 dismissShortcutHud = { showingShortcutHud = false },
             ),
@@ -815,6 +957,24 @@ private fun BreakoutShellScreen(
         }
     }
 
+    LaunchedEffect(app.commandPaletteStore, controller) {
+        app.commandPaletteStore.resyncEvents.collect { reason ->
+            controller.requestCommandPaletteResync(reason)
+        }
+    }
+
+    LaunchedEffect(app.offlineNotesCoordinator, controller) {
+        app.offlineNotesCoordinator.resyncEvents.collect { reason ->
+            controller.requestOfflineNotesResync(reason)
+        }
+    }
+
+    LaunchedEffect(offlineNotesState.isEnabled, controller) {
+        if (!offlineNotesState.isEnabled) {
+            controller.clearPendingOfflineNotesResync()
+        }
+    }
+
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
         chromeStore.setLocked(appLockState.isLocked)
@@ -836,6 +996,9 @@ private fun BreakoutShellScreen(
                 )
             }
             showingShortcutHud = false
+            showingCommandPalette = false
+            showingOfflineReader = false
+            dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
             shellState.isTerminalFocused = false
@@ -854,6 +1017,8 @@ private fun BreakoutShellScreen(
         activeInkRequest,
         activeQuickLookRequest,
         showingShortcutHud,
+        showingCommandPalette,
+        showingOfflineReader,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         breakoutOriginGuard,
@@ -862,7 +1027,11 @@ private fun BreakoutShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = true,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud,
+            hasNativeModal = activeInkRequest != null ||
+                activeQuickLookRequest != null ||
+                showingShortcutHud ||
+                showingCommandPalette ||
+                showingOfflineReader,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -874,6 +1043,8 @@ private fun BreakoutShellScreen(
         activeInkRequest,
         activeQuickLookRequest,
         showingShortcutHud,
+        showingCommandPalette,
+        showingOfflineReader,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         breakoutOriginGuard,
@@ -882,7 +1053,11 @@ private fun BreakoutShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = true,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud,
+            hasNativeModal = activeInkRequest != null ||
+                activeQuickLookRequest != null ||
+                showingShortcutHud ||
+                showingCommandPalette ||
+                showingOfflineReader,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -933,7 +1108,12 @@ private fun BreakoutShellScreen(
             .fillMaxSize()
             .background(backgroundColor)
             .onPreviewKeyEvent { keyEvent ->
-                if (activeInkRequest != null || activeQuickLookRequest != null || showingShortcutHud) {
+                if (activeInkRequest != null ||
+                    activeQuickLookRequest != null ||
+                    showingShortcutHud ||
+                    showingCommandPalette ||
+                    showingOfflineReader
+                ) {
                     false
                 } else {
                     hardwareKeyRouter.handleComposeKeyEvent(
@@ -1023,7 +1203,43 @@ private fun BreakoutShellScreen(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .pocketAgentDropTarget(
+                        activity = activity,
+                        coroutineScope = coroutineScope,
+                        overlayState = dropOverlayState,
+                        isEligibleProvider = { canAcceptNativeDropNow() },
+                        onDropValidated = { batch ->
+                            if (!batch.isEmpty) {
+                                val dispatched = controller.dispatchNativeDrop(batch.eventPayload)
+                                if (dispatched) {
+                                    app.hapticsManager.trigger(
+                                        style = NativeHapticStyle.SUCCESS,
+                                        isLocked = app.appLockManager.isLocked,
+                                        view = webControllerRef?.webView,
+                                    )
+                                }
+                                batch.warningMessage?.let { warn ->
+                                    toastPresenter.show(
+                                        NativeToastPayload(NativeToastKind.INFO, warn),
+                                        isLocked = app.appLockManager.isLocked,
+                                    )
+                                }
+                            } else {
+                                batch.warningMessage?.let { warn ->
+                                    app.hapticsManager.trigger(
+                                        style = NativeHapticStyle.WARNING,
+                                        isLocked = app.appLockManager.isLocked,
+                                        view = webControllerRef?.webView,
+                                    )
+                                    toastPresenter.show(
+                                        NativeToastPayload(NativeToastKind.INFO, warn),
+                                        isLocked = app.appLockManager.isLocked,
+                                    )
+                                }
+                            }
+                        },
+                    ),
             ) {
                 PocketWebViewHost(
                     controller = controller,
@@ -1031,6 +1247,13 @@ private fun BreakoutShellScreen(
                     layoutProfile = layoutProfile,
                     reloadToken = reloadToken,
                     supportsNativeInk = supportsNativeInk,
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                DropZoneOverlay(
+                    visible = dropOverlayState.isHovering && canAcceptNativeDropNow(),
+                    itemCount = dropOverlayState.hoveringItemCount,
+                    reducedMotion = reducedMotion,
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -1071,6 +1294,16 @@ private fun BreakoutShellScreen(
                             }
                         },
                         onSwitchServer = onCloseWindow,
+                        onOpenOfflineReader = if (offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0) {
+                            {
+                                if (!app.appLockManager.isLocked) {
+                                    showingOfflineReader = true
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        offlineNotesCount = offlineNotesState.stats.noteCount,
                     )
                 }
 
@@ -1255,6 +1488,46 @@ private fun BreakoutShellScreen(
                         controller.dispatchNativeQuickLookResult(payload)
                     }
                 },
+            )
+        }
+
+        if (showingCommandPalette && !appLockState.isLocked) {
+            CommandPaletteDialog(
+                paletteStore = app.commandPaletteStore,
+                activeProfile = profile,
+                allProfiles = storeSnapshot.profiles,
+                isMultiWindowSupported = layoutProfile.supportsMultiWindow,
+                hasOfflineNotes = offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0,
+                isLocked = appLockState.isLocked,
+                isDarkSurface = effectiveSurface.prefersLightStatusBarContent,
+                onSelectItem = { item, openInNewWindow ->
+                    handleCommandPaletteSelection(item, openInNewWindow)
+                },
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingCommandPalette = false },
+            )
+        }
+
+        if (showingOfflineReader && !appLockState.isLocked) {
+            OfflineReaderScreen(
+                offlineNotesCoordinator = app.offlineNotesCoordinator,
+                captureQueueCoordinator = app.captureQueueCoordinator,
+                profile = profile,
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingOfflineReader = false },
             )
         }
 

@@ -1,5 +1,6 @@
 package com.shifamily.pocketagent.ui.screens
 
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +49,7 @@ import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
+import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
@@ -350,6 +353,25 @@ fun InAppWebSheet(
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
+            .onPreviewKeyEvent { keyEvent ->
+                val native = keyEvent.nativeKeyEvent
+                if (native.action == AndroidKeyEvent.ACTION_DOWN &&
+                    native.keyCode == AndroidKeyEvent.KEYCODE_K &&
+                    (native.isCtrlPressed xor native.isMetaPressed) &&
+                    !native.isAltPressed &&
+                    !native.isShiftPressed &&
+                    !isLockedProvider() &&
+                    activeInkRequest == null &&
+                    activeQuickLookRequest == null
+                ) {
+                    // PA-379: Embedded sheets fall back to web Ctrl+K / Meta+K shortcut.
+                    sheetController.dispatchNativeKey(
+                        HardwareKeyCatalog.commandPaletteFallbackWebPayload(sheetState.isTerminalFocused),
+                    )
+                } else {
+                    false
+                }
+            }
             .testTag("inAppWebSheet"),
         color = PocketColors.Background,
     ) {

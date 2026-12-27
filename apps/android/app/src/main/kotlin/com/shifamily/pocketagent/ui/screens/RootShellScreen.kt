@@ -73,6 +73,8 @@ import com.shifamily.pocketagent.capture.NativeQuickCaptureSheet
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.BridgeMessage
+import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
+import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.DeepLinkAction
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockBuffer
@@ -81,6 +83,7 @@ import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
+import com.shifamily.pocketagent.core.DropEligibilityPolicy
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.LastRouteStore
@@ -105,6 +108,7 @@ import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookResultPayload
 import com.shifamily.pocketagent.core.QuickLookTempStaging
+import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
@@ -117,6 +121,9 @@ import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.drop.DropZoneOverlay
+import com.shifamily.pocketagent.drop.NativeDropOverlayState
+import com.shifamily.pocketagent.drop.pocketAgentDropTarget
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
@@ -126,6 +133,10 @@ import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
+import com.shifamily.pocketagent.offline.OfflineNotesCoordinator
+import com.shifamily.pocketagent.offline.OfflineReaderScreen
+import com.shifamily.pocketagent.palette.CommandPaletteDialog
+import com.shifamily.pocketagent.palette.CommandPaletteStore
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
@@ -184,6 +195,10 @@ fun RootShellScreen(
     quickLookTempStaging: QuickLookTempStaging = remember(activity) {
         QuickLookTempStaging(File(activity.cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME))
     },
+    commandPaletteStore: CommandPaletteStore = remember { CommandPaletteStore(initialLocked = appLockManager.isLocked) },
+    offlineNotesCoordinator: OfflineNotesCoordinator = remember(activity, store) {
+        OfflineNotesCoordinator(activity, store, sessionCookieMirror)
+    },
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -198,6 +213,7 @@ fun RootShellScreen(
     val appLockState by appLockManager.uiState.collectAsState()
     val appSearchState by appSearchIndexManager.uiState.collectAsState()
     val keepAwakeState by keepAwakeManager.uiState.collectAsState()
+    val offlineNotesState by offlineNotesCoordinator.uiState.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
@@ -221,7 +237,10 @@ fun RootShellScreen(
 
     var showingSwitcher by remember { mutableStateOf(false) }
     var showingShortcutHud by remember { mutableStateOf(false) }
+    var showingCommandPalette by remember { mutableStateOf(false) }
+    var showingOfflineReader by remember { mutableStateOf(false) }
     var showingQuickCapture by remember { mutableStateOf(false) }
+    val dropOverlayState = remember { NativeDropOverlayState() }
     var quickCaptureInitialHostId by remember { mutableStateOf<String?>(null) }
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
     var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
@@ -282,6 +301,8 @@ fun RootShellScreen(
     val hasNativeModalNow = onboardingMode != null ||
         showingSwitcher ||
         showingShortcutHud ||
+        showingCommandPalette ||
+        showingOfflineReader ||
         showingQuickCapture ||
         inAppSheetUrl != null ||
         activeInkRequest != null ||
@@ -549,10 +570,14 @@ fun RootShellScreen(
             }
 
             HardwareKeyAction.OpenCommandPalette -> {
-                val payload = HardwareKeyCatalog.commandPaletteFallbackWebPayload(
-                    isTerminalFocused = shellState.isTerminalFocused,
-                )
-                webControllerRef?.dispatchNativeKey(payload) == true
+                if (latestActiveProfile == null) {
+                    false
+                } else {
+                    showingSwitcher = false
+                    showingShortcutHud = false
+                    showingCommandPalette = !showingCommandPalette
+                    true
+                }
             }
 
             HardwareKeyAction.Reload -> {
@@ -619,12 +644,100 @@ fun RootShellScreen(
         }
     }
 
+    fun handleCommandPaletteSelection(item: CommandPaletteItem, openInNewWindow: Boolean) {
+        if (appLockManager.isLocked) return
+        showingCommandPalette = false
+        val profile = latestActiveProfile ?: return
+
+        when (item.builtInAction) {
+            CommandPaletteBuiltInAction.QUICK_CAPTURE -> {
+                quickCaptureInitialHostId = null
+                showingQuickCapture = true
+                return
+            }
+
+            CommandPaletteBuiltInAction.SWITCH_SERVER -> {
+                showingSwitcher = true
+                return
+            }
+
+            CommandPaletteBuiltInAction.NEW_WINDOW -> {
+                if (latestLayoutProfile.supportsMultiWindow) {
+                    launchNewAdjacentWindowForCurrentPage()
+                }
+                return
+            }
+
+            CommandPaletteBuiltInAction.OPEN_OFFLINE_READER -> {
+                if (offlineNotesCoordinator.isEnabled) {
+                    showingOfflineReader = true
+                }
+                return
+            }
+
+            CommandPaletteBuiltInAction.OPEN_APPROVALS -> {
+                val approvalsHash = if (profile.kind == ServerKind.HUB) "#/hub/agents" else "#/agents"
+                dispatchResolvedRoute(
+                    hashRoute = approvalsHash,
+                    action = null,
+                    prefersAdjacentWindow = openInNewWindow && latestLayoutProfile.supportsMultiWindow,
+                )
+                return
+            }
+
+            null -> Unit
+        }
+
+        val targetServerId = item.serverProfileId
+        if (targetServerId != null) {
+            val targetProfile = store.profile(targetServerId) ?: return
+            if (openInNewWindow && latestLayoutProfile.supportsMultiWindow) {
+                val guard = OriginGuard.fromUrlString(targetProfile.urlString)
+                MultiWindowLauncher.launchAdjacentWindow(
+                    activity = activity,
+                    request = WindowLaunchRequest(
+                        profileId = targetProfile.id,
+                        urlString = targetProfile.urlString,
+                        isBreakout = false,
+                    ),
+                    originGuard = guard,
+                    isLocked = appLockManager.isLocked,
+                )
+            } else if (targetProfile.id != store.activeProfileId) {
+                store.select(targetProfile.id)
+            }
+            return
+        }
+
+        dispatchResolvedRoute(
+            hashRoute = item.route,
+            action = null,
+            prefersAdjacentWindow = openInNewWindow && latestLayoutProfile.supportsMultiWindow,
+        )
+    }
+
+    fun canAcceptNativeDropNow(): Boolean {
+        val profile = latestActiveProfile
+        val guard = webControllerRef?.currentOriginGuard
+            ?: profile?.let { OriginGuard.fromUrlString(it.urlString) }
+        return DropEligibilityPolicy.canAcceptDrop(
+            isLocked = appLockManager.isLocked,
+            hasActiveServer = profile != null,
+            hasLoadError = shellState.loadError != null,
+            hasNativeModal = latestHasNativeModal,
+            currentUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl,
+            originGuard = guard,
+        )
+    }
+
     val controller = remember(activity, webCacheManager) {
         PocketWebViewController(
             context = activity,
             shellState = shellState,
             isLockedProvider = { appLockManager.isLocked },
             isSpotlightEnabledProvider = { appSearchIndexManager.isEnabled },
+            isOfflineNotesEnabledProvider = { offlineNotesCoordinator.isEnabled },
+            isNativeDropEligibleProvider = { canAcceptNativeDropNow() },
             webCacheManager = webCacheManager,
             hapticsManager = hapticsManager,
             isTerminalPinchEligibleProvider = {
@@ -670,18 +783,49 @@ fun RootShellScreen(
                         if (!message.authenticated) {
                             toastPresenter.dismiss()
                             webControllerRef?.clearPendingNetworkChange()
+                            webControllerRef?.clearPendingCommandPaletteResync()
+                            webControllerRef?.clearPendingOfflineNotesResync()
                             keepAwakeManager.handleLogout(
                                 ownerId = windowInstanceId,
                                 profileId = latestActiveProfile?.id,
                             )
                             liveUpdateNotificationManager.clearAll()
                             appSearchIndexManager.handleLogout(latestActiveProfile)
+                            commandPaletteStore.handleLogout(latestActiveProfile)
+                            offlineNotesCoordinator.handleLogout(latestActiveProfile)
+                            showingCommandPalette = false
+                            showingOfflineReader = false
                         } else {
                             appSearchIndexManager.handleLogin(
                                 profile = latestActiveProfile,
                                 isLocked = appLockManager.isLocked,
                             )
+                            commandPaletteStore.handleLogin(latestActiveProfile)
+                            offlineNotesCoordinator.handleLogin(
+                                profile = latestActiveProfile,
+                                isLocked = appLockManager.isLocked,
+                            )
                         }
+                    }
+
+                    is BridgeMessage.SyncCommandPaletteIndex -> {
+                        if (appLockManager.isLocked) {
+                            commandPaletteStore.deferWebItems(message.request, latestActiveProfile)
+                        } else {
+                            commandPaletteStore.syncWebItems(
+                                request = message.request,
+                                profile = latestActiveProfile,
+                                isLockedOverride = appLockManager.isLocked,
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.SyncOfflineNote -> {
+                        offlineNotesCoordinator.receiveOfflineNote(
+                            request = message.request,
+                            profile = latestActiveProfile,
+                            isLocked = appLockManager.isLocked,
+                        )
                     }
 
                     is BridgeMessage.SyncSpotlightItems -> {
@@ -710,6 +854,8 @@ fun RootShellScreen(
 
                             showingSwitcher ||
                                 showingShortcutHud ||
+                                showingCommandPalette ||
+                                showingOfflineReader ||
                                 showingQuickCapture ||
                                 onboardingMode != null ||
                                 inAppSheetUrl != null ||
@@ -744,6 +890,8 @@ fun RootShellScreen(
 
                             showingSwitcher ||
                                 showingShortcutHud ||
+                                showingCommandPalette ||
+                                showingOfflineReader ||
                                 showingQuickCapture ||
                                 onboardingMode != null ||
                                 inAppSheetUrl != null ||
@@ -816,6 +964,8 @@ fun RootShellScreen(
 
                             activeInkRequest != null ||
                                 showingSwitcher ||
+                                showingCommandPalette ||
+                                showingOfflineReader ||
                                 onboardingMode != null ||
                                 inAppSheetUrl != null -> {
                                 webControllerRef?.dispatchNativeInkResult(
@@ -926,6 +1076,8 @@ fun RootShellScreen(
                     onboardingMode != null ||
                         showingSwitcher ||
                         showingShortcutHud ||
+                        showingCommandPalette ||
+                        showingOfflineReader ||
                         showingQuickCapture ||
                         inAppSheetUrl != null ||
                         activeInkRequest != null ||
@@ -991,10 +1143,13 @@ fun RootShellScreen(
         if (serverChanged) {
             if (prevId != activeProfile?.id) {
                 appSearchIndexManager.handleServerSwitched(prevId)
+                commandPaletteStore.handleServerSwitched(prevId)
                 keepAwakeManager.handleServerSwitched(previousProfileId = prevId)
                 windowTitleMachine = windowTitleMachine.resetForServerSwitch()
                 toastPresenter.dismiss()
                 controller.clearPendingNetworkChange()
+                controller.clearPendingCommandPaletteResync()
+                controller.clearPendingOfflineNotesResync()
             }
             if (activeInkRequest != null) {
                 activeInkRequest = null
@@ -1006,14 +1161,36 @@ fun RootShellScreen(
                     QuickLookResultPayload.cancelled(openQl.requestId, QuickLookCancelReason.DISMISSED),
                 )
             }
+            showingCommandPalette = false
+            showingOfflineReader = false
             showingQuickCapture = false
+            dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
             liveUpdateNotificationManager.clearAll()
             widgetCoordinator.onServerSwitchedOrCleared()
         }
+        offlineNotesCoordinator.refreshForProfile(activeProfile, isLocked = appLockManager.isLocked)
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
         captureQueueCoordinator.onActiveProfileChanged(activeProfile)
+    }
+
+    LaunchedEffect(commandPaletteStore, controller) {
+        commandPaletteStore.resyncEvents.collect { reason ->
+            controller.requestCommandPaletteResync(reason)
+        }
+    }
+
+    LaunchedEffect(offlineNotesCoordinator, controller) {
+        offlineNotesCoordinator.resyncEvents.collect { reason ->
+            controller.requestOfflineNotesResync(reason)
+        }
+    }
+
+    LaunchedEffect(offlineNotesState.isEnabled, controller) {
+        if (!offlineNotesState.isEnabled) {
+            controller.clearPendingOfflineNotesResync()
+        }
     }
 
     LaunchedEffect(appSearchIndexManager, controller) {
@@ -1072,6 +1249,9 @@ fun RootShellScreen(
             showingQuickCapture = false
             showingSwitcher = false
             showingShortcutHud = false
+            showingCommandPalette = false
+            showingOfflineReader = false
+            dropOverlayState.clear()
             onboardingMode = null
             inAppSheetUrl = null
             pendingSafSource = null
@@ -1100,6 +1280,8 @@ fun RootShellScreen(
     val hasNativeModal = onboardingMode != null ||
         showingSwitcher ||
         showingShortcutHud ||
+        showingCommandPalette ||
+        showingOfflineReader ||
         showingQuickCapture ||
         inAppSheetUrl != null ||
         activeInkRequest != null ||
@@ -1203,6 +1385,8 @@ fun RootShellScreen(
                 if (onboardingMode != null ||
                     showingSwitcher ||
                     showingShortcutHud ||
+                    showingCommandPalette ||
+                    showingOfflineReader ||
                     showingQuickCapture ||
                     activeInkRequest != null ||
                     activeQuickLookRequest != null
@@ -1315,6 +1499,13 @@ fun RootShellScreen(
                         onSelectTab = handleDockTabTap,
                         onOpenInbox = handleDockInboxTap,
                         onTriggerVoice = handleDockVoiceTap,
+                        onOpenCommandPalette = {
+                            if (!appLockManager.isLocked) {
+                                showingSwitcher = false
+                                showingShortcutHud = false
+                                showingCommandPalette = true
+                            }
+                        },
                         onOpenServerSwitcher = handleDockSwitcherTap,
                         onQuickCapture = handleDockQuickCaptureTap,
                         onHaptic = triggerChromeHaptic,
@@ -1396,7 +1587,35 @@ fun RootShellScreen(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .pocketAgentDropTarget(
+                                activity = activity,
+                                coroutineScope = coroutineScope,
+                                overlayState = dropOverlayState,
+                                isEligibleProvider = { canAcceptNativeDropNow() },
+                                onDropValidated = { batch ->
+                                    if (!batch.isEmpty) {
+                                        val dispatched = controller.dispatchNativeDrop(batch.eventPayload)
+                                        if (dispatched) {
+                                            triggerChromeHaptic(NativeHapticStyle.SUCCESS)
+                                        }
+                                        batch.warningMessage?.let { warn ->
+                                            toastPresenter.show(
+                                                NativeToastPayload(NativeToastKind.INFO, warn),
+                                                isLocked = appLockManager.isLocked,
+                                            )
+                                        }
+                                    } else {
+                                        batch.warningMessage?.let { warn ->
+                                            triggerChromeHaptic(NativeHapticStyle.WARNING)
+                                            toastPresenter.show(
+                                                NativeToastPayload(NativeToastKind.INFO, warn),
+                                                isLocked = appLockManager.isLocked,
+                                            )
+                                        }
+                                    }
+                                },
+                            ),
                     ) {
                         PocketWebViewHost(
                             controller = controller,
@@ -1404,6 +1623,13 @@ fun RootShellScreen(
                             layoutProfile = layoutProfile,
                             reloadToken = reloadToken,
                             supportsNativeInk = supportsNativeInk,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        DropZoneOverlay(
+                            visible = dropOverlayState.isHovering && canAcceptNativeDropNow(),
+                            itemCount = dropOverlayState.hoveringItemCount,
+                            reducedMotion = reducedMotion,
                             modifier = Modifier.fillMaxSize(),
                         )
 
@@ -1458,6 +1684,16 @@ fun RootShellScreen(
                                         showingQuickCapture = true
                                     }
                                 },
+                                onOpenOfflineReader = if (offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0) {
+                                    {
+                                        if (!appLockManager.isLocked) {
+                                            showingOfflineReader = true
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                                offlineNotesCount = offlineNotesState.stats.noteCount,
                             )
                         }
 
@@ -1655,6 +1891,8 @@ fun RootShellScreen(
                             nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
                             captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
                             appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
+                            commandPaletteStore.handleServerDeleted(activeOnboarding.profile)
+                            offlineNotesCoordinator.handleServerOriginChanged(activeOnboarding.profile, saved)
                             keepAwakeManager.handleServerDeleted(
                                 profileId = activeOnboarding.profile.id,
                                 wasActiveProfile = true,
@@ -1688,7 +1926,13 @@ fun RootShellScreen(
                 layoutPostureLabel = postureLabel,
                 appSearchEnabled = appSearchState.isEnabled,
                 keepAwakeState = keepAwakeState,
+                offlineNotesState = offlineNotesState,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
+                onOpenCommandPalette = {
+                    if (!appLockManager.isLocked) {
+                        showingCommandPalette = true
+                    }
+                },
                 onOpenKeyboardShortcuts = {
                     if (!appLockManager.isLocked) {
                         showingShortcutHud = true
@@ -1703,6 +1947,24 @@ fun RootShellScreen(
                 },
                 onToggleKeepAwake = { requested ->
                     keepAwakeManager.setUserToggle(requested)
+                },
+                onToggleOfflineNotes = { requested ->
+                    offlineNotesCoordinator.setEnabled(
+                        enabled = requested,
+                        activeProfile = activeProfile,
+                        isLocked = appLockManager.isLocked,
+                    )
+                },
+                onOpenOfflineReader = {
+                    if (!appLockManager.isLocked && offlineNotesCoordinator.isEnabled) {
+                        showingOfflineReader = true
+                    }
+                },
+                onClearOfflineNotes = {
+                    offlineNotesCoordinator.clearCachedNotes(activeProfile)
+                },
+                onDiscardDetachedStudyUpdates = {
+                    offlineNotesCoordinator.discardDetachedStudyUpdates()
                 },
                 onSelectServer = { selected ->
                     store.select(selected.id)
@@ -1720,6 +1982,8 @@ fun RootShellScreen(
                     nativePushCoordinator.onServerDetaching(target)
                     captureQueueCoordinator.onServerDeleted(target)
                     appSearchIndexManager.handleServerDeleted(target)
+                    commandPaletteStore.handleServerDeleted(target)
+                    offlineNotesCoordinator.handleServerDeleted(target)
                     store.delete(target.id)
                     keepAwakeManager.handleServerDeleted(
                         profileId = target.id,
@@ -1852,6 +2116,46 @@ fun RootShellScreen(
                         isLocked = appLockManager.isLocked,
                     )
                 },
+            )
+        }
+
+        if (showingCommandPalette && activeProfile != null && !appLockState.isLocked) {
+            CommandPaletteDialog(
+                paletteStore = commandPaletteStore,
+                activeProfile = activeProfile,
+                allProfiles = storeSnapshot.profiles,
+                isMultiWindowSupported = layoutProfile.supportsMultiWindow,
+                hasOfflineNotes = offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0,
+                isLocked = appLockState.isLocked,
+                isDarkSurface = effectiveSurface.prefersLightStatusBarContent,
+                onSelectItem = { item, openInNewWindow ->
+                    handleCommandPaletteSelection(item, openInNewWindow)
+                },
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingCommandPalette = false },
+            )
+        }
+
+        if (showingOfflineReader && activeProfile != null && !appLockState.isLocked) {
+            OfflineReaderScreen(
+                offlineNotesCoordinator = offlineNotesCoordinator,
+                captureQueueCoordinator = captureQueueCoordinator,
+                profile = activeProfile,
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingOfflineReader = false },
             )
         }
 
