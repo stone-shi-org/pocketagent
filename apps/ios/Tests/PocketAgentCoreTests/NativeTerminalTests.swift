@@ -9,12 +9,28 @@ private final class MockNativeTerminalSocket: NativeTerminalSocket, @unchecked S
     var sentInputs: [String] = []
     var sentResizes: [(cols: Int, rows: Int, force: Bool)] = []
     var sentSignals: [NativeTerminalSignal] = []
+    var inputDelaysNs: [UInt64] = []
+    var inputOrderTrace: [String] = []
+    private var inputCallIndex: Int = 0
     var pingCount: Int = 0
     var detachCount: Int = 0
     var closeCount: Int = 0
 
     func sendInput(_ data: String) async throws {
-        lock.withLock { sentInputs.append(data) }
+        let (idx, delay): (Int, UInt64) = lock.withLock {
+            let current = inputCallIndex
+            inputCallIndex += 1
+            inputOrderTrace.append("begin:\(current)")
+            let configuredDelay = current < inputDelaysNs.count ? inputDelaysNs[current] : 0
+            return (current, configuredDelay)
+        }
+        if delay > 0 {
+            try? await Task.sleep(nanoseconds: delay)
+        }
+        lock.withLock {
+            sentInputs.append(data)
+            inputOrderTrace.append("end:\(idx)")
+        }
     }
 
     func sendResize(cols: Int, rows: Int, force: Bool) async throws {
@@ -42,6 +58,7 @@ private final class MockNativeTerminalSocket: NativeTerminalSocket, @unchecked S
 
     struct Snapshot: Sendable {
         let inputs: [String]
+        let inputOrderTrace: [String]
         let resizes: [(cols: Int, rows: Int, force: Bool)]
         let signals: [NativeTerminalSignal]
         let pings: Int
@@ -53,6 +70,7 @@ private final class MockNativeTerminalSocket: NativeTerminalSocket, @unchecked S
         lock.withLock {
             Snapshot(
                 inputs: sentInputs,
+                inputOrderTrace: inputOrderTrace,
                 resizes: sentResizes,
                 signals: sentSignals,
                 pings: pingCount,
@@ -797,5 +815,277 @@ final class NativeTerminalTests: XCTestCase {
         XCTAssertTrue(reloaded.shouldUseNativeTerminal)
         reloaded.setLocked(true)
         XCTAssertFalse(reloaded.shouldUseNativeTerminal)
+    }
+
+    // MARK: - Round 1 Rework Regression Tests (PA-394)
+
+    func testHostileHugeCSIParametersNeverOverflowOrCrash() {
+        let engine = TerminalBufferEngine(cols: 20, rows: 6)
+        let intMax = String(Int.max) // 9223372036854775807
+        let beyondIntMax = "999999999999999999999999999999"
+
+        // Exact crash sequence from review: CUP(2,2) followed by CUF(Int.max)
+        engine.feed("hello\r\nworld\u{1B}[2;2H\u{1B}[\(intMax)C")
+        XCTAssertEqual(engine.cursorRow, 1)
+        XCTAssertEqual(engine.cursorCol, 19)
+
+        // Huge CUB, CUU, CUD, CNL, CPL, CHA, VPA, CUP (both normal and origin mode)
+        engine.feed("\u{1B}[\(intMax)D")
+        XCTAssertEqual(engine.cursorCol, 0)
+        engine.feed("\u{1B}[\(intMax)B")
+        XCTAssertEqual(engine.cursorRow, 5)
+        engine.feed("\u{1B}[\(intMax)A")
+        XCTAssertEqual(engine.cursorRow, 0)
+        engine.feed("\u{1B}[\(beyondIntMax)C")
+        XCTAssertEqual(engine.cursorCol, 19)
+        engine.feed("\u{1B}[\(beyondIntMax)D")
+        XCTAssertEqual(engine.cursorCol, 0)
+        engine.feed("\u{1B}[\(intMax)E")
+        XCTAssertEqual(engine.cursorRow, 5)
+        XCTAssertEqual(engine.cursorCol, 0)
+        engine.feed("\u{1B}[\(intMax)F")
+        XCTAssertEqual(engine.cursorRow, 0)
+        engine.feed("\u{1B}[\(intMax)G")
+        XCTAssertEqual(engine.cursorCol, 19)
+        engine.feed("\u{1B}[\(intMax);\(intMax)H")
+        XCTAssertEqual(engine.cursorRow, 5)
+        XCTAssertEqual(engine.cursorCol, 19)
+        engine.feed("\u{1B}[\(intMax)d")
+        XCTAssertEqual(engine.cursorRow, 5)
+
+        // Origin mode (DECOM) with scroll region rows 2..5 and huge CUP/VPA
+        engine.feed("\u{1B}[2;5r\u{1B}[?6h\u{1B}[\(intMax);\(intMax)H")
+        XCTAssertEqual(engine.cursorRow, 4)
+        XCTAssertEqual(engine.cursorCol, 19)
+        engine.feed("\u{1B}[\(beyondIntMax)d")
+        XCTAssertEqual(engine.cursorRow, 4)
+        engine.feed("\u{1B}[?6l\u{1B}[1;6r")
+
+        // Huge ECH, ICH, DCH, IL, DL, SU, SD, DECSTBM, huge REP (`b`), and huge SGR params
+        engine.feed("\u{1B}[1;1HABCDEFGHIJ\u{1B}[1;3H")
+        engine.feed("\u{1B}[\(intMax)X") // ECH
+        XCTAssertEqual(engine.primaryGrid[0].plainText, "AB")
+
+        engine.feed("\u{1B}[1;1HABCDEFGHIJ\u{1B}[1;2H\u{1B}[\(intMax)@") // ICH
+        XCTAssertEqual(engine.primaryGrid[0].plainText, "A")
+
+        engine.feed("\u{1B}[1;1HABCDEFGHIJ\u{1B}[1;2H\u{1B}[\(intMax)P") // DCH
+        XCTAssertEqual(engine.primaryGrid[0].plainText, "A")
+
+        engine.feed("\u{1B}[\(intMax)L") // IL
+        engine.feed("\u{1B}[\(intMax)M") // DL
+        engine.feed("\u{1B}[\(intMax)S") // SU
+        engine.feed("\u{1B}[\(intMax)T") // SD
+        engine.feed("\u{1B}[\(intMax);\(intMax)r") // DECSTBM
+        engine.feed("\u{1B}[\(beyondIntMax);\(beyondIntMax)r")
+        engine.feed("Z\u{1B}[\(intMax)b\u{1B}[\(beyondIntMax)b") // huge REP counts
+        engine.feed("\u{1B}[\(intMax);38;5;\(intMax);38;2;\(beyondIntMax);\(intMax);42m")
+        engine.feed("\u{1B}[38:2::\(intMax):\(beyondIntMax):99m")
+        engine.feed("\u{1B}[0m\u{1B}[1;1HOK")
+
+        XCTAssertGreaterThanOrEqual(engine.cursorRow, 0)
+        XCTAssertLessThan(engine.cursorRow, engine.rows)
+        XCTAssertGreaterThanOrEqual(engine.cursorCol, 0)
+        XCTAssertLessThan(engine.cursorCol, engine.cols)
+        XCTAssertEqual(engine.primaryGrid[0].plainText, "OK")
+    }
+
+    func testLongOSCPayloadParsesInLinearTimeWithoutFreezing() {
+        let engine = TerminalBufferEngine(cols: 40, rows: 6)
+
+        // 1. Valid ~72 KB OSC 52 payload (~96 KB base64) decodes cleanly and quickly (O(n))
+        let largeText = String(repeating: "A", count: 72 * 1024)
+        let b64 = Data(largeText.utf8).base64EncodedString()
+        let start = CFAbsoluteTimeGetCurrent()
+        let evValid = engine.feed("\u{1B}]52;c;\(b64)\u{07}")
+        XCTAssertEqual(evValid.osc52ClipboardWrites, [largeText])
+
+        // 2. Hostile 300 KB OSC payload exceeding the 256 KiB cap terminates cleanly without O(n^2) stall
+        let hugeOSC = "\u{1B}]0;" + String(repeating: "x", count: 300 * 1024) + "\u{07}AFTER"
+        let evHuge = engine.feed(hugeOSC)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        XCTAssertLessThan(elapsed, 2.0, "OSC buffering must stay O(n), not O(n^2)")
+        XCTAssertEqual(evHuge.windowTitle?.count, 80)
+        XCTAssertEqual(engine.primaryGrid[0].plainText, "AFTER")
+    }
+
+    func testClearScrollbackAndVisibleScreenPreservesTerminalModes() {
+        let engine = TerminalBufferEngine(cols: 20, rows: 4, maxScrollbackLines: 50)
+
+        // Populate scrollback and set non-default terminal modes on primary screen
+        engine.feed("l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6")
+        engine.feed("\u{1B}[?2004h\u{1B}[?1h\u{1B}=\u{1B}[2;4r\u{1B}[1;32m\u{1B}]2;vim-session\u{07}")
+        XCTAssertGreaterThan(engine.scrollback.count, 0)
+        XCTAssertTrue(engine.bracketedPasteMode)
+        XCTAssertTrue(engine.applicationCursorMode)
+        XCTAssertTrue(engine.applicationKeypadMode)
+
+        // Cmd+K on primary screen clears scrollback & visible rows while preserving ALL modes
+        engine.clearScrollbackAndVisibleScreen()
+        XCTAssertEqual(engine.scrollback.count, 0)
+        XCTAssertEqual(engine.visiblePlainText.trimmingCharacters(in: .whitespacesAndNewlines), "")
+        XCTAssertTrue(engine.bracketedPasteMode)
+        XCTAssertTrue(engine.applicationCursorMode)
+        XCTAssertTrue(engine.applicationKeypadMode)
+        XCTAssertEqual(engine.scrollTop, 1)
+        XCTAssertEqual(engine.scrollBottom, 3)
+        XCTAssertEqual(engine.windowTitle, "vim-session")
+        XCTAssertEqual(engine.currentAttributes.foreground, .ansi16(2))
+        XCTAssertTrue(engine.currentAttributes.isBold)
+
+        // Enter alternate screen (e.g. vim/tmux) with bracketed paste active, then Cmd+K
+        engine.feed("\u{1B}[?1049h\u{1B}[1;1H~ VIM CONTENT ~")
+        XCTAssertTrue(engine.isAlternateScreenActive)
+        XCTAssertEqual(engine.activeGrid[0].plainText, "~ VIM CONTENT ~")
+
+        engine.clearScrollbackAndVisibleScreen()
+        XCTAssertTrue(engine.isAlternateScreenActive, "Cmd+K must NOT exit alternate screen")
+        XCTAssertTrue(engine.bracketedPasteMode, "Cmd+K must NOT drop bracketed paste mode")
+        XCTAssertEqual(engine.activeGrid[0].plainText, "")
+
+        // Subsequent multi-line paste still uses bracketed paste delimiters so it cannot execute line by line
+        let pasted = TerminalKeyEncoder.formatPasteText(
+            "first line\nsecond line",
+            bracketedPasteEnabled: engine.bracketedPasteMode
+        )
+        XCTAssertEqual(pasted, "\u{1B}[200~first line\rsecond line\u{1B}[201~")
+    }
+
+    func testModifiedSpecialKeysAndRejectingUIKeyInputSymbolicNames() {
+        // Alt+Arrows emit modified CSI (`ESC [ 1 ; 3 <A|B|C|D>`) even in applicationCursorMode
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.arrow(.up), modifiers: .alternate, applicationCursorMode: false), "\u{1B}[1;3A")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.arrow(.down), modifiers: .alternate, applicationCursorMode: false), "\u{1B}[1;3B")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.arrow(.right), modifiers: .alternate, applicationCursorMode: true), "\u{1B}[1;3C")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.arrow(.left), modifiers: .alternate, applicationCursorMode: true), "\u{1B}[1;3D")
+
+        // Ctrl+Arrows, Shift+Arrows, Alt+Home/End/Delete/PageUp/PageDown/Backspace/Tab/Enter
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.arrow(.left), modifiers: .control), "\u{1B}[1;5D")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.arrow(.right), modifiers: .control), "\u{1B}[1;5C")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.arrow(.up), modifiers: .shift), "\u{1B}[1;2A")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.home, modifiers: .alternate), "\u{1B}[1;3H")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.end, modifiers: .alternate), "\u{1B}[1;3F")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.delete, modifiers: .alternate), "\u{1B}[3;3~")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.pageUp, modifiers: .alternate), "\u{1B}[5;3~")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.pageDown, modifiers: .alternate), "\u{1B}[6;3~")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.backspace, modifiers: .alternate), "\u{1B}\u{7F}")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.tab, modifiers: .alternate), "\u{1B}\t")
+        XCTAssertEqual(TerminalKeyEncoder.specialKeySequence(.enter, modifiers: .alternate), "\u{1B}\r")
+
+        // UIKit symbolic key names must NEVER be encoded as literal ESC-prefixed text
+        XCTAssertNil(TerminalKeyEncoder.hardwareCharacterSequence(charactersIgnoringModifiers: "UIKeyInputLeftArrow", modifiers: .alternate))
+        XCTAssertNil(TerminalKeyEncoder.hardwareCharacterSequence(charactersIgnoringModifiers: "UIKeyInputUpArrow", modifiers: .alternate))
+        XCTAssertNil(TerminalKeyEncoder.hardwareCharacterSequence(charactersIgnoringModifiers: "UIKeyInputHome", modifiers: .control))
+
+        // Valid Meta / Ctrl / Ctrl+Meta character chords still encode properly
+        XCTAssertEqual(TerminalKeyEncoder.hardwareCharacterSequence(charactersIgnoringModifiers: "b", modifiers: .alternate), "\u{1B}b")
+        XCTAssertEqual(TerminalKeyEncoder.hardwareCharacterSequence(charactersIgnoringModifiers: "f", modifiers: .alternate), "\u{1B}f")
+        XCTAssertEqual(TerminalKeyEncoder.hardwareCharacterSequence(charactersIgnoringModifiers: "c", modifiers: .control), "\u{03}")
+        XCTAssertEqual(TerminalKeyEncoder.hardwareCharacterSequence(charactersIgnoringModifiers: "x", modifiers: [.control, .alternate]), "\u{1B}\u{18}")
+    }
+
+    @MainActor
+    func testChunkedPasteEnterAndDSRRepliesPreserveStrictOrder() async throws {
+        let service = MockNativeTerminalService()
+        let store = NativeTerminalStore(service: service, initialCols: 80, initialRows: 24)
+        store.attach(profile: sampleProfile, sessionID: "term-order", hostID: nil, title: "Order")
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let sock = try XCTUnwrap(service.latestSocket())
+
+        service.emitFrame(.attached(
+            session: NativeTerminalSessionInfo(id: "term-order", title: "zsh", cols: 80, rows: 24, epoch: "e1"),
+            replayData: "",
+            fromSeq: 0,
+            toSeq: 1,
+            truncated: false
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        // Build a 70 KiB paste (> 32 KiB default chunk size -> splits into 3 chunks)
+        let largePaste = String(repeating: "A", count: 32_768)
+            + String(repeating: "B", count: 32_768)
+            + String(repeating: "C", count: 4_096)
+        let expectedChunks = NativeTerminalRequestBuilder.splitInputChunks(largePaste)
+        XCTAssertEqual(expectedChunks.count, 3)
+
+        // Skewed delays: chunk 0 is slowest (50ms), chunk 1 is 30ms, chunk 2 is 20ms, Enter is 0ms, DSR is 15ms, Ctrl+C is 0ms.
+        // Without a serial queue, Enter & Ctrl+C would overtake and interleave inside the chunked paste.
+        sock.inputDelaysNs = [50_000_000, 30_000_000, 20_000_000, 0, 15_000_000, 0]
+
+        XCTAssertTrue(store.sendPaste(largePaste))
+        XCTAssertTrue(store.sendInput("\r"))
+        // Live DSR arrives right after Enter while chunk 0 is still in flight; reply must queue behind Enter.
+        service.emitFrame(.output(sessionID: "term-order", seq: 2, data: "\u{1B}[6n"))
+        try await Task.sleep(nanoseconds: 10_000_000)
+        XCTAssertTrue(store.sendInput("\u{03}"))
+
+        let expectedInputs = expectedChunks + ["\r", "\u{1B}[1;1R", "\u{03}"]
+        // Wait for all serialized writes to finish
+        for _ in 0..<80 {
+            if sock.snapshot().inputs.count >= expectedInputs.count { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let snap = sock.snapshot()
+        XCTAssertEqual(snap.inputs.count, expectedInputs.count)
+        XCTAssertEqual(snap.inputs, expectedInputs)
+        // Verify zero overlap between writes: every `begin:N` completes with `end:N` before `begin:N+1`.
+        let expectedTrace = (0..<expectedInputs.count).flatMap { ["begin:\($0)", "end:\($0)"] }
+        XCTAssertEqual(snap.inputOrderTrace, expectedTrace)
+    }
+
+    @MainActor
+    func testDisconnectAndWipeIfMatchingPreservesNewSessionOnSwitch() async throws {
+        let service = MockNativeTerminalService()
+        let store = NativeTerminalStore(service: service, initialCols: 40, initialRows: 10)
+
+        // 1. Attach Terminal A
+        store.attach(profile: sampleProfile, sessionID: "term-A", hostID: nil, title: "Terminal A")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        service.emitFrame(.attached(
+            session: NativeTerminalSessionInfo(id: "term-A", title: "A", cols: 40, rows: 10),
+            replayData: "OUTPUT_A",
+            fromSeq: 1,
+            toSeq: 1,
+            truncated: false
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(store.engine.visiblePlainText.contains("OUTPUT_A"))
+
+        // 2. Switch directly to Terminal B (simulating iPad Split View firing B.onAppear BEFORE A.onDisappear)
+        store.attach(profile: sampleProfile, sessionID: "term-B", hostID: "host-1", title: "Terminal B")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let socketB = try XCTUnwrap(service.latestSocket())
+        service.emitFrame(.attached(
+            session: NativeTerminalSessionInfo(id: "term-B", title: "B", cols: 40, rows: 10),
+            replayData: "OUTPUT_B",
+            fromSeq: 1,
+            toSeq: 1,
+            truncated: false
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(store.engine.visiblePlainText.contains("OUTPUT_B"))
+
+        // 3. Stale A.onDisappear fires: MUST NOT wipe or disconnect B!
+        store.disconnectAndWipeIfMatching(profileID: sampleProfile.id, sessionID: "term-A", hostID: nil)
+        XCTAssertEqual(store.activeSessionID, "term-B")
+        XCTAssertEqual(store.activeHostID, "host-1")
+        XCTAssertEqual(store.connectionState, .connected)
+        XCTAssertTrue(store.engine.visiblePlainText.contains("OUTPUT_B"))
+        XCTAssertEqual(socketB.snapshot().detaches, 0)
+
+        // 4. Mismatched hostID or profileID also MUST NOT wipe B!
+        store.disconnectAndWipeIfMatching(profileID: sampleProfile.id, sessionID: "term-B", hostID: "host-2")
+        store.disconnectAndWipeIfMatching(profileID: sampleHubProfile.id, sessionID: "term-B", hostID: "host-1")
+        XCTAssertEqual(store.activeSessionID, "term-B")
+        XCTAssertEqual(socketB.snapshot().detaches, 0)
+
+        // 5. Real dismiss of B matches (profileID, sessionID, hostID) -> disconnects and wipes immediately!
+        store.disconnectAndWipeIfMatching(profileID: sampleProfile.id, sessionID: "term-B", hostID: "host-1")
+        XCTAssertNil(store.activeSessionID)
+        XCTAssertEqual(store.connectionState, .disconnected)
+        XCTAssertEqual(store.engine.visiblePlainText.trimmingCharacters(in: .whitespacesAndNewlines), "")
+        XCTAssertEqual(socketB.snapshot().detaches, 1)
     }
 }

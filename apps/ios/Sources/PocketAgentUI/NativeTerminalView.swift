@@ -494,6 +494,9 @@ public struct NativeTerminalView: View {
         .onChange(of: sessionID) { _, _ in
             attachIfUnlocked()
         }
+        .onChange(of: hostID) { _, _ in
+            attachIfUnlocked()
+        }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 confirmingStop = false
@@ -511,8 +514,14 @@ public struct NativeTerminalView: View {
             isTrackpadEnabled = false
             isCtrlLatched = false
             isAltLatched = false
-            // Strictly memory-only invariant: wipe terminal grid & 5,000-line scrollback immediately on dismiss.
-            terminalStore.disconnectAndWipe()
+            // Strictly memory-only invariant: wipe immediately on dismiss, but only when
+            // the shared store is still attached to THIS view's session (SwiftUI may fire
+            // B.onAppear before A.onDisappear when switching terminals on iPad Split View).
+            terminalStore.disconnectAndWipeIfMatching(
+                profileID: profile.id,
+                sessionID: sessionID,
+                hostID: hostID
+            )
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             isKeyboardVisible = true
@@ -1689,7 +1698,8 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
         }
         keyInputView.onClearScrollback = { [weak self] in
             guard let self, !self.isLocked else { return }
-            self.store.engine.reset(clearScrollback: true)
+            self.store.clearScrollbackAndVisibleScreen()
+            self.updateScrollContentSize(keepBottomIfPinned: true)
             self.needsRedraw = true
         }
         keyInputView.onFontZoomDelta = { [weak self] delta in
@@ -2594,61 +2604,64 @@ private final class TerminalKeyInputView: UIView, UIKeyInput, UITextInputTraits 
                 continue
             }
 
-            if mods.contains(.control) {
-                let rawChar = key.charactersIgnoringModifiers
-                if let ctrl = TerminalKeyEncoder.ctrlSequence(for: rawChar) {
-                    onSendInput?(ctrl)
-                    handledAny = true
-                    continue
-                }
-            }
+            var termMods: TerminalKeyModifiers = []
+            if mods.contains(.shift) { termMods.insert(.shift) }
+            if mods.contains(.alternate) { termMods.insert(.alternate) }
+            if mods.contains(.control) { termMods.insert(.control) }
 
-            if mods.contains(.alternate) {
-                let rawChar = key.charactersIgnoringModifiers
-                if !rawChar.isEmpty {
-                    onSendInput?(TerminalKeyEncoder.metaSequence(for: rawChar))
-                    handledAny = true
-                    continue
-                }
-            }
-
+            // Handle special key codes FIRST (before consulting `charactersIgnoringModifiers`,
+            // which UIKit populates with symbolic strings like `"UIKeyInputLeftArrow"`).
+            let specialKey: TerminalSpecialKey?
             switch key.keyCode {
             case .keyboardEscape:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.escape, applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .escape
             case .keyboardTab:
-                let seq: TerminalSpecialKey = mods.contains(.shift) ? .shiftTab : .tab
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(seq, applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .tab
             case .keyboardUpArrow:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.arrow(.up), applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .arrow(.up)
             case .keyboardDownArrow:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.arrow(.down), applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .arrow(.down)
             case .keyboardLeftArrow:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.arrow(.left), applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .arrow(.left)
             case .keyboardRightArrow:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.arrow(.right), applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .arrow(.right)
             case .keyboardDeleteForward:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.delete, applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .delete
             case .keyboardHome:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.home, applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .home
             case .keyboardEnd:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.end, applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .end
             case .keyboardPageUp:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.pageUp, applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .pageUp
             case .keyboardPageDown:
-                onSendInput?(TerminalKeyEncoder.specialKeySequence(.pageDown, applicationCursorMode: appCursor))
-                handledAny = true
+                specialKey = .pageDown
+            case .keyboardDeleteOrBackspace where termMods.contains(.alternate) || termMods.contains(.control):
+                specialKey = .backspace
+            case .keyboardReturnOrEnter where termMods.contains(.alternate),
+                 .keypadEnter where termMods.contains(.alternate):
+                specialKey = .enter
             default:
-                break
+                specialKey = nil
+            }
+
+            if let specialKey {
+                onSendInput?(TerminalKeyEncoder.specialKeySequence(
+                    specialKey,
+                    modifiers: termMods,
+                    applicationCursorMode: appCursor
+                ))
+                handledAny = true
+                continue
+            }
+
+            if termMods.contains(.control) || termMods.contains(.alternate),
+               let seq = TerminalKeyEncoder.hardwareCharacterSequence(
+                   charactersIgnoringModifiers: key.charactersIgnoringModifiers,
+                   modifiers: termMods
+               ) {
+                onSendInput?(seq)
+                handledAny = true
+                continue
             }
         }
 

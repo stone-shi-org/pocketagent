@@ -566,9 +566,16 @@ public final class NativeTerminalClient: NativeTerminalService, @unchecked Senda
     }
 }
 
-/// Long-lived `URLSessionWebSocketTask` bound to one PTY session with same-origin redirect
-/// and mTLS enforcement via `SameOriginRedirectDelegate`.
+/// Long-lived `URLSessionWebSocketTask` bound to one PTY session with same-origin redirect,
+/// mTLS enforcement via `SameOriginRedirectDelegate`, and a single serial FIFO outbound
+/// send queue so `attach`, chunked `input`, `resize`, `signal`, `ping`, and `detach` frames
+/// can never arrive out of order or interleave.
 private final class URLSessionNativeTerminalSocket: NativeTerminalSocket, @unchecked Sendable {
+    private enum PendingOutbound: Sendable {
+        case frames([String], CheckedContinuation<Void, Error>?)
+        case detachAndClose(String?)
+    }
+
     private let lock = NSLock()
     private let session: URLSession
     private let task: URLSessionWebSocketTask
@@ -580,8 +587,11 @@ private final class URLSessionNativeTerminalSocket: NativeTerminalSocket, @unche
     private let forceResize: Bool
     private let onFrame: @Sendable (NativeTerminalWSFrame) -> Void
     private let onClosed: @Sendable (NativeTerminalError?) -> Void
+    private let outboundStream: AsyncStream<PendingOutbound>
+    private let outboundContinuation: AsyncStream<PendingOutbound>.Continuation
     private var isClosed = false
     private var receiveTask: Task<Void, Never>?
+    private var sendTask: Task<Void, Never>?
 
     init(
         request: URLRequest,
@@ -624,36 +634,43 @@ private final class URLSessionNativeTerminalSocket: NativeTerminalSocket, @unche
         self.forceResize = forceResize
         self.onFrame = onFrame
         self.onClosed = onClosed
+        let (stream, continuation) = AsyncStream.makeStream(of: PendingOutbound.self)
+        self.outboundStream = stream
+        self.outboundContinuation = continuation
     }
 
     func start() {
         task.resume()
+        if let attachFrame = NativeTerminalRequestBuilder.encodeAttachFrame(
+            sessionID: sessionID,
+            afterSeq: afterSeq,
+            epoch: epoch,
+            cols: initialCols,
+            rows: initialRows,
+            force: forceResize
+        ) {
+            lock.withLock {
+                if !isClosed {
+                    _ = outboundContinuation.yield(.frames([attachFrame], nil))
+                }
+            }
+        }
+        sendTask = Task { [weak self] in
+            guard let self else { return }
+            await self.sendLoop()
+        }
         receiveTask = Task { [weak self] in
             guard let self else { return }
-            if let attachFrame = NativeTerminalRequestBuilder.encodeAttachFrame(
-                sessionID: self.sessionID,
-                afterSeq: self.afterSeq,
-                epoch: self.epoch,
-                cols: self.initialCols,
-                rows: self.initialRows,
-                force: self.forceResize
-            ) {
-                try? await self.task.send(.string(attachFrame))
-            }
             await self.receiveLoop()
         }
     }
 
     func sendInput(_ data: String) async throws {
-        for chunk in NativeTerminalRequestBuilder.splitInputChunks(data) {
-            guard let frame = NativeTerminalRequestBuilder.encodeInputFrame(
-                sessionID: sessionID,
-                data: chunk
-            ) else {
-                continue
-            }
-            try await task.send(.string(frame))
+        let frames = NativeTerminalRequestBuilder.splitInputChunks(data).compactMap { chunk in
+            NativeTerminalRequestBuilder.encodeInputFrame(sessionID: sessionID, data: chunk)
         }
+        guard !frames.isEmpty else { return }
+        try await enqueueFrames(frames)
     }
 
     func sendResize(cols: Int, rows: Int, force: Bool) async throws {
@@ -665,7 +682,7 @@ private final class URLSessionNativeTerminalSocket: NativeTerminalSocket, @unche
         ) else {
             return
         }
-        try await task.send(.string(frame))
+        try await enqueueFrames([frame])
     }
 
     func sendSignal(_ signal: NativeTerminalSignal) async throws {
@@ -675,47 +692,85 @@ private final class URLSessionNativeTerminalSocket: NativeTerminalSocket, @unche
         ) else {
             return
         }
-        try await task.send(.string(frame))
+        try await enqueueFrames([frame])
     }
 
     func sendPing() async throws {
         guard let frame = NativeTerminalRequestBuilder.encodePingFrame() else { return }
-        try await task.send(.string(frame))
+        try await enqueueFrames([frame])
     }
 
     func detachAndClose() {
-        let shouldSendDetach: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
+        let detachFrame = NativeTerminalRequestBuilder.encodeDetachFrame(sessionID: sessionID)
+        let shouldClose: Bool = lock.withLock {
             if isClosed { return false }
             isClosed = true
+            _ = outboundContinuation.yield(.detachAndClose(detachFrame))
+            outboundContinuation.finish()
             return true
-        }()
-        guard shouldSendDetach else { return }
+        }
+        guard shouldClose else { return }
         receiveTask?.cancel()
         receiveTask = nil
-        let taskRef = task
-        let sessionRef = session
-        let detachFrame = NativeTerminalRequestBuilder.encodeDetachFrame(sessionID: sessionID)
-        Task {
-            if let detachFrame {
-                try? await taskRef.send(.string(detachFrame))
-            }
-            taskRef.cancel(with: .normalClosure, reason: nil)
-            sessionRef.invalidateAndCancel()
-        }
     }
 
     func close() {
-        lock.lock()
-        let alreadyClosed = isClosed
-        isClosed = true
-        lock.unlock()
-        guard !alreadyClosed else { return }
+        let shouldClose: Bool = lock.withLock {
+            if isClosed { return false }
+            isClosed = true
+            outboundContinuation.finish()
+            return true
+        }
+        guard shouldClose else { return }
         receiveTask?.cancel()
         receiveTask = nil
         task.cancel(with: .normalClosure, reason: nil)
         session.invalidateAndCancel()
+    }
+
+    private func enqueueFrames(_ frames: [String]) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let enqueued: Bool = lock.withLock {
+                if isClosed { return false }
+                if case .enqueued = outboundContinuation.yield(.frames(frames, continuation)) {
+                    return true
+                }
+                return false
+            }
+            if !enqueued {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    private func sendLoop() async {
+        for await item in outboundStream {
+            switch item {
+            case .frames(let frames, let done):
+                let closedNow = lock.withLock { isClosed }
+                if closedNow {
+                    done?.resume(throwing: CancellationError())
+                    continue
+                }
+                do {
+                    for frame in frames {
+                        if lock.withLock({ isClosed }) {
+                            throw CancellationError()
+                        }
+                        try await task.send(.string(frame))
+                    }
+                    done?.resume()
+                } catch {
+                    done?.resume(throwing: error)
+                }
+            case .detachAndClose(let detachFrame):
+                if let detachFrame {
+                    try? await task.send(.string(detachFrame))
+                }
+                task.cancel(with: .normalClosure, reason: nil)
+                session.invalidateAndCancel()
+            }
+        }
     }
 
     private func receiveLoop() async {
@@ -855,12 +910,21 @@ public final class NativeTerminalStore: ObservableObject {
     /// Fires when the server returns 401 / WS 4003 Unauthorized so the shell triggers login.
     public var onUnauthorized: (@MainActor () -> Void)?
 
+    private enum OutboundOp: Sendable {
+        case input(String)
+        case resize(cols: Int, rows: Int, force: Bool)
+        case signal(NativeTerminalSignal)
+        case ping(generation: UInt64)
+    }
+
     private let service: NativeTerminalService
     private let probeTimeoutSeconds: TimeInterval
     private let reconnectBaseDelaySeconds: TimeInterval
     private let reconnectMaxDelaySeconds: TimeInterval
 
     private var socket: NativeTerminalSocket?
+    private var outboundContinuation: AsyncStream<OutboundOp>.Continuation?
+    private var outboundDrainTask: Task<Void, Never>?
     private var activeProfile: ServerProfile?
     private var stateGeneration: UInt64 = 0
     private var reconnectAttempt: Int = 0
@@ -973,6 +1037,7 @@ public final class NativeTerminalStore: ObservableObject {
         reconnectTask = nil
         networkProbeTask?.cancel()
         networkProbeTask = nil
+        stopOutboundQueue()
 
         let oldSocket = socket
         socket = nil
@@ -1009,6 +1074,33 @@ public final class NativeTerminalStore: ObservableObject {
         bufferRevision = engine.revision
     }
 
+    /// Disconnects and wipes ONLY when the store is still attached to the specified
+    /// `(profileID, sessionID, hostID)`. Used by `NativeTerminalView.onDisappear` so
+    /// switching directly from Terminal A to Terminal B (where SwiftUI may fire
+    /// `B.onAppear` before `A.onDisappear`) never wipes the newly attached session B.
+    /// App Lock, logout, server switch, and server delete always call `disconnectAndWipe()`
+    /// unconditionally.
+    public func disconnectAndWipeIfMatching(
+        profileID: UUID,
+        sessionID: String,
+        hostID: String?
+    ) {
+        guard activeProfileID == profileID,
+              activeSessionID == sessionID,
+              activeHostID == hostID else {
+            return
+        }
+        disconnectAndWipe()
+    }
+
+    /// Clears scrollback and visible rows (`Cmd+K`) without resetting terminal modes
+    /// (alternate screen, bracketed paste, application cursor/keypad, scroll regions).
+    public func clearScrollbackAndVisibleScreen() {
+        guard !isLocked else { return }
+        engine.clearScrollbackAndVisibleScreen()
+        syncEnginePublishedMetrics()
+    }
+
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         if locked {
@@ -1034,11 +1126,51 @@ public final class NativeTerminalStore: ObservableObject {
 
     @discardableResult
     public func sendInput(_ data: String) -> Bool {
-        guard canSendInput, !data.isEmpty, let activeSocket = socket else { return false }
-        Task {
-            try? await activeSocket.sendInput(data)
-        }
+        guard canSendInput, !data.isEmpty, outboundContinuation != nil else { return false }
+        enqueueOrderedInput(data)
         return true
+    }
+
+    private func enqueueOrderedInput(_ data: String) {
+        guard let continuation = outboundContinuation else { return }
+        for chunk in NativeTerminalRequestBuilder.splitInputChunks(data) {
+            continuation.yield(.input(chunk))
+        }
+    }
+
+    private func startOutboundQueue(for activeSocket: NativeTerminalSocket) {
+        stopOutboundQueue()
+        let (stream, continuation) = AsyncStream.makeStream(of: OutboundOp.self)
+        outboundContinuation = continuation
+        outboundDrainTask = Task { [weak self] in
+            for await op in stream {
+                if Task.isCancelled { break }
+                switch op {
+                case .input(let chunk):
+                    try? await activeSocket.sendInput(chunk)
+                case .resize(let cols, let rows, let force):
+                    try? await activeSocket.sendResize(cols: cols, rows: rows, force: force)
+                case .signal(let signal):
+                    try? await activeSocket.sendSignal(signal)
+                case .ping(let gen):
+                    do {
+                        try await activeSocket.sendPing()
+                    } catch {
+                        await MainActor.run { [weak self] in
+                            guard let self, self.stateGeneration == gen else { return }
+                            self.teardownStaleSocketAndReconnect()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopOutboundQueue() {
+        outboundContinuation?.finish()
+        outboundContinuation = nil
+        outboundDrainTask?.cancel()
+        outboundDrainTask = nil
     }
 
     @discardableResult
@@ -1068,10 +1200,8 @@ public final class NativeTerminalStore: ObservableObject {
     public func sendSignal(_ signal: NativeTerminalSignal) {
         guard !isLocked,
               AppLockPolicy.allowsNativeTerminalInput(isLocked: isLocked),
-              let activeSocket = socket else { return }
-        Task {
-            try? await activeSocket.sendSignal(signal)
-        }
+              let continuation = outboundContinuation else { return }
+        continuation.yield(.signal(signal))
     }
 
     /// Updates the local viewport grid size (`cols x rows`) and negotiates `resize`
@@ -1092,11 +1222,9 @@ public final class NativeTerminalStore: ObservableObject {
         }
         let changed = (engine.cols != size.cols || engine.rows != size.rows)
         applyLocalGridSize(size)
-        if changed, let activeSocket = socket, connectionState == .connected {
+        if changed, let continuation = outboundContinuation, connectionState == .connected {
             let force = adopted && takeOverAdoptedSize
-            Task {
-                try? await activeSocket.sendResize(cols: size.cols, rows: size.rows, force: force)
-            }
+            continuation.yield(.resize(cols: size.cols, rows: size.rows, force: force))
         }
     }
 
@@ -1105,11 +1233,9 @@ public final class NativeTerminalStore: ObservableObject {
         guard !isLocked, adopted else { return }
         takeOverAdoptedSize = true
         applyLocalGridSize(viewportGridSize)
-        if let activeSocket = socket, connectionState == .connected {
+        if let continuation = outboundContinuation, connectionState == .connected {
             let target = viewportGridSize
-            Task {
-                try? await activeSocket.sendResize(cols: target.cols, rows: target.rows, force: true)
-            }
+            continuation.yield(.resize(cols: target.cols, rows: target.rows, force: true))
         }
     }
 
@@ -1208,7 +1334,7 @@ public final class NativeTerminalStore: ObservableObject {
             return
         }
 
-        guard let activeSocket = socket else {
+        guard socket != nil else {
             openSocket(isReconnect: hasAttachedOnce)
             return
         }
@@ -1222,16 +1348,7 @@ public final class NativeTerminalStore: ObservableObject {
             networkProbeTask?.cancel()
             let gen = stateGeneration
             let timeoutNs = UInt64(probeTimeoutSeconds * 1_000_000_000)
-            Task {
-                do {
-                    try await activeSocket.sendPing()
-                } catch {
-                    await MainActor.run { [weak self] in
-                        guard let self, self.stateGeneration == gen else { return }
-                        self.teardownStaleSocketAndReconnect()
-                    }
-                }
-            }
+            outboundContinuation?.yield(.ping(generation: gen))
             networkProbeTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: timeoutNs)
                 guard !Task.isCancelled, let self, self.stateGeneration == gen else { return }
@@ -1268,6 +1385,7 @@ public final class NativeTerminalStore: ObservableObject {
         reconnectTask = nil
         networkProbeTask?.cancel()
         networkProbeTask = nil
+        stopOutboundQueue()
 
         let previous = socket
         socket = nil
@@ -1311,6 +1429,7 @@ public final class NativeTerminalStore: ObservableObject {
                     return
                 }
                 self.socket = newSocket
+                self.startOutboundQueue(for: newSocket)
             } catch let err as NativeTerminalError {
                 guard self.stateGeneration == gen, !self.isLocked else { return }
                 self.handleConnectionFailure(err)
@@ -1324,6 +1443,7 @@ public final class NativeTerminalStore: ObservableObject {
     private func teardownStaleSocketAndReconnect() {
         networkProbeTask?.cancel()
         networkProbeTask = nil
+        stopOutboundQueue()
         let stale = socket
         socket = nil
         stale?.close()
@@ -1368,12 +1488,10 @@ public final class NativeTerminalStore: ObservableObject {
             } else {
                 applyLocalGridSize(viewportGridSize)
                 if session.cols != viewportGridSize.cols || session.rows != viewportGridSize.rows,
-                   let activeSocket = socket {
+                   let continuation = outboundContinuation {
                     let target = viewportGridSize
                     let force = session.adopted && takeOverAdoptedSize
-                    Task {
-                        try? await activeSocket.sendResize(cols: target.cols, rows: target.rows, force: force)
-                    }
+                    continuation.yield(.resize(cols: target.cols, rows: target.rows, force: force))
                 }
             }
 
@@ -1435,6 +1553,7 @@ public final class NativeTerminalStore: ObservableObject {
             case "not_found":
                 sessionStatus = "exited"
                 fatalMessage = message.isEmpty ? "Terminal session no longer exists." : message
+                stopOutboundQueue()
                 socket?.close()
                 socket = nil
                 connectionState = .disconnected
@@ -1457,12 +1576,11 @@ public final class NativeTerminalStore: ObservableObject {
                 onOSC52ClipboardWrite?(copiedText)
             }
         }
-        // Live DSR cursor position replies (empty during replay).
-        if !events.replies.isEmpty, canSendInput, let activeSocket = socket {
+        // Live DSR cursor position replies (empty during replay), routed through the
+        // same per-socket serial outbound queue so replies never interleave user input.
+        if !events.replies.isEmpty, canSendInput {
             for reply in events.replies {
-                Task {
-                    try? await activeSocket.sendInput(reply)
-                }
+                enqueueOrderedInput(reply)
             }
         }
     }
@@ -1485,6 +1603,7 @@ public final class NativeTerminalStore: ObservableObject {
         guard !isLocked, stateGeneration == generation else { return }
         networkProbeTask?.cancel()
         networkProbeTask = nil
+        stopOutboundQueue()
         socket = nil
 
         if let error {

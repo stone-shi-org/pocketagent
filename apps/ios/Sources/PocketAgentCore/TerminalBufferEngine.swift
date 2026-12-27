@@ -422,6 +422,27 @@ public enum TerminalSpecialKey: Equatable, Hashable, Sendable {
     case arrow(TerminalArrowDirection)
 }
 
+public struct TerminalKeyModifiers: OptionSet, Equatable, Hashable, Sendable {
+    public let rawValue: Int
+
+    public init(rawValue: Int) {
+        self.rawValue = rawValue
+    }
+
+    public static let shift = TerminalKeyModifiers(rawValue: 1 << 0)
+    public static let alternate = TerminalKeyModifiers(rawValue: 1 << 1)
+    public static let control = TerminalKeyModifiers(rawValue: 1 << 2)
+
+    /// Standard xterm CSI modifier parameter (`1 + shift(1) + alt(2) + ctrl(4)`),
+    /// or `nil` when no modifiers are active.
+    public var xtermModifierParam: Int? {
+        let bits = (contains(.shift) ? 1 : 0)
+            + (contains(.alternate) ? 2 : 0)
+            + (contains(.control) ? 4 : 0)
+        return bits > 0 ? (1 + bits) : nil
+    }
+}
+
 /// Encodes hardware/soft keyboard presses and clipboard pastes into exact VT100/xterm bytes.
 public enum TerminalKeyEncoder {
     public static let bracketedPasteStart = "\u{1B}[200~"
@@ -473,22 +494,85 @@ public enum TerminalKeyEncoder {
 
     public static func specialKeySequence(
         _ key: TerminalSpecialKey,
+        modifiers: TerminalKeyModifiers = [],
         applicationCursorMode: Bool = false
     ) -> String {
+        let xtermMod = modifiers.xtermModifierParam
         switch key {
-        case .escape: return "\u{1B}"
-        case .tab: return "\t"
-        case .shiftTab: return "\u{1B}[Z"
-        case .enter: return "\r"
-        case .backspace: return "\u{7F}"
-        case .delete: return "\u{1B}[3~"
-        case .home: return applicationCursorMode ? "\u{1B}OH" : "\u{1B}[H"
-        case .end: return applicationCursorMode ? "\u{1B}OF" : "\u{1B}[F"
-        case .pageUp: return "\u{1B}[5~"
-        case .pageDown: return "\u{1B}[6~"
+        case .escape:
+            return modifiers.contains(.alternate) ? "\u{1B}\u{1B}" : "\u{1B}"
+        case .tab:
+            if modifiers.contains(.shift) {
+                return modifiers.contains(.alternate) ? "\u{1B}\u{1B}[Z" : "\u{1B}[Z"
+            }
+            return modifiers.contains(.alternate) ? "\u{1B}\t" : "\t"
+        case .shiftTab:
+            return modifiers.contains(.alternate) ? "\u{1B}\u{1B}[Z" : "\u{1B}[Z"
+        case .enter:
+            return modifiers.contains(.alternate) ? "\u{1B}\r" : "\r"
+        case .backspace:
+            if modifiers.contains(.alternate) {
+                return "\u{1B}\u{7F}"
+            }
+            if modifiers.contains(.control) {
+                return "\u{08}"
+            }
+            return "\u{7F}"
+        case .delete:
+            if let xtermMod { return "\u{1B}[3;\(xtermMod)~" }
+            return "\u{1B}[3~"
+        case .home:
+            if let xtermMod { return "\u{1B}[1;\(xtermMod)H" }
+            return applicationCursorMode ? "\u{1B}OH" : "\u{1B}[H"
+        case .end:
+            if let xtermMod { return "\u{1B}[1;\(xtermMod)F" }
+            return applicationCursorMode ? "\u{1B}OF" : "\u{1B}[F"
+        case .pageUp:
+            if let xtermMod { return "\u{1B}[5;\(xtermMod)~" }
+            return "\u{1B}[5~"
+        case .pageDown:
+            if let xtermMod { return "\u{1B}[6;\(xtermMod)~" }
+            return "\u{1B}[6~"
         case .arrow(let dir):
+            if let xtermMod {
+                let finalChar: String
+                switch dir {
+                case .up: finalChar = "A"
+                case .down: finalChar = "B"
+                case .right: finalChar = "C"
+                case .left: finalChar = "D"
+                }
+                return "\u{1B}[1;\(xtermMod)\(finalChar)"
+            }
             return arrowSequence(dir, applicationCursorMode: applicationCursorMode)
         }
+    }
+
+    /// Encodes a hardware keyboard character chord (`Ctrl` and/or `Alt/Option`) while
+    /// strictly rejecting UIKit symbolic key names (e.g. `"UIKeyInputLeftArrow"`) so
+    /// special keys are never emitted as literal text.
+    public static func hardwareCharacterSequence(
+        charactersIgnoringModifiers: String,
+        modifiers: TerminalKeyModifiers
+    ) -> String? {
+        guard !charactersIgnoringModifiers.isEmpty,
+              !charactersIgnoringModifiers.hasPrefix("UIKeyInput") else {
+            return nil
+        }
+        if modifiers.contains(.control) {
+            guard let ctrl = ctrlSequence(for: charactersIgnoringModifiers) else {
+                return nil
+            }
+            return modifiers.contains(.alternate) ? metaSequence(for: ctrl) : ctrl
+        }
+        if modifiers.contains(.alternate) {
+            // Require a single visible character so non-character key names never leak.
+            guard charactersIgnoringModifiers.count == 1 else {
+                return nil
+            }
+            return metaSequence(for: charactersIgnoringModifiers)
+        }
+        return nil
     }
 
     /// Formats pasted text for a PTY, normalizing newlines to `\r` and applying
@@ -648,6 +732,7 @@ public final class TerminalBufferEngine {
     public static let defaultRows = 24
     public static let maxOSCBufferScalars = 256 * 1024
     public static let maxCSIParamScalars = 512
+    public static let maxCSIParamValue = 65_535
 
     public private(set) var cols: Int
     public private(set) var rows: Int
@@ -698,7 +783,9 @@ public final class TerminalBufferEngine {
 
     private var parserState: ParserState = .ground
     private var csiBuffer: String = ""
+    private var csiScalarCount: Int = 0
     private var oscBuffer: String = ""
+    private var oscScalarCount: Int = 0
 
     public init(
         cols: Int = TerminalBufferEngine.defaultCols,
@@ -782,7 +869,7 @@ public final class TerminalBufferEngine {
     public func exportRecentPlainText(maxLines: Int = 500, maxChars: Int = 128 * 1024) -> String {
         let total = totalLineCount
         guard total > 0 else { return "" }
-        let start = max(0, total - max(1, maxLines))
+        let start = Self.clampedSub(total, max(1, maxLines), lowerBound: 0)
         return extractPlainText(fromAbsoluteRow: start, toAbsoluteRow: total - 1, maxChars: maxChars)
     }
 
@@ -865,6 +952,23 @@ public final class TerminalBufferEngine {
         revision &+= 1
     }
 
+    /// Clears scrollback and the currently visible rows (e.g. `Cmd+K`) while preserving all
+    /// active terminal modes (alternate screen, bracketed paste, application cursor/keypad,
+    /// origin/wrap/insert modes, scroll regions, attributes, charsets, and window title).
+    public func clearScrollbackAndVisibleScreen() {
+        scrollback.wipe()
+        let blankCell = TerminalCell.blank(attributes: currentAttributes)
+        if isAlternateScreenActive {
+            alternateGrid = (0..<rows).map { _ in TerminalLine(cols: cols, fill: blankCell) }
+        } else {
+            primaryGrid = (0..<rows).map { _ in TerminalLine(cols: cols, fill: blankCell) }
+        }
+        cursorRow = originMode ? scrollTop : 0
+        cursorCol = 0
+        pendingWrap = false
+        revision &+= 1
+    }
+
     /// Resets terminal emulator state (e.g. on truncated replay or `ESC c` RIS).
     public func reset(clearScrollback: Bool = true) {
         if clearScrollback {
@@ -893,8 +997,8 @@ public final class TerminalBufferEngine {
         alternateSavedCursor = TerminalSavedCursor()
         primaryReturnCursor = TerminalSavedCursor()
         parserState = .ground
-        csiBuffer.removeAll(keepingCapacity: false)
-        oscBuffer.removeAll(keepingCapacity: false)
+        clearCSIBuffer(keepingCapacity: false)
+        clearOSCBuffer(keepingCapacity: false)
         windowTitle = ""
         resetTabStops()
         revision &+= 1
@@ -927,11 +1031,21 @@ public final class TerminalBufferEngine {
         alternateSavedCursor = TerminalSavedCursor()
         primaryReturnCursor = TerminalSavedCursor()
         parserState = .ground
-        csiBuffer.removeAll(keepingCapacity: false)
-        oscBuffer.removeAll(keepingCapacity: false)
+        clearCSIBuffer(keepingCapacity: false)
+        clearOSCBuffer(keepingCapacity: false)
         windowTitle = ""
         resetTabStops()
         revision &+= 1
+    }
+
+    private func clearCSIBuffer(keepingCapacity: Bool) {
+        csiBuffer.removeAll(keepingCapacity: keepingCapacity)
+        csiScalarCount = 0
+    }
+
+    private func clearOSCBuffer(keepingCapacity: Bool) {
+        oscBuffer.removeAll(keepingCapacity: keepingCapacity)
+        oscScalarCount = 0
     }
 
     // MARK: - Parser State Machine
@@ -970,10 +1084,10 @@ public final class TerminalBufferEngine {
                 // Ignore other C0 controls & DEL.
                 break
             case 0x9B: // 8-bit CSI
-                csiBuffer.removeAll(keepingCapacity: true)
+                clearCSIBuffer(keepingCapacity: true)
                 parserState = .csi
             case 0x9D: // 8-bit OSC
-                oscBuffer.removeAll(keepingCapacity: true)
+                clearOSCBuffer(keepingCapacity: true)
                 parserState = .osc
             default:
                 writePrintableScalar(scalar)
@@ -982,10 +1096,10 @@ public final class TerminalBufferEngine {
         case .escape:
             switch val {
             case 0x5B: // '[' -> CSI
-                csiBuffer.removeAll(keepingCapacity: true)
+                clearCSIBuffer(keepingCapacity: true)
                 parserState = .csi
             case 0x5D: // ']' -> OSC
-                oscBuffer.removeAll(keepingCapacity: true)
+                clearOSCBuffer(keepingCapacity: true)
                 parserState = .osc
             case 0x50, 0x5E, 0x5F: // 'P' DCS, '^' PM, '_' APC
                 parserState = .stringSkip
@@ -1062,35 +1176,37 @@ public final class TerminalBufferEngine {
             }
             if val >= 0x40 && val <= 0x7E {
                 executeCSI(finalScalar: scalar, paramsRaw: csiBuffer, isReplay: isReplay, events: &events)
-                csiBuffer.removeAll(keepingCapacity: true)
+                clearCSIBuffer(keepingCapacity: true)
                 parserState = .ground
-            } else if csiBuffer.unicodeScalars.count < Self.maxCSIParamScalars {
+            } else if csiScalarCount < Self.maxCSIParamScalars {
                 csiBuffer.unicodeScalars.append(scalar)
+                csiScalarCount += 1
             }
 
         case .osc:
             if val == 0x07 { // BEL terminates OSC
                 executeOSC(oscBuffer, events: &events)
-                oscBuffer.removeAll(keepingCapacity: true)
+                clearOSCBuffer(keepingCapacity: true)
                 parserState = .ground
             } else if val == 0x1B {
                 parserState = .oscEscape
             } else if val == 0x9C { // 8-bit ST
                 executeOSC(oscBuffer, events: &events)
-                oscBuffer.removeAll(keepingCapacity: true)
+                clearOSCBuffer(keepingCapacity: true)
                 parserState = .ground
-            } else if oscBuffer.unicodeScalars.count < Self.maxOSCBufferScalars {
+            } else if oscScalarCount < Self.maxOSCBufferScalars {
                 oscBuffer.unicodeScalars.append(scalar)
+                oscScalarCount += 1
             }
 
         case .oscEscape:
             if val == 0x5C { // ESC \ (ST)
                 executeOSC(oscBuffer, events: &events)
-                oscBuffer.removeAll(keepingCapacity: true)
+                clearOSCBuffer(keepingCapacity: true)
                 parserState = .ground
             } else {
                 // Unexpected byte after ESC inside OSC; abort OSC and handle as new ESC.
-                oscBuffer.removeAll(keepingCapacity: true)
+                clearOSCBuffer(keepingCapacity: true)
                 parserState = .escape
                 processScalar(scalar, isReplay: isReplay, events: &events)
             }
@@ -1603,29 +1719,29 @@ public final class TerminalBufferEngine {
         case "A": // CUU - Cursor Up
             pendingWrap = false
             let topLimit = (cursorRow >= scrollTop) ? scrollTop : 0
-            cursorRow = max(topLimit, cursorRow - param(0, default: 1))
+            cursorRow = Self.clampedSub(cursorRow, param(0, default: 1), lowerBound: topLimit)
 
         case "B", "e": // CUD / VPR - Cursor Down
             pendingWrap = false
             let bottomLimit = (cursorRow <= scrollBottom) ? scrollBottom : (rows - 1)
-            cursorRow = min(bottomLimit, cursorRow + param(0, default: 1))
+            cursorRow = Self.clampedAdd(cursorRow, param(0, default: 1), upperBound: bottomLimit)
 
         case "C", "a": // CUF / HPR - Cursor Forward
             pendingWrap = false
-            cursorCol = min(cols - 1, cursorCol + param(0, default: 1))
+            cursorCol = Self.clampedAdd(cursorCol, param(0, default: 1), upperBound: cols - 1)
 
         case "D": // CUB - Cursor Backward
             pendingWrap = false
-            cursorCol = max(0, cursorCol - param(0, default: 1))
+            cursorCol = Self.clampedSub(cursorCol, param(0, default: 1), lowerBound: 0)
 
         case "E": // CNL - Cursor Next Line
             pendingWrap = false
-            cursorRow = min(rows - 1, cursorRow + param(0, default: 1))
+            cursorRow = Self.clampedAdd(cursorRow, param(0, default: 1), upperBound: rows - 1)
             cursorCol = 0
 
         case "F": // CPL - Cursor Previous Line
             pendingWrap = false
-            cursorRow = max(0, cursorRow - param(0, default: 1))
+            cursorRow = Self.clampedSub(cursorRow, param(0, default: 1), lowerBound: 0)
             cursorCol = 0
 
         case "G", "`": // CHA / HPA - Cursor Horizontal Absolute
@@ -1637,7 +1753,7 @@ public final class TerminalBufferEngine {
             let reqRow = param(0, default: 1) - 1
             let reqCol = param(1, default: 1) - 1
             if originMode {
-                cursorRow = max(scrollTop, min(scrollBottom, scrollTop + reqRow))
+                cursorRow = max(scrollTop, Self.clampedAdd(scrollTop, reqRow, upperBound: scrollBottom))
             } else {
                 cursorRow = max(0, min(rows - 1, reqRow))
             }
@@ -1647,7 +1763,7 @@ public final class TerminalBufferEngine {
             pendingWrap = false
             let reqRow = param(0, default: 1) - 1
             if originMode {
-                cursorRow = max(scrollTop, min(scrollBottom, scrollTop + reqRow))
+                cursorRow = max(scrollTop, Self.clampedAdd(scrollTop, reqRow, upperBound: scrollBottom))
             } else {
                 cursorRow = max(0, min(rows - 1, reqRow))
             }
@@ -1660,8 +1776,9 @@ public final class TerminalBufferEngine {
 
         case "X": // ECH - Erase Characters
             let count = param(0, default: 1)
+            let endCol = Self.clampedAdd(cursorCol, count, upperBound: cols)
             let blankCell = TerminalCell.blank(attributes: currentAttributes)
-            for c in cursorCol..<min(cols, cursorCol + count) {
+            for c in cursorCol..<endCol {
                 setCell(row: cursorRow, col: c, cell: blankCell)
             }
 
@@ -1800,7 +1917,7 @@ public final class TerminalBufferEngine {
                 continue
             }
 
-            let code = Int(token) ?? 0
+            let code = Self.parseClampedNonNegativeInt(token)
             switch code {
             case 0:
                 currentAttributes = .default
@@ -1834,15 +1951,15 @@ public final class TerminalBufferEngine {
                 currentAttributes.foreground = .ansi16(UInt8(code - 30))
             case 38:
                 if i + 1 < tokens.count {
-                    let mode = Int(tokens[i + 1]) ?? -1
+                    let mode = Self.parseClampedNonNegativeInt(tokens[i + 1])
                     if mode == 5, i + 2 < tokens.count {
-                        let idx = clampByte(Int(tokens[i + 2]) ?? 0)
+                        let idx = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 2]))
                         currentAttributes.foreground = .palette256(idx)
                         i += 2
                     } else if mode == 2, i + 4 < tokens.count {
-                        let r = clampByte(Int(tokens[i + 2]) ?? 0)
-                        let g = clampByte(Int(tokens[i + 3]) ?? 0)
-                        let b = clampByte(Int(tokens[i + 4]) ?? 0)
+                        let r = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 2]))
+                        let g = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 3]))
+                        let b = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 4]))
                         currentAttributes.foreground = .trueColor(r: r, g: g, b: b)
                         i += 4
                     }
@@ -1853,15 +1970,15 @@ public final class TerminalBufferEngine {
                 currentAttributes.background = .ansi16(UInt8(code - 40))
             case 48:
                 if i + 1 < tokens.count {
-                    let mode = Int(tokens[i + 1]) ?? -1
+                    let mode = Self.parseClampedNonNegativeInt(tokens[i + 1])
                     if mode == 5, i + 2 < tokens.count {
-                        let idx = clampByte(Int(tokens[i + 2]) ?? 0)
+                        let idx = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 2]))
                         currentAttributes.background = .palette256(idx)
                         i += 2
                     } else if mode == 2, i + 4 < tokens.count {
-                        let r = clampByte(Int(tokens[i + 2]) ?? 0)
-                        let g = clampByte(Int(tokens[i + 3]) ?? 0)
-                        let b = clampByte(Int(tokens[i + 4]) ?? 0)
+                        let r = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 2]))
+                        let g = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 3]))
+                        let b = clampByte(Self.parseClampedNonNegativeInt(tokens[i + 4]))
                         currentAttributes.background = .trueColor(r: r, g: g, b: b)
                         i += 4
                     }
@@ -1881,10 +1998,11 @@ public final class TerminalBufferEngine {
 
     private func applyColonSGRToken(_ token: Substring) {
         let parts = token.split(separator: ":", omittingEmptySubsequences: false)
-        guard let head = parts.first, let code = Int(head) else { return }
+        guard let head = parts.first, !head.isEmpty else { return }
+        let code = Self.parseClampedNonNegativeInt(head)
         if code == 4 {
             // Curly/double/dotted underline (`4:1`..`4:5`), `4:0` disables underline.
-            let style = parts.count > 1 ? (Int(parts[1]) ?? 1) : 1
+            let style = (parts.count > 1 && !parts[1].isEmpty) ? Self.parseClampedNonNegativeInt(parts[1]) : 1
             if style == 0 {
                 currentAttributes.flags.remove(.underline)
             } else {
@@ -1893,22 +2011,22 @@ public final class TerminalBufferEngine {
             return
         }
         guard code == 38 || code == 48, parts.count >= 3 else { return }
-        let mode = Int(parts[1]) ?? -1
+        let mode = Self.parseClampedNonNegativeInt(parts[1])
         let parsedColor: TerminalColor?
         if mode == 5 {
-            parsedColor = .palette256(clampByte(Int(parts[2]) ?? 0))
+            parsedColor = .palette256(clampByte(Self.parseClampedNonNegativeInt(parts[2])))
         } else if mode == 2 {
             if parts.count >= 6 {
                 // ITU T.416 form: `38:2:<colorspace>:r:g:b`
-                let r = clampByte(Int(parts[3]) ?? 0)
-                let g = clampByte(Int(parts[4]) ?? 0)
-                let b = clampByte(Int(parts[5]) ?? 0)
+                let r = clampByte(Self.parseClampedNonNegativeInt(parts[3]))
+                let g = clampByte(Self.parseClampedNonNegativeInt(parts[4]))
+                let b = clampByte(Self.parseClampedNonNegativeInt(parts[5]))
                 parsedColor = .trueColor(r: r, g: g, b: b)
             } else if parts.count >= 5 {
                 // Short form: `38:2:r:g:b`
-                let r = clampByte(Int(parts[2]) ?? 0)
-                let g = clampByte(Int(parts[3]) ?? 0)
-                let b = clampByte(Int(parts[4]) ?? 0)
+                let r = clampByte(Self.parseClampedNonNegativeInt(parts[2]))
+                let g = clampByte(Self.parseClampedNonNegativeInt(parts[3]))
+                let b = clampByte(Self.parseClampedNonNegativeInt(parts[4]))
                 parsedColor = .trueColor(r: r, g: g, b: b)
             } else {
                 parsedColor = nil
@@ -1951,10 +2069,12 @@ public final class TerminalBufferEngine {
 
     private static func sanitizeWindowTitle(_ raw: String) -> String {
         var scalars = String.UnicodeScalarView()
+        var scalarCount = 0
         for scalar in raw.unicodeScalars {
             if scalar.value < 0x20 || scalar.value == 0x7F { continue }
             scalars.append(scalar)
-            if scalars.count >= 80 { break }
+            scalarCount += 1
+            if scalarCount >= 80 { break }
         }
         return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1965,10 +2085,56 @@ public final class TerminalBufferEngine {
         guard !raw.isEmpty else { return [] }
         return raw.split(separator: ";", omittingEmptySubsequences: false).map { part in
             if let colon = part.firstIndex(of: ":") {
-                return Int(part[..<colon]) ?? 0
+                return Self.parseClampedNonNegativeInt(part[..<colon])
             }
-            return Int(part) ?? 0
+            return Self.parseClampedNonNegativeInt(part)
         }
+    }
+
+    /// Parses an unsigned ASCII decimal integer, saturating at `maxValue` (default 65,535)
+    /// so arbitrarily large CSI parameters (including `Int.max` or >19-digit numbers) can
+    /// never overflow or trap downstream arithmetic.
+    private static func parseClampedNonNegativeInt(
+        _ raw: Substring,
+        max maxValue: Int = TerminalBufferEngine.maxCSIParamValue
+    ) -> Int {
+        guard !raw.isEmpty else { return 0 }
+        var acc = 0
+        for byte in raw.utf8 {
+            guard byte >= 0x30 && byte <= 0x39 else {
+                return 0
+            }
+            if acc >= maxValue {
+                continue
+            }
+            let digit = Int(byte - 0x30)
+            let (mul, mulOverflow) = acc.multipliedReportingOverflow(by: 10)
+            if mulOverflow {
+                acc = maxValue
+                continue
+            }
+            let (sum, addOverflow) = mul.addingReportingOverflow(digit)
+            if addOverflow || sum >= maxValue {
+                acc = maxValue
+            } else {
+                acc = sum
+            }
+        }
+        return acc
+    }
+
+    private static func clampedAdd(_ base: Int, _ delta: Int, upperBound: Int) -> Int {
+        guard delta > 0 else { return min(base, upperBound) }
+        let (sum, overflow) = base.addingReportingOverflow(delta)
+        if overflow || sum > upperBound { return upperBound }
+        return sum
+    }
+
+    private static func clampedSub(_ base: Int, _ delta: Int, lowerBound: Int) -> Int {
+        guard delta > 0 else { return max(base, lowerBound) }
+        let (diff, overflow) = base.subtractingReportingOverflow(delta)
+        if overflow || diff < lowerBound { return lowerBound }
+        return diff
     }
 
     private func clampByte(_ value: Int) -> UInt8 {
