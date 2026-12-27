@@ -111,6 +111,7 @@ object AppLockPolicy {
         if (!isLocked) return AppLockAction.ALLOW
         return when (deepLink) {
             is PocketAgentDeepLink.OpenRoute,
+            is PocketAgentDeepLink.OpenSpotlightTarget,
             is PocketAgentDeepLink.RunQuickAction,
             is PocketAgentDeepLink.PrefillServer,
             is PocketAgentDeepLink.PairServer,
@@ -155,11 +156,13 @@ object AppLockPolicy {
             -> AppLockAction.ALLOW
 
             is BridgeMessage.ShowApprovalBanner,
+            is BridgeMessage.SyncSpotlightItems,
             -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
             is BridgeMessage.OpenWindow,
             BridgeMessage.OpenServerSwitcher,
             is BridgeMessage.OpenNativeInkSheet,
+            is BridgeMessage.OpenDocumentScanner,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
             is BridgeMessage.ShowToast,

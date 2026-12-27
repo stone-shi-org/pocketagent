@@ -32,6 +32,7 @@ class HardwareKeyRouter {
         supportsMultiWindow: Boolean,
         isTerminalFocused: Boolean,
         isLocked: Boolean,
+        isAppLockEnabled: Boolean = false,
         onAction: (HardwareKeyAction) -> Boolean,
     ): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return false
@@ -50,6 +51,7 @@ class HardwareKeyRouter {
             supportsMultiWindow = supportsMultiWindow,
             isTerminalFocused = isTerminalFocused,
             isLocked = isLocked,
+            isAppLockEnabled = isAppLockEnabled,
         ) ?: return false
 
         val handled = onAction(spec.action)
@@ -64,19 +66,22 @@ class HardwareKeyRouter {
         supportsMultiWindow: Boolean,
         isTerminalFocused: Boolean,
         isLocked: Boolean,
+        isAppLockEnabled: Boolean = false,
         onAction: (HardwareKeyAction) -> Boolean,
     ): Boolean = handleAndroidKeyEvent(
         event = composeEvent.nativeKeyEvent,
         supportsMultiWindow = supportsMultiWindow,
         isTerminalFocused = isTerminalFocused,
         isLocked = isLocked,
+        isAppLockEnabled = isAppLockEnabled,
         onAction = onAction,
     )
 
-    /** Builds grouped shortcut entries for Android's `Meta+/` Keyboard Shortcuts overlay. */
+    /** Builds grouped shortcut entries for Android's `Meta+/` Keyboard Shortcuts overlay on tablets & DeX. */
     fun buildKeyboardShortcutGroups(
         supportsMultiWindow: Boolean,
         isLocked: Boolean,
+        isAppLockEnabled: Boolean = false,
     ): List<KeyboardShortcutGroup> {
         if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
             return emptyList()
@@ -87,6 +92,7 @@ class HardwareKeyRouter {
                 group = group,
                 supportsMultiWindow = supportsMultiWindow,
                 isLocked = isLocked,
+                isAppLockEnabled = isAppLockEnabled,
             )
             if (specs.isEmpty()) continue
             val items = specs.mapNotNull { toShortcutInfo(it) }
@@ -100,6 +106,7 @@ class HardwareKeyRouter {
     private fun toCatalogInput(event: KeyEvent): HardwareKeyEventInput? {
         val input: HardwareKeyInput = when (event.keyCode) {
             KeyEvent.KEYCODE_ESCAPE -> HardwareKeyInput.Escape
+            KeyEvent.KEYCODE_SLASH -> HardwareKeyInput.Character("/")
             KeyEvent.KEYCODE_C -> HardwareKeyInput.Character("c")
             KeyEvent.KEYCODE_D -> HardwareKeyInput.Character("d")
             KeyEvent.KEYCODE_Z -> HardwareKeyInput.Character("z")
@@ -125,6 +132,7 @@ class HardwareKeyRouter {
         val keyCode = when (val input = spec.input) {
             HardwareKeyInput.Escape -> KeyEvent.KEYCODE_ESCAPE
             is HardwareKeyInput.Character -> when (input.value.lowercase()) {
+                "/" -> KeyEvent.KEYCODE_SLASH
                 "c" -> KeyEvent.KEYCODE_C
                 "d" -> KeyEvent.KEYCODE_D
                 "z" -> KeyEvent.KEYCODE_Z

@@ -169,4 +169,76 @@ class HardwareKeyCatalogTest {
             ),
         )
     }
+
+    @Test
+    fun buildsAllFourHudGroupsMatchesShortcutHudTriggerAndBlocksWhenLocked() {
+        // Ctrl+/, Meta+/, Ctrl+?, Meta+? all toggle the Shortcut HUD
+        for (ev in listOf(
+            HardwareKeyEventInput(HardwareKeyInput.Character("/"), ctrlPressed = true),
+            HardwareKeyEventInput(HardwareKeyInput.Character("/"), metaPressed = true),
+            HardwareKeyEventInput(HardwareKeyInput.Character("/"), ctrlPressed = true, shiftPressed = true),
+            HardwareKeyEventInput(HardwareKeyInput.Character("/"), metaPressed = true, shiftPressed = true),
+        )) {
+            assertEquals(
+                HardwareKeyAction.ToggleShortcutHud,
+                HardwareKeyCatalog.match(ev, supportsMultiWindow = true)?.action,
+            )
+            assertNull(
+                HardwareKeyCatalog.match(ev, supportsMultiWindow = true, isLocked = true),
+            )
+        }
+
+        // Ctrl+Shift+L locks PocketAgent only when App Lock is enabled
+        val lockEvent = HardwareKeyEventInput(
+            HardwareKeyInput.Character("l"),
+            ctrlPressed = true,
+            shiftPressed = true,
+        )
+        assertNull(HardwareKeyCatalog.match(lockEvent, supportsMultiWindow = true, isAppLockEnabled = false))
+        assertEquals(
+            HardwareKeyAction.LockApp,
+            HardwareKeyCatalog.match(lockEvent, supportsMultiWindow = true, isAppLockEnabled = true)?.action,
+        )
+
+        // Tablet / foldable / DeX HUD renders all 4 groups in order
+        val tabletSections = HardwareKeyCatalog.hudSections(
+            supportsMultiWindow = true,
+            isAppLockEnabled = true,
+            isLocked = false,
+        )
+        assertEquals(
+            listOf(
+                HardwareKeyMenuGroup.POCKET_AGENT,
+                HardwareKeyMenuGroup.NAVIGATION,
+                HardwareKeyMenuGroup.SESSION,
+                HardwareKeyMenuGroup.WINDOW,
+            ),
+            tabletSections.map { it.group },
+        )
+        assertTrue(tabletSections.all { it.entries.isNotEmpty() })
+
+        // Compact phone omits Window group
+        val phoneSections = HardwareKeyCatalog.hudSections(
+            supportsMultiWindow = false,
+            isAppLockEnabled = false,
+            isLocked = false,
+        )
+        assertEquals(
+            listOf(
+                HardwareKeyMenuGroup.POCKET_AGENT,
+                HardwareKeyMenuGroup.NAVIGATION,
+                HardwareKeyMenuGroup.SESSION,
+            ),
+            phoneSections.map { it.group },
+        )
+
+        // Locked HUD returns empty sections
+        assertTrue(
+            HardwareKeyCatalog.hudSections(
+                supportsMultiWindow = true,
+                isAppLockEnabled = true,
+                isLocked = true,
+            ).isEmpty(),
+        )
+    }
 }

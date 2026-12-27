@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity() {
                     widgetCoordinator = app.widgetCoordinator,
                     webCacheManager = app.webCacheManager,
                     hapticsManager = app.hapticsManager,
+                    appSearchIndexManager = app.appSearchIndexManager,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,
@@ -97,15 +98,26 @@ class MainActivity : AppCompatActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val hooks = shellHooks
-        if (hooks != null && !hooks.isShowingNativeModal()) {
-            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
-                event = event,
-                supportsMultiWindow = hooks.supportsMultiWindow(),
-                isTerminalFocused = hooks.isTerminalFocused(),
-                isLocked = app.appLockManager.isLocked,
-                onAction = hooks.handleHardwareAction,
-            )
-            if (handled) return true
+        if (hooks != null) {
+            if (hooks.isShowingShortcutHud() && event.action == KeyEvent.ACTION_DOWN) {
+                val isDismissKey = event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                    (event.keyCode == KeyEvent.KEYCODE_SLASH && (event.isCtrlPressed || event.isMetaPressed))
+                if (isDismissKey) {
+                    hooks.dismissShortcutHud()
+                    return true
+                }
+            }
+            if (!hooks.isShowingNativeModal()) {
+                val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                    event = event,
+                    supportsMultiWindow = hooks.supportsMultiWindow(),
+                    isTerminalFocused = hooks.isTerminalFocused(),
+                    isLocked = app.appLockManager.isLocked,
+                    isAppLockEnabled = app.appLockManager.isEnabled,
+                    onAction = hooks.handleHardwareAction,
+                )
+                if (handled) return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }
@@ -113,15 +125,24 @@ class MainActivity : AppCompatActivity() {
     override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
         if (app.appLockManager.isLocked) return true
         val hooks = shellHooks
-        if (hooks != null && !hooks.isShowingNativeModal()) {
-            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
-                event = event,
-                supportsMultiWindow = hooks.supportsMultiWindow(),
-                isTerminalFocused = hooks.isTerminalFocused(),
-                isLocked = app.appLockManager.isLocked,
-                onAction = hooks.handleHardwareAction,
-            )
-            if (handled) return true
+        if (hooks != null) {
+            if (hooks.isShowingShortcutHud() && event.action == KeyEvent.ACTION_DOWN) {
+                if (event.keyCode == KeyEvent.KEYCODE_SLASH && (event.isCtrlPressed || event.isMetaPressed)) {
+                    hooks.dismissShortcutHud()
+                    return true
+                }
+            }
+            if (!hooks.isShowingNativeModal()) {
+                val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                    event = event,
+                    supportsMultiWindow = hooks.supportsMultiWindow(),
+                    isTerminalFocused = hooks.isTerminalFocused(),
+                    isLocked = app.appLockManager.isLocked,
+                    isAppLockEnabled = app.appLockManager.isEnabled,
+                    onAction = hooks.handleHardwareAction,
+                )
+                if (handled) return true
+            }
         }
         return super.onKeyShortcut(keyCode, event)
     }
@@ -136,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         val groups = hardwareKeyRouter.buildKeyboardShortcutGroups(
             supportsMultiWindow = hooks.supportsMultiWindow(),
             isLocked = app.appLockManager.isLocked,
+            isAppLockEnabled = app.appLockManager.isEnabled,
         )
         data.addAll(groups)
     }

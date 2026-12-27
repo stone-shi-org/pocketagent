@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -83,7 +84,10 @@ fun ServerSwitcherSheet(
     canPostPromotedLiveUpdates: Boolean = false,
     supportsMultiWindow: Boolean = false,
     layoutPostureLabel: String? = null,
+    appSearchEnabled: Boolean = false,
     onOpenNewWindow: (() -> Unit)? = null,
+    onOpenKeyboardShortcuts: (() -> Unit)? = null,
+    onToggleAppSearch: (Boolean) -> Unit = {},
     onSelectServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onEditServer: (ServerProfile) -> Unit,
@@ -155,6 +159,19 @@ fun ServerSwitcherSheet(
                                 onClick = {
                                     onOpenNewWindow()
                                     onDismiss()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenKeyboardShortcuts != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Keyboard,
+                                label = "Keyboard Shortcuts",
+                                enabled = !appLockState.isLocked,
+                                testTag = "switcher.keyboardShortcutsButton",
+                                onClick = {
+                                    onDismiss()
+                                    onOpenKeyboardShortcuts()
                                 },
                             )
                             HorizontalDivider(color = PocketColors.Border)
@@ -489,6 +506,57 @@ fun ServerSwitcherSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            SectionHeader("Device Search")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Index Titles in Device Search",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Stores only saved server names, recent note titles, and project/workspace names in local-only Android AppSearch (zero cloud sync, never bodies, transcripts, prompts, terminal output, or secrets). Wipes immediately on logout, server deletion, or toggle off.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = appSearchEnabled,
+                            onCheckedChange = { requested -> onToggleAppSearch(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.appSearchToggle")
+                                .semantics { contentDescription = "Index Titles in Device Search" },
+                        )
                     }
                 }
             }

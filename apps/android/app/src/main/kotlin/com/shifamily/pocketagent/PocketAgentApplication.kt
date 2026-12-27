@@ -13,6 +13,7 @@ import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
+import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
@@ -69,6 +70,9 @@ class PocketAgentApplication : Application() {
     lateinit var hapticsManager: HapticsManager
         private set
 
+    lateinit var appSearchIndexManager: AppSearchIndexManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
@@ -76,6 +80,7 @@ class PocketAgentApplication : Application() {
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
         appLockManager = AppLockManager(this)
+        appSearchIndexManager = AppSearchIndexManager(this)
         audioFocusManager = AudioFocusManager(this)
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
         liveUpdateNotificationManager = LiveUpdateNotificationManager(
@@ -103,8 +108,8 @@ class PocketAgentApplication : Application() {
         )
         lastRouteStore = LastRouteStore()
 
-        // Immediately abandon AudioFocus, clear Live Updates, redact Glance widgets, and
-        // pause/redact live SSE notifications whenever App Lock engages.
+        // Immediately abandon AudioFocus, clear Live Updates, redact Glance widgets,
+        // gate local AppSearch indexing, and pause/redact live SSE notifications whenever App Lock engages.
         appScope.launch {
             appLockManager.uiState.collect { state ->
                 if (state.isLocked) {
@@ -113,6 +118,13 @@ class PocketAgentApplication : Application() {
                 }
                 nativePushCoordinator.onAppLockChanged(state.isLocked)
                 widgetCoordinator.onAppLockChanged(state.isLocked)
+                appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
+            }
+        }
+
+        appScope.launch {
+            serverStore.state.collect { snapshot ->
+                appSearchIndexManager.syncServerProfiles(snapshot.profiles)
             }
         }
 

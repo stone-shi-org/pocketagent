@@ -96,7 +96,9 @@ dependencies {
   implementation(libs.kotlinx.serialization.json)
 
   // Security, WebView, Custom Tabs, Foldable/Tablet Window Metrics, Jetpack Ink (PA-370),
-  // WorkManager & Jetpack Glance AppWidgets (PA-372)
+  // WorkManager & Jetpack Glance AppWidgets (PA-372), ML Kit Document Scanner & Local AppSearch (PA-376)
+  implementation(libs.androidx.appsearch)
+  implementation(libs.androidx.appsearch.local.storage)
   implementation(libs.androidx.biometric)
   implementation(libs.androidx.browser)
   implementation(libs.androidx.glance.appwidget)
@@ -111,6 +113,7 @@ dependencies {
   implementation(libs.androidx.ink.rendering)
   implementation(libs.androidx.ink.strokes)
   implementation(libs.androidx.input.motionprediction)
+  implementation(libs.mlkit.document.scanner)
   implementation(libs.okhttp)
   implementation(libs.tink.android)
 

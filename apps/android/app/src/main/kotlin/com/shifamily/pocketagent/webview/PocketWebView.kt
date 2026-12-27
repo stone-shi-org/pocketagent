@@ -43,6 +43,8 @@ import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockGatedEvent
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.AppSearchResyncEventPayload
+import com.shifamily.pocketagent.core.AppSearchResyncReason
 import com.shifamily.pocketagent.core.AssetPrefetcher
 import com.shifamily.pocketagent.core.BridgeBootstrapConfig
 import com.shifamily.pocketagent.core.BridgeCapabilities
@@ -52,6 +54,8 @@ import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.BridgeMessageDecoder
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.DocumentScanCancelReason
+import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
@@ -110,6 +114,7 @@ class PocketWebViewController(
     context: Context,
     val shellState: WebShellState,
     private val isLockedProvider: () -> Boolean,
+    private val isSpotlightEnabledProvider: () -> Boolean = { false },
     private val webCacheManager: WebCacheManager? = null,
     private val initialUrlOverride: String? = null,
     private val onDidFinishLoad: (profileId: String, epochMs: Long) -> Unit,
@@ -148,6 +153,7 @@ class PocketWebViewController(
     private var revealRequestSeq: Long = 0L
     private var excludeEdgeSystemGestures: Boolean = false
     private var nativeDockInsetVisible: Boolean = false
+    private var pendingSpotlightResyncReason: AppSearchResyncReason? = null
     private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         applySystemGestureExclusionRects()
     }
@@ -573,6 +579,77 @@ class PocketWebViewController(
         return true
     }
 
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-scan-result` `CustomEvent`
+     * to the active main frame carrying a bounded in-memory PDF or JPEG payload (or cancel reason).
+     */
+    fun dispatchNativeScanResult(payload: DocumentScanResultPayload): Boolean {
+        if (isDestroyed) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-scan-result', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Queues and (when unlocked, enabled, and loaded on the allowed origin) dispatches an
+     * `OriginGuard`-checked `pocketagent:native-spotlight-resync` `CustomEvent` to the web app.
+     */
+    fun requestSpotlightResync(reason: AppSearchResyncReason) {
+        if (isDestroyed) return
+        pendingSpotlightResyncReason = reason
+        flushPendingSpotlightResyncIfNeeded()
+    }
+
+    fun clearPendingSpotlightResync() {
+        pendingSpotlightResyncReason = null
+    }
+
+    fun flushPendingSpotlightResyncIfNeeded(): Boolean {
+        if (isDestroyed) return false
+        if (!isSpotlightEnabledProvider()) {
+            pendingSpotlightResyncReason = null
+            return false
+        }
+        if (isLockedProvider() || !shellState.hasLoadedOnce) return false
+        val reason = pendingSpotlightResyncReason ?: return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        pendingSpotlightResyncReason = null
+        val detailJson = AppSearchResyncEventPayload(reason).toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-spotlight-resync', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
     fun openExternalUrlInCustomTab(urlString: String) {
         if (!AppLockPolicy.allows(AppLockGatedEvent.EXTERNAL_NAVIGATION, isLocked = isLockedProvider())) {
             return
@@ -633,6 +710,7 @@ class PocketWebViewController(
         } else {
             webView.isFocusable = true
             webView.isFocusableInTouchMode = true
+            flushPendingSpotlightResyncIfNeeded()
         }
     }
 
@@ -788,12 +866,14 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase3C(
+            capabilities = BridgeCapabilities.forAndroidPhase3D(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
                 supportsHaptics = true,
                 supportsNativeChrome = true,
+                supportsDocumentScanner = true,
+                supportsSpotlight = true,
             ),
         )
 
@@ -852,10 +932,11 @@ class PocketWebViewController(
                         }
                         onBridgeMessage(decodedMessage)
                     } else if (action == AppLockAction.DEFER_UNTIL_UNLOCKED &&
-                        decodedMessage is BridgeMessage.ShowApprovalBanner
+                        (decodedMessage is BridgeMessage.ShowApprovalBanner ||
+                            decodedMessage is BridgeMessage.SyncSpotlightItems)
                     ) {
-                        // Forward to NativeChromeStore so it enters `deferredQueue` strictly in memory
-                        // without showing UI or triggering haptics until App Lock unlocks.
+                        // Forward strictly in memory so NativeChromeStore / AppSearchIndexManager
+                        // buffers without showing UI, triggering haptics, or writing to disk while locked.
                         onBridgeMessage(decodedMessage)
                     } else if (decodedMessage is BridgeMessage.OpenNativeInkSheet) {
                         // Resolve the caller's pending Promise cleanly without ever opening the sheet under App Lock.
@@ -863,6 +944,14 @@ class PocketWebViewController(
                             NativeInkResultPayload.cancelled(
                                 requestId = decodedMessage.request.requestId,
                                 reason = NativeInkCancelReason.DISMISSED,
+                            ),
+                        )
+                    } else if (decodedMessage is BridgeMessage.OpenDocumentScanner) {
+                        // Resolve the caller's pending Promise cleanly without launching ML Kit while locked.
+                        dispatchNativeScanResult(
+                            DocumentScanResultPayload.cancelled(
+                                requestId = decodedMessage.request.requestId,
+                                reason = DocumentScanCancelReason.LOCKED,
                             ),
                         )
                     }
@@ -1028,6 +1117,7 @@ class PocketWebViewController(
                 onVisitedUrl(profile.id, url)
                 onDidFinishLoad(profile.id, System.currentTimeMillis())
                 scheduleAssetPrefetchIfEligible()
+                flushPendingSpotlightResyncIfNeeded()
             }
             revealAfterFirstPaint()
         }

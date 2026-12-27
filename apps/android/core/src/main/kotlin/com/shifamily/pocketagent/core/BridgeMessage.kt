@@ -101,6 +101,29 @@ data class BridgeCapabilities(
             supportsLiveActivities = supportsLiveActivities,
             supportsHaptics = supportsHaptics,
         ).copy(nativeChrome = supportsNativeChrome)
+
+        /**
+         * Capabilities active in Android Phase 3D (PA-376): adds ML Kit document scanner
+         * (`documentScanner = true`) and opt-in local-only Android AppSearch (`spotlight = true`).
+         */
+        fun forAndroidPhase3D(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+            supportsDocumentScanner: Boolean = true,
+            supportsSpotlight: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase3C(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+            supportsNativeChrome = supportsNativeChrome,
+        ).copy(
+            documentScanner = supportsDocumentScanner,
+            spotlight = supportsSpotlight,
+        )
     }
 }
 
@@ -199,6 +222,8 @@ enum class BridgeMessageKind(val wireType: String) {
     SHOW_APPROVAL_BANNER("showApprovalBanner"),
     DISMISS_APPROVAL_BANNER("dismissApprovalBanner"),
     SYNC_VOICE_STATE("syncVoiceState"),
+    OPEN_DOCUMENT_SCANNER("openDocumentScanner"),
+    SYNC_SPOTLIGHT_ITEMS("syncSpotlightItems"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -279,6 +304,14 @@ sealed class BridgeMessage {
 
     data class SyncVoiceState(val payload: VoiceStateSyncPayload) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_VOICE_STATE
+    }
+
+    data class OpenDocumentScanner(val request: DocumentScanRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_DOCUMENT_SCANNER
+    }
+
+    data class SyncSpotlightItems(val request: AppSearchSyncRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_SPOTLIGHT_ITEMS
     }
 }
 
@@ -741,6 +774,26 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.SyncVoiceState(NativeChromeValidator.decodeSyncVoiceState(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.OPEN_DOCUMENT_SCANNER.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.OpenDocumentScanner(DocumentScannerPolicy.decodeRequest(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SYNC_SPOTLIGHT_ITEMS.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SyncSpotlightItems(AppSearchRequestValidator.decodeRequest(obj)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

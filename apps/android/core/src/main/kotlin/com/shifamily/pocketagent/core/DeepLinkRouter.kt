@@ -221,6 +221,10 @@ object DeepLinkRouter {
 
     fun resolve(deepLink: PocketAgentDeepLink, context: DeepLinkContext): ResolvedRoute? = when (deepLink) {
         is PocketAgentDeepLink.OpenRoute -> resolve(rawRoute = deepLink.rawRoute, context = context, hostId = deepLink.hostId)
+        is PocketAgentDeepLink.OpenSpotlightTarget -> ResolvedRoute(
+            hashRoute = deepLink.target.route,
+            prefersAdjacentWindowOnLargeScreen = isBreakoutHash(deepLink.target.route),
+        )
         is PocketAgentDeepLink.RunQuickAction -> resolve(action = deepLink.action, context = context, hostId = deepLink.hostId)
         PocketAgentDeepLink.OpenSwitcher,
         is PocketAgentDeepLink.PrefillServer,

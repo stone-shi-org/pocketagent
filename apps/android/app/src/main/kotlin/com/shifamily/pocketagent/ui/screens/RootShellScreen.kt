@@ -79,6 +79,8 @@ import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockBuffer
 import com.shifamily.pocketagent.core.DeferredUnlockEvent
 import com.shifamily.pocketagent.core.DeviceLayoutKind
+import com.shifamily.pocketagent.core.DocumentScanCancelReason
+import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
@@ -112,6 +114,8 @@ import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
+import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
+import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
@@ -134,6 +138,8 @@ data class ShellActivityHooks(
     val supportsMultiWindow: () -> Boolean,
     val isTerminalFocused: () -> Boolean,
     val isShowingNativeModal: () -> Boolean,
+    val isShowingShortcutHud: () -> Boolean = { false },
+    val dismissShortcutHud: () -> Unit = {},
 )
 
 /**
@@ -155,6 +161,7 @@ fun RootShellScreen(
     widgetCoordinator: PocketAgentWidgetCoordinator,
     webCacheManager: WebCacheManager,
     hapticsManager: HapticsManager,
+    appSearchIndexManager: AppSearchIndexManager,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -166,6 +173,7 @@ fun RootShellScreen(
     val reducedMotion = rememberReducedMotionEnabled()
     val storeSnapshot by store.state.collectAsState()
     val appLockState by appLockManager.uiState.collectAsState()
+    val appSearchState by appSearchIndexManager.uiState.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
@@ -187,6 +195,7 @@ fun RootShellScreen(
     val downloadBanner by downloadManager.bannerState.collectAsState()
 
     var showingSwitcher by remember { mutableStateOf(false) }
+    var showingShortcutHud by remember { mutableStateOf(false) }
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
     var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
@@ -194,8 +203,17 @@ fun RootShellScreen(
     var pendingEnableLiveConnection by remember { mutableStateOf(false) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
+    var previousActiveProfileId by remember { mutableStateOf<String?>(null) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
+
+    val documentScannerLauncher = rememberDocumentScannerLauncher(
+        activity = activity,
+        isLockedProvider = { appLockManager.isLocked },
+        onResult = { payload ->
+            webControllerRef?.dispatchNativeScanResult(payload)
+        },
+    )
 
     val chromeStore = remember(windowInstanceId) {
         NativeChromeStore(
@@ -401,6 +419,22 @@ fun RootShellScreen(
                 )
             }
 
+            is PocketAgentDeepLink.OpenSpotlightTarget -> {
+                val matchingProfile = store.profiles.firstOrNull {
+                    it.id.equals(link.target.serverId, ignoreCase = true)
+                }
+                if (matchingProfile != null && matchingProfile.id != store.activeProfileId) {
+                    store.select(matchingProfile.id)
+                }
+                val profile = matchingProfile ?: latestActiveProfile ?: return
+                val resolved = DeepLinkRouter.resolve(link, lastRouteStore.contextFor(profile)) ?: return
+                dispatchResolvedRoute(
+                    hashRoute = resolved.hashRoute,
+                    action = resolved.action,
+                    prefersAdjacentWindow = resolved.prefersAdjacentWindowOnLargeScreen,
+                )
+            }
+
             is PocketAgentDeepLink.OpenRoute,
             is PocketAgentDeepLink.RunQuickAction,
             -> {
@@ -490,8 +524,26 @@ fun RootShellScreen(
             }
 
             HardwareKeyAction.OpenServerSwitcher -> {
+                showingShortcutHud = false
                 showingSwitcher = !showingSwitcher
                 true
+            }
+
+            HardwareKeyAction.ToggleShortcutHud -> {
+                showingSwitcher = false
+                showingShortcutHud = !showingShortcutHud
+                true
+            }
+
+            HardwareKeyAction.LockApp -> {
+                if (appLockManager.isEnabled) {
+                    showingShortcutHud = false
+                    showingSwitcher = false
+                    appLockManager.lockIfEnabled()
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
@@ -522,6 +574,7 @@ fun RootShellScreen(
             context = activity,
             shellState = shellState,
             isLockedProvider = { appLockManager.isLocked },
+            isSpotlightEnabledProvider = { appSearchIndexManager.isEnabled },
             webCacheManager = webCacheManager,
             onDidFinishLoad = { profileId, epochMs ->
                 store.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
@@ -548,6 +601,56 @@ fun RootShellScreen(
                         )
                         if (!message.authenticated) {
                             liveUpdateNotificationManager.clearAll()
+                            appSearchIndexManager.handleLogout(latestActiveProfile)
+                        } else {
+                            appSearchIndexManager.handleLogin(
+                                profile = latestActiveProfile,
+                                isLocked = appLockManager.isLocked,
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.SyncSpotlightItems -> {
+                        if (appLockManager.isLocked) {
+                            appSearchIndexManager.deferWebItems(message.request, latestActiveProfile)
+                        } else {
+                            appSearchIndexManager.syncWebItems(
+                                request = message.request,
+                                profile = latestActiveProfile,
+                                isLocked = appLockManager.isLocked,
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.OpenDocumentScanner -> {
+                        val req = message.request
+                        when {
+                            appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativeScanResult(
+                                    DocumentScanResultPayload.cancelled(
+                                        req.requestId,
+                                        DocumentScanCancelReason.LOCKED,
+                                    ),
+                                )
+                            }
+
+                            showingSwitcher ||
+                                showingShortcutHud ||
+                                onboardingMode != null ||
+                                inAppSheetUrl != null ||
+                                activeInkRequest != null ||
+                                documentScannerLauncher.isActive -> {
+                                webControllerRef?.dispatchNativeScanResult(
+                                    DocumentScanResultPayload.cancelled(
+                                        req.requestId,
+                                        DocumentScanCancelReason.BUSY,
+                                    ),
+                                )
+                            }
+
+                            else -> {
+                                documentScannerLauncher.launch(req)
+                            }
                         }
                     }
 
@@ -711,9 +814,12 @@ fun RootShellScreen(
                 isShowingNativeModal = {
                     onboardingMode != null ||
                         showingSwitcher ||
+                        showingShortcutHud ||
                         inAppSheetUrl != null ||
                         activeInkRequest != null
                 },
+                isShowingShortcutHud = { showingShortcutHud },
+                dismissShortcutHud = { showingShortcutHud = false },
             ),
         )
         onDispose {
@@ -747,17 +853,35 @@ fun RootShellScreen(
         }
     }
 
-    // Dismiss active ink sheet and sync Background Live Connection, Live Updates, widgets,
-    // and capture queue counts when active server changes.
+    // Dismiss active ink/scan sheets and sync Background Live Connection, Live Updates, widgets,
+    // AppSearch buffers, and capture queue counts when active server changes.
     LaunchedEffect(activeProfile?.id, activeProfile?.urlString) {
+        val prevId = previousActiveProfileId
+        if (prevId != null && prevId != activeProfile?.id) {
+            appSearchIndexManager.handleServerSwitched(prevId)
+        }
+        previousActiveProfileId = activeProfile?.id
         if (activeInkRequest != null) {
             activeInkRequest = null
         }
+        documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
         chromeStore.resetStateOnLogoutOrServerSwitch()
         liveUpdateNotificationManager.clearAll()
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
         captureQueueCoordinator.onActiveProfileChanged(activeProfile)
         widgetCoordinator.onServerSwitchedOrCleared()
+    }
+
+    LaunchedEffect(appSearchIndexManager, controller) {
+        appSearchIndexManager.resyncEvents.collect { reason ->
+            controller.requestSpotlightResync(reason)
+        }
+    }
+
+    LaunchedEffect(appSearchState.isEnabled, controller) {
+        if (!appSearchState.isEnabled) {
+            controller.clearPendingSpotlightResync()
+        }
     }
 
     // Keep live WebView state cleanly refreshed when a lock-screen/notification Allow/Deny resolves.
@@ -790,10 +914,12 @@ fun RootShellScreen(
                 )
             }
             showingSwitcher = false
+            showingShortcutHud = false
             onboardingMode = null
             inAppSheetUrl = null
             pendingSafSource = null
             shellState.isTerminalFocused = false
+            documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             audioFocusManager.releaseAll()
             chromeStore.applyAudioLease(false)
             downloadManager.cancelAllAndClear()
@@ -816,6 +942,7 @@ fun RootShellScreen(
     // and lets Android show Predictive Back-to-Home cleanly on top-level home routes.
     val hasNativeModal = onboardingMode != null ||
         showingSwitcher ||
+        showingShortcutHud ||
         inAppSheetUrl != null ||
         activeInkRequest != null
     val activeOriginGuard = remember(activeProfile?.urlString) {
@@ -906,7 +1033,7 @@ fun RootShellScreen(
             .fillMaxSize()
             .background(backgroundColor)
             .onPreviewKeyEvent { keyEvent ->
-                if (onboardingMode != null || showingSwitcher || activeInkRequest != null) {
+                if (onboardingMode != null || showingSwitcher || showingShortcutHud || activeInkRequest != null) {
                     false
                 } else {
                     hardwareKeyRouter.handleComposeKeyEvent(
@@ -914,6 +1041,7 @@ fun RootShellScreen(
                         supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
                         isTerminalFocused = shellState.isTerminalFocused,
                         isLocked = appLockManager.isLocked,
+                        isAppLockEnabled = appLockManager.isEnabled,
                         onAction = { action -> handleHardwareAction(action) },
                     )
                 }
@@ -1338,6 +1466,7 @@ fun RootShellScreen(
                         if (cleanupPlan.clearSessionState) {
                             nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
                             captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
+                            appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
                             liveUpdateNotificationManager.clearAll()
                             widgetCoordinator.onServerSwitchedOrCleared()
                             controller.clearSessionCookiesAndState()
@@ -1362,7 +1491,20 @@ fun RootShellScreen(
                 canPostPromotedLiveUpdates = liveUpdateNotificationManager.canPostPromotedNotifications(),
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 layoutPostureLabel = postureLabel,
+                appSearchEnabled = appSearchState.isEnabled,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
+                onOpenKeyboardShortcuts = {
+                    if (!appLockManager.isLocked) {
+                        showingShortcutHud = true
+                    }
+                },
+                onToggleAppSearch = { requested ->
+                    appSearchIndexManager.setEnabled(
+                        enabled = requested,
+                        profiles = store.profiles,
+                        isLocked = appLockManager.isLocked,
+                    )
+                },
                 onSelectServer = { selected ->
                     store.select(selected.id)
                 },
@@ -1378,6 +1520,7 @@ fun RootShellScreen(
                     val wasActive = target.id == store.activeProfileId
                     nativePushCoordinator.onServerDetaching(target)
                     captureQueueCoordinator.onServerDeleted(target)
+                    appSearchIndexManager.handleServerDeleted(target)
                     store.delete(target.id)
                     lastRouteStore.clear(target.id)
                     webCacheManager.evictCacheForProfile(
@@ -1456,6 +1599,15 @@ fun RootShellScreen(
                         )
                     }
                 },
+            )
+        }
+
+        if (showingShortcutHud && !appLockState.isLocked) {
+            KeyboardShortcutHudOverlay(
+                supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                isAppLockEnabled = appLockState.isEnabled,
+                isLocked = appLockState.isLocked,
+                onDismiss = { showingShortcutHud = false },
             )
         }
 

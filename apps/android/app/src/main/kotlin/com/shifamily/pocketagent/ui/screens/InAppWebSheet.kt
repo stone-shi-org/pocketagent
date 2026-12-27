@@ -39,9 +39,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.DocumentScanCancelReason
+import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
@@ -51,6 +54,7 @@ import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
+import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
@@ -84,6 +88,16 @@ fun InAppWebSheet(
     var activeInkRequest by remember(targetUrl) { mutableStateOf<NativeInkRequest?>(null) }
     var sheetControllerRef by remember(targetUrl) { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember(targetUrl) { mutableStateOf<PredictiveBackProgressState?>(null) }
+    val hostActivity = context as? FragmentActivity
+    val documentScannerLauncher = if (hostActivity != null) {
+        rememberDocumentScannerLauncher(
+            activity = hostActivity,
+            isLockedProvider = isLockedProvider,
+            onResult = { payload -> sheetControllerRef?.dispatchNativeScanResult(payload) },
+        )
+    } else {
+        null
+    }
 
     val sheetController = remember(profile.id, targetUrl) {
         PocketWebViewController(
@@ -117,6 +131,32 @@ fun InAppWebSheet(
 
                         else -> {
                             activeInkRequest = req
+                        }
+                    }
+                } else if (message is BridgeMessage.OpenDocumentScanner) {
+                    val req = message.request
+                    val launcher = documentScannerLauncher
+                    when {
+                        isLockedProvider() -> {
+                            sheetControllerRef?.dispatchNativeScanResult(
+                                DocumentScanResultPayload.cancelled(req.requestId, DocumentScanCancelReason.LOCKED),
+                            )
+                        }
+
+                        launcher == null -> {
+                            sheetControllerRef?.dispatchNativeScanResult(
+                                DocumentScanResultPayload.cancelled(req.requestId, DocumentScanCancelReason.UNAVAILABLE),
+                            )
+                        }
+
+                        activeInkRequest != null || launcher.isActive -> {
+                            sheetControllerRef?.dispatchNativeScanResult(
+                                DocumentScanResultPayload.cancelled(req.requestId, DocumentScanCancelReason.BUSY),
+                            )
+                        }
+
+                        else -> {
+                            launcher.launch(req)
                         }
                     }
                 } else if (message is BridgeMessage.Haptic) {

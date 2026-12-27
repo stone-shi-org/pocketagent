@@ -70,6 +70,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DeepLinkRouter
+import com.shifamily.pocketagent.core.DocumentScanCancelReason
+import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
@@ -94,6 +96,7 @@ import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
+import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
@@ -101,6 +104,7 @@ import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.screens.ConnectionBanner
 import com.shifamily.pocketagent.ui.screens.DownloadBanner
+import com.shifamily.pocketagent.ui.screens.KeyboardShortcutHudOverlay
 import com.shifamily.pocketagent.ui.screens.LaunchSkeletonOverlay
 import com.shifamily.pocketagent.ui.screens.LockScreenOverlay
 import com.shifamily.pocketagent.ui.screens.PredictiveBackEdgeIndicator
@@ -185,15 +189,26 @@ class BreakoutActivity : AppCompatActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val hooks = shellHooks
-        if (hooks != null && !hooks.isShowingNativeModal()) {
-            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
-                event = event,
-                supportsMultiWindow = hooks.supportsMultiWindow(),
-                isTerminalFocused = hooks.isTerminalFocused(),
-                isLocked = app.appLockManager.isLocked,
-                onAction = hooks.handleHardwareAction,
-            )
-            if (handled) return true
+        if (hooks != null) {
+            if (hooks.isShowingShortcutHud() && event.action == KeyEvent.ACTION_DOWN) {
+                val isDismissKey = event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                    (event.keyCode == KeyEvent.KEYCODE_SLASH && (event.isCtrlPressed || event.isMetaPressed))
+                if (isDismissKey) {
+                    hooks.dismissShortcutHud()
+                    return true
+                }
+            }
+            if (!hooks.isShowingNativeModal()) {
+                val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                    event = event,
+                    supportsMultiWindow = hooks.supportsMultiWindow(),
+                    isTerminalFocused = hooks.isTerminalFocused(),
+                    isLocked = app.appLockManager.isLocked,
+                    isAppLockEnabled = app.appLockManager.isEnabled,
+                    onAction = hooks.handleHardwareAction,
+                )
+                if (handled) return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }
@@ -201,15 +216,24 @@ class BreakoutActivity : AppCompatActivity() {
     override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
         if (app.appLockManager.isLocked) return true
         val hooks = shellHooks
-        if (hooks != null && !hooks.isShowingNativeModal()) {
-            val handled = hardwareKeyRouter.handleAndroidKeyEvent(
-                event = event,
-                supportsMultiWindow = hooks.supportsMultiWindow(),
-                isTerminalFocused = hooks.isTerminalFocused(),
-                isLocked = app.appLockManager.isLocked,
-                onAction = hooks.handleHardwareAction,
-            )
-            if (handled) return true
+        if (hooks != null) {
+            if (hooks.isShowingShortcutHud() && event.action == KeyEvent.ACTION_DOWN) {
+                if (event.keyCode == KeyEvent.KEYCODE_SLASH && (event.isCtrlPressed || event.isMetaPressed)) {
+                    hooks.dismissShortcutHud()
+                    return true
+                }
+            }
+            if (!hooks.isShowingNativeModal()) {
+                val handled = hardwareKeyRouter.handleAndroidKeyEvent(
+                    event = event,
+                    supportsMultiWindow = hooks.supportsMultiWindow(),
+                    isTerminalFocused = hooks.isTerminalFocused(),
+                    isLocked = app.appLockManager.isLocked,
+                    isAppLockEnabled = app.appLockManager.isEnabled,
+                    onAction = hooks.handleHardwareAction,
+                )
+                if (handled) return true
+            }
         }
         return super.onKeyShortcut(keyCode, event)
     }
@@ -224,6 +248,7 @@ class BreakoutActivity : AppCompatActivity() {
         val groups = hardwareKeyRouter.buildKeyboardShortcutGroups(
             supportsMultiWindow = hooks.supportsMultiWindow(),
             isLocked = app.appLockManager.isLocked,
+            isAppLockEnabled = app.appLockManager.isEnabled,
         )
         data.addAll(groups)
     }
@@ -295,9 +320,19 @@ private fun BreakoutShellScreen(
 
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
+    var showingShortcutHud by remember { mutableStateOf(false) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
+    val appSearchState by app.appSearchIndexManager.uiState.collectAsState()
+
+    val documentScannerLauncher = rememberDocumentScannerLauncher(
+        activity = activity,
+        isLockedProvider = { app.appLockManager.isLocked },
+        onResult = { payload ->
+            webControllerRef?.dispatchNativeScanResult(payload)
+        },
+    )
 
     val chromeStore = remember(windowInstanceId) {
         NativeChromeStore(
@@ -407,6 +442,21 @@ private fun BreakoutShellScreen(
             }
 
             HardwareKeyAction.OpenServerSwitcher -> false
+
+            HardwareKeyAction.ToggleShortcutHud -> {
+                showingShortcutHud = !showingShortcutHud
+                true
+            }
+
+            HardwareKeyAction.LockApp -> {
+                if (app.appLockManager.isEnabled) {
+                    showingShortcutHud = false
+                    app.appLockManager.lockIfEnabled()
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -415,6 +465,7 @@ private fun BreakoutShellScreen(
             context = activity,
             shellState = shellState,
             isLockedProvider = { app.appLockManager.isLocked },
+            isSpotlightEnabledProvider = { app.appSearchIndexManager.isEnabled },
             webCacheManager = app.webCacheManager,
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { profileId, epochMs ->
@@ -424,6 +475,50 @@ private fun BreakoutShellScreen(
                 when (message) {
                     is BridgeMessage.SetAuthenticated -> {
                         chromeStore.setAuthenticated(message.authenticated)
+                        if (message.authenticated) {
+                            app.appSearchIndexManager.handleLogin(profile, isLocked = app.appLockManager.isLocked)
+                        } else {
+                            app.appSearchIndexManager.handleLogout(profile)
+                        }
+                    }
+
+                    is BridgeMessage.SyncSpotlightItems -> {
+                        if (app.appLockManager.isLocked) {
+                            app.appSearchIndexManager.deferWebItems(message.request, profile)
+                        } else {
+                            app.appSearchIndexManager.syncWebItems(
+                                request = message.request,
+                                profile = profile,
+                                isLocked = app.appLockManager.isLocked,
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.OpenDocumentScanner -> {
+                        val req = message.request
+                        when {
+                            app.appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativeScanResult(
+                                    DocumentScanResultPayload.cancelled(
+                                        req.requestId,
+                                        DocumentScanCancelReason.LOCKED,
+                                    ),
+                                )
+                            }
+
+                            activeInkRequest != null || showingShortcutHud || documentScannerLauncher.isActive -> {
+                                webControllerRef?.dispatchNativeScanResult(
+                                    DocumentScanResultPayload.cancelled(
+                                        req.requestId,
+                                        DocumentScanCancelReason.BUSY,
+                                    ),
+                                )
+                            }
+
+                            else -> {
+                                documentScannerLauncher.launch(req)
+                            }
+                        }
                     }
 
                     is BridgeMessage.SyncNavState -> {
@@ -576,7 +671,9 @@ private fun BreakoutShellScreen(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
                 supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
                 isTerminalFocused = { shellState.isTerminalFocused },
-                isShowingNativeModal = { activeInkRequest != null },
+                isShowingNativeModal = { activeInkRequest != null || showingShortcutHud },
+                isShowingShortcutHud = { showingShortcutHud },
+                dismissShortcutHud = { showingShortcutHud = false },
             ),
         )
         onDispose {
@@ -604,6 +701,18 @@ private fun BreakoutShellScreen(
         }
     }
 
+    LaunchedEffect(app.appSearchIndexManager, controller) {
+        app.appSearchIndexManager.resyncEvents.collect { reason ->
+            controller.requestSpotlightResync(reason)
+        }
+    }
+
+    LaunchedEffect(appSearchState.isEnabled, controller) {
+        if (!appSearchState.isEnabled) {
+            controller.clearPendingSpotlightResync()
+        }
+    }
+
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
         chromeStore.setLocked(appLockState.isLocked)
@@ -615,6 +724,8 @@ private fun BreakoutShellScreen(
                     NativeInkResultPayload.cancelled(openInk.requestId, NativeInkCancelReason.DISMISSED),
                 )
             }
+            showingShortcutHud = false
+            documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
             shellState.isTerminalFocused = false
             app.audioFocusManager.releaseAll()
@@ -630,6 +741,7 @@ private fun BreakoutShellScreen(
         appLockState.isLocked,
         shellState.loadError,
         activeInkRequest,
+        showingShortcutHud,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         breakoutOriginGuard,
@@ -638,7 +750,7 @@ private fun BreakoutShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = true,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = activeInkRequest != null,
+            hasNativeModal = activeInkRequest != null || showingShortcutHud,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -648,6 +760,7 @@ private fun BreakoutShellScreen(
         appLockState.isLocked,
         shellState.loadError,
         activeInkRequest,
+        showingShortcutHud,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         breakoutOriginGuard,
@@ -656,7 +769,7 @@ private fun BreakoutShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = true,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = activeInkRequest != null,
+            hasNativeModal = activeInkRequest != null || showingShortcutHud,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -701,7 +814,7 @@ private fun BreakoutShellScreen(
             .fillMaxSize()
             .background(backgroundColor)
             .onPreviewKeyEvent { keyEvent ->
-                if (activeInkRequest != null) {
+                if (activeInkRequest != null || showingShortcutHud) {
                     false
                 } else {
                     hardwareKeyRouter.handleComposeKeyEvent(
@@ -709,6 +822,7 @@ private fun BreakoutShellScreen(
                         supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
                         isTerminalFocused = shellState.isTerminalFocused,
                         isLocked = app.appLockManager.isLocked,
+                        isAppLockEnabled = app.appLockManager.isEnabled,
                         onAction = { action -> handleHardwareAction(action) },
                     )
                 }
@@ -990,6 +1104,15 @@ private fun BreakoutShellScreen(
                         )
                     }
                 },
+            )
+        }
+
+        if (showingShortcutHud && !appLockState.isLocked) {
+            KeyboardShortcutHudOverlay(
+                supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                isAppLockEnabled = appLockState.isEnabled,
+                isLocked = appLockState.isLocked,
+                onDismiss = { showingShortcutHud = false },
             )
         }
 

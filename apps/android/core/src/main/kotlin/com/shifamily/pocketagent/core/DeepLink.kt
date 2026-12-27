@@ -45,6 +45,7 @@ sealed class PocketAgentDeepLink {
     data class PairServer(val urlString: String, val name: String?) : PocketAgentDeepLink()
     data object OpenSwitcher : PocketAgentDeepLink()
     data class OpenRoute(val rawRoute: String, val hostId: String?) : PocketAgentDeepLink()
+    data class OpenSpotlightTarget(val target: AppSearchLaunchTarget) : PocketAgentDeepLink()
     data class RunQuickAction(val action: QuickAction, val hostId: String?) : PocketAgentDeepLink()
 
     companion object {
@@ -98,6 +99,10 @@ sealed class PocketAgentDeepLink {
                 "scan-document", "scandocument", "scan" -> RunQuickAction(QuickAction.SCAN_DOCUMENT, hostParam)
                 "meeting-recorder", "meetingrecorder", "record-meeting", "meeting" ->
                     RunQuickAction(QuickAction.MEETING_RECORDER, hostParam)
+                AppSearchConstants.DEEP_LINK_HOST -> {
+                    val target = AppSearchDomain.parseDeepLinkUri(rawUri) ?: return null
+                    OpenSpotlightTarget(target)
+                }
 
                 "pair" -> parsePair(queryParams)
                 "connect", "add" -> parsePrefill(queryParams)

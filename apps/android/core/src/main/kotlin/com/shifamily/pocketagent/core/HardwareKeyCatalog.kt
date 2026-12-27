@@ -2,8 +2,9 @@ package com.shifamily.pocketagent.core
 
 import kotlinx.serialization.Serializable
 
-/** Native keyboard shortcut menu groups (also surfaced in Android Meta+/ Keyboard Shortcuts HUD). */
+/** Native keyboard shortcut menu groups (surfaced in the in-app HUD and Android Meta+/ helper). */
 enum class HardwareKeyMenuGroup(val title: String) {
+    POCKET_AGENT("PocketAgent"),
     NAVIGATION("Navigation"),
     SESSION("Session"),
     WINDOW("Window"),
@@ -48,6 +49,8 @@ sealed class HardwareKeyAction {
     data object NavigateBack : HardwareKeyAction()
     data object NewWindow : HardwareKeyAction()
     data object OpenServerSwitcher : HardwareKeyAction()
+    data object ToggleShortcutHud : HardwareKeyAction()
+    data object LockApp : HardwareKeyAction()
 }
 
 /** Single closed-catalog shortcut specification shared by Android key handlers and HUD groups. */
@@ -60,6 +63,22 @@ data class HardwareKeyCommandSpec(
     val action: HardwareKeyAction,
     val multiWindowOnly: Boolean = false,
     val terminalFocusedOnly: Boolean = false,
+    val appLockEnabledOnly: Boolean = false,
+    val contextNote: String? = null,
+)
+
+/** Renderable shortcut row for the in-app tablet/foldable/DeX Keyboard Shortcut HUD. */
+data class HardwareKeyHudEntry(
+    val id: String,
+    val title: String,
+    val keycaps: List<String>,
+    val contextNote: String? = null,
+)
+
+/** Grouped section rendered inside the Keyboard Shortcut Discoverability HUD. */
+data class HardwareKeyHudSection(
+    val group: HardwareKeyMenuGroup,
+    val entries: List<HardwareKeyHudEntry>,
 )
 
 /** Platform-neutral representation of a hardware key-down event for pure JVM catalog matching. */
@@ -122,6 +141,26 @@ object HardwareKeyCatalog {
     )
 
     val allSpecs: List<HardwareKeyCommandSpec> = listOf(
+        // PocketAgent
+        HardwareKeyCommandSpec(
+            id = "ctrl-slash",
+            input = HardwareKeyInput.Character("/"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Keyboard Shortcuts",
+            menuGroup = HardwareKeyMenuGroup.POCKET_AGENT,
+            action = HardwareKeyAction.ToggleShortcutHud,
+            contextNote = "Also Meta+/",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-l",
+            input = HardwareKeyInput.Character("l"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Lock PocketAgent",
+            menuGroup = HardwareKeyMenuGroup.POCKET_AGENT,
+            action = HardwareKeyAction.LockApp,
+            appLockEnabledOnly = true,
+        ),
+
         // Navigation
         HardwareKeyCommandSpec(
             id = "ctrl-k",
@@ -138,6 +177,7 @@ object HardwareKeyCatalog {
             discoverabilityTitle = "Reload",
             menuGroup = HardwareKeyMenuGroup.NAVIGATION,
             action = HardwareKeyAction.Reload,
+            contextNote = "Outside terminal (or Meta+R)",
         ),
         HardwareKeyCommandSpec(
             id = "ctrl-shift-s",
@@ -156,7 +196,7 @@ object HardwareKeyCatalog {
             action = HardwareKeyAction.NavigateBack,
         ),
 
-        // Window (tablets and unfolded foldables)
+        // Window (tablets, unfolded foldables, and DeX)
         HardwareKeyCommandSpec(
             id = "ctrl-n",
             input = HardwareKeyInput.Character("n"),
@@ -257,31 +297,99 @@ object HardwareKeyCatalog {
                 ),
             ),
             terminalFocusedOnly = true,
+            contextNote = "Terminal focused",
         ),
     )
 
     private val specsById: Map<String, HardwareKeyCommandSpec> = allSpecs.associateBy { it.id }
 
-    fun specs(supportsMultiWindow: Boolean, isLocked: Boolean = false): List<HardwareKeyCommandSpec> {
+    fun specs(
+        supportsMultiWindow: Boolean,
+        isLocked: Boolean = false,
+        isAppLockEnabled: Boolean = false,
+    ): List<HardwareKeyCommandSpec> {
         if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
             return emptyList()
         }
-        return allSpecs.filter { !it.multiWindowOnly || supportsMultiWindow }
+        return allSpecs.filter {
+            (!it.multiWindowOnly || supportsMultiWindow) &&
+                (!it.appLockEnabledOnly || isAppLockEnabled)
+        }
     }
 
     fun specs(
         group: HardwareKeyMenuGroup,
         supportsMultiWindow: Boolean,
         isLocked: Boolean = false,
+        isAppLockEnabled: Boolean = false,
     ): List<HardwareKeyCommandSpec> =
-        specs(supportsMultiWindow = supportsMultiWindow, isLocked = isLocked)
-            .filter { it.menuGroup == group }
+        specs(
+            supportsMultiWindow = supportsMultiWindow,
+            isLocked = isLocked,
+            isAppLockEnabled = isAppLockEnabled,
+        ).filter { it.menuGroup == group }
 
     fun spec(id: String, isLocked: Boolean = false): HardwareKeyCommandSpec? {
         if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
             return null
         }
         return specsById[id]
+    }
+
+    /** Formats a shortcut's modifier and key tokens for HUD keycap badges. */
+    fun keycapLabels(spec: HardwareKeyCommandSpec): List<String> = buildList {
+        if (HardwareKeyModifier.CTRL in spec.modifiers) add("Ctrl")
+        if (HardwareKeyModifier.META in spec.modifiers) add("Meta")
+        if (HardwareKeyModifier.ALT in spec.modifiers) add("Alt")
+        if (HardwareKeyModifier.SHIFT in spec.modifiers) add("Shift")
+        when (val input = spec.input) {
+            HardwareKeyInput.Escape -> add("Esc")
+            is HardwareKeyInput.Character -> add(
+                if (input.value.length == 1 && input.value[0].isLetter()) {
+                    input.value.uppercase()
+                } else {
+                    input.value
+                },
+            )
+        }
+    }
+
+    /**
+     * Builds ordered HUD sections (`PocketAgent`, `Navigation`, `Session`, `Window`) for the
+     * tablet/foldable/DeX Keyboard Shortcut Discoverability HUD. Strictly empty while locked.
+     */
+    fun hudSections(
+        supportsMultiWindow: Boolean,
+        isAppLockEnabled: Boolean = false,
+        isLocked: Boolean = false,
+    ): List<HardwareKeyHudSection> {
+        if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
+            return emptyList()
+        }
+        val sections = ArrayList<HardwareKeyHudSection>(HardwareKeyMenuGroup.entries.size)
+        for (group in HardwareKeyMenuGroup.entries) {
+            val groupSpecs = specs(
+                group = group,
+                supportsMultiWindow = supportsMultiWindow,
+                isLocked = isLocked,
+                isAppLockEnabled = isAppLockEnabled,
+            )
+            if (groupSpecs.isEmpty()) continue
+            sections.add(
+                HardwareKeyHudSection(
+                    group = group,
+                    entries = groupSpecs.map { spec ->
+                        HardwareKeyHudEntry(
+                            id = spec.id,
+                            title = spec.discoverabilityTitle,
+                            keycaps = keycapLabels(spec),
+                            contextNote = spec.contextNote,
+                        )
+                    },
+                ),
+            )
+        }
+        return sections
     }
 
     /**
@@ -295,6 +403,7 @@ object HardwareKeyCatalog {
         supportsMultiWindow: Boolean,
         isTerminalFocused: Boolean = false,
         isLocked: Boolean = false,
+        isAppLockEnabled: Boolean = false,
     ): HardwareKeyCommandSpec? {
         if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
             return null
@@ -313,10 +422,15 @@ object HardwareKeyCatalog {
             HardwareKeyInput.Escape -> if (noMods) specsById["esc"] else null
 
             is HardwareKeyInput.Character -> when (input.value.lowercase()) {
+                "/" -> if (primaryOnly || primaryShift) specsById["ctrl-slash"] else null
                 "c" -> if (ctrlOnly) specsById["ctrl-c"] else null
                 "d" -> if (ctrlOnly) specsById["ctrl-d"] else null
                 "z" -> if (ctrlOnly) specsById["ctrl-z"] else null
-                "l" -> if (ctrlOnly) specsById["ctrl-l"] else null
+                "l" -> when {
+                    primaryShift && isAppLockEnabled -> specsById["ctrl-shift-l"]
+                    ctrlOnly -> specsById["ctrl-l"]
+                    else -> null
+                }
                 "r" -> when {
                     ctrlOnly && isTerminalFocused -> specsById["ctrl-r-history"]
                     primaryOnly -> specsById["ctrl-r-reload"]
