@@ -1180,6 +1180,7 @@ public struct MacShellWindowView: View {
             showWorktreeManager = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow else { return }
             showGlobalSearch = true
         }
         .onChange(of: activeProfile?.id) { _, _ in
@@ -1192,12 +1193,14 @@ public struct MacShellWindowView: View {
             inspectorStore.clearTransientState()
             showWorktreeManager = false
             worktreeManagerInitialHostID = nil
+            showGlobalSearch = false
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
                 inspectorStore.clearTransientState()
                 showWorktreeManager = false
                 worktreeManagerInitialHostID = nil
+                showGlobalSearch = false
             }
         }
     }

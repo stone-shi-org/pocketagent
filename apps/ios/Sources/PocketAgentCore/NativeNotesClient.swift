@@ -2413,6 +2413,10 @@ public final class NativeNotesBrowserStore: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var isAuthenticated: Bool = true
+    /// Monotonic token bumped when an external launcher (such as Global Search `PA-399`)
+    /// requests re-opening a note path so repeated taps on the same search hit reliably
+    /// re-open the note even when the vault target ID is unchanged.
+    @Published public private(set) var openNoteRequestNonce: UInt64 = 0
 
     public var onUnauthorized: (@MainActor () -> Void)?
 
@@ -2428,6 +2432,11 @@ public final class NativeNotesBrowserStore: ObservableObject {
     ) {
         self.service = service
         self.offlineCache = offlineCache
+    }
+
+    public func bumpOpenNoteRequestNonce() {
+        guard !isLocked else { return }
+        openNoteRequestNonce &+= 1
     }
 
     /// Instant local filtering over vault tree entries + offline cached notes (zero network wait).
@@ -2513,6 +2522,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
         conflictBannerMessage = nil
         statusBannerMessage = nil
         errorMessage = nil
+        openNoteRequestNonce = 0
     }
 
     public func setLocked(_ locked: Bool) {
@@ -2541,6 +2551,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
         conflictBannerMessage = nil
         statusBannerMessage = nil
         errorMessage = nil
+        openNoteRequestNonce = 0
     }
 
     /// Synchronizes an in-memory quick-editor save (`PA-402`) back into the currently

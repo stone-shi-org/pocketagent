@@ -3129,6 +3129,7 @@ public struct RootShellView: View {
             )
             return
         }
+        nativeNotesStore.bumpOpenNoteRequestNonce()
         if fastPathRouter.isFastPathEnabled {
             showingGlobalSearch = false
             globalSearchStore.clearAll()

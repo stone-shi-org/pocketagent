@@ -558,6 +558,9 @@ public final class NativeChatStore: ObservableObject {
     /// Strictly memory-only pending jump target from Global Search (`PA-399`).
     private var pendingJumpTarget: NativeChatJumpTarget?
     private var jumpNonceCounter: UInt64 = 0
+    /// True strictly while a live `NativeChatView` is attached to this store (set in
+    /// `open(target:profile:)` and cleared in `disconnectStreamsForDisappear` / `clearLocalState`).
+    private var isViewAttached: Bool = false
 
     private var effectiveNetworkOnline: Bool {
         networkOnlineProvider?() ?? isNetworkOnline
@@ -718,8 +721,15 @@ public final class NativeChatStore: ObservableObject {
             nonce: jumpNonceCounter
         )
         pendingJumpTarget = jump
-        // If already open on this exact target with loaded timeline, resolve immediately.
-        if activeProfile?.id == profileID, target?.id == targetID, !isLoadingHistory, !timeline.isEmpty {
+        // Only consume immediately when a live `NativeChatView` is currently attached
+        // to this exact target and history has already loaded; otherwise retain
+        // `pendingJumpTarget` so the upcoming `open(target:profile:)` resolves and
+        // highlights it once the reopened view mounts.
+        if isViewAttached,
+           activeProfile?.id == profileID,
+           target?.id == targetID,
+           !isLoadingHistory,
+           !timeline.isEmpty {
             applyPendingJumpTargetIfMatching(profileID: profileID, targetID: targetID)
         }
     }
@@ -834,6 +844,7 @@ public final class NativeChatStore: ObservableObject {
         pendingLaunchInitialPrompt = nil
         pendingJumpTarget = nil
         highlightedTimelineItemID = nil
+        isViewAttached = false
         activeProfile = nil
         target = nil
         timeline = []
@@ -925,6 +936,8 @@ public final class NativeChatStore: ObservableObject {
         if !isLocked {
             persistActiveDraftInMemory()
         }
+        isViewAttached = false
+        highlightedTimelineItemID = nil
         activeConnectionID &+= 1
         attachedStructuredConnectionID = nil
         pendingIdleFlushConnectionID = nil
@@ -1054,6 +1067,7 @@ public final class NativeChatStore: ObservableObject {
 
         activeProfile = profile
         target = newTarget
+        isViewAttached = true
         let sessionKey = NativePromptSessionKey(profileID: profile.id, targetID: newTarget.id)
         let restoredDraft = promptQueueStore.draft(for: sessionKey)
         setDraftTextWithoutPersisting(restoredDraft)

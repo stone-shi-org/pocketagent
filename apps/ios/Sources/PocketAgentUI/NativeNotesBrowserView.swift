@@ -149,7 +149,7 @@ public struct NativeNotesBrowserView: View {
         }
         .preferredColorScheme(.light)
         .accessibilityIdentifier("nativeNotes.browserView")
-        .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? "")") {
+        .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? ""):\(notesStore.openNoteRequestNonce)") {
             guard !appLock.isLocked else { return }
             editorStore.handleVaultScopeChanged(vaultID: vaultID, hostID: hostID)
             await notesStore.openVault(

@@ -260,6 +260,16 @@ public struct MacGlobalSearchView: View {
             store.handleServerSwitched()
             onDismiss()
         }
+        .onChange(of: appState.authLogoutSequence) { _, _ in
+            store.setAuthenticated(false)
+            onDismiss()
+        }
+        .onChange(of: appState.isAuthenticated) { _, authenticated in
+            if !authenticated {
+                store.setAuthenticated(false)
+                onDismiss()
+            }
+        }
         .onDisappear {
             store.clearAll()
         }

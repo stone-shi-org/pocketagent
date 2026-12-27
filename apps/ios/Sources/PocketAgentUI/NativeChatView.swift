@@ -552,6 +552,11 @@ public struct NativeChatView: View {
                     proxy.scrollTo("nativeChat.bottomAnchor", anchor: .bottom)
                 }
             }
+            .onAppear {
+                if let jumpID = chatStore.highlightedTimelineItemID {
+                    proxy.scrollTo(jumpID, anchor: .center)
+                }
+            }
             .onChange(of: chatStore.jumpScrollTick) { _, _ in
                 guard let jumpID = chatStore.highlightedTimelineItemID else { return }
                 withAnimation(.easeInOut(duration: 0.28)) {

@@ -1035,4 +1035,177 @@ final class NativeGlobalSearchTests: XCTestCase {
         XCTAssertEqual(store.transcriptStatus?.state, .backfilling)
         XCTAssertTrue(store.transcriptStatus?.compactStatusNotice?.contains("3 pending") == true)
     }
+
+    // MARK: - 9. Jump-to-Turn Across Reopen & Repeated Note Tap Regression Tests
+
+    private struct StubChatServiceForJump: NativeChatService {
+        let history: [NativeChatEvent]
+
+        func fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) async throws -> [NativeChatEvent] {
+            history
+        }
+
+        func subscribePlannerEvents(
+            profile: ServerProfile,
+            chatID: String,
+            hostID: String?,
+            onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+        ) async throws {}
+
+        func sendPlannerMessage(
+            profile: ServerProfile,
+            chatID: String,
+            hostID: String?,
+            content: String,
+            attachmentIDs: [String],
+            onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+        ) async throws {}
+
+        func queuePlannerMessage(
+            profile: ServerProfile,
+            chatID: String,
+            hostID: String?,
+            content: String,
+            attachmentIDs: [String]
+        ) async throws -> Int { 0 }
+
+        func resolvePlannerApproval(
+            profile: ServerProfile,
+            chatID: String,
+            hostID: String?,
+            approvalID: String,
+            choice: NativeChatApprovalChoice,
+            onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+        ) async throws {}
+
+        func interruptPlannerChat(profile: ServerProfile, chatID: String, hostID: String?) async throws {}
+
+        func resolveSessionPermission(
+            profile: ServerProfile,
+            sessionID: String,
+            hostID: String?,
+            requestID: String,
+            choice: NativeChatApprovalChoice
+        ) async throws {}
+
+        func connectStructuredSession(
+            profile: ServerProfile,
+            sessionID: String,
+            hostID: String?,
+            afterSeq: Int?,
+            epoch: String?,
+            onFrame: @escaping @Sendable (NativeStructuredWSFrame) -> Void,
+            onClosed: @escaping @Sendable (NativeChatError?) -> Void
+        ) async throws -> NativeStructuredSessionSocket {
+            throw NativeChatError.networkError("Unused in jump test")
+        }
+
+        func uploadAttachment(
+            profile: ServerProfile,
+            hostID: String?,
+            fileName: String,
+            mimeType: String,
+            data: Data
+        ) async throws -> String { "att-1" }
+
+        func markRead(profile: ServerProfile, target: FastPathTargetSelection) async {}
+    }
+
+    private struct StubNotesServiceForNonce: NativeNotesService {
+        func fetchVaults(profile: ServerProfile, hostID: String?) async throws -> [NativeNoteVault] { [] }
+        func fetchVaultTree(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeVaultTreeSnapshot {
+            throw NativeNotesError.notConfigured
+        }
+        func readNote(profile: ServerProfile, vaultID: String, vaultName: String?, path: String, hostID: String?) async throws -> NativeNoteDocument {
+            throw NativeNotesError.notConfigured
+        }
+        func toggleTask(profile: ServerProfile, vaultID: String, path: String, line: Int, baseVersion: String, hostID: String?) async -> NativeTaskToggleOutcome {
+            .failed("unused")
+        }
+        func captureQuickBullet(
+            profile: ServerProfile,
+            vaultID: String,
+            text: String,
+            captureID: String,
+            attachmentIDs: [String]?,
+            hostID: String?
+        ) async -> NativeQuickAppendOutcome {
+            .failed("unused")
+        }
+        func searchNotes(profile: ServerProfile, vaultID: String, query: String, hostID: String?) async throws -> [NativeNoteSearchResult] { [] }
+    }
+
+    @MainActor
+    func testJumpToTurnPersistsAcrossDisconnectAndHighlightsOnReopen() async throws {
+        let profile = try makeStandaloneProfile()
+        let history: [NativeChatEvent] = [
+            .userPrompt(id: "u_1", text: "First prompt", attachmentNames: []),
+            .text(id: "t_1", text: "First reply", interim: false),
+            .userPrompt(id: "u_2", text: "Second prompt", attachmentNames: []),
+            .text(id: "t_2", text: "Second reply matching search", interim: false),
+        ]
+        let chatTarget = FastPathTargetSelection.conversation(
+            conversationID: "conv-reopen-1",
+            hostID: nil,
+            title: "Reopen Test Chat",
+            agentDisplayName: "Claude",
+            cwd: "/srv/repo"
+        )
+
+        let chatStore = NativeChatStore(service: StubChatServiceForJump(history: history))
+
+        // 1. Open chat once so timeline & target are populated.
+        await chatStore.open(target: chatTarget, profile: profile)
+        XCTAssertEqual(chatStore.timeline.count, 4)
+        XCTAssertNil(chatStore.highlightedTimelineItemID)
+
+        // 2. Close / dismiss the chat view — timeline remains in store, but view is detached.
+        chatStore.disconnectStreamsForDisappear(targetID: chatTarget.id)
+        XCTAssertEqual(chatStore.timeline.count, 4)
+        XCTAssertNil(chatStore.highlightedTimelineItemID)
+
+        // 3. Request a jump while detached — MUST remain pending (not consumed with no view listening).
+        let tickBeforeJump = chatStore.jumpScrollTick
+        chatStore.requestJumpToTurn(
+            profileID: profile.id,
+            targetID: chatTarget.id,
+            turnIndex: 1,
+            eventID: "t_2"
+        )
+        XCTAssertNil(chatStore.highlightedTimelineItemID)
+        XCTAssertEqual(chatStore.jumpScrollTick, tickBeforeJump)
+
+        // 4. Reopen the same chat — pending jump is now resolved and highlighted.
+        await chatStore.open(target: chatTarget, profile: profile)
+        XCTAssertEqual(chatStore.highlightedTimelineItemID, "msg:t_2")
+        XCTAssertEqual(chatStore.jumpScrollTick, tickBeforeJump + 1)
+
+        // 5. While view IS live/attached, requesting another jump in the same chat resolves immediately.
+        let tickWhileLive = chatStore.jumpScrollTick
+        chatStore.requestJumpToTurn(
+            profileID: profile.id,
+            targetID: chatTarget.id,
+            turnIndex: 0,
+            eventID: "u_1"
+        )
+        XCTAssertEqual(chatStore.highlightedTimelineItemID, "msg:u_1")
+        XCTAssertEqual(chatStore.jumpScrollTick, tickWhileLive + 1)
+    }
+
+    @MainActor
+    func testNoteOpenRequestNonceIncrementsForRepeatedTapsAndObeysAppLock() {
+        let notesStore = NativeNotesBrowserStore(service: StubNotesServiceForNonce())
+        XCTAssertEqual(notesStore.openNoteRequestNonce, 0)
+
+        notesStore.bumpOpenNoteRequestNonce()
+        XCTAssertEqual(notesStore.openNoteRequestNonce, 1)
+
+        notesStore.bumpOpenNoteRequestNonce()
+        XCTAssertEqual(notesStore.openNoteRequestNonce, 2)
+
+        notesStore.setLocked(true)
+        XCTAssertEqual(notesStore.openNoteRequestNonce, 0)
+        notesStore.bumpOpenNoteRequestNonce()
+        XCTAssertEqual(notesStore.openNoteRequestNonce, 0)
+    }
 }
