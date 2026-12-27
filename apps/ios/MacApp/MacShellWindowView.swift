@@ -108,23 +108,25 @@ private enum MacBridgeScriptLoader {
 /// or `isKeyWindow` timing races, keeping `loadedProfileID` in lockstep with
 /// `WKWebView`'s configured `OriginGuard`.
 @MainActor
-final class MacShellWindowBridgeController: ObservableObject {
-    var loadedProfileID: UUID?
-    weak var attachedWindow: NSWindow?
-    @Published var currentURL: URL?
+public final class MacShellWindowBridgeController: ObservableObject {
+    public var loadedProfileID: UUID?
+    public weak var attachedWindow: NSWindow?
+    @Published public var currentURL: URL?
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
     var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
 
-    var isKeyWindow: Bool {
+    public init() {}
+
+    public var isKeyWindow: Bool {
         attachedWindow?.isKeyWindow == true
     }
 
-    func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
+    public func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
         navigateHandler?(payload, fallbackURL, expectedProfileID)
     }
 
     @discardableResult
-    func dispatchDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> Bool {
+    public func dispatchDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> Bool {
         dispatchDiffAskAgentHandler?(payload) ?? false
     }
 }
@@ -483,8 +485,8 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             bridgeController.loadedProfileID = profile.id
             bridgeController.currentURL = webView.url
             urlObservation?.invalidate()
-            urlObservation = webView.observe(\.url, options: [.new]) { [weak self] view, _ in
-                let observedURL = view.url
+            urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, change in
+                let observedURL = change.newValue ?? nil
                 Task { @MainActor [weak self] in
                     self?.bridgeController.currentURL = observedURL
                 }
@@ -508,6 +510,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
             bridgeController.loadedProfileID = profile.id
+            bridgeController.currentURL = targetURL
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
 
             let ucc = webView.configuration.userContentController
@@ -1048,6 +1051,7 @@ public struct MacShellWindowView: View {
                                     showToast(toast)
                                 }
                             )
+                            .id(profile.id)
                             .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
                         }
                     }
@@ -1149,6 +1153,7 @@ public struct MacShellWindowView: View {
                         }
                     }
                 )
+                .id(activeProfile?.id)
                 Divider()
                 HStack {
                     Spacer()

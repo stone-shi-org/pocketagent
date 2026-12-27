@@ -21,8 +21,10 @@ import SwiftUI
 ///   opening same-origin previews into an ephemeral temp directory cleaned on dismiss/logout.
 ///
 /// Strictly memory-only: all diff, file, terminal, and artifact buffers wipe immediately
-/// on logout (`appState.authLogoutSequence` / `isAuthenticated == false`), server switch,
-/// server deletion, or inspector close.
+/// on logout (`appState.authLogoutSequence` / `isAuthenticated == false`), server switch
+/// (`profile.id` change), server deletion, or inspector close. All host/session transitions
+/// route through `MacInspectorSessionState` with monotonic generation tokens so stale or
+/// cross-server responses are strictly discarded.
 public struct MacWorkspaceInspectorView: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject var inspectorStore: WorkspaceInspectorStore
@@ -41,25 +43,9 @@ public struct MacWorkspaceInspectorView: View {
     private let launcherClient: NativeSessionLauncherClient
     private let transport: HeadlessHTTPTransport = URLSessionHeadlessTransport()
 
-    // Strictly in-memory session & diff/artifact state
-    @State private var hosts: [FleetHostItem] = []
-    @State private var selectedHostID: String?
-    @State private var sessions: [FleetSessionItem] = []
-    @State private var shells: [FleetSessionItem] = []
-    @State private var selectedSessionID: String?
-    @State private var selectedSessionKind: DiffViewerTargetKind = .session
-    @State private var diffDocument: GitDiffDocument = .empty
-    @State private var diffCwd: String = ""
-    @State private var diffError: String?
-    @State private var isLoadingDiff: Bool = false
-    @State private var artifacts: [DiffViewerArtifactItem] = []
-    @State private var artifactsError: String?
-    @State private var isLoadingArtifacts: Bool = false
-    @State private var selectedFilePath: String?
-    @State private var selectedCodeLine: Int?
-    @State private var terminalCommandDraft: String = ""
+    // Strictly in-memory session, diff, artifact, and generation state
+    @State private var sessionState: MacInspectorSessionState
     @State private var previewTempDir: URL?
-    @State private var refreshGeneration: UInt64 = 0
 
     public init(
         appState: MacAppState,
@@ -92,39 +78,38 @@ public struct MacWorkspaceInspectorView: View {
                 service: NativeTerminalClient(cookieProvider: cookieProvider)
             )
         )
+        _sessionState = State(initialValue: MacInspectorSessionState(activeProfileID: profile.id))
     }
 
     private var effectiveHostID: String? {
-        guard profile.kind == .hub else { return nil }
-        return selectedHostID
+        sessionState.effectiveHostID(for: profile)
     }
 
     private var activeSessionItem: FleetSessionItem? {
-        guard let sid = selectedSessionID else { return nil }
-        return sessions.first(where: { $0.sessionID == sid })
-            ?? shells.first(where: { $0.sessionID == sid })
+        sessionState.activeSessionItem
     }
 
     private var activeCwd: String? {
-        if !diffCwd.isEmpty { return diffCwd }
-        if let cwd = activeSessionItem?.cwd, !cwd.isEmpty { return cwd }
-        return nil
+        sessionState.activeCwd
     }
 
     private var activeDiffRequest: DiffViewerOpenRequest? {
-        guard let sid = selectedSessionID, NativeChromeValidator.isValidOpaqueID(sid) else { return nil }
+        guard let sid = sessionState.selectedSessionID,
+              NativeChromeValidator.isValidOpaqueID(sid) else {
+            return nil
+        }
         let safeHost = effectiveHostID.flatMap { NativeChromeValidator.isValidOpaqueID($0) ? $0 : nil }
         return DiffViewerOpenRequest(
             sessionId: sid,
             hostId: safeHost,
-            kind: selectedSessionKind,
+            kind: sessionState.selectedSessionKind,
             initialTab: inspectorStore.selectedTab == .artifacts ? .artifacts : .diff
         )
     }
 
     private var activeFileBrowserRequest: FileBrowserOpenRequest? {
-        if let sid = selectedSessionID,
-           selectedSessionKind == .session,
+        if let sid = sessionState.selectedSessionID,
+           sessionState.selectedSessionKind == .session,
            NativeChromeValidator.isValidOpaqueID(sid) {
             return FileBrowserOpenRequest(
                 source: .session(
@@ -142,7 +127,7 @@ public struct MacWorkspaceInspectorView: View {
                     cwd: cwd,
                     hostID: effectiveHostID,
                     name: (cwd as NSString).lastPathComponent,
-                    askAgentSessionID: selectedSessionID,
+                    askAgentSessionID: sessionState.selectedSessionKind == .session ? sessionState.selectedSessionID : nil,
                     askAgentTransport: .structured
                 )
             )
@@ -151,10 +136,7 @@ public struct MacWorkspaceInspectorView: View {
     }
 
     private var matchingWorkspaceShells: [FleetSessionItem] {
-        guard let cwd = activeCwd, !cwd.isEmpty else { return [] }
-        return shells.filter { shell in
-            shell.isLive && shell.cwd == cwd && shell.sessionID != selectedSessionID
-        }
+        sessionState.matchingWorkspaceShells
     }
 
     public var body: some View {
@@ -193,29 +175,35 @@ public struct MacWorkspaceInspectorView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .task(id: "\(profile.id.uuidString):\(bridgeController.currentURL?.absoluteString ?? "")") {
+            if sessionState.activeProfileID != profile.id {
+                wipeAllMemory(nextProfileID: profile.id)
+            }
             guard appState.isAuthenticated else {
-                wipeAllMemory()
+                wipeAllMemory(nextProfileID: profile.id)
                 return
             }
             applyRouteFromWebView(bridgeController.currentURL)
             await refreshSessionsAndActiveTab()
+        }
+        .onChange(of: profile.id) { _, newProfileID in
+            wipeAllMemory(nextProfileID: newProfileID)
         }
         .onChange(of: inspectorStore.selectedTab) { _, _ in
             guard appState.isAuthenticated else { return }
             Task { await refreshActiveTabContent() }
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
-            wipeAllMemory()
+            wipeAllMemory(nextProfileID: profile.id)
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
-                wipeAllMemory()
+                wipeAllMemory(nextProfileID: profile.id)
             } else {
                 Task { await refreshSessionsAndActiveTab() }
             }
         }
         .onDisappear {
-            wipeAllMemory()
+            wipeAllMemory(nextProfileID: nil)
         }
     }
 
@@ -256,25 +244,21 @@ public struct MacWorkspaceInspectorView: View {
 
             if appState.isAuthenticated {
                 HStack(spacing: 6) {
-                    if profile.kind == .hub && !hosts.isEmpty {
+                    if profile.kind == .hub && !sessionState.hosts.isEmpty {
                         Picker(
                             "Host",
                             selection: Binding(
-                                get: { selectedHostID ?? "" },
+                                get: { sessionState.selectedHostID ?? "" },
                                 set: { newHost in
-                                    guard !newHost.isEmpty, newHost != selectedHostID else { return }
-                                    selectedHostID = newHost
-                                    selectedSessionID = nil
-                                    selectedFilePath = nil
-                                    diffDocument = .empty
-                                    diffCwd = ""
-                                    pairedTerminalStore.disconnectAndWipe()
-                                    inspectorStore.clearPairedTerminal()
-                                    Task { await refreshSessionsAndActiveTab() }
+                                    guard !newHost.isEmpty else { return }
+                                    if sessionState.selectHost(newHost) {
+                                        resetPerSessionSubstores()
+                                        Task { await refreshSessionsAndActiveTab() }
+                                    }
                                 }
                             )
                         ) {
-                            ForEach(hosts.filter(\.enabled)) { host in
+                            ForEach(sessionState.hosts.filter(\.enabled)) { host in
                                 Text(host.label).tag(host.id)
                             }
                         }
@@ -283,22 +267,20 @@ public struct MacWorkspaceInspectorView: View {
                         .frame(maxWidth: 130)
                     }
 
-                    if !sessions.isEmpty {
+                    if !sessionState.sessions.isEmpty {
                         Picker(
                             "Session",
                             selection: Binding(
-                                get: { selectedSessionID ?? "" },
+                                get: { sessionState.selectedSessionKind == .session ? (sessionState.selectedSessionID ?? "") : "" },
                                 set: { newID in
                                     guard !newID.isEmpty else { return }
-                                    selectedSessionID = newID
-                                    selectedSessionKind = .session
-                                    selectedFilePath = nil
-                                    diffCwd = ""
-                                    Task { await refreshActiveTabContent() }
+                                    if selectSessionInInspector(sessionID: newID, kind: .session) {
+                                        Task { await refreshActiveTabContent() }
+                                    }
                                 }
                             )
                         ) {
-                            ForEach(sessions) { session in
+                            ForEach(sessionState.sessions) { session in
                                 Text(session.title).tag(session.sessionID)
                             }
                         }
@@ -334,23 +316,29 @@ public struct MacWorkspaceInspectorView: View {
 
     private var diffTabView: some View {
         VStack(spacing: 0) {
-            if let diffError {
+            if let diffError = sessionState.diffError {
                 Label(diffError, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .padding(10)
             }
 
-            if isLoadingDiff && diffDocument.files.isEmpty {
+            if sessionState.isLoadingDiff && sessionState.diffDocument.files.isEmpty {
                 ProgressView("Loading Git diff…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if selectedSessionID == nil {
+            } else if sessionState.selectedSessionID == nil {
                 emptyPlaceholder(
                     icon: "doc.text.magnifyingglass",
                     title: "No Coding Session Selected",
                     detail: "Open or pick a coding session to inspect its live working-tree diff."
                 )
-            } else if diffDocument.files.isEmpty {
+            } else if sessionState.selectedSessionKind == .plannerChat {
+                emptyPlaceholder(
+                    icon: "doc.richtext",
+                    title: "Planner Chat Active",
+                    detail: "Git diffs apply to coding sessions. Switch to Artifacts to inspect planner files."
+                )
+            } else if sessionState.diffDocument.files.isEmpty {
                 emptyPlaceholder(
                     icon: "checkmark.circle",
                     title: "Working Tree Clean",
@@ -360,12 +348,12 @@ public struct MacWorkspaceInspectorView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            Text("\(diffDocument.files.count) file\(diffDocument.files.count == 1 ? "" : "s")")
+                            Text("\(sessionState.diffDocument.files.count) file\(sessionState.diffDocument.files.count == 1 ? "" : "s")")
                                 .font(.caption.weight(.semibold))
-                            Text("+\(diffDocument.totalAdditions)")
+                            Text("+\(sessionState.diffDocument.totalAdditions)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.green)
-                            Text("-\(diffDocument.totalDeletions)")
+                            Text("-\(sessionState.diffDocument.totalDeletions)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.red)
                             Spacer()
@@ -374,14 +362,15 @@ public struct MacWorkspaceInspectorView: View {
                                 .foregroundStyle(.secondary)
                         }
 
-                        ForEach(diffDocument.files) { file in
+                        ForEach(sessionState.diffDocument.files) { file in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(file.newPath)
                                         .font(.caption.monospaced().weight(.semibold))
                                     Spacer()
                                     Button("Open File") {
-                                        selectedFilePath = file.newPath
+                                        sessionState.selectedFilePath = file.newPath
+                                        sessionState.selectedCodeLine = nil
                                         inspectorStore.selectTab(.code)
                                     }
                                     .controlSize(.mini)
@@ -439,12 +428,12 @@ public struct MacWorkspaceInspectorView: View {
 
     @ViewBuilder
     private var filesTabView: some View {
-        if let filePath = selectedFilePath, let req = activeFileBrowserRequest {
+        if let filePath = sessionState.selectedFilePath, let req = activeFileBrowserRequest {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button {
-                        selectedFilePath = nil
-                        selectedCodeLine = nil
+                        sessionState.selectedFilePath = nil
+                        sessionState.selectedCodeLine = nil
                     } label: {
                         Label("Files", systemImage: "chevron.left")
                             .font(.caption.weight(.semibold))
@@ -480,7 +469,7 @@ public struct MacWorkspaceInspectorView: View {
                             ForEach(Array(preview.lines.enumerated()), id: \.offset) { idx, lineText in
                                 let lineNum = idx + 1
                                 Button {
-                                    selectedCodeLine = lineNum
+                                    sessionState.selectedCodeLine = lineNum
                                     askAgentAboutCodeLine(request: req, preview: preview, lineNumber: lineNum, lineText: lineText)
                                 } label: {
                                     HStack(spacing: 8) {
@@ -493,7 +482,7 @@ public struct MacWorkspaceInspectorView: View {
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 1)
-                                    .background(selectedCodeLine == lineNum ? Color.accentColor.opacity(0.22) : Color.clear)
+                                    .background(sessionState.selectedCodeLine == lineNum ? Color.accentColor.opacity(0.22) : Color.clear)
                                 }
                                 .buttonStyle(.plain)
                                 .help("Click to Ask Agent about line \(lineNum) (pre-fills only, never auto-sends)")
@@ -506,8 +495,8 @@ public struct MacWorkspaceInspectorView: View {
                     emptyPlaceholder(icon: "exclamationmark.triangle", title: "Could Not Open File", detail: err)
                 }
             }
-            .task(id: "\(req.id):\(filePath)") {
-                await fileBrowserStore.loadFile(profile: profile, source: req.source, filePath: filePath)
+            .task(id: "\(profile.id.uuidString):\(req.id):\(filePath)") {
+                await fileBrowserStore.openFile(profile: profile, source: req.source, filePath: filePath)
             }
         } else if let req = activeFileBrowserRequest {
             VStack(spacing: 0) {
@@ -536,7 +525,8 @@ public struct MacWorkspaceInspectorView: View {
                     if !trimmedQuery.isEmpty {
                         ForEach(fileBrowserStore.fuzzySearchMatches) { match in
                             Button {
-                                selectedFilePath = match.entry.path
+                                sessionState.selectedFilePath = match.entry.path
+                                sessionState.selectedCodeLine = nil
                             } label: {
                                 Label(match.entry.path, systemImage: "doc.text")
                                     .font(.caption.monospaced())
@@ -551,7 +541,8 @@ public struct MacWorkspaceInspectorView: View {
                                         await fileBrowserStore.loadDirectory(profile: profile, source: req.source, dirPath: entry.path)
                                     }
                                 } else {
-                                    selectedFilePath = entry.path
+                                    sessionState.selectedFilePath = entry.path
+                                    sessionState.selectedCodeLine = nil
                                 }
                             } label: {
                                 Label(entry.name, systemImage: entry.kind == .dir ? "folder.fill" : "doc.text")
@@ -570,7 +561,7 @@ public struct MacWorkspaceInspectorView: View {
                     await fileBrowserStore.loadSearchIndexIfNeeded(profile: profile, source: req.source)
                 }
             }
-            .task(id: req.id) {
+            .task(id: "\(profile.id.uuidString):\(req.id)") {
                 await fileBrowserStore.loadDirectory(profile: profile, source: req.source, dirPath: "", forceRefresh: true)
             }
         } else {
@@ -629,7 +620,7 @@ public struct MacWorkspaceInspectorView: View {
                 .background(Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0))
 
                 HStack(spacing: 6) {
-                    TextField("Send command to shell…", text: $terminalCommandDraft)
+                    TextField("Send command to shell…", text: $sessionState.terminalCommandDraft)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                         .font(.system(size: 12, design: .monospaced))
@@ -648,10 +639,7 @@ public struct MacWorkspaceInspectorView: View {
                 .padding(8)
                 .background(Color(nsColor: .controlBackgroundColor))
             }
-            .onAppear {
-                attachPairedTerminal(binding)
-            }
-            .onChange(of: binding.sessionID) { _, _ in
+            .task(id: "\(profile.id.uuidString):\(binding.hostID ?? ""):\(binding.sessionID)") {
                 attachPairedTerminal(binding)
             }
         } else {
@@ -687,6 +675,7 @@ public struct MacWorkspaceInspectorView: View {
                     }
 
                     Button {
+                        let launchToken = sessionState.currentContentToken(for: profile.id)
                         Task {
                             await inspectorStore.launchPairedShell(
                                 profile: profile,
@@ -694,6 +683,12 @@ public struct MacWorkspaceInspectorView: View {
                                 cwd: cwd,
                                 launcher: launcherClient
                             )
+                            guard sessionState.isContentTokenCurrent(launchToken, activeProfileID: profile.id),
+                                  appState.isAuthenticated else {
+                                pairedTerminalStore.disconnectAndWipe()
+                                inspectorStore.clearPairedTerminal()
+                                return
+                            }
                             if let bound = inspectorStore.pairedTerminal {
                                 attachPairedTerminal(bound)
                             }
@@ -727,23 +722,23 @@ public struct MacWorkspaceInspectorView: View {
 
     private var artifactsTabView: some View {
         VStack(spacing: 0) {
-            if let artifactsError {
+            if let artifactsError = sessionState.artifactsError {
                 Label(artifactsError, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .padding(10)
             }
-            if isLoadingArtifacts && artifacts.isEmpty {
+            if sessionState.isLoadingArtifacts && sessionState.artifacts.isEmpty {
                 ProgressView("Loading session artifacts…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if artifacts.isEmpty {
+            } else if sessionState.artifacts.isEmpty {
                 emptyPlaceholder(
                     icon: "doc.richtext",
                     title: "No Session Artifacts",
                     detail: "Files and previews generated during this session appear here."
                 )
             } else {
-                List(artifacts) { item in
+                List(sessionState.artifacts) { item in
                     HStack(spacing: 8) {
                         Image(systemName: "doc.richtext")
                             .foregroundStyle(Color.accentColor)
@@ -769,83 +764,137 @@ public struct MacWorkspaceInspectorView: View {
         }
     }
 
-    // MARK: - Actions & Loaders
+    // MARK: - Unified Selection, Route Sync & Loaders
+
+    /// Single unified entry point for changing the active session (used by the session picker,
+    /// `applyRouteFromWebView`, and initial default selection). Resets all per-session state
+    /// and substores and bumps generations so late responses can never overwrite the new session.
+    @discardableResult
+    private func selectSessionInInspector(sessionID: String?, kind: DiffViewerTargetKind) -> Bool {
+        let changed = sessionState.selectSession(sessionID: sessionID, kind: kind)
+        if changed {
+            resetPerSessionSubstores()
+        }
+        return changed
+    }
 
     private func applyRouteFromWebView(_ url: URL?) {
-        let parsed = MacInspectorRouteParser.parse(url: url)
-        if let parsedHost = parsed.hostID, profile.kind == .hub {
-            selectedHostID = parsedHost
-        }
-        if let parsedSession = parsed.sessionID, let parsedKind = parsed.kind {
-            selectedSessionID = parsedSession
-            selectedSessionKind = parsedKind
+        let result = sessionState.applyRoute(url: url, profile: profile)
+        if result.requiresSubstoreReset {
+            resetPerSessionSubstores()
         }
     }
 
     private func refreshSessionsAndActiveTab() async {
         guard appState.isAuthenticated else { return }
-        refreshGeneration &+= 1
-        let capturedGen = refreshGeneration
+        let fleetToken = sessionState.beginFleetFetchToken(for: profile.id)
         do {
-            let snapshot = try await fleetClient.fetchHome(profile: profile, selectedHostID: selectedHostID)
-            guard refreshGeneration == capturedGen, appState.isAuthenticated else { return }
-            hosts = snapshot.hosts
-            if profile.kind == .hub {
-                selectedHostID = snapshot.selectedHostID ?? selectedHostID
-            } else {
-                selectedHostID = nil
+            let snapshot = try await fleetClient.fetchHomeSnapshot(
+                profile: profile,
+                selectedHostID: sessionState.selectedHostID
+            )
+            guard sessionState.isFleetTokenCurrent(fleetToken, activeProfileID: profile.id),
+                  appState.isAuthenticated else {
+                return
             }
-            sessions = snapshot.sessions
-            shells = snapshot.shells
-            if selectedSessionID == nil, let first = sessions.first(where: { !$0.isTerminal }) ?? sessions.first {
-                selectedSessionID = first.sessionID
-                selectedSessionKind = .session
+            sessionState.hosts = snapshot.hosts
+            if profile.kind == .hub {
+                if let resolvedHost = snapshot.selectedHostID, resolvedHost != sessionState.selectedHostID {
+                    if sessionState.selectedHostID == nil {
+                        sessionState.selectedHostID = resolvedHost
+                    } else if sessionState.selectHost(resolvedHost) {
+                        resetPerSessionSubstores()
+                    }
+                }
+            } else {
+                sessionState.selectedHostID = nil
+            }
+            sessionState.sessions = snapshot.sessions
+            sessionState.shells = snapshot.shells
+            if sessionState.selectedSessionID == nil,
+               let first = sessionState.sessions.first(where: { !$0.isTerminal }) ?? sessionState.sessions.first {
+                selectSessionInInspector(sessionID: first.sessionID, kind: .session)
             }
         } catch {
+            guard sessionState.isFleetTokenCurrent(fleetToken, activeProfileID: profile.id) else { return }
             // Keep inspector usable even if home summary failed transiently.
         }
+        guard sessionState.activeProfileID == profile.id, appState.isAuthenticated else { return }
         await refreshActiveTabContent()
     }
 
     private func refreshActiveTabContent() async {
         guard appState.isAuthenticated else { return }
-        let capturedGen = refreshGeneration
+        let contentToken = sessionState.beginContentFetchToken(for: profile.id)
         switch inspectorStore.selectedTab {
         case .diff, .artifacts:
             guard let req = activeDiffRequest else {
-                diffDocument = .empty
-                artifacts = []
+                sessionState.diffDocument = .empty
+                sessionState.diffCwd = ""
+                sessionState.artifacts = []
+                sessionState.isLoadingDiff = false
+                sessionState.isLoadingArtifacts = false
                 return
             }
-            isLoadingDiff = req.kind == .session
-            isLoadingArtifacts = true
-            diffError = nil
-            artifactsError = nil
+            sessionState.diffError = nil
+            sessionState.artifactsError = nil
             if req.kind == .session {
+                sessionState.isLoadingDiff = true
                 do {
                     let dto = try await diffClient.fetchDiff(profile: profile, request: req, maxChars: 120_000)
-                    guard refreshGeneration == capturedGen, appState.isAuthenticated else { return }
-                    diffCwd = dto.cwd
-                    diffDocument = GitDiffParser.parse(dto.diff, statusFiles: dto.files, serverTruncated: dto.truncated)
+                    guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+                          appState.isAuthenticated else {
+                        return
+                    }
+                    sessionState.diffCwd = dto.cwd
+                    sessionState.diffDocument = GitDiffParser.parse(
+                        dto.diff,
+                        statusFiles: dto.files,
+                        serverTruncated: dto.truncated
+                    )
                 } catch {
-                    guard refreshGeneration == capturedGen else { return }
-                    diffError = error.localizedDescription
+                    guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id) else {
+                        return
+                    }
+                    sessionState.diffError = error.localizedDescription
                 }
+                guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id) else {
+                    return
+                }
+                sessionState.isLoadingDiff = false
+            } else {
+                sessionState.diffDocument = .empty
+                sessionState.diffCwd = ""
+                sessionState.isLoadingDiff = false
             }
+
+            sessionState.isLoadingArtifacts = true
             do {
                 let res = try await diffClient.fetchArtifacts(profile: profile, request: req)
-                guard refreshGeneration == capturedGen, appState.isAuthenticated else { return }
-                artifacts = res.items
+                guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+                      appState.isAuthenticated else {
+                    return
+                }
+                sessionState.artifacts = res.items
             } catch {
-                guard refreshGeneration == capturedGen else { return }
-                artifactsError = error.localizedDescription
+                guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id) else {
+                    return
+                }
+                sessionState.artifactsError = error.localizedDescription
             }
-            isLoadingDiff = false
-            isLoadingArtifacts = false
+            guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id) else {
+                return
+            }
+            sessionState.isLoadingArtifacts = false
 
         case .code:
             if let req = activeFileBrowserRequest {
-                await fileBrowserStore.loadDirectory(profile: profile, source: req.source, dirPath: fileBrowserStore.currentDirPath, forceRefresh: true)
+                await fileBrowserStore.loadDirectory(
+                    profile: profile,
+                    source: req.source,
+                    dirPath: fileBrowserStore.currentDirPath,
+                    forceRefresh: true
+                )
             }
 
         case .terminal:
@@ -929,19 +978,20 @@ public struct MacWorkspaceInspectorView: View {
             profile: profile,
             sessionID: binding.sessionID,
             hostID: binding.hostID,
-            initialTitle: binding.title,
+            title: binding.title,
             agentDisplayName: "Shell",
             cwd: binding.cwd,
+            isLive: true,
             adopted: binding.adopted,
             skipPermissionsEnabled: binding.skipPermissionsEnabled
         )
     }
 
     private func sendTerminalCommandDraft() {
-        let cmd = terminalCommandDraft
+        let cmd = sessionState.terminalCommandDraft
         guard !cmd.isEmpty else { return }
         if pairedTerminalStore.sendInput(cmd + "\r") {
-            terminalCommandDraft = ""
+            sessionState.terminalCommandDraft = ""
         }
     }
 
@@ -950,9 +1000,10 @@ public struct MacWorkspaceInspectorView: View {
               let originGuard = OriginGuard(allowedURLString: profile.urlString),
               let url = URL(string: item.fileURLString),
               originGuard.isSameOriginNavigation(url: url) else {
-            artifactsError = "Refused cross-origin or invalid artifact URL."
+            sessionState.artifactsError = "Refused cross-origin or invalid artifact URL."
             return
         }
+        let previewToken = sessionState.currentContentToken(for: profile.id)
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -961,8 +1012,12 @@ public struct MacWorkspaceInspectorView: View {
         }
         do {
             let (data, http) = try await transport.data(for: req, originGuard: originGuard)
-            guard (200...299).contains(http.statusCode), appState.isAuthenticated else {
-                artifactsError = "Artifact fetch returned HTTP \(http.statusCode)."
+            guard sessionState.isContentTokenCurrent(previewToken, activeProfileID: profile.id),
+                  appState.isAuthenticated else {
+                return
+            }
+            guard (200...299).contains(http.statusCode) else {
+                sessionState.artifactsError = "Artifact fetch returned HTTP \(http.statusCode)."
                 return
             }
             cleanupPreviewTempDir()
@@ -975,7 +1030,10 @@ public struct MacWorkspaceInspectorView: View {
             previewTempDir = dir
             NSWorkspace.shared.open(dest)
         } catch {
-            artifactsError = error.localizedDescription
+            guard sessionState.isContentTokenCurrent(previewToken, activeProfileID: profile.id) else {
+                return
+            }
+            sessionState.artifactsError = error.localizedDescription
         }
     }
 
@@ -986,25 +1044,16 @@ public struct MacWorkspaceInspectorView: View {
         }
     }
 
-    private func wipeAllMemory() {
-        refreshGeneration &+= 1
-        hosts = []
-        selectedHostID = nil
-        sessions = []
-        shells = []
-        selectedSessionID = nil
-        diffDocument = .empty
-        diffCwd = ""
-        diffError = nil
-        artifacts = []
-        artifactsError = nil
-        selectedFilePath = nil
-        selectedCodeLine = nil
-        terminalCommandDraft = ""
+    private func resetPerSessionSubstores() {
         fileBrowserStore.clearAll()
         pairedTerminalStore.disconnectAndWipe()
         inspectorStore.clearPairedTerminal()
         cleanupPreviewTempDir()
+    }
+
+    private func wipeAllMemory(nextProfileID: UUID? = nil) {
+        sessionState.wipeAll(nextProfileID: nextProfileID)
+        resetPerSessionSubstores()
     }
 
     private func emptyPlaceholder(icon: String, title: String, detail: String) -> some View {

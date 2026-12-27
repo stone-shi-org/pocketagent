@@ -1001,4 +1001,183 @@ final class WorkspaceSplitAndWorktreeTests: XCTestCase {
         XCTAssertNil(badID.sessionID)
         XCTAssertNil(badID.diffRequest)
     }
+
+    // MARK: - PA-401 Round 2 Regressions: MacInspectorSessionState Wipe, Route Reset & Stale Tokens
+
+    func testMacInspectorSessionStateWipesEverythingOnServerSwitchAndRejectsLateResponses() throws {
+        let profileA = try ServerProfile(name: "Server A", urlString: "https://server-a.example.com", kind: .hub)
+        let profileB = try ServerProfile(name: "Server B", urlString: "https://server-b.example.com", kind: .standalone)
+
+        var state = MacInspectorSessionState(activeProfileID: profileA.id)
+        state.hosts = [FleetHostItem(id: "hostA", label: "Host A", online: true)]
+        state.selectHost("hostA")
+        state.sessions = [
+            FleetSessionItem(
+                sessionID: "sess-a1",
+                hostID: "hostA",
+                title: "Session A1",
+                agent: "claude",
+                agentDisplayName: "Claude",
+                cwd: "/src/repo-a",
+                workspaceLabel: "~/src/repo-a",
+                transport: .structured,
+                status: "running",
+                isLive: true,
+                isBusy: false
+            ),
+        ]
+        state.selectSession(sessionID: "sess-a1", kind: .session)
+        let fleetTokenA = state.beginFleetFetchToken(for: profileA.id)
+        let contentTokenA = state.beginContentFetchToken(for: profileA.id)
+        state.diffCwd = "/src/repo-a"
+        state.diffDocument = GitDiffParser.parse("diff --git a/a.swift b/a.swift\n--- a/a.swift\n+++ b/a.swift\n@@ -1 +1 @@\n-old\n+new\n")
+        state.artifacts = [
+            DiffViewerArtifactItem(
+                name: "plan.md",
+                size: 128,
+                modifiedAtMs: 1000,
+                kind: "markdown",
+                fileURLString: "https://server-a.example.com/api/sessions/sess-a1/artifacts/plan.md"
+            ),
+        ]
+        state.selectedFilePath = "a.swift"
+        state.selectedCodeLine = 12
+        state.terminalCommandDraft = "git status"
+
+        XCTAssertTrue(state.isFleetTokenCurrent(fleetTokenA, activeProfileID: profileA.id))
+        XCTAssertTrue(state.isContentTokenCurrent(contentTokenA, activeProfileID: profileA.id))
+        XCTAssertEqual(state.activeCwd, "/src/repo-a")
+
+        // Switch from Server A to Server B: EVERYTHING wipes and Server A's in-flight tokens become invalid.
+        state.wipeAll(nextProfileID: profileB.id)
+        XCTAssertEqual(state.activeProfileID, profileB.id)
+        XCTAssertTrue(state.hosts.isEmpty)
+        XCTAssertNil(state.selectedHostID)
+        XCTAssertTrue(state.sessions.isEmpty)
+        XCTAssertTrue(state.shells.isEmpty)
+        XCTAssertNil(state.selectedSessionID)
+        XCTAssertEqual(state.diffDocument, .empty)
+        XCTAssertEqual(state.diffCwd, "")
+        XCTAssertNil(state.activeCwd)
+        XCTAssertTrue(state.artifacts.isEmpty)
+        XCTAssertNil(state.selectedFilePath)
+        XCTAssertNil(state.selectedCodeLine)
+        XCTAssertEqual(state.terminalCommandDraft, "")
+        XCTAssertFalse(state.isFleetTokenCurrent(fleetTokenA, activeProfileID: profileB.id))
+        XCTAssertFalse(state.isContentTokenCurrent(contentTokenA, activeProfileID: profileB.id))
+
+        // Cross-origin URL left over from Server A must be ignored on Server B.
+        let crossOriginResult = state.applyRoute(
+            url: URL(string: "https://server-a.example.com/#/h/hostA/s/sess-a1"),
+            profile: profileB
+        )
+        XCTAssertFalse(crossOriginResult.requiresSubstoreReset)
+        XCTAssertNil(state.selectedSessionID)
+        XCTAssertNil(state.selectedHostID)
+    }
+
+    func testMacInspectorSessionStateRouteAndPickerSessionChangeResetDiffCwdPlannerAndLateResponses() throws {
+        let profile = try ServerProfile(name: "Local", urlString: "https://srv.example.com", kind: .standalone)
+        var state = MacInspectorSessionState(activeProfileID: profile.id)
+        state.sessions = [
+            FleetSessionItem(
+                sessionID: "sess-1",
+                title: "Repo One",
+                agent: "claude",
+                agentDisplayName: "Claude",
+                cwd: "/src/repo-one",
+                workspaceLabel: "~/src/repo-one",
+                transport: .structured,
+                status: "running",
+                isLive: true,
+                isBusy: false
+            ),
+            FleetSessionItem(
+                sessionID: "sess-2",
+                title: "Repo Two",
+                agent: "codex",
+                agentDisplayName: "Codex",
+                cwd: "/src/repo-two",
+                workspaceLabel: "~/src/repo-two",
+                transport: .structured,
+                status: "running",
+                isLive: true,
+                isBusy: false
+            ),
+        ]
+
+        // 1. Open Session 1 via WebView route and populate diff/files/artifacts.
+        let r1 = state.applyRoute(url: URL(string: "https://srv.example.com/#/s/sess-1"), profile: profile)
+        XCTAssertTrue(r1.didChangeSession)
+        XCTAssertTrue(r1.requiresSubstoreReset)
+        let tokenSession1 = state.beginContentFetchToken(for: profile.id)
+        state.diffCwd = "/src/repo-one"
+        state.diffDocument = GitDiffParser.parse("diff --git a/one.swift b/one.swift\n--- a/one.swift\n+++ b/one.swift\n@@ -1 +1 @@\n-a\n+b\n")
+        state.artifacts = [
+            DiffViewerArtifactItem(
+                name: "report.md",
+                size: 42,
+                modifiedAtMs: 2000,
+                kind: "markdown",
+                fileURLString: "https://srv.example.com/api/sessions/sess-1/artifacts/report.md"
+            ),
+        ]
+        state.selectedFilePath = "one.swift"
+        state.selectedCodeLine = 5
+        XCTAssertEqual(state.activeCwd, "/src/repo-one")
+
+        // Re-applying identical route does NOT needlessly wipe state.
+        let r1Again = state.applyRoute(url: URL(string: "https://srv.example.com/#/s/sess-1"), profile: profile)
+        XCTAssertFalse(r1Again.requiresSubstoreReset)
+        XCTAssertEqual(state.selectedFilePath, "one.swift")
+        XCTAssertTrue(state.isContentTokenCurrent(tokenSession1, activeProfileID: profile.id))
+
+        // 2. Navigate in WebView to Session 2: resets diffCwd, diff, artifacts, selectedFilePath,
+        // bumps generation so Session 1's late response is rejected, and activeCwd resolves to Repo Two (NOT Repo One).
+        let r2 = state.applyRoute(url: URL(string: "https://srv.example.com/#/s/sess-2"), profile: profile)
+        XCTAssertTrue(r2.didChangeSession)
+        XCTAssertTrue(r2.requiresSubstoreReset)
+        XCTAssertEqual(state.selectedSessionID, "sess-2")
+        XCTAssertEqual(state.diffCwd, "")
+        XCTAssertEqual(state.diffDocument, .empty)
+        XCTAssertTrue(state.artifacts.isEmpty)
+        XCTAssertNil(state.selectedFilePath)
+        XCTAssertNil(state.selectedCodeLine)
+        XCTAssertEqual(state.activeCwd, "/src/repo-two", "activeCwd must use Session 2's cwd, never Session 1's stale diffCwd")
+        XCTAssertFalse(state.isContentTokenCurrent(tokenSession1, activeProfileID: profile.id))
+
+        // 3. Populate Session 2 diff, then navigate in WebView to a Planner Chat:
+        // diffDocument and diffCwd must be cleared immediately so Session 2's diff never stays on screen.
+        let tokenSession2 = state.beginContentFetchToken(for: profile.id)
+        state.diffCwd = "/src/repo-two"
+        state.diffDocument = GitDiffParser.parse("diff --git a/two.swift b/two.swift\n--- a/two.swift\n+++ b/two.swift\n@@ -1 +1 @@\n-x\n+y\n")
+        state.selectedFilePath = "two.swift"
+
+        let rPlanner = state.applyRoute(url: URL(string: "https://srv.example.com/#/planner/chat-9"), profile: profile)
+        XCTAssertTrue(rPlanner.didChangeSession)
+        XCTAssertTrue(rPlanner.requiresSubstoreReset)
+        XCTAssertEqual(state.selectedSessionID, "chat-9")
+        XCTAssertEqual(state.selectedSessionKind, .plannerChat)
+        XCTAssertEqual(state.diffDocument, .empty, "Switching to a planner chat must clear the previous coding session's diff")
+        XCTAssertEqual(state.diffCwd, "")
+        XCTAssertNil(state.activeCwd, "Planner chats must not expose a previous coding session's cwd")
+        XCTAssertNil(state.selectedFilePath)
+        XCTAssertFalse(state.isContentTokenCurrent(tokenSession2, activeProfileID: profile.id))
+
+        // 4. Manual session picker change uses the exact same selectSession() path and invalidates late responses.
+        let tokenPlanner = state.beginContentFetchToken(for: profile.id)
+        let changedByPicker = state.selectSession(sessionID: "sess-1", kind: .session)
+        XCTAssertTrue(changedByPicker)
+        XCTAssertEqual(state.selectedSessionID, "sess-1")
+        XCTAssertEqual(state.selectedSessionKind, .session)
+        XCTAssertFalse(state.isContentTokenCurrent(tokenPlanner, activeProfileID: profile.id))
+
+        // 5. Tab refresh bumps contentGeneration without cancelling an in-flight fleet snapshot fetch.
+        let fleetToken = state.beginFleetFetchToken(for: profile.id)
+        let firstTabToken = state.beginContentFetchToken(for: profile.id)
+        let secondTabToken = state.beginContentFetchToken(for: profile.id)
+        XCTAssertTrue(state.isFleetTokenCurrent(fleetToken, activeProfileID: profile.id))
+        XCTAssertFalse(state.isContentTokenCurrent(firstTabToken, activeProfileID: profile.id))
+        XCTAssertTrue(state.isContentTokenCurrent(secondTabToken, activeProfileID: profile.id))
+    }
 }

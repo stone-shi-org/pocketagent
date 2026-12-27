@@ -242,6 +242,10 @@ public struct MacWorktreeManagerView: View {
         .onChange(of: store.availableAgents) { _, _ in
             syncSelectedAgentWithLoadedCatalog()
         }
+        .onChange(of: profile?.id) { _, _ in
+            showCreateForm = false
+            store.handleServerSwitched()
+        }
         .onChange(of: appState.authLogoutSequence) { _, _ in
             showCreateForm = false
             store.setAuthenticated(false)

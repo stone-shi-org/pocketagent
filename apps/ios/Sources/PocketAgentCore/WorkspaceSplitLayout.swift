@@ -576,3 +576,260 @@ public enum MacInspectorRouteParser {
         NativeChromeValidator.isValidOpaqueID(value) && !value.contains("..")
     }
 }
+
+// MARK: - macOS Inspector Session & Generation State Machine (PA-401 Round 2)
+
+/// Snapshot token capturing the exact inspector scope `(profile, host, session, kind)`
+/// and monotonic generation counter at the moment an async request starts, so any late
+/// response arriving after a server switch, host switch, session change, tab change,
+/// or logout is strictly discarded.
+public struct MacInspectorFetchToken: Equatable, Hashable, Sendable {
+    public let generation: UInt64
+    public let profileID: UUID
+    public let hostID: String?
+    public let sessionID: String?
+    public let sessionKind: DiffViewerTargetKind
+
+    public init(
+        generation: UInt64,
+        profileID: UUID,
+        hostID: String?,
+        sessionID: String?,
+        sessionKind: DiffViewerTargetKind
+    ) {
+        self.generation = generation
+        self.profileID = profileID
+        self.hostID = hostID
+        self.sessionID = sessionID
+        self.sessionKind = sessionKind
+    }
+}
+
+/// Outcome of applying a `WKWebView` URL to `MacInspectorSessionState`.
+public struct MacInspectorRouteApplyResult: Equatable, Sendable {
+    public let didChangeHost: Bool
+    public let didChangeSession: Bool
+
+    public var requiresSubstoreReset: Bool {
+        didChangeHost || didChangeSession
+    }
+
+    public static let unchanged = MacInspectorRouteApplyResult(
+        didChangeHost: false,
+        didChangeSession: false
+    )
+
+    public init(didChangeHost: Bool, didChangeSession: Bool) {
+        self.didChangeHost = didChangeHost
+        self.didChangeSession = didChangeSession
+    }
+}
+
+/// Pure Foundation-only state machine for `MacWorkspaceInspectorView` enforcing:
+/// 1. Full memory wipe on server switch (`wipeAll(nextProfileID:)`), logout, or close.
+/// 2. Unified per-session reset (`selectSession(sessionID:kind:)`) used by BOTH the
+///    manual session picker AND WebView route sync (`applyRoute(url:profile:)`), ensuring
+///    `diffCwd`, `diffDocument`, `artifacts`, `selectedFilePath`, and `selectedCodeLine`
+///    never leak from the previous session (including coding session -> planner chat).
+/// 3. Monotonic generation counters (`fleetGeneration`, `contentGeneration`) bumped on
+///    every scope/selection/fetch change so late async responses are strictly discarded.
+public struct MacInspectorSessionState: Equatable, Sendable {
+    public var activeProfileID: UUID?
+    public var hosts: [FleetHostItem] = []
+    public var selectedHostID: String?
+    public var sessions: [FleetSessionItem] = []
+    public var shells: [FleetSessionItem] = []
+    public var selectedSessionID: String?
+    public var selectedSessionKind: DiffViewerTargetKind = .session
+    public var diffDocument: GitDiffDocument = .empty
+    public var diffCwd: String = ""
+    public var diffError: String?
+    public var isLoadingDiff: Bool = false
+    public var artifacts: [DiffViewerArtifactItem] = []
+    public var artifactsError: String?
+    public var isLoadingArtifacts: Bool = false
+    public var selectedFilePath: String?
+    public var selectedCodeLine: Int?
+    public var terminalCommandDraft: String = ""
+
+    /// Bumped on every server switch, host switch, session switch, wipe, or fleet refresh.
+    public private(set) var fleetGeneration: UInt64 = 0
+    /// Bumped on every server switch, host switch, session switch, wipe, or tab content refresh.
+    public private(set) var contentGeneration: UInt64 = 0
+
+    public init(activeProfileID: UUID? = nil) {
+        self.activeProfileID = activeProfileID
+    }
+
+    public func effectiveHostID(for profile: ServerProfile) -> String? {
+        guard profile.kind == .hub else { return nil }
+        return selectedHostID
+    }
+
+    public var activeSessionItem: FleetSessionItem? {
+        guard selectedSessionKind == .session, let sid = selectedSessionID else { return nil }
+        return sessions.first(where: { $0.sessionID == sid })
+            ?? shells.first(where: { $0.sessionID == sid })
+    }
+
+    /// Active workspace directory for the currently selected coding session.
+    /// Returns `nil` for planner chats and never retains a previous session's `diffCwd`
+    /// because `selectSession` unconditionally resets `diffCwd`.
+    public var activeCwd: String? {
+        guard selectedSessionKind == .session else { return nil }
+        if !diffCwd.isEmpty { return diffCwd }
+        if let cwd = activeSessionItem?.cwd, !cwd.isEmpty { return cwd }
+        return nil
+    }
+
+    public var matchingWorkspaceShells: [FleetSessionItem] {
+        guard let cwd = activeCwd, !cwd.isEmpty else { return [] }
+        return shells.filter { shell in
+            shell.isLive && shell.cwd == cwd && shell.sessionID != selectedSessionID
+        }
+    }
+
+    /// Clears ALL server, host, session, diff, artifact, file, and terminal draft state
+    /// and bumps both generation counters so any in-flight responses are discarded.
+    public mutating func wipeAll(nextProfileID: UUID? = nil) {
+        fleetGeneration &+= 1
+        contentGeneration &+= 1
+        activeProfileID = nextProfileID
+        hosts = []
+        selectedHostID = nil
+        sessions = []
+        shells = []
+        resetPerSessionFields(sessionID: nil, kind: .session)
+    }
+
+    /// Switches Hub target host, clearing sessions/shells and all per-session state,
+    /// and bumping both generation counters. Returns `true` if host changed.
+    @discardableResult
+    public mutating func selectHost(_ newHostID: String?) -> Bool {
+        guard selectedHostID != newHostID else { return false }
+        fleetGeneration &+= 1
+        contentGeneration &+= 1
+        selectedHostID = newHostID
+        sessions = []
+        shells = []
+        resetPerSessionFields(sessionID: nil, kind: .session)
+        return true
+    }
+
+    /// Unified session transition used by BOTH the session picker and `applyRoute`.
+    /// Resets every per-session field (`diffCwd`, `diffDocument`, `artifacts`,
+    /// `selectedFilePath`, `selectedCodeLine`, errors, loading flags, terminal draft)
+    /// and bumps both generation counters so late responses for the previous session
+    /// cannot overwrite the newly selected session.
+    ///
+    /// Returns `true` when the active `(sessionID, kind)` actually changed so callers
+    /// can disconnect & wipe `pairedTerminalStore`, clear `fileBrowserStore`, and
+    /// clear `inspectorStore.pairedTerminal`.
+    @discardableResult
+    public mutating func selectSession(sessionID: String?, kind: DiffViewerTargetKind) -> Bool {
+        guard selectedSessionID != sessionID || selectedSessionKind != kind else {
+            return false
+        }
+        fleetGeneration &+= 1
+        contentGeneration &+= 1
+        resetPerSessionFields(sessionID: sessionID, kind: kind)
+        return true
+    }
+
+    /// Applies a same-origin `WKWebView` URL route to the inspector using the exact same
+    /// host/session reset paths as manual pickers. Refuses cross-origin URLs so a stale URL
+    /// from Server A can never populate Server B's inspector during server switch.
+    @discardableResult
+    public mutating func applyRoute(url: URL?, profile: ServerProfile) -> MacInspectorRouteApplyResult {
+        guard let url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString),
+              originGuard.isSameOriginNavigation(url: url) else {
+            return .unchanged
+        }
+        let parsed = MacInspectorRouteParser.parse(url: url)
+        var didChangeHost = false
+        var didChangeSession = false
+
+        if profile.kind == .hub,
+           let parsedHost = parsed.hostID,
+           parsedHost != selectedHostID {
+            didChangeHost = selectHost(parsedHost)
+        }
+        if let parsedSession = parsed.sessionID, let parsedKind = parsed.kind {
+            didChangeSession = selectSession(sessionID: parsedSession, kind: parsedKind)
+        }
+        return MacInspectorRouteApplyResult(
+            didChangeHost: didChangeHost,
+            didChangeSession: didChangeSession
+        )
+    }
+
+    /// Starts a new fleet snapshot fetch and returns its validation token.
+    public mutating func beginFleetFetchToken(for profileID: UUID) -> MacInspectorFetchToken {
+        fleetGeneration &+= 1
+        return MacInspectorFetchToken(
+            generation: fleetGeneration,
+            profileID: profileID,
+            hostID: selectedHostID,
+            sessionID: selectedSessionID,
+            sessionKind: selectedSessionKind
+        )
+    }
+
+    /// Starts a new active-tab content fetch (diff / artifacts / files) and returns
+    /// its validation token. Bumps `contentGeneration` so slower in-flight tab fetches
+    /// cannot overwrite newer selections or tab switches.
+    public mutating func beginContentFetchToken(for profileID: UUID) -> MacInspectorFetchToken {
+        contentGeneration &+= 1
+        return MacInspectorFetchToken(
+            generation: contentGeneration,
+            profileID: profileID,
+            hostID: selectedHostID,
+            sessionID: selectedSessionID,
+            sessionKind: selectedSessionKind
+        )
+    }
+
+    /// Snapshot token for one-off actions (e.g. downloading an artifact preview) tied to
+    /// the current `contentGeneration` without invalidating concurrent tab loads.
+    public func currentContentToken(for profileID: UUID) -> MacInspectorFetchToken {
+        MacInspectorFetchToken(
+            generation: contentGeneration,
+            profileID: profileID,
+            hostID: selectedHostID,
+            sessionID: selectedSessionID,
+            sessionKind: selectedSessionKind
+        )
+    }
+
+    public func isFleetTokenCurrent(_ token: MacInspectorFetchToken, activeProfileID currentProfileID: UUID) -> Bool {
+        activeProfileID == currentProfileID
+            && token.profileID == currentProfileID
+            && fleetGeneration == token.generation
+            && selectedHostID == token.hostID
+    }
+
+    public func isContentTokenCurrent(_ token: MacInspectorFetchToken, activeProfileID currentProfileID: UUID) -> Bool {
+        activeProfileID == currentProfileID
+            && token.profileID == currentProfileID
+            && contentGeneration == token.generation
+            && selectedHostID == token.hostID
+            && selectedSessionID == token.sessionID
+            && selectedSessionKind == token.sessionKind
+    }
+
+    private mutating func resetPerSessionFields(sessionID: String?, kind: DiffViewerTargetKind) {
+        selectedSessionID = sessionID
+        selectedSessionKind = kind
+        diffDocument = .empty
+        diffCwd = ""
+        diffError = nil
+        isLoadingDiff = false
+        artifacts = []
+        artifactsError = nil
+        isLoadingArtifacts = false
+        selectedFilePath = nil
+        selectedCodeLine = nil
+        terminalCommandDraft = ""
+    }
+}
