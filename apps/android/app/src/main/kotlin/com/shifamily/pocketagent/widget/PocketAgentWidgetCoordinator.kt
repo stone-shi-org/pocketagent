@@ -103,6 +103,7 @@ class PocketAgentWidgetCoordinator(
         ),
         isSignedOutProvider = { isSignedOut },
         minimumRefreshIntervalMs = minimumRefreshIntervalMs,
+        includeCIStatus = true,
     )
 
     private val _effectiveSnapshotState = MutableStateFlow(currentEffectiveSnapshot())
@@ -313,7 +314,8 @@ class PocketAgentWidgetCoordinator(
     private suspend fun hasPlacedWidgets(): Boolean = try {
         val mgr = GlanceAppWidgetManager(appContext)
         mgr.getGlanceIds(PocketAgentSmallWidget::class.java).isNotEmpty() ||
-            mgr.getGlanceIds(PocketAgentMediumWidget::class.java).isNotEmpty()
+            mgr.getGlanceIds(PocketAgentMediumWidget::class.java).isNotEmpty() ||
+            mgr.getGlanceIds(PocketAgentDeskMonitorWidget::class.java).isNotEmpty()
     } catch (_: Exception) {
         false
     }
@@ -352,6 +354,16 @@ class PocketAgentWidgetCoordinator(
                     prefs[WIDGET_PINNED_SHORTCUT_KEY] = shortcut.wireName
                 }
                 mediumWidget.update(appContext, glanceId)
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val deskWidget = PocketAgentDeskMonitorWidget()
+            for (glanceId in mgr.getGlanceIds(PocketAgentDeskMonitorWidget::class.java)) {
+                updateAppWidgetState(appContext, glanceId) { prefs ->
+                    prefs[WIDGET_REVISION_KEY] = rev
+                }
+                deskWidget.update(appContext, glanceId)
             }
         } catch (_: Exception) {
         }

@@ -99,10 +99,96 @@ enum class WidgetReachability(val shortLabel: String) {
 }
 
 /**
- * Counts-only snapshot rendered by Small & Medium Jetpack Glance Home Screen widgets.
+ * Counts-only CI build summary extracted from `GET /api/ci/agent-builds` or
+ * `GET /api/hub/ci/agent-builds` (PA-386, mirrors iOS PA-359 `WidgetCIBuildCounts`).
+ *
+ * Strips all repo names, branches, build keys, host labels, and chat titles so zero
+ * private strings ever reach widgets, DreamService, or persisted snapshot files.
+ */
+@Serializable
+data class WidgetCIBuildCounts(
+    val running: Int = 0,
+    val passed: Int = 0,
+    val failed: Int = 0,
+) {
+    val safeRunning: Int get() = maxOf(0, running)
+    val safePassed: Int get() = maxOf(0, passed)
+    val safeFailed: Int get() = maxOf(0, failed)
+
+    companion object {
+        val ZERO = WidgetCIBuildCounts(running = 0, passed = 0, failed = 0)
+
+        fun fromStates(states: List<String>): WidgetCIBuildCounts =
+            fromEnvelope(
+                items = states.map { it to null },
+                unseenFailedCount = null,
+            )
+
+        /**
+         * Aggregates counts-only CI build totals from `/api/ci/agent-builds` or
+         * `/api/hub/ci/agent-builds`. When `unseenFailedCount` (or per-item `unseen`)
+         * is provided by the server, already-seen failures are excluded from `failed`
+         * so triaged failures do not keep the desk monitor stuck in red `CI FAILED`.
+         */
+        fun fromEnvelope(
+            items: List<Pair<String, Boolean?>>,
+            unseenFailedCount: Int?,
+        ): WidgetCIBuildCounts {
+            var running = 0
+            var passed = 0
+            var failedFromItems = 0
+            for ((rawState, unseen) in items) {
+                when (rawState.trim().lowercase()) {
+                    "running", "waiting", "queued" -> running += 1
+                    "passed" -> passed += 1
+                    "failed" -> {
+                        if (unseen != false) {
+                            failedFromItems += 1
+                        }
+                    }
+                }
+            }
+            val effectiveFailed = unseenFailedCount?.let { maxOf(0, it) } ?: failedFromItems
+            return WidgetCIBuildCounts(
+                running = running,
+                passed = passed,
+                failed = effectiveFailed,
+            )
+        }
+
+        /**
+         * Aggregates counts-only CI build totals from a Hub `GET /api/hub/ci/agent-builds`
+         * response, inspecting per-host probe statuses in `hosts[]`.
+         *
+         * Hub returns HTTP 200 even when hosts are `unreachable` or `unavailable` and omits
+         * their builds from `items`. Unseen failures reported by `ok` hosts are always surfaced;
+         * if there are none and any host is non-`ok` (or no host is `ok`), returns `null` (unknown)
+         * so callers retain previous known counts (with original age) or hide the CI badge
+         * instead of turning an unreachable host into "CI OK".
+         */
+        fun fromHubEnvelope(
+            items: List<Pair<String, Boolean?>>,
+            unseenFailedCount: Int?,
+            hostStatuses: List<String>?,
+        ): WidgetCIBuildCounts? {
+            if (hostStatuses.isNullOrEmpty()) return null
+            val normalized = hostStatuses.map { it.trim().lowercase() }
+            val okHostCount = normalized.count { it == "ok" }
+            if (okHostCount <= 0) return null
+            val counts = fromEnvelope(items = items, unseenFailedCount = unseenFailedCount)
+            if (counts.failed > 0) return counts
+            if (okHostCount < normalized.size) return null
+            return counts
+        }
+    }
+}
+
+/**
+ * Counts-only snapshot rendered by Small, Medium, and Desk Monitor Jetpack Glance widgets
+ * and `DreamService`.
  *
  * Security & privacy invariants:
- * - Zero prompts, commands, transcripts, note text, paths, or secrets.
+ * - Zero prompts, commands, transcripts, note text, repo/branch names, paths, or secrets.
  * - While App Lock is active or signed out, all counts are strictly zero and labels are neutral.
  */
 @Serializable
@@ -119,6 +205,11 @@ data class WidgetSummarySnapshot(
     val queuedCount: Int = 0,
     val onlineHosts: Int = 0,
     val totalHosts: Int = 0,
+    val ciRunningCount: Int = 0,
+    val ciPassedCount: Int = 0,
+    val ciFailedCount: Int = 0,
+    val ciStatusKnown: Boolean = (ciRunningCount > 0 || ciPassedCount > 0 || ciFailedCount > 0),
+    val ciFetchedAtEpochMs: Long? = null,
     val fetchedAtEpochMs: Long = 0L,
     val lastErrorMessage: String? = null,
 ) {
@@ -127,6 +218,9 @@ data class WidgetSummarySnapshot(
             reachability != WidgetReachability.UNAUTHENTICATED &&
             reachability != WidgetReachability.UNCONFIGURED &&
             pendingApprovals > 0
+
+    val hasCiFailure: Boolean
+        get() = showsCounts && ciStatusKnown && ciFailedCount > 0
 
     val showsCounts: Boolean
         get() = reachability == WidgetReachability.ONLINE ||
@@ -146,9 +240,45 @@ object WidgetSummaryMapper {
         ServerKind.STANDALONE, ServerKind.UNKNOWN -> "/api/agents/summary"
     }
 
+    fun ciEndpointPath(kind: ServerKind): String = when (kind) {
+        ServerKind.HUB -> "/api/hub/ci/agent-builds"
+        ServerKind.STANDALONE, ServerKind.UNKNOWN -> "/api/ci/agent-builds"
+    }
+
+    /**
+     * Resolves CI counts after a fetch attempt: uses [fetched] on success, retains previous
+     * known CI counts (with their original [WidgetSummarySnapshot.ciFetchedAtEpochMs] age)
+     * for the same non-locked profile when the CI endpoint fails, or returns `(null, null)`
+     * (unknown -> hide CI badge, never claim "CI OK").
+     */
+    fun resolveCIStatus(
+        fetched: WidgetCIBuildCounts?,
+        profileId: String,
+        previous: WidgetSummarySnapshot?,
+        nowEpochMs: Long,
+    ): Pair<WidgetCIBuildCounts?, Long?> {
+        if (fetched != null) {
+            return fetched to nowEpochMs
+        }
+        if (previous != null &&
+            previous.profileId == profileId &&
+            previous.showsCounts &&
+            previous.ciStatusKnown
+        ) {
+            return WidgetCIBuildCounts(
+                running = maxOf(0, previous.ciRunningCount),
+                passed = maxOf(0, previous.ciPassedCount),
+                failed = maxOf(0, previous.ciFailedCount),
+            ) to (previous.ciFetchedAtEpochMs ?: previous.fetchedAtEpochMs)
+        }
+        return null to null
+    }
+
     fun fromStandalone(
         dto: AgentStatusSummaryDto,
         profile: ServerProfile,
+        ciCounts: WidgetCIBuildCounts? = null,
+        ciFetchedAtEpochMs: Long? = null,
         fetchedAtEpochMs: Long = System.currentTimeMillis(),
     ): WidgetSummarySnapshot = WidgetSummarySnapshot(
         profileId = profile.id,
@@ -163,12 +293,19 @@ object WidgetSummaryMapper {
         queuedCount = maxOf(0, dto.queued),
         onlineHosts = 1,
         totalHosts = 1,
+        ciRunningCount = ciCounts?.safeRunning ?: 0,
+        ciPassedCount = ciCounts?.safePassed ?: 0,
+        ciFailedCount = ciCounts?.safeFailed ?: 0,
+        ciStatusKnown = ciCounts != null,
+        ciFetchedAtEpochMs = if (ciCounts != null) (ciFetchedAtEpochMs ?: fetchedAtEpochMs) else null,
         fetchedAtEpochMs = fetchedAtEpochMs,
     )
 
     fun fromHub(
         dto: HubAgentSummaryResponseDto,
         profile: ServerProfile,
+        ciCounts: WidgetCIBuildCounts? = null,
+        ciFetchedAtEpochMs: Long? = null,
         fetchedAtEpochMs: Long = System.currentTimeMillis(),
     ): WidgetSummarySnapshot {
         val total = dto.hosts.size
@@ -191,6 +328,11 @@ object WidgetSummaryMapper {
             queuedCount = maxOf(0, dto.totals.queued),
             onlineHosts = healthy,
             totalHosts = total,
+            ciRunningCount = ciCounts?.safeRunning ?: 0,
+            ciPassedCount = ciCounts?.safePassed ?: 0,
+            ciFailedCount = ciCounts?.safeFailed ?: 0,
+            ciStatusKnown = ciCounts != null,
+            ciFetchedAtEpochMs = if (ciCounts != null) (ciFetchedAtEpochMs ?: fetchedAtEpochMs) else null,
             fetchedAtEpochMs = fetchedAtEpochMs,
         )
     }
@@ -210,6 +352,11 @@ object WidgetSummaryMapper {
             queuedCount = 0,
             onlineHosts = 0,
             totalHosts = 0,
+            ciRunningCount = 0,
+            ciPassedCount = 0,
+            ciFailedCount = 0,
+            ciStatusKnown = false,
+            ciFetchedAtEpochMs = null,
             fetchedAtEpochMs = fetchedAtEpochMs,
             lastErrorMessage = "Unlock PocketAgent",
         )
@@ -231,6 +378,11 @@ object WidgetSummaryMapper {
         queuedCount = 0,
         onlineHosts = 0,
         totalHosts = 0,
+        ciRunningCount = 0,
+        ciPassedCount = 0,
+        ciFailedCount = 0,
+        ciStatusKnown = false,
+        ciFetchedAtEpochMs = null,
         fetchedAtEpochMs = fetchedAtEpochMs,
         lastErrorMessage = "Sign in to view status",
     )
@@ -241,6 +393,11 @@ object WidgetSummaryMapper {
             serverName = "PocketAgent",
             serverKind = ServerKind.UNKNOWN,
             reachability = WidgetReachability.UNCONFIGURED,
+            ciRunningCount = 0,
+            ciPassedCount = 0,
+            ciFailedCount = 0,
+            ciStatusKnown = false,
+            ciFetchedAtEpochMs = null,
             fetchedAtEpochMs = fetchedAtEpochMs,
             lastErrorMessage = "Connect a server",
         )
@@ -259,6 +416,7 @@ object WidgetSummaryMapper {
         } else {
             null
         }
+        val ciKnown = sameProfile?.ciStatusKnown == true
         return WidgetSummarySnapshot(
             profileId = profile.id,
             serverName = sanitizeLabel(profile.name),
@@ -272,6 +430,11 @@ object WidgetSummaryMapper {
             queuedCount = sameProfile?.queuedCount ?: 0,
             onlineHosts = 0,
             totalHosts = sameProfile?.totalHosts ?: if (profile.kind == ServerKind.HUB) 0 else 1,
+            ciRunningCount = if (ciKnown) maxOf(0, sameProfile.ciRunningCount) else 0,
+            ciPassedCount = if (ciKnown) maxOf(0, sameProfile.ciPassedCount) else 0,
+            ciFailedCount = if (ciKnown) maxOf(0, sameProfile.ciFailedCount) else 0,
+            ciStatusKnown = ciKnown,
+            ciFetchedAtEpochMs = if (ciKnown) sameProfile.ciFetchedAtEpochMs else null,
             fetchedAtEpochMs = sameProfile?.fetchedAtEpochMs ?: fetchedAtEpochMs,
             lastErrorMessage = sanitizeErrorMessage(errorMessage) ?: "Offline",
         )
@@ -307,6 +470,11 @@ object WidgetSummaryMapper {
                 queuedCount = 0,
                 onlineHosts = 0,
                 totalHosts = 0,
+                ciRunningCount = 0,
+                ciPassedCount = 0,
+                ciFailedCount = 0,
+                ciStatusKnown = false,
+                ciFetchedAtEpochMs = null,
                 fetchedAtEpochMs = snapshot.fetchedAtEpochMs,
                 lastErrorMessage = "Sign in to view status",
             )
@@ -315,18 +483,32 @@ object WidgetSummaryMapper {
             WidgetReachability.ONLINE,
             WidgetReachability.DEGRADED,
             WidgetReachability.OFFLINE,
-            -> snapshot.copy(
-                serverName = safeName,
-                pendingApprovals = maxOf(0, snapshot.pendingApprovals),
-                activeAgents = maxOf(0, snapshot.activeAgents),
-                activeCodingAgents = maxOf(0, snapshot.activeCodingAgents),
-                activePocketAgents = maxOf(0, snapshot.activePocketAgents),
-                unreadCount = maxOf(0, snapshot.unreadCount),
-                queuedCount = maxOf(0, snapshot.queuedCount),
-                onlineHosts = maxOf(0, snapshot.onlineHosts),
-                totalHosts = maxOf(0, snapshot.totalHosts),
-                lastErrorMessage = safeError,
-            )
+            -> {
+                val clampedCiRunning = maxOf(0, snapshot.ciRunningCount)
+                val clampedCiPassed = maxOf(0, snapshot.ciPassedCount)
+                val clampedCiFailed = maxOf(0, snapshot.ciFailedCount)
+                val resolvedCiKnown = snapshot.ciStatusKnown ||
+                    clampedCiRunning > 0 ||
+                    clampedCiPassed > 0 ||
+                    clampedCiFailed > 0
+                snapshot.copy(
+                    serverName = safeName,
+                    pendingApprovals = maxOf(0, snapshot.pendingApprovals),
+                    activeAgents = maxOf(0, snapshot.activeAgents),
+                    activeCodingAgents = maxOf(0, snapshot.activeCodingAgents),
+                    activePocketAgents = maxOf(0, snapshot.activePocketAgents),
+                    unreadCount = maxOf(0, snapshot.unreadCount),
+                    queuedCount = maxOf(0, snapshot.queuedCount),
+                    onlineHosts = maxOf(0, snapshot.onlineHosts),
+                    totalHosts = maxOf(0, snapshot.totalHosts),
+                    ciRunningCount = clampedCiRunning,
+                    ciPassedCount = clampedCiPassed,
+                    ciFailedCount = clampedCiFailed,
+                    ciStatusKnown = resolvedCiKnown,
+                    ciFetchedAtEpochMs = if (resolvedCiKnown) snapshot.ciFetchedAtEpochMs else null,
+                    lastErrorMessage = safeError,
+                )
+            }
         }
     }
 
@@ -541,14 +723,32 @@ class WidgetSummaryClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun buildRequest(profile: ServerProfile, cookieHeader: String): HttpRequest? {
+    fun buildRequest(profile: ServerProfile, cookieHeader: String): HttpRequest? =
+        buildGetRequest(
+            profile = profile,
+            path = WidgetSummaryMapper.endpointPath(profile.kind),
+            cookieHeader = cookieHeader,
+        )
+
+    fun buildCIRequest(profile: ServerProfile, cookieHeader: String): HttpRequest? =
+        buildGetRequest(
+            profile = profile,
+            path = WidgetSummaryMapper.ciEndpointPath(profile.kind),
+            cookieHeader = cookieHeader,
+        )
+
+    private fun buildGetRequest(
+        profile: ServerProfile,
+        path: String,
+        cookieHeader: String,
+    ): HttpRequest? {
         val normalized = try {
             ServerURLNormalizer.normalize(profile.urlString)
         } catch (_: ServerURLValidationError) {
             return null
         }
         val guard = OriginGuard.fromUrlString(normalized) ?: return null
-        val url = "$normalized${WidgetSummaryMapper.endpointPath(profile.kind)}"
+        val url = "$normalized$path"
         if (!guard.isSameOriginNavigation(url)) return null
         return HttpRequest(
             url = url,
@@ -565,12 +765,14 @@ class WidgetSummaryClient(
         previous: WidgetSummarySnapshot? = null,
         isAppLockEnabled: Boolean = false,
         isAppLocked: Boolean = false,
+        includeCIStatus: Boolean = false,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): WidgetSummarySnapshot = fetchSummaryOutcome(
         profile = profile,
         previous = previous,
         isAppLockEnabled = isAppLockEnabled,
         isAppLocked = isAppLocked,
+        includeCIStatus = includeCIStatus,
         nowEpochMs = nowEpochMs,
     ).snapshot
 
@@ -579,6 +781,7 @@ class WidgetSummaryClient(
         previous: WidgetSummarySnapshot? = null,
         isAppLockEnabled: Boolean = false,
         isAppLocked: Boolean = false,
+        includeCIStatus: Boolean = false,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): WidgetSummaryFetchOutcome {
         // Fail-closed: never perform network fetch or reveal counts while locked.
@@ -646,8 +849,25 @@ class WidgetSummaryClient(
                             null
                         }
                         if (dto != null) {
+                            val fetchedCi = if (includeCIStatus) {
+                                fetchCIBuildCounts(profile, cookieHeader)
+                            } else {
+                                null
+                            }
+                            val (resolvedCi, resolvedCiFetchedAt) = WidgetSummaryMapper.resolveCIStatus(
+                                fetched = fetchedCi,
+                                profileId = profile.id,
+                                previous = previous,
+                                nowEpochMs = nowEpochMs,
+                            )
                             WidgetSummaryFetchOutcome(
-                                snapshot = WidgetSummaryMapper.fromHub(dto, profile, fetchedAtEpochMs = nowEpochMs),
+                                snapshot = WidgetSummaryMapper.fromHub(
+                                    dto = dto,
+                                    profile = profile,
+                                    ciCounts = resolvedCi,
+                                    ciFetchedAtEpochMs = resolvedCiFetchedAt,
+                                    fetchedAtEpochMs = nowEpochMs,
+                                ),
                                 failureReason = null,
                                 didAttemptNetwork = true,
                             )
@@ -670,8 +890,25 @@ class WidgetSummaryClient(
                             null
                         }
                         if (dto != null) {
+                            val fetchedCi = if (includeCIStatus) {
+                                fetchCIBuildCounts(profile, cookieHeader)
+                            } else {
+                                null
+                            }
+                            val (resolvedCi, resolvedCiFetchedAt) = WidgetSummaryMapper.resolveCIStatus(
+                                fetched = fetchedCi,
+                                profileId = profile.id,
+                                previous = previous,
+                                nowEpochMs = nowEpochMs,
+                            )
                             WidgetSummaryFetchOutcome(
-                                snapshot = WidgetSummaryMapper.fromStandalone(dto, profile, fetchedAtEpochMs = nowEpochMs),
+                                snapshot = WidgetSummaryMapper.fromStandalone(
+                                    dto = dto,
+                                    profile = profile,
+                                    ciCounts = resolvedCi,
+                                    ciFetchedAtEpochMs = resolvedCiFetchedAt,
+                                    fetchedAtEpochMs = nowEpochMs,
+                                ),
                                 failureReason = null,
                                 didAttemptNetwork = true,
                             )
@@ -727,4 +964,61 @@ class WidgetSummaryClient(
             )
         }
     }
+
+    /**
+     * Fetches counts-only CI build totals from `/api/ci/agent-builds` or `/api/hub/ci/agent-builds`.
+     *
+     * Returns `null` (unknown) on any HTTP error, timeout, network failure, redirect block,
+     * decode failure, or Hub host-probe degradation (`unreachable`/`unavailable` with no failures
+     * reported by `ok` hosts, or zero `ok` hosts) so callers never conflate an unreachable host
+     * with "CI OK".
+     */
+    private suspend fun fetchCIBuildCounts(
+        profile: ServerProfile,
+        cookieHeader: String,
+    ): WidgetCIBuildCounts? {
+        val request = buildCIRequest(profile, cookieHeader) ?: return null
+        return try {
+            val response = transport.execute(request)
+            if (response.statusCode !in 200..299) return null
+            val decoded = json.decodeFromString<CIBuildsCountsOnlyEnvelopeDto>(
+                response.body.toString(Charsets.UTF_8),
+            )
+            val items = decoded.items.map { it.state to it.unseen }
+            if (profile.kind == ServerKind.HUB) {
+                WidgetCIBuildCounts.fromHubEnvelope(
+                    items = items,
+                    unseenFailedCount = decoded.unseenFailedCount,
+                    hostStatuses = decoded.hosts?.map { it.status },
+                )
+            } else {
+                WidgetCIBuildCounts.fromEnvelope(
+                    items = items,
+                    unseenFailedCount = decoded.unseenFailedCount,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
+
+@Serializable
+private data class CIBuildItemStateOnlyDto(
+    val state: String = "",
+    val unseen: Boolean? = null,
+)
+
+@Serializable
+private data class HubCIBuildHostStatusOnlyDto(
+    val status: String = "",
+)
+
+@Serializable
+private data class CIBuildsCountsOnlyEnvelopeDto(
+    val items: List<CIBuildItemStateOnlyDto> = emptyList(),
+    val unseenFailedCount: Int? = null,
+    val hosts: List<HubCIBuildHostStatusOnlyDto>? = null,
+)

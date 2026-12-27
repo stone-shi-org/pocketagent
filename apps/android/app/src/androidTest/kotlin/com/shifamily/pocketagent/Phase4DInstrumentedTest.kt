@@ -69,13 +69,15 @@ class Phase4DInstrumentedTest {
     @Test
     fun widgetCoordinatorRefreshesLiveCountsThrottlesBlocksRedirectsAndRedactsOnLock() {
         val context = ApplicationProvider.getApplicationContext<PocketAgentApplication>()
-        val callCount = AtomicInteger(0)
+        val totalCallCount = AtomicInteger(0)
+        val summaryCallCount = AtomicInteger(0)
+        val ciCallCount = AtomicInteger(0)
         val needYouCount = AtomicInteger(2)
         val runningCount = AtomicInteger(3)
         val redirectToExternal = AtomicBoolean(false)
 
         val server = LocalHttpServer { path, _ ->
-            callCount.incrementAndGet()
+            totalCallCount.incrementAndGet()
             if (redirectToExternal.get()) {
                 return@LocalHttpServer HttpReply(
                     statusCode = 302,
@@ -85,24 +87,36 @@ class Phase4DInstrumentedTest {
                 )
             }
             when (path) {
-                "/api/agents/summary" -> HttpReply(
-                    statusCode = 200,
-                    contentType = "application/json",
-                    body = """
-                        {
-                          "needYou": ${needYouCount.get()},
-                          "running": ${runningCount.get()},
-                          "unread": 1,
-                          "idle": 2,
-                          "queued": 1,
-                          "byKind": {
-                            "coding": { "needYou": ${needYouCount.get()}, "running": ${runningCount.get()}, "unread": 1, "idle": 2 },
-                            "pocket": { "needYou": 0, "running": 0, "unread": 0 }
-                          },
-                          "computedAt": 1750000000000
-                        }
-                    """.trimIndent().toByteArray(),
-                )
+                "/api/agents/summary" -> {
+                    summaryCallCount.incrementAndGet()
+                    HttpReply(
+                        statusCode = 200,
+                        contentType = "application/json",
+                        body = """
+                            {
+                              "needYou": ${needYouCount.get()},
+                              "running": ${runningCount.get()},
+                              "unread": 1,
+                              "idle": 2,
+                              "queued": 1,
+                              "byKind": {
+                                "coding": { "needYou": ${needYouCount.get()}, "running": ${runningCount.get()}, "unread": 1, "idle": 2 },
+                                "pocket": { "needYou": 0, "running": 0, "unread": 0 }
+                              },
+                              "computedAt": 1750000000000
+                            }
+                        """.trimIndent().toByteArray(),
+                    )
+                }
+
+                "/api/ci/agent-builds" -> {
+                    ciCallCount.incrementAndGet()
+                    HttpReply(
+                        statusCode = 200,
+                        contentType = "application/json",
+                        body = """{"builds":[]}""".toByteArray(),
+                    )
+                }
 
                 else -> HttpReply(404, "application/json", """{"error":"not found"}""".toByteArray())
             }
@@ -139,7 +153,7 @@ class Phase4DInstrumentedTest {
                 val lockedOutcome = runBlocking { coordinator.refreshManual(nowEpochMs = 1_750_000_000_000L) }
                 assertTrue(lockedOutcome is WidgetRefreshOutcome.Refused)
                 assertEquals(WidgetRefreshFailureReason.LOCKED, (lockedOutcome as WidgetRefreshOutcome.Refused).reason)
-                assertEquals(0, callCount.get())
+                assertEquals(0, totalCallCount.get())
                 return
             }
 
@@ -152,7 +166,9 @@ class Phase4DInstrumentedTest {
             assertEquals(WidgetReachability.ONLINE, snap1.reachability)
             assertEquals(2, snap1.pendingApprovals)
             assertEquals(3, snap1.activeAgents)
-            assertEquals(1, callCount.get())
+            assertEquals(1, summaryCallCount.get())
+            assertEquals(1, ciCallCount.get())
+            val callsAfterFirst = totalCallCount.get()
             assertEquals(snap1, coordinator.effectiveSnapshotState.value)
 
             // Live tile subtitle matches counts
@@ -165,13 +181,14 @@ class Phase4DInstrumentedTest {
             val throttled = runBlocking { coordinator.refreshManual(nowEpochMs = t0 + 3_000L) }
             assertTrue("Expected Throttled, got $throttled", throttled is WidgetRefreshOutcome.Throttled)
             assertEquals(12, (throttled as WidgetRefreshOutcome.Throttled).retryAfterSeconds)
-            assertEquals(1, callCount.get())
+            assertEquals(callsAfterFirst, totalCallCount.get())
 
             // 3. After 15 s cooldown elapses, refresh picks up updated counts from server
             val second = runBlocking { coordinator.refreshManual(nowEpochMs = t0 + 15_000L) }
             assertTrue("Expected Refreshed after cooldown, got $second", second is WidgetRefreshOutcome.Refreshed)
             assertEquals(5, second.snapshot.pendingApprovals)
-            assertEquals(2, callCount.get())
+            assertEquals(2, summaryCallCount.get())
+            assertEquals(2, ciCallCount.get())
 
             // 4. Cross-origin redirect refused cleanly by OkHttpSameOriginTransport
             redirectToExternal.set(true)

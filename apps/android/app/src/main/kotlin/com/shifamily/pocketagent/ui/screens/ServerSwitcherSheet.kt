@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
@@ -64,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.os.Build
 import com.shifamily.pocketagent.audio.SpokenCueUiState
+import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.LiveConnectionStatus
 import com.shifamily.pocketagent.core.LiveConnectionUiState
 import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
@@ -99,6 +101,7 @@ fun ServerSwitcherSheet(
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenCommandPalette: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
+    onOpenDiagnostics: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
     onToggleKeepAwake: (Boolean) -> Unit = {},
     onToggleSpokenCues: (Boolean) -> Unit = {},
@@ -258,6 +261,21 @@ fun ServerSwitcherSheet(
                                 }
                             },
                         )
+                        if (onOpenDiagnostics != null) {
+                            HorizontalDivider(color = PocketColors.Border)
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.MonitorHeart,
+                                label = "Diagnostics",
+                                enabled = AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.diagnosticsButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenDiagnostics()
+                                    }
+                                },
+                            )
+                        }
                         if (urlToCopy != null) {
                             HorizontalDivider(color = PocketColors.Border)
                             Text(
@@ -271,6 +289,28 @@ fun ServerSwitcherSheet(
                             )
                         }
                     }
+                }
+            }
+
+            if (activeProfile == null && onOpenDiagnostics != null) {
+                SectionHeader("Troubleshooting")
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PocketColors.Elevated,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                ) {
+                    SwitcherActionRow(
+                        icon = Icons.Rounded.MonitorHeart,
+                        label = "Diagnostics",
+                        enabled = AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked),
+                        testTag = "switcher.diagnosticsButton",
+                        onClick = {
+                            if (AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked)) {
+                                onDismiss()
+                                onOpenDiagnostics()
+                            }
+                        },
+                    )
                 }
             }
 

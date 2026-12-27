@@ -382,6 +382,46 @@ class WebCacheManager(
         0L
     }
 
+    /**
+     * Best-effort bounded on-disk byte size of Chromium WebView's own HTTP cache directories
+     * (runs on a background dispatcher; returns strictly a byte count, never file paths).
+     */
+    fun webViewCacheSizeBytes(): Long {
+        val candidates = listOf(
+            File(appContext.cacheDir, "WebView"),
+            File(appContext.dataDir, "app_webview/Default/Cache"),
+            File(appContext.dataDir, "app_webview/Default/Code Cache"),
+        )
+        var totalBytes = 0L
+        var visited = 0
+        val maxEntries = 4096
+
+        fun walk(file: File, depth: Int) {
+            if (depth > 8 || visited >= maxEntries || !file.exists()) return
+            visited += 1
+            if (file.isFile) {
+                totalBytes += file.length().coerceAtLeast(0L)
+                return
+            }
+            val children = try {
+                file.listFiles()
+            } catch (_: Exception) {
+                null
+            } ?: return
+            for (child in children) {
+                if (visited >= maxEntries) break
+                walk(child, depth + 1)
+            }
+        }
+
+        for (dir in candidates) {
+            if (dir.exists()) {
+                walk(dir, 0)
+            }
+        }
+        return totalBytes
+    }
+
     /** Snapshot of URLs currently present in the persistent OkHttp cache (best-effort). */
     fun cachedUrlsSnapshot(): List<String> = try {
         val out = ArrayList<String>()

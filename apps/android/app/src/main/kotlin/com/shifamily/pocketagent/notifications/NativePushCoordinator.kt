@@ -9,6 +9,8 @@ import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.ApprovalActionExecutor
 import com.shifamily.pocketagent.core.ApprovalActionResult
 import com.shifamily.pocketagent.core.DeepLinkAction
+import com.shifamily.pocketagent.core.DiagnosticsPluggablePushState
+import com.shifamily.pocketagent.core.DiagnosticsSanitizer
 import com.shifamily.pocketagent.core.HttpRequest
 import com.shifamily.pocketagent.core.HttpResponse
 import com.shifamily.pocketagent.core.HttpTransport
@@ -138,6 +140,36 @@ class NativePushCoordinator(
 
     fun serverIdFor(serverUrl: String): String? = synchronized(stateLock) {
         state.serverIdFor(serverUrl)
+    }
+
+    /**
+     * Strictly scrubbed 8-hex push token prefix (`a1b2c3d4…`) for on-device Diagnostics (PA-386).
+     * Never returns a raw device token or credential.
+     */
+    fun redactedTokenPrefixForDiagnostics(): String? = synchronized(stateLock) {
+        val raw = state.registeredDeviceToken ?: return@synchronized null
+        DiagnosticsSanitizer.sha256PrefixHex(raw)
+    }
+
+    /** Sanitized pluggable FCM/UnifiedPush registration state for the active server (PA-386). */
+    fun pluggablePushStateFor(profile: ServerProfile?): DiagnosticsPluggablePushState = synchronized(stateLock) {
+        val token = state.registeredDeviceToken
+        val regUrl = state.registeredServerUrl
+        if (token.isNullOrBlank()) {
+            return@synchronized DiagnosticsPluggablePushState.NotRegistered
+        }
+        val activeNorm = profile?.urlString?.let(::normalizeUrl)
+        if (activeNorm != null && regUrl == activeNorm) {
+            DiagnosticsPluggablePushState.Registered
+        } else {
+            DiagnosticsPluggablePushState.TokenPendingSync
+        }
+    }
+
+    /** Last confirmed push registration timestamp for [profile] (never leaks across servers). */
+    fun lastRegisteredAtEpochMsFor(profile: ServerProfile?): Long? = synchronized(stateLock) {
+        val activeNorm = profile?.urlString?.let(::normalizeUrl) ?: return@synchronized null
+        if (state.registeredServerUrl == activeNorm) state.lastRegisteredAtEpochMs else null
     }
 
     /** Returns a point-in-time snapshot of known opaque server IDs keyed by normalized server URL. */

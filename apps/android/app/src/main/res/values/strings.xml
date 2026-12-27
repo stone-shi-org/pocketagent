@@ -5,6 +5,9 @@
     <string name="widget_small_description">Live counts with one-tap Refresh, Quick Capture, and an optional pinned shortcut.</string>
     <string name="widget_medium_label">PocketAgent Status (Medium)</string>
     <string name="widget_medium_description">Live counts, host status, interactive Refresh, Quick Capture, and an optional pinned shortcut.</string>
+    <string name="widget_desk_monitor_label">PocketAgent Desk Monitor</string>
+    <string name="widget_desk_monitor_description">Large-format Hub Mode &amp; Lock Screen desk monitor for active agents, approvals, and CI status with automatic low-light dimming.</string>
+    <string name="dream_desk_monitor_label">PocketAgent Desk Monitor</string>
     <string name="widget_config_label">Configure PocketAgent Widget</string>
     <string name="tile_quick_capture_label">Quick Capture</string>
     <string name="tile_voice_assist_label">Voice Mode</string>

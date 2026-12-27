@@ -379,4 +379,24 @@ object AppLockPolicy {
      * immediately) whenever App Lock is active.
      */
     fun allowsPiPMonitor(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * On-device Diagnostics & Network Inspector sheet (PA-386) requires modal presentation
+     * and is strictly denied (and dismissed immediately) whenever App Lock is active.
+     */
+    fun allowsDiagnosticsPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Fail-closed App Lock gate for Docked / Hub-Mode (`DreamService`) & Lock-Screen desk
+     * monitor widgets (PA-386): strictly hides counts, CI badges, and timestamps whenever
+     * App Lock is enabled and locked.
+     */
+    fun shouldRedactDeskMonitor(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = shouldRedactWidgetSummary(
+        isAppLockEnabled = isAppLockEnabled,
+        isAppLocked = isAppLocked,
+    )
 }

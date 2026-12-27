@@ -141,6 +141,8 @@ import com.shifamily.pocketagent.core.URLRoutingPolicy
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.core.WindowTitleStateMachine
+import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
+import com.shifamily.pocketagent.diagnostics.DiagnosticsScreen
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
@@ -256,6 +258,7 @@ fun RootShellScreen(
             initialAppLockEnabled = appLockManager.isEnabled,
         )
     },
+    diagnosticsHealthTracker: DiagnosticsHealthTracker = remember { DiagnosticsHealthTracker() },
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
@@ -297,6 +300,7 @@ fun RootShellScreen(
     val downloadBanner by downloadManager.bannerState.collectAsState()
 
     var showingSwitcher by remember { mutableStateOf(false) }
+    var showingDiagnostics by remember { mutableStateOf(false) }
     var showingShortcutHud by remember { mutableStateOf(false) }
     var showingCommandPalette by remember { mutableStateOf(false) }
     var showingOfflineReader by remember { mutableStateOf(false) }
@@ -373,6 +377,7 @@ fun RootShellScreen(
     val latestActiveProfile by rememberUpdatedState(activeProfile)
     val hasNativeModalNow = onboardingMode != null ||
         showingSwitcher ||
+        showingDiagnostics ||
         showingShortcutHud ||
         showingCommandPalette ||
         showingOfflineReader ||
@@ -529,6 +534,7 @@ fun RootShellScreen(
         if (action == DeepLinkAction.OPEN_INBOX) {
             if (AppLockPolicy.allowsAttentionInboxPresentation(isLocked = appLockManager.isLocked)) {
                 showingSwitcher = false
+                showingDiagnostics = false
                 showingShortcutHud = false
                 showingCommandPalette = false
                 showingOfflineReader = false
@@ -560,6 +566,7 @@ fun RootShellScreen(
         if (!AppLockPolicy.allowsAttentionInboxPresentation(isLocked = appLockManager.isLocked)) return
         if (latestActiveProfile == null) return
         showingSwitcher = false
+        showingDiagnostics = false
         showingShortcutHud = false
         showingCommandPalette = false
         showingOfflineReader = false
@@ -580,6 +587,7 @@ fun RootShellScreen(
         if (!AppLockPolicy.allowsVoiceModePresentation(isLocked = appLockManager.isLocked)) return
         val active = profile ?: return
         showingSwitcher = false
+        showingDiagnostics = false
         showingShortcutHud = false
         showingCommandPalette = false
         showingOfflineReader = false
@@ -1601,6 +1609,7 @@ fun RootShellScreen(
             showingAttentionInbox = false
             attentionInboxSection = null
             showingSwitcher = false
+            showingDiagnostics = false
             showingShortcutHud = false
             showingCommandPalette = false
             showingOfflineReader = false
@@ -1632,6 +1641,7 @@ fun RootShellScreen(
     // and lets Android show Predictive Back-to-Home cleanly on top-level home routes.
     val hasNativeModal = onboardingMode != null ||
         showingSwitcher ||
+        showingDiagnostics ||
         showingShortcutHud ||
         showingCommandPalette ||
         showingOfflineReader ||
@@ -2301,6 +2311,7 @@ fun RootShellScreen(
                             )
                         }
                         if (cleanupPlan.clearSessionState) {
+                            diagnosticsHealthTracker.remove(activeOnboarding.profile.id)
                             nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
                             captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
                             appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
@@ -2358,6 +2369,11 @@ fun RootShellScreen(
                         showingShortcutHud = true
                     }
                 },
+                onOpenDiagnostics = {
+                    if (AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockManager.isLocked)) {
+                        showingDiagnostics = true
+                    }
+                },
                 onToggleAppSearch = { requested ->
                     appSearchIndexManager.setEnabled(
                         enabled = requested,
@@ -2405,6 +2421,7 @@ fun RootShellScreen(
                 },
                 onDeleteServer = { target ->
                     val wasActive = target.id == store.activeProfileId
+                    diagnosticsHealthTracker.remove(target.id)
                     nativePushCoordinator.onServerDetaching(target)
                     captureQueueCoordinator.onServerDeleted(target)
                     appSearchIndexManager.handleServerDeleted(target)
@@ -2727,6 +2744,32 @@ fun RootShellScreen(
                 isLocked = appLockState.isLocked,
                 windowWidthDp = layoutProfile.windowWidthDp,
                 onDismiss = { showingShortcutHud = false },
+            )
+        }
+
+        if (showingDiagnostics && AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked)) {
+            DiagnosticsScreen(
+                serverStore = store,
+                connectivityObserver = connectivityObserver,
+                webCacheManager = webCacheManager,
+                captureQueueCoordinator = captureQueueCoordinator,
+                offlineNotesCoordinator = offlineNotesCoordinator,
+                localNotificationManager = localNotificationManager,
+                liveUpdateNotificationManager = liveUpdateNotificationManager,
+                nativePushCoordinator = nativePushCoordinator,
+                healthTracker = diagnosticsHealthTracker,
+                layoutProfile = layoutProfile,
+                externalDisplayMetrics = externalDisplayMetrics,
+                supportsNativeInk = supportsNativeInk,
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingDiagnostics = false },
             )
         }
 

@@ -102,6 +102,8 @@ object WidgetDeepLinks {
 
     fun agentsUri(hostId: String? = null): String = buildUri("agents", hostId)
 
+    fun inboxUri(hostId: String? = null): String = buildUri("inbox", hostId)
+
     fun dailyNoteUri(hostId: String? = null): String = buildUri("daily-note", hostId)
 
     fun inkNotebookUri(hostId: String? = null): String = buildUri("ink", hostId)
@@ -400,6 +402,7 @@ class WidgetSummaryRefreshCoordinator(
     private val client: WidgetSummaryClient,
     private val isSignedOutProvider: () -> Boolean = { false },
     val minimumRefreshIntervalMs: Long = WidgetRefreshPolicy.DEFAULT_MINIMUM_INTERVAL_MS,
+    val includeCIStatus: Boolean = false,
 ) {
     suspend fun refreshManual(
         nowEpochMs: Long = System.currentTimeMillis(),
@@ -482,6 +485,7 @@ class WidgetSummaryRefreshCoordinator(
             previous = previous,
             isAppLockEnabled = false,
             isAppLocked = false,
+            includeCIStatus = includeCIStatus,
             nowEpochMs = nowEpochMs,
         )
 

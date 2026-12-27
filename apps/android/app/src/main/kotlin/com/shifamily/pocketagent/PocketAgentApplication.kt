@@ -17,6 +17,7 @@ import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.VoiceMemoLimits
 import com.shifamily.pocketagent.core.VoiceMemoStagingStore
+import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.network.ConnectivityObserver
@@ -121,9 +122,13 @@ class PocketAgentApplication : Application() {
     lateinit var pipStatusCoordinator: PiPStatusCoordinator
         private set
 
+    lateinit var diagnosticsHealthTracker: DiagnosticsHealthTracker
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
+        diagnosticsHealthTracker = DiagnosticsHealthTracker()
         hapticsManager = HapticsManager(this)
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)

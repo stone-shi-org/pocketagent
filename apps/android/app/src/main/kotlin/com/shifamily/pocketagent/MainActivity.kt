@@ -124,6 +124,7 @@ class MainActivity : AppCompatActivity() {
                     offlineNotesCoordinator = app.offlineNotesCoordinator,
                     watchDataLayerBridge = app.watchDataLayerBridge,
                     pipStatusCoordinator = app.pipStatusCoordinator,
+                    diagnosticsHealthTracker = app.diagnosticsHealthTracker,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,

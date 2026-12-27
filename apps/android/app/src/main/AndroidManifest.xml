@@ -251,6 +251,35 @@
                 android:resource="@xml/pocketagent_widget_medium_info" />
         </receiver>
 
+        <!-- PA-386: Docked / Hub-Mode & Android 16 Lock-Screen Glance Desk Monitor widget. -->
+        <receiver
+            android:name=".widget.PocketAgentDeskMonitorWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_desk_monitor_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/pocketagent_widget_desk_monitor_info" />
+        </receiver>
+
+        <!-- PA-386: Android Docked / Charging-Stand Screen Saver (DreamService) desk monitor. -->
+        <service
+            android:name=".dream.PocketAgentDeskMonitorDreamService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/dream_desk_monitor_label"
+            android:permission="android.permission.BIND_DREAM_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.dreams.DreamService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.dream"
+                android:resource="@xml/pocketagent_desk_monitor_dream" />
+        </service>
+
         <!-- PA-381: Phone-side Wearable Data Layer listener receiving Wear OS watch commands & resync signals. -->
         <service
             android:name=".watch.PhoneWearableListenerService"

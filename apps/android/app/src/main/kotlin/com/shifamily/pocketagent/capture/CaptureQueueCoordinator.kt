@@ -115,9 +115,15 @@ class CaptureQueueCoordinator(
     )
     val queueCounts: StateFlow<ScopedCaptureQueueCounts> = _queueCounts.asStateFlow()
 
+    private val _isFlushing = MutableStateFlow(false)
+    val isFlushing: StateFlow<Boolean> = _isFlushing.asStateFlow()
+
     fun refreshCounts() {
         _queueCounts.value = store.scopedCounts(serverStore.activeProfileId)
     }
+
+    fun scopedCountsFor(profileId: String?): ScopedCaptureQueueCounts =
+        store.scopedCounts(profileId)
 
     fun sessionCookieHeaderFor(origin: Origin): String? =
         cookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
@@ -302,14 +308,19 @@ class CaptureQueueCoordinator(
 
     /** Immediately flushes due captures for [profile] (safe alongside WorkManager via file lock). */
     suspend fun flushProfileNow(profile: ServerProfile): CaptureFlushReport = withContext(Dispatchers.IO) {
-        val report = flusher.flush(profile)
-        refreshCounts()
-        if (report.remainingPending > 0 && !report.pausedForAuth) {
-            val nextAt = store.nextRetryAtEpochMs(profile.id)
-            val delayMs = if (nextAt != null) maxOf(15_000L, nextAt - System.currentTimeMillis()) else 15_000L
-            scheduleBackgroundUpload(initialDelayMs = delayMs, replaceExisting = true)
+        _isFlushing.value = true
+        try {
+            val report = flusher.flush(profile)
+            refreshCounts()
+            if (report.remainingPending > 0 && !report.pausedForAuth) {
+                val nextAt = store.nextRetryAtEpochMs(profile.id)
+                val delayMs = if (nextAt != null) maxOf(15_000L, nextAt - System.currentTimeMillis()) else 15_000L
+                scheduleBackgroundUpload(initialDelayMs = delayMs, replaceExisting = true)
+            }
+            report
+        } finally {
+            _isFlushing.value = false
         }
-        report
     }
 
     /** Flushes due captures across all configured servers (called by [CaptureUploadWorker]). */
@@ -351,6 +362,14 @@ class CaptureQueueCoordinator(
             refreshCounts()
             scheduleBackgroundUpload(initialDelayMs = 0L, replaceExisting = true)
             flushProfileNow(profile)
+        }
+    }
+
+    /** Explicitly discards queued/failed captures scoped strictly to [profileId] (never other servers). */
+    fun discardActiveServerCaptures(profileId: String) {
+        scope.launch {
+            store.removeAll(profileId = profileId, includeDetached = false)
+            refreshCounts()
         }
     }
 
