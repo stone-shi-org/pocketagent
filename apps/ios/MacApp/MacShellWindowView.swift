@@ -110,10 +110,22 @@ private enum MacBridgeScriptLoader {
 @MainActor
 final class MacShellWindowBridgeController: ObservableObject {
     var loadedProfileID: UUID?
+    weak var attachedWindow: NSWindow?
+    @Published var currentURL: URL?
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
+    var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
+
+    var isKeyWindow: Bool {
+        attachedWindow?.isKeyWindow == true
+    }
 
     func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
         navigateHandler?(payload, fallbackURL, expectedProfileID)
+    }
+
+    @discardableResult
+    func dispatchDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> Bool {
+        dispatchDiffAskAgentHandler?(payload) ?? false
     }
 }
 
@@ -245,6 +257,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             }
             removeObservers()
             attachedWindow = window
+            bridgeController.attachedWindow = window
             appState.registerShellWindow(
                 id: windowID,
                 window: window,
@@ -289,6 +302,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         func detach() {
             removeObservers()
             attachedWindow = nil
+            bridgeController.attachedWindow = nil
             appState.unregisterShellWindow(id: windowID)
         }
 
@@ -387,6 +401,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         var onLoadError: (String?) -> Void
 
         private weak var webView: WKWebView?
+        private var urlObservation: NSKeyValueObservation?
         private var originGuard: OriginGuard?
         private let downloadHandler = MacDownloadHandler()
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -427,11 +442,23 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             bridgeController.navigateHandler = { [weak self] payload, fallbackURL, expectedProfileID in
                 self?.navigate(payload: payload, fallbackURL: fallbackURL, expectedProfileID: expectedProfileID)
             }
+            bridgeController.dispatchDiffAskAgentHandler = { [weak self] payload in
+                guard let self, let webView = self.webView, let originGuard = self.originGuard,
+                      originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
+                    return false
+                }
+                self.dispatchEvent(name: "pocketagent:native-diff-ask-agent", payload: payload)
+                return true
+            }
         }
 
         func detachBridgeController() {
+            urlObservation?.invalidate()
+            urlObservation = nil
             bridgeController.navigateHandler = nil
+            bridgeController.dispatchDiffAskAgentHandler = nil
             bridgeController.loadedProfileID = nil
+            bridgeController.currentURL = nil
             appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
         }
 
@@ -454,6 +481,14 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
             bridgeController.loadedProfileID = profile.id
+            bridgeController.currentURL = webView.url
+            urlObservation?.invalidate()
+            urlObservation = webView.observe(\.url, options: [.new]) { [weak self] view, _ in
+                let observedURL = view.url
+                Task { @MainActor [weak self] in
+                    self?.bridgeController.currentURL = observedURL
+                }
+            }
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
         }
 
@@ -713,6 +748,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            bridgeController.currentURL = webView.url
             onLoadError(nil)
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -877,6 +913,7 @@ public struct MacShellWindowView: View {
     @StateObject private var inspectorStore = WorkspaceInspectorStore()
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
+    @State private var worktreeManagerInitialHostID: String?
     @State private var showGlobalSearch = false
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
@@ -989,8 +1026,29 @@ public struct MacShellWindowView: View {
                                         }
                                 )
 
-                            MacWorktreeManagerView(appState: appState)
-                                .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
+                            MacWorkspaceInspectorView(
+                                appState: appState,
+                                inspectorStore: inspectorStore,
+                                bridgeController: bridgeController,
+                                profile: profile,
+                                onOpenWorktreeManager: { hostID in
+                                    worktreeManagerInitialHostID = hostID
+                                    showWorktreeManager = true
+                                },
+                                onOpenRouteInWindow: { hashRoute in
+                                    let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
+                                    let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
+                                    bridgeController.navigate(
+                                        payload: payload,
+                                        fallbackURL: fallback,
+                                        expectedProfileID: profile.id
+                                    )
+                                },
+                                onToast: { toast in
+                                    showToast(toast)
+                                }
+                            )
+                            .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
                         }
                     }
                     .onAppear {
@@ -1075,7 +1133,22 @@ public struct MacShellWindowView: View {
         }
         .sheet(isPresented: $showWorktreeManager) {
             VStack(spacing: 0) {
-                MacWorktreeManagerView(appState: appState)
+                MacWorktreeManagerView(
+                    appState: appState,
+                    initialHostID: worktreeManagerInitialHostID ?? MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID,
+                    onOpenLaunchedRoute: { hashRoute in
+                        showWorktreeManager = false
+                        if let profile = activeProfile {
+                            let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
+                            let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
+                            bridgeController.navigate(
+                                payload: payload,
+                                fallbackURL: fallback,
+                                expectedProfileID: profile.id
+                            )
+                        }
+                    }
+                )
                 Divider()
                 HStack {
                     Spacer()
@@ -1084,7 +1157,7 @@ public struct MacShellWindowView: View {
                 }
                 .padding(10)
             }
-            .frame(width: 520, height: 440)
+            .frame(width: 560, height: 460)
         }
         .sheet(isPresented: $showGlobalSearch) {
             MacGlobalSearchView(
@@ -1098,9 +1171,12 @@ public struct MacShellWindowView: View {
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow else { return }
             inspectorStore.toggleInspector(isLocked: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow else { return }
+            worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
             showWorktreeManager = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
@@ -1109,7 +1185,20 @@ public struct MacShellWindowView: View {
         .onChange(of: activeProfile?.id) { _, _ in
             inspectorStore.clearTransientState()
             showWorktreeManager = false
+            worktreeManagerInitialHostID = nil
             showGlobalSearch = false
+        }
+        .onChange(of: appState.authLogoutSequence) { _, _ in
+            inspectorStore.clearTransientState()
+            showWorktreeManager = false
+            worktreeManagerInitialHostID = nil
+        }
+        .onChange(of: appState.isAuthenticated) { _, authenticated in
+            if !authenticated {
+                inspectorStore.clearTransientState()
+                showWorktreeManager = false
+                worktreeManagerInitialHostID = nil
+            }
         }
     }
 

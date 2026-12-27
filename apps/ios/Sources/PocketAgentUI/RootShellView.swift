@@ -770,6 +770,7 @@ public struct RootShellView: View {
                                         annotationsStore.setAuthenticated(authenticated)
                                         importTriageStore.setAuthenticated(authenticated)
                                         docWorkspacesStore.setAuthenticated(authenticated)
+                                        worktreeManagerStore.setAuthenticated(authenticated)
                                         browserStore.setAuthenticated(authenticated)
                                         globalSearchStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)

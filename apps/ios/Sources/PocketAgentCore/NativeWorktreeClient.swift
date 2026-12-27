@@ -1042,7 +1042,10 @@ public final class NativeWorktreeClient: NativeWorktreeService, @unchecked Senda
 ///   branch / remote-branch name; remote branches are NEVER auto-deleted.
 @MainActor
 public final class NativeWorktreeManagerStore: ObservableObject {
+    @Published public private(set) var hosts: [FleetHostItem] = []
+    @Published public private(set) var selectedHostID: String?
     @Published public private(set) var repositories: [WorktreeRepositoryGroup] = []
+    @Published public private(set) var availableAgents: [NativeLaunchAgentOption] = []
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var isMutating: Bool = false
     @Published public private(set) var errorMessage: String?
@@ -1054,7 +1057,10 @@ public final class NativeWorktreeManagerStore: ObservableObject {
     private let service: NativeWorktreeService
     private let launcherService: NativeSessionLauncherService?
     private var isLocked: Bool = false
+    private var isAuthenticated: Bool = true
     private var generation: UInt64 = 0
+    private var activeScopeProfileID: UUID?
+    private var activeScopeHostID: String?
     /// Strictly in-memory overlay for freshly created sessionless worktrees that
     /// `GET /api/projects` does not yet list until a session runs in them.
     /// Wiped immediately on deletion, App Lock, logout, server switch, or server delete.
@@ -1068,6 +1074,15 @@ public final class NativeWorktreeManagerStore: ObservableObject {
         self.launcherService = launcherService
     }
 
+    public var selectedHostSummary: FleetHostItem? {
+        guard let selectedHostID else { return nil }
+        return hosts.first(where: { $0.id == selectedHostID })
+    }
+
+    public var enabledHubHosts: [FleetHostItem] {
+        hosts.filter(\.enabled)
+    }
+
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         if locked {
@@ -1075,9 +1090,29 @@ public final class NativeWorktreeManagerStore: ObservableObject {
         }
     }
 
+    public func setAuthenticated(_ authenticated: Bool) {
+        isAuthenticated = authenticated
+        if !authenticated {
+            clearAll()
+        }
+    }
+
+    public func handleServerSwitched() {
+        clearAll()
+    }
+
+    public func handleServerDeleted() {
+        clearAll()
+    }
+
     public func clearAll() {
         generation &+= 1
+        activeScopeProfileID = nil
+        activeScopeHostID = nil
+        hosts = []
+        selectedHostID = nil
         repositories = []
+        availableAgents = []
         isLoading = false
         isMutating = false
         errorMessage = nil
@@ -1088,14 +1123,52 @@ public final class NativeWorktreeManagerStore: ObservableObject {
         createdWorktreesOverlay.removeAll()
     }
 
-    public func refresh(profile: ServerProfile, hostID: String?) async {
+    public func switchHost(to hostID: String, profile: ServerProfile) async {
         guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: isLocked),
-              AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked) else {
+              AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked),
+              isAuthenticated else {
             clearAll()
             return
         }
+        guard hostID != selectedHostID || activeScopeProfileID != profile.id else { return }
+        generation &+= 1
+        selectedHostID = hostID
+        activeScopeProfileID = profile.id
+        activeScopeHostID = hostID
+        repositories = []
+        availableAgents = []
+        errorMessage = nil
+        statusMessage = nil
+        entryPendingDeleteConfirmation = nil
+        pendingRemoteBranchOffer = nil
+        createdWorktreesOverlay.removeAll()
+        await refresh(profile: profile, hostID: hostID, knownHosts: hosts)
+    }
+
+    public func refresh(
+        profile: ServerProfile,
+        hostID: String?,
+        knownHosts: [FleetHostItem] = []
+    ) async {
+        guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked),
+              isAuthenticated else {
+            clearAll()
+            return
+        }
+        let requestedHost = profile.kind == .hub ? (hostID ?? selectedHostID) : nil
+        if activeScopeProfileID != profile.id || activeScopeHostID != requestedHost {
+            entryPendingDeleteConfirmation = nil
+            pendingRemoteBranchOffer = nil
+            createdWorktreesOverlay.removeAll()
+        }
         generation &+= 1
         let capturedGen = generation
+        activeScopeProfileID = profile.id
+        activeScopeHostID = requestedHost
+        if !knownHosts.isEmpty && hosts.isEmpty {
+            hosts = knownHosts
+        }
         isLoading = true
         errorMessage = nil
         requiresWebLogin = false
@@ -1105,18 +1178,75 @@ public final class NativeWorktreeManagerStore: ObservableObject {
             }
         }
 
+        // Resolve target Hub host & available coding agents via `launcherService` (PA-401 Round 1).
+        var resolvedHostID = requestedHost
+        if let launcherService {
+            if let launchOptions = try? await launcherService.fetchLaunchOptions(
+                profile: profile,
+                hostID: requestedHost,
+                knownHosts: knownHosts.isEmpty ? hosts : knownHosts
+            ) {
+                guard generation == capturedGen, !isLocked, isAuthenticated,
+                      activeScopeProfileID == profile.id else { return }
+                if !launchOptions.hosts.isEmpty {
+                    hosts = launchOptions.hosts
+                }
+                if profile.kind == .hub {
+                    resolvedHostID = launchOptions.selectedHostID ?? resolvedHostID
+                    selectedHostID = resolvedHostID
+                    activeScopeHostID = resolvedHostID
+                } else {
+                    selectedHostID = nil
+                    activeScopeHostID = nil
+                }
+                availableAgents = launchOptions.agents
+            } else if profile.kind == .hub, resolvedHostID == nil {
+                // Fall back to knownHosts if launch options failed while still selecting an online Hub host.
+                let pool = knownHosts.isEmpty ? hosts : knownHosts
+                let enabled = pool.filter(\.enabled)
+                resolvedHostID = (enabled.first(where: { $0.isDefault && $0.online })
+                    ?? enabled.first(where: \.online)
+                    ?? enabled.first)?.id
+                selectedHostID = resolvedHostID
+                activeScopeHostID = resolvedHostID
+            }
+        } else if profile.kind == .hub {
+            if resolvedHostID == nil {
+                let pool = knownHosts.isEmpty ? hosts : knownHosts
+                let enabled = pool.filter(\.enabled)
+                resolvedHostID = (enabled.first(where: { $0.isDefault && $0.online })
+                    ?? enabled.first(where: \.online)
+                    ?? enabled.first)?.id
+            }
+            selectedHostID = resolvedHostID
+            activeScopeHostID = resolvedHostID
+        } else {
+            selectedHostID = nil
+            activeScopeHostID = nil
+        }
+
+        if profile.kind == .hub && resolvedHostID == nil {
+            repositories = []
+            errorMessage = "No enabled Hub host is available for git worktrees."
+            return
+        }
+
         do {
-            let snapshot = try await service.fetchInventory(profile: profile, hostID: hostID)
-            guard generation == capturedGen, !isLocked else { return }
-            repositories = mergeCreatedOverlay(into: snapshot.repositories, hostID: hostID)
+            let snapshot = try await service.fetchInventory(profile: profile, hostID: resolvedHostID)
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == profile.id,
+                  activeScopeHostID == resolvedHostID else { return }
+            repositories = mergeCreatedOverlay(into: snapshot.repositories, hostID: resolvedHostID)
         } catch let error as NativeWorktreeError {
-            guard generation == capturedGen, !isLocked else { return }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == profile.id else { return }
             if error == .unauthorized {
                 requiresWebLogin = true
             }
             errorMessage = error.errorDescription
         } catch {
-            guard generation == capturedGen, !isLocked else { return }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == profile.id else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -1132,8 +1262,15 @@ public final class NativeWorktreeManagerStore: ObservableObject {
         launchAgent: NativeLaunchAgentOption? = nil,
         launchTransport: FleetSessionTransport? = nil
     ) async -> WorktreeCreateAndLaunchResult? {
-        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked) else {
+        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked),
+              isAuthenticated else {
             clearAll()
+            return nil
+        }
+
+        let effectiveHostID = profile.kind == .hub ? (hostID ?? selectedHostID) : nil
+        if profile.kind == .hub && effectiveHostID == nil {
+            errorMessage = "Select a target Hub host before creating a worktree."
             return nil
         }
 
@@ -1149,19 +1286,31 @@ public final class NativeWorktreeManagerStore: ObservableObject {
             return nil
         }
 
+        if activeScopeProfileID == nil {
+            activeScopeProfileID = profile.id
+            activeScopeHostID = effectiveHostID
+        }
+        let capturedGen = generation
+        let capturedProfileID = profile.id
+        let capturedHostID = effectiveHostID
         isMutating = true
         errorMessage = nil
         statusMessage = nil
-        defer { isMutating = false }
+        defer {
+            if generation == capturedGen {
+                isMutating = false
+            }
+        }
 
         do {
             let created = try await service.createWorktree(
                 profile: profile,
-                hostID: hostID,
+                hostID: effectiveHostID,
                 request: validated
             )
-            guard !isLocked else {
-                clearAll()
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else {
                 return nil
             }
 
@@ -1171,7 +1320,7 @@ public final class NativeWorktreeManagerStore: ObservableObject {
                 name: createdName.isEmpty ? created.branch : createdName,
                 workspaceLabel: created.cwd,
                 mainRepoCwd: validated.cwd,
-                hostID: hostID,
+                hostID: effectiveHostID,
                 isMainCheckout: false,
                 gitBranch: created.branch,
                 gitStatus: .clean
@@ -1182,7 +1331,7 @@ public final class NativeWorktreeManagerStore: ObservableObject {
             if let launchAgent, let launcherService {
                 let effectiveTransport = launchTransport ?? launchAgent.defaultTransport
                 let draft = NativeCodingSessionLaunchDraft(
-                    hostID: hostID,
+                    hostID: effectiveHostID,
                     agent: launchAgent.id,
                     cwd: created.cwd,
                     transport: effectiveTransport,
@@ -1194,8 +1343,9 @@ public final class NativeWorktreeManagerStore: ObservableObject {
                     draft: draft,
                     agentOption: launchAgent
                 )
-                guard !isLocked else {
-                    clearAll()
+                guard generation == capturedGen, !isLocked, isAuthenticated,
+                      activeScopeProfileID == capturedProfileID,
+                      activeScopeHostID == capturedHostID else {
                     return nil
                 }
             }
@@ -1203,22 +1353,27 @@ public final class NativeWorktreeManagerStore: ObservableObject {
             statusMessage = launchedSession != nil
                 ? "Created worktree \"\(created.branch)\" and started session."
                 : "Created worktree \"\(created.branch)\"."
-            await refresh(profile: profile, hostID: hostID)
+            await refresh(profile: profile, hostID: effectiveHostID, knownHosts: hosts)
             return WorktreeCreateAndLaunchResult(worktree: created, launchedSession: launchedSession)
         } catch let error as NativeWorktreeError {
-            guard !isLocked else { clearAll(); return nil }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else { return nil }
             if error == .unauthorized { requiresWebLogin = true }
             errorMessage = error.errorDescription
             return nil
         } catch {
-            guard !isLocked else { clearAll(); return nil }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else { return nil }
             errorMessage = error.localizedDescription
             return nil
         }
     }
 
     public func requestDeleteConfirmation(for entry: WorktreeEntryItem) {
-        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked) else {
+        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked),
+              isAuthenticated else {
             clearAll()
             return
         }
@@ -1237,17 +1392,21 @@ public final class NativeWorktreeManagerStore: ObservableObject {
     /// Executes local worktree deletion ONLY after explicit confirmation matching the exact
     /// branch name. If the server reports a remote-tracking branch, surfaces a separate
     /// explicit follow-up offer (`pendingRemoteBranchOffer`) instead of auto-deleting.
+    /// Discards any stale response arriving after a server switch, host switch, logout, or lock.
     public func confirmDeleteWorktree(
         entry: WorktreeEntryItem,
         confirmedBranchName: String,
         profile: ServerProfile,
         hostID: String?
     ) async -> Bool {
-        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked) else {
+        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked),
+              isAuthenticated else {
             clearAll()
             return false
         }
         entryPendingDeleteConfirmation = nil
+
+        let effectiveHostID = profile.kind == .hub ? (hostID ?? entry.hostID ?? selectedHostID) : nil
 
         let validated: ValidatedWorktreeDeleteRequest
         do {
@@ -1260,40 +1419,58 @@ public final class NativeWorktreeManagerStore: ObservableObject {
             return false
         }
 
+        if activeScopeProfileID == nil {
+            activeScopeProfileID = profile.id
+            activeScopeHostID = effectiveHostID
+        }
+        let capturedGen = generation
+        let capturedProfileID = profile.id
+        let capturedHostID = effectiveHostID
         isMutating = true
         errorMessage = nil
         statusMessage = nil
-        defer { isMutating = false }
+        defer {
+            if generation == capturedGen {
+                isMutating = false
+            }
+        }
 
         do {
             let result = try await service.deleteWorktree(
                 profile: profile,
-                hostID: hostID,
+                hostID: effectiveHostID,
                 request: validated
             )
-            guard !isLocked else {
-                clearAll()
+            // Discard stale delete responses (including any remote-branch offer!) if the
+            // user switched servers/hosts, logged out, or locked while the request was in flight.
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else {
                 return false
             }
             createdWorktreesOverlay.removeValue(forKey: entry.cwd)
             statusMessage = "Deleted local worktree and branch \"\(result.branch)\"."
             if let remote = result.remote {
                 pendingRemoteBranchOffer = PendingRemoteBranchDeletionOffer(
-                    hostID: hostID,
+                    hostID: effectiveHostID,
                     mainCwd: result.mainCwd,
                     localBranch: result.branch,
                     remote: remote
                 )
             }
-            await refresh(profile: profile, hostID: hostID)
+            await refresh(profile: profile, hostID: effectiveHostID, knownHosts: hosts)
             return true
         } catch let error as NativeWorktreeError {
-            guard !isLocked else { clearAll(); return false }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else { return false }
             if error == .unauthorized { requiresWebLogin = true }
             errorMessage = error.errorDescription
             return false
         } catch {
-            guard !isLocked else { clearAll(); return false }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else { return false }
             errorMessage = error.localizedDescription
             return false
         }
@@ -1310,7 +1487,8 @@ public final class NativeWorktreeManagerStore: ObservableObject {
         confirmedQualifiedName: String,
         profile: ServerProfile
     ) async -> Bool {
-        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked) else {
+        guard AppLockPolicy.allowsWorktreeMutation(isLocked: isLocked),
+              isAuthenticated else {
             clearAll()
             return false
         }
@@ -1328,9 +1506,20 @@ public final class NativeWorktreeManagerStore: ObservableObject {
             return false
         }
 
+        let capturedGen = generation
+        let capturedProfileID = profile.id
+        let capturedHostID = offer.hostID
+        if activeScopeProfileID == nil {
+            activeScopeProfileID = profile.id
+            activeScopeHostID = capturedHostID
+        }
         isMutating = true
         errorMessage = nil
-        defer { isMutating = false }
+        defer {
+            if generation == capturedGen {
+                isMutating = false
+            }
+        }
 
         do {
             try await service.deleteRemoteBranch(
@@ -1338,19 +1527,24 @@ public final class NativeWorktreeManagerStore: ObservableObject {
                 hostID: offer.hostID,
                 request: validated
             )
-            guard !isLocked else {
-                clearAll()
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else {
                 return false
             }
             statusMessage = "Deleted remote branch \"\(offer.remote.qualifiedDisplayName)\"."
             return true
         } catch let error as NativeWorktreeError {
-            guard !isLocked else { clearAll(); return false }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else { return false }
             if error == .unauthorized { requiresWebLogin = true }
             errorMessage = error.errorDescription
             return false
         } catch {
-            guard !isLocked else { clearAll(); return false }
+            guard generation == capturedGen, !isLocked, isAuthenticated,
+                  activeScopeProfileID == capturedProfileID,
+                  activeScopeHostID == capturedHostID else { return false }
             errorMessage = error.localizedDescription
             return false
         }

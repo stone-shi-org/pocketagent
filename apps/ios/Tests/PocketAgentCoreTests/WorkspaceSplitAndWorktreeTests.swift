@@ -747,4 +747,258 @@ final class WorkspaceSplitAndWorktreeTests: XCTestCase {
         XCTAssertEqual(unwrapped.launchedSession?.cwd, "/src/app/.worktrees/pa-401-flow")
         XCTAssertEqual(unwrapped.launchedSession?.skipPermissionsEnabled, false)
     }
+
+    // MARK: - Round 1 Rework Regression Tests (PA-401)
+
+    @MainActor
+    func testSessionLauncherPrefillCwdPreservesSessionlessWorktreeAndRefusesUnrelatedDirectory() async throws {
+        let transport = WorktreeMockTransport { req, _ in
+            guard let url = req.url else { throw URLError(.badURL) }
+            switch url.path {
+            case "/api/workspaces":
+                return (
+                    Data(#"{"workspaces":[{"path":"/src/other-repo","name":"other-repo","isRoot":true,"isGitRepo":true},{"path":"/src/app","name":"app","isRoot":true,"isGitRepo":true}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/api/agents":
+                return (
+                    Data(#"{"agents":[{"id":"claude","displayName":"Claude Code","available":true,"transports":["structured"],"defaultTransport":"structured"}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/api/capabilities":
+                return (Data(#"{"agents":[],"projects":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            case "/api/projects":
+                return (
+                    Data(#"{"projects":[{"cwd":"/src/app","name":"app","isGitRepo":true,"gitBranch":"main","worktrees":[]}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/api/planner/workspaces":
+                return (Data(#"{"workspaces":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            case "/api/planner/models":
+                return (Data(#"{"models":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            default:
+                return (Data("{}".utf8), WorktreeMockTransport.makeHTTP(url: url, status: 404))
+            }
+        }
+        let launcherClient = NativeSessionLauncherClient(
+            transport: transport,
+            cookieProvider: WorktreeMockCookies(header: "pa_session=ok")
+        )
+        let launcherStore = NativeSessionLauncherStore(service: launcherClient)
+        let profile = try ServerProfile(name: "Local", urlString: "http://127.0.0.1:8787", kind: .standalone)
+
+        // 1. Sessionless worktree under registered workspace `/src/app` MUST be kept and selected (never falling back to `/src/other-repo`).
+        await launcherStore.loadOptions(
+            profile: profile,
+            initialKind: .codingSession,
+            hostID: nil,
+            prefillCwd: "/src/app/.worktrees/feature-sessionless"
+        )
+        XCTAssertEqual(launcherStore.selectedWorkspacePath, "/src/app/.worktrees/feature-sessionless")
+        XCTAssertTrue(launcherStore.workspaces.contains(where: { $0.path == "/src/app/.worktrees/feature-sessionless" && $0.isWorktree }))
+        XCTAssertNil(launcherStore.errorMessage)
+        XCTAssertTrue(launcherStore.canSubmit)
+
+        // 2. Directory outside all configured workspaces MUST NOT silently select `/src/other-repo` or `/src/app`.
+        await launcherStore.loadOptions(
+            profile: profile,
+            initialKind: .codingSession,
+            hostID: nil,
+            prefillCwd: "/tmp/unrelated-repo"
+        )
+        XCTAssertEqual(launcherStore.selectedWorkspacePath, "")
+        XCTAssertFalse(launcherStore.canSubmit)
+        XCTAssertNotNil(launcherStore.errorMessage)
+        XCTAssertTrue(launcherStore.errorMessage?.contains("/tmp/unrelated-repo") == true)
+
+        // 3. Traversal path under a root is also refused.
+        XCTAssertNil(
+            NativeSessionLauncherStore.synthesizeContainedWorktreeOption(
+                for: "/src/app/../etc",
+                in: [NativeLaunchWorkspaceOption(path: "/src/app", name: "app", isGitRepo: true)]
+            )
+        )
+    }
+
+    @MainActor
+    func testWorktreeManagerLoadsHostAgentsAndHubHostSelection() async throws {
+        let transport = WorktreeMockTransport { req, _ in
+            guard let url = req.url else { throw URLError(.badURL) }
+            switch url.path {
+            case "/api/hub/hosts":
+                return (
+                    Data(#"{"hosts":[{"id":"dev01","label":"Dev Box 1","enabled":true,"isDefault":true,"status":{"online":true}},{"id":"dev02","label":"Dev Box 2","enabled":true,"isDefault":false,"status":{"online":true}}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/h/dev01/api/agents":
+                return (
+                    Data(#"{"agents":[{"id":"claude","displayName":"Claude Code","available":true,"transports":["structured","terminal"],"defaultTransport":"structured","supportsSkipPermissions":true,"forcesSkipPermissions":false},{"id":"codex","displayName":"Codex CLI","available":true,"transports":["structured"],"defaultTransport":"structured","supportsSkipPermissions":true,"forcesSkipPermissions":true},{"id":"shell","displayName":"Shell","available":true,"transports":["terminal"],"defaultTransport":"terminal"}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/h/dev02/api/agents":
+                return (
+                    Data(#"{"agents":[{"id":"claude","displayName":"Claude Code","available":true,"transports":["structured"],"defaultTransport":"structured"}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/h/dev01/api/workspaces", "/h/dev02/api/workspaces":
+                return (
+                    Data(#"{"workspaces":[{"path":"/src/repo","name":"repo","isRoot":true,"isGitRepo":true}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/h/dev01/api/projects", "/h/dev02/api/projects":
+                return (
+                    Data(#"{"projects":[{"cwd":"/src/repo","name":"repo","workspaceLabel":"~/src/repo","isGitRepo":true,"gitBranch":"main","gitStatus":"clean","chats":[],"subagents":[],"queued":[],"worktrees":[]}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/h/dev01/api/capabilities", "/h/dev02/api/capabilities":
+                return (Data(#"{"agents":[],"projects":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            case "/h/dev01/api/planner/workspaces", "/h/dev02/api/planner/workspaces":
+                return (Data(#"{"workspaces":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            case "/h/dev01/api/planner/models", "/h/dev02/api/planner/models":
+                return (Data(#"{"models":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            default:
+                return (Data("{}".utf8), WorktreeMockTransport.makeHTTP(url: url, status: 404))
+            }
+        }
+        let cookies = WorktreeMockCookies(header: "pa_session=ok")
+        let wtClient = NativeWorktreeClient(transport: transport, cookieProvider: cookies)
+        let launcherClient = NativeSessionLauncherClient(transport: transport, cookieProvider: cookies)
+        let store = NativeWorktreeManagerStore(service: wtClient, launcherService: launcherClient)
+        let hubProfile = try ServerProfile(name: "Hub", urlString: "https://hub.example.com", kind: .hub)
+
+        // Passing hostID: nil on a Hub profile resolves the default Hub host (`dev01`) and loads its agents.
+        await store.refresh(profile: hubProfile, hostID: nil)
+        XCTAssertEqual(store.selectedHostID, "dev01")
+        XCTAssertEqual(store.hosts.map(\.id), ["dev01", "dev02"])
+        XCTAssertEqual(store.availableAgents.map(\.id), ["claude", "codex", "shell"])
+        XCTAssertTrue(store.availableAgents.first(where: { $0.id == "codex" })?.forcesSkipPermissions == true)
+        XCTAssertFalse(
+            transport.recordedRequests.contains(where: { $0.url?.path == "/api/workspaces" }),
+            "Hub worktree refresh must route under /h/<hostId>/api/workspaces, never root /api/workspaces"
+        )
+
+        // Switching to dev02 scopes subsequent requests to /h/dev02/api/...
+        await store.switchHost(to: "dev02", profile: hubProfile)
+        XCTAssertEqual(store.selectedHostID, "dev02")
+        XCTAssertTrue(transport.recordedRequests.contains(where: { $0.url?.path == "/h/dev02/api/projects" }))
+
+        // Logout wipes agents, hosts, and repositories immediately.
+        store.setAuthenticated(false)
+        XCTAssertTrue(store.availableAgents.isEmpty)
+        XCTAssertTrue(store.hosts.isEmpty)
+        XCTAssertTrue(store.repositories.isEmpty)
+    }
+
+    @MainActor
+    func testDelayedDeleteResponseAfterServerSwitchDiscardsStaleRemoteBranchOffer() async throws {
+        final class DelayedDeleteService: NativeWorktreeService, @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<WorktreeDeleteResult, Error>?
+
+            func fetchInventory(profile: ServerProfile, hostID: String?) async throws -> WorktreeInventorySnapshot {
+                WorktreeInventorySnapshot(hostID: hostID, repositories: [])
+            }
+
+            func createWorktree(
+                profile: ServerProfile,
+                hostID: String?,
+                request: ValidatedWorktreeCreateRequest
+            ) async throws -> WorktreeCreateResult {
+                WorktreeCreateResult(cwd: request.cwd, branch: request.branchName ?? "main")
+            }
+
+            func deleteWorktree(
+                profile: ServerProfile,
+                hostID: String?,
+                request: ValidatedWorktreeDeleteRequest
+            ) async throws -> WorktreeDeleteResult {
+                try await withCheckedThrowingContinuation { cont in
+                    lock.withLock { self.continuation = cont }
+                }
+            }
+
+            func deleteRemoteBranch(
+                profile: ServerProfile,
+                hostID: String?,
+                request: ValidatedDeleteRemoteBranchRequest
+            ) async throws {}
+
+            func resolveDelete(_ result: WorktreeDeleteResult) {
+                let cont = lock.withLock { () -> CheckedContinuation<WorktreeDeleteResult, Error>? in
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(returning: result)
+            }
+        }
+
+        let service = DelayedDeleteService()
+        let store = NativeWorktreeManagerStore(service: service)
+        let profileA = try ServerProfile(name: "Server A", urlString: "https://a.example.com", kind: .standalone)
+        let entry = WorktreeEntryItem(
+            cwd: "/src/app/.worktrees/feat-stale",
+            name: "feat-stale",
+            workspaceLabel: "~/src/app/.worktrees/feat-stale",
+            mainRepoCwd: "/src/app",
+            isMainCheckout: false,
+            gitBranch: "feature/stale",
+            gitStatus: .clean
+        )
+
+        let deleteTask = Task { @MainActor in
+            await store.confirmDeleteWorktree(
+                entry: entry,
+                confirmedBranchName: "feature/stale",
+                profile: profileA,
+                hostID: nil
+            )
+        }
+
+        // Wait briefly for the delete task to suspend inside `deleteWorktree`, then switch servers.
+        try await Task.sleep(for: .milliseconds(30))
+        store.handleServerSwitched()
+
+        // Now deliver the delayed server response carrying a remote-branch delete offer.
+        service.resolveDelete(WorktreeDeleteResult(
+            ok: true,
+            branch: "feature/stale",
+            mainCwd: "/src/app",
+            remote: WorktreeRemoteBranchRef(remoteName: "origin", remoteBranch: "feature/stale")
+        ))
+
+        let applied = await deleteTask.value
+        XCTAssertFalse(applied, "Stale delete response arriving after server switch must be discarded")
+        XCTAssertNil(store.pendingRemoteBranchOffer, "Stale remote-branch offer must NOT be surfaced after server switch")
+        XCTAssertNil(store.statusMessage)
+    }
+
+    func testMacInspectorRouteParserExtractsStandaloneAndHubRoutesSafely() {
+        let standaloneSession = MacInspectorRouteParser.parse(url: URL(string: "https://srv.example.com/#/s/sess_123"))
+        XCTAssertNil(standaloneSession.hostID)
+        XCTAssertEqual(standaloneSession.sessionID, "sess_123")
+        XCTAssertEqual(standaloneSession.kind, .session)
+        XCTAssertEqual(standaloneSession.diffRequest?.sessionId, "sess_123")
+
+        let hubSession = MacInspectorRouteParser.parse(url: URL(string: "https://hub.example.com/#/h/dev01/s/sess_99?tab=diff"))
+        XCTAssertEqual(hubSession.hostID, "dev01")
+        XCTAssertEqual(hubSession.sessionID, "sess_99")
+        XCTAssertEqual(hubSession.kind, .session)
+        XCTAssertEqual(hubSession.diffRequest?.hostId, "dev01")
+
+        let hubPlanner = MacInspectorRouteParser.parse(url: URL(string: "https://hub.example.com/#/h/dev02/planner/chat_7"))
+        XCTAssertEqual(hubPlanner.hostID, "dev02")
+        XCTAssertEqual(hubPlanner.sessionID, "chat_7")
+        XCTAssertEqual(hubPlanner.kind, .plannerChat)
+        XCTAssertEqual(hubPlanner.diffRequest?.initialTab, .artifacts)
+
+        let hubHome = MacInspectorRouteParser.parse(url: URL(string: "https://hub.example.com/#/h/dev03"))
+        XCTAssertEqual(hubHome.hostID, "dev03")
+        XCTAssertNil(hubHome.sessionID)
+        XCTAssertNil(hubHome.diffRequest)
+
+        let badID = MacInspectorRouteParser.parse(hashRoute: "#/s/bad..id/extra")
+        XCTAssertNil(badID.sessionID)
+        XCTAssertNil(badID.diffRequest)
+    }
 }

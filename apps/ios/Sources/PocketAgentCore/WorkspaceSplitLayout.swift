@@ -487,3 +487,92 @@ public final class WorkspaceInspectorStore: ObservableObject {
         diffAutoRefreshToken = 0
     }
 }
+
+// MARK: - macOS WebView Route -> Inspector Context Parser (PA-401 Round 1)
+
+/// Parsed active session/chat/host target extracted from a `MacShellWindowView`
+/// `WKWebView` hash route so the docked macOS Inspector automatically follows the
+/// open session on both standalone and Hub origins.
+public struct MacInspectorRouteTarget: Equatable, Hashable, Sendable {
+    public let hostID: String?
+    public let sessionID: String?
+    public let kind: DiffViewerTargetKind?
+
+    public init(
+        hostID: String? = nil,
+        sessionID: String? = nil,
+        kind: DiffViewerTargetKind? = nil
+    ) {
+        self.hostID = hostID
+        self.sessionID = sessionID
+        self.kind = kind
+    }
+
+    public var diffRequest: DiffViewerOpenRequest? {
+        guard let sessionID, let kind,
+              NativeChromeValidator.isValidOpaqueID(sessionID) else {
+            return nil
+        }
+        let safeHost = hostID.flatMap { NativeChromeValidator.isValidOpaqueID($0) ? $0 : nil }
+        return DiffViewerOpenRequest(
+            sessionId: sessionID,
+            hostId: safeHost,
+            kind: kind,
+            initialTab: kind == .plannerChat ? .artifacts : .diff
+        )
+    }
+}
+
+public enum MacInspectorRouteParser {
+    /// Parses `#/s/<sessionId>`, `#/h/<hostId>/s/<sessionId>`, `#/planner/<chatId>`,
+    /// `#/h/<hostId>/planner/<chatId>`, or `#/h/<hostId>/...` from a same-origin URL.
+    public static func parse(url: URL?) -> MacInspectorRouteTarget {
+        guard let fragment = url?.fragment, !fragment.isEmpty else {
+            return MacInspectorRouteTarget()
+        }
+        return parse(hashRoute: "#\(fragment)")
+    }
+
+    public static func parse(hashRoute: String) -> MacInspectorRouteTarget {
+        let trimmed = hashRoute.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        let pathOnly = stripped.split(separator: "?", maxSplits: 1).first.map(String.init) ?? stripped
+        let parts = pathOnly.split(separator: "/", omittingEmptySubsequences: true).map {
+            String($0).removingPercentEncoding ?? String($0)
+        }
+        guard !parts.isEmpty else { return MacInspectorRouteTarget() }
+
+        var index = 0
+        var hostID: String?
+        if parts.count >= 2 && parts[0] == "h" {
+            let candidateHost = parts[1]
+            if isSafeRouteOpaqueID(candidateHost) {
+                hostID = candidateHost
+            }
+            index = 2
+        }
+
+        guard index + 1 < parts.count else {
+            return MacInspectorRouteTarget(hostID: hostID)
+        }
+
+        let section = parts[index]
+        let opaqueID = parts[index + 1]
+        guard isSafeRouteOpaqueID(opaqueID) else {
+            return MacInspectorRouteTarget(hostID: hostID)
+        }
+
+        switch section {
+        case "s":
+            return MacInspectorRouteTarget(hostID: hostID, sessionID: opaqueID, kind: .session)
+        case "planner":
+            return MacInspectorRouteTarget(hostID: hostID, sessionID: opaqueID, kind: .plannerChat)
+        default:
+            return MacInspectorRouteTarget(hostID: hostID)
+        }
+    }
+
+    private static func isSafeRouteOpaqueID(_ value: String) -> Bool {
+        NativeChromeValidator.isValidOpaqueID(value) && !value.contains("..")
+    }
+}

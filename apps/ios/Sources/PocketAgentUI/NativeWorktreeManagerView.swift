@@ -75,8 +75,13 @@ public struct NativeWorktreeManagerView: View {
         }
     }
 
+    private var effectiveHostID: String? {
+        profile.kind == .hub ? (store.selectedHostID ?? hostID) : nil
+    }
+
     private var effectiveAgents: [NativeLaunchAgentOption] {
-        let installed = availableAgents.filter(\.available)
+        let source = store.availableAgents.isEmpty ? availableAgents : store.availableAgents
+        let installed = source.filter(\.available)
         if !installed.isEmpty {
             return installed
         }
@@ -94,8 +99,12 @@ public struct NativeWorktreeManagerView: View {
         ]
     }
 
+    private var preferredDefaultAgent: NativeLaunchAgentOption? {
+        effectiveAgents.first(where: { !$0.isShell }) ?? effectiveAgents.first
+    }
+
     private var selectedLaunchAgent: NativeLaunchAgentOption? {
-        effectiveAgents.first(where: { $0.id == selectedAgentID }) ?? effectiveAgents.first
+        effectiveAgents.first(where: { $0.id == selectedAgentID }) ?? preferredDefaultAgent
     }
 
     public var body: some View {
@@ -215,11 +224,11 @@ public struct NativeWorktreeManagerView: View {
                 onDismiss()
                 return
             }
-            if selectedAgentID.isEmpty, let first = effectiveAgents.first {
-                selectedAgentID = first.id
-                selectedTransport = first.defaultTransport
-            }
             await store.refresh(profile: profile, hostID: hostID)
+            syncSelectedAgentWithLoadedCatalog()
+        }
+        .onChange(of: store.availableAgents) { _, _ in
+            syncSelectedAgentWithLoadedCatalog()
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
@@ -258,7 +267,7 @@ public struct NativeWorktreeManagerView: View {
                             entry: entry,
                             confirmedBranchName: exactBranch,
                             profile: profile,
-                            hostID: hostID
+                            hostID: effectiveHostID
                         )
                     }
                 }
@@ -324,10 +333,7 @@ public struct NativeWorktreeManagerView: View {
                 branchMode = .new
                 branchName = ""
                 launchAfterCreate = true
-                if selectedAgentID.isEmpty, let first = effectiveAgents.first {
-                    selectedAgentID = first.id
-                    selectedTransport = first.defaultTransport
-                }
+                syncSelectedAgentWithLoadedCatalog()
                 createTargetRepo = group
             } label: {
                 Label("New Worktree…", systemImage: "plus.circle.fill")
@@ -435,7 +441,7 @@ public struct NativeWorktreeManagerView: View {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                         onDismiss()
-                        onLaunchNewSessionInWorktree(entry.cwd, hostID)
+                        onLaunchNewSessionInWorktree(entry.cwd, effectiveHostID)
                     } label: {
                         Image(systemName: "play.circle.fill")
                             .font(.title3)
@@ -620,9 +626,39 @@ public struct NativeWorktreeManagerView: View {
                             .pickerStyle(.segmented)
                         }
 
-                        Label("Tool approvals stay enabled (never auto-approved).", systemImage: "checkmark.shield.fill")
-                            .font(.caption2)
-                            .foregroundStyle(PocketTheme.ok)
+                        if let agent = selectedLaunchAgent, agent.forcesSkipPermissions {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.warn)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Unattended CLI Mode")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.warn)
+                                    Text(
+                                        agent.approvalDisclosure?.isEmpty == false
+                                            ? agent.approvalDisclosure!
+                                            : NativeSessionLauncherValidator.forcesSkipPermissionsBanner(agentDisplayName: agent.displayName)
+                                    )
+                                    .font(.caption2)
+                                    .foregroundStyle(PocketTheme.text)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .accessibilityIdentifier("worktreeManager.create.forcesSkipDisclosure")
+                        } else {
+                            Label("Tool approvals stay enabled (never auto-approved).", systemImage: "checkmark.shield.fill")
+                                .font(.caption2)
+                                .foregroundStyle(PocketTheme.ok)
+                                .accessibilityIdentifier("worktreeManager.create.approvalsEnabledDisclosure")
+                        }
+
+                        if let providerDisclosure = selectedLaunchAgent?.providerDisclosure,
+                           !providerDisclosure.isEmpty {
+                            Text(providerDisclosure)
+                                .font(.caption2)
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
                     }
                 }
             }
@@ -646,7 +682,7 @@ public struct NativeWorktreeManagerView: View {
                         Task {
                             if let outcome = await store.createWorktree(
                                 profile: profile,
-                                hostID: hostID,
+                                hostID: effectiveHostID,
                                 projectCwd: repo.mainCheckout.cwd,
                                 branchMode: requestedMode,
                                 branchName: requestedBranch,
@@ -674,6 +710,20 @@ public struct NativeWorktreeManagerView: View {
         .tint(PocketTheme.accent)
         .preferredColorScheme(.light)
         .presentationDetents([.medium, .large])
+    }
+
+    private func syncSelectedAgentWithLoadedCatalog() {
+        if let existing = effectiveAgents.first(where: { $0.id == selectedAgentID }),
+           (!existing.isShell || effectiveAgents.allSatisfy(\.isShell)) {
+            if !existing.transports.contains(selectedTransport) {
+                selectedTransport = existing.defaultTransport
+            }
+            return
+        }
+        if let preferred = preferredDefaultAgent {
+            selectedAgentID = preferred.id
+            selectedTransport = preferred.defaultTransport
+        }
     }
 
     private var lockedPlaceholder: some View {
