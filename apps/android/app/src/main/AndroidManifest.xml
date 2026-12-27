@@ -1,0 +1,339 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Optional camera hardware for QR pairing & Native Quick Capture; app remains installable on devices without cameras. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <!-- PA-383: Package visibility for Android 13+ on-device SpeechRecognizer and TextToSpeech engines. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".PocketAgentApplication"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.PocketAgent">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
+            android:windowSoftInputMode="adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="pocketagent" />
+            </intent-filter>
+
+            <!-- PA-378: Static Launcher App Shortcuts & Android App Actions capability bindings. -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+
+        <!-- Secondary Split-Screen / Breakout window for Notes, Ink, and Agent sessions on tablets & foldables. -->
+        <activity
+            android:name=".BreakoutActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:exported="false"
+            android:launchMode="standard"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- PA-372: System-wide Share Sheet capture (plain text, URLs, images, PDFs) directly in :app. -->
+        <activity
+            android:name=".capture.ShareCaptureActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/share_capture_label"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.PocketAgent.ShareSheet"
+            android:windowSoftInputMode="adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+        </activity>
+
+        <!-- PA-371: Disable Firebase auto-init & analytics so default/free builds compile and run
+             with zero google-services.json or Google credentials. Self-hosters supplying build-time
+             POCKETAGENT_FCM_* parameters initialize Firebase manually in FcmPushManager. -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            tools:node="remove" />
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="firebase_analytics_collection_enabled"
+            android:value="false" />
+
+        <!-- PA-371: Zero-cloud opt-in Background Live Connection SSE service over LAN / Tailscale. -->
+        <service
+            android:name=".notifications.PushEventsForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging" />
+
+        <!-- PA-371: UnifiedPush 3.x PushService receiving distributor endpoints & generic push payloads. -->
+        <service
+            android:name=".notifications.PocketAgentUnifiedPushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-371: Optional Firebase Cloud Messaging service (dormant unless build-configured & enabled). -->
+        <service
+            android:name=".notifications.PocketAgentFirebaseMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-371: Non-exported receiver for lock-screen authenticated Allow / Deny approval actions. -->
+        <receiver
+            android:name=".notifications.ApprovalActionReceiver"
+            android:exported="false" />
+
+        <!-- PA-372: Non-exported receiver tracking user swipe-dismissal of Live Update notifications. -->
+        <receiver
+            android:name=".notifications.LiveUpdateDismissReceiver"
+            android:exported="false" />
+
+        <!-- PA-385: Non-exported receiver for Android PiP RemoteActions (Toggle Voice only; never Approve/Deny). -->
+        <receiver
+            android:name=".pip.PiPActionReceiver"
+            android:exported="false" />
+
+        <!-- PA-378: Scoped FileProvider for artifact viewer Share / Open-With and camera capture temp files. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_provider_paths" />
+        </provider>
+
+        <!-- PA-378 / PA-380: Quick Settings Tile opening zero-load Native Quick Capture (App Lock deferred). -->
+        <service
+            android:name=".capture.QuickCaptureTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_quick_capture"
+            android:label="@string/tile_quick_capture_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-380 / PA-383: Quick Settings Tile opening full-screen Voice Mode (`pocketagent://voice-mode`, deferred under App Lock). -->
+        <service
+            android:name=".tiles.VoiceAssistTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_voice_assist"
+            android:label="@string/tile_voice_assist_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-380: Quick Settings Tile showing live counts-only agent status & opening `pocketagent://agents`. -->
+        <service
+            android:name=".tiles.AgentsStatusTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_agents_status"
+            android:label="@string/tile_agents_status_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-378: Minimum exported App Actions BII surface (CREATE_NOTE / CAPTURE).
+             Unverified callers require explicit user confirmation and receive zero result data;
+             ASK_POCKET_AGENT / CHECK_STATUS require opt-in External Automation + per-install automation_key. -->
+        <activity
+            android:name=".actions.PocketAgentAppActionsActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/app_actions_label"
+            android:theme="@style/Theme.PocketAgent.ShareSheet">
+            <intent-filter>
+                <action android:name="actions.intent.CREATE_NOTE" />
+                <action android:name="com.shifamily.pocketagent.action.CAPTURE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- PA-378: Opt-in headless Tasker / automation BroadcastReceiver (DISABLED by default at
+             PackageManager level; requires explicit External Automation opt-in + per-install
+             automation_key, fail-closed App Lock, zero shell commands, never auto-approves). -->
+        <receiver
+            android:name=".actions.PocketAgentAppActionsReceiver"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.shifamily.pocketagent.action.CAPTURE" />
+                <action android:name="com.shifamily.pocketagent.action.CHECK_STATUS" />
+                <action android:name="com.shifamily.pocketagent.action.ASK_POCKET_AGENT" />
+            </intent-filter>
+        </receiver>
+
+        <!-- PA-380: Reconfigurable AppWidget configuration Activity for optional closed-enum Pinned Shortcut. -->
+        <activity
+            android:name=".widget.PocketAgentWidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/widget_config_label"
+            android:theme="@style/Theme.PocketAgent">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <!-- PA-372 / PA-380: Small (2x2) interactive Jetpack Glance Home Screen widget. -->
+        <receiver
+            android:name=".widget.PocketAgentSmallWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_small_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/pocketagent_widget_small_info" />
+        </receiver>
+
+        <!-- PA-372: Medium (4x2) Jetpack Glance Home Screen widget. -->
+        <receiver
+            android:name=".widget.PocketAgentMediumWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_medium_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/pocketagent_widget_medium_info" />
+        </receiver>
+
+        <!-- PA-386: Docked / Hub-Mode & Android 16 Lock-Screen Glance Desk Monitor widget. -->
+        <receiver
+            android:name=".widget.PocketAgentDeskMonitorWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_desk_monitor_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/pocketagent_widget_desk_monitor_info" />
+        </receiver>
+
+        <!-- PA-386: Android Docked / Charging-Stand Screen Saver (DreamService) desk monitor. -->
+        <service
+            android:name=".dream.PocketAgentDeskMonitorDreamService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/dream_desk_monitor_label"
+            android:permission="android.permission.BIND_DREAM_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.dreams.DreamService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.dream"
+                android:resource="@xml/pocketagent_desk_monitor_dream" />
+        </service>
+
+        <!-- PA-381: Phone-side Wearable Data Layer listener receiving Wear OS watch commands & resync signals. -->
+        <service
+            android:name=".watch.PhoneWearableListenerService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/pocketagent/v1/command"
+                    android:scheme="wear" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.CAPABILITY_CHANGED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/pocketagent_watch"
+                    android:scheme="wear" />
+            </intent-filter>
+        </service>
+    </application>
+
+</manifest>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="wear_app_name">PocketAgent</string>
+    <string name="wear_complication_label">PocketAgent Status</string>
+    <string name="wear_tile_label">PocketAgent</string>
+    <string name="wear_tile_description">Counts-only pending approvals and running agents.</string>
+</resources>

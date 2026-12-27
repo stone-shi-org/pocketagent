@@ -603,4 +603,114 @@ describe('PA-338: Live Activity APNs push-to-update (server)', () => {
     unsubLive();
     unsubAlerts();
   });
+
+  it('PA-371 review round 2: emits labelKind browser-help on browser_help_resolved and on turn_complete/error while browser help is pending', async () => {
+    testApp = await makeApp();
+    const emitted: Array<{
+      activityKind: string;
+      targetId: string;
+      phase: string;
+      pendingApprovals?: number;
+      labelKind?: string;
+    }> = [];
+    const unsub = testApp.context.push.subscribeLiveActivities((u) => {
+      emitted.push(u);
+    });
+
+    const notify = (testApp.context.plannerChats as unknown as {
+      notify: (chatId: string, event: Record<string, unknown>) => void;
+    }).notify.bind(testApp.context.plannerChats);
+
+    // 1) Request -> resolved (idle/stopped chat, e.g. cancelled or resolved) emits labelKind: 'browser-help'.
+    notify('chat-bh-1', {
+      kind: 'browser_help_request',
+      id: 'help-1',
+      toolUseId: 'tu-1',
+      browserId: 'br-1',
+      reason: 'Sign in',
+      url: 'https://example.com',
+    });
+    expect(emitted.at(-1)).toMatchObject({
+      activityKind: 'agent',
+      targetId: 'chat-bh-1',
+      phase: 'waiting_approval',
+      pendingApprovals: 1,
+      labelKind: 'browser-help',
+    });
+
+    notify('chat-bh-1', { kind: 'browser_help_resolved', id: 'help-1', outcome: 'done' });
+    expect(emitted.at(-1)).toMatchObject({
+      activityKind: 'agent',
+      targetId: 'chat-bh-1',
+      phase: 'idle',
+      pendingApprovals: 0,
+      labelKind: 'browser-help',
+    });
+
+    // 2) Turn aborts (`turn_complete` with stopReason: 'interrupted') while browser help is pending -> emits cancelled with labelKind: 'browser-help'.
+    notify('chat-bh-2', {
+      kind: 'browser_help_request',
+      id: 'help-2',
+      toolUseId: 'tu-2',
+      browserId: 'br-2',
+      reason: 'Solve login',
+      url: 'https://example.com',
+    });
+    notify('chat-bh-2', {
+      kind: 'turn_complete',
+      stopReason: 'interrupted',
+      isError: false,
+      numTurns: 1,
+      durationMs: 100,
+    });
+    expect(emitted.at(-1)).toMatchObject({
+      activityKind: 'agent',
+      targetId: 'chat-bh-2',
+      phase: 'cancelled',
+      pendingApprovals: 0,
+      labelKind: 'browser-help',
+    });
+
+    // Subsequent turn_complete on the same chat (no pending browser help) omits labelKind.
+    notify('chat-bh-2', {
+      kind: 'turn_complete',
+      stopReason: 'end_turn',
+      isError: false,
+      numTurns: 1,
+      durationMs: 100,
+    });
+    expect(emitted.at(-1)).toMatchObject({
+      activityKind: 'agent',
+      targetId: 'chat-bh-2',
+      phase: 'completed',
+      pendingApprovals: 0,
+    });
+    expect(emitted.at(-1)?.labelKind).toBeUndefined();
+
+    // 3) Turn fails (`turn_complete` with isError: true) while browser help is pending -> emits failed with labelKind: 'browser-help'.
+    notify('chat-bh-3', {
+      kind: 'browser_help_request',
+      id: 'help-3',
+      toolUseId: 'tu-3',
+      browserId: 'br-3',
+      reason: 'Login',
+      url: 'https://example.com',
+    });
+    notify('chat-bh-3', {
+      kind: 'turn_complete',
+      stopReason: 'error',
+      isError: true,
+      numTurns: 1,
+      durationMs: 50,
+    });
+    expect(emitted.at(-1)).toMatchObject({
+      activityKind: 'agent',
+      targetId: 'chat-bh-3',
+      phase: 'failed',
+      pendingApprovals: 0,
+      labelKind: 'browser-help',
+    });
+
+    unsub();
+  });
 });

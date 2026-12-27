@@ -39464,83 +39464,393 @@ html.ios-native[data-ios-nav-direction='pop']::view-transition-new(root) {
   }
 }
 
-/* ---- PA-346: Seamless dark surface chrome for full-screen native TerminalPage ---- */
+/* ============================================================================
+ * PA-374: Native Android shell (`html.android-native` & `html.android-native-tablet`)
+ *
+ * Scoped strictly under `html.android-native` (applied only by `BridgeScript.js`
+ * at document start on the allowed main-frame origin inside `apps/android`),
+ * keeping regular desktop and mobile browsers byte-for-byte unchanged.
+ * Uses Material 3–aligned elevation, capsule geometry, single-panel non-nested
+ * backdrop-filter, and Shared-Axis X View Transitions.
+ * ============================================================================ */
+
+html.android-native {
+  --android-surface-blur: blur(18px) saturate(160%);
+  --android-surface-bg: color-mix(in srgb, var(--bg-elev-2) 86%, transparent);
+  --android-surface-bg-strong: color-mix(in srgb, var(--bg-elev-2) 94%, transparent);
+  --android-surface-bg-sheet: color-mix(in srgb, var(--bg-elev-2) 92%, transparent);
+  --android-surface-bg-picker: color-mix(in srgb, var(--bg-elev-2) 97%, transparent);
+  --android-surface-border: color-mix(in srgb, var(--border-strong) 72%, rgb(255 255 255 / 45%));
+  --android-surface-border-focus: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+  --android-surface-specular: inset 0 0.5px 0 rgb(255 255 255 / 80%);
+  --android-elevation-2:
+    0 2px 6px rgb(15 23 42 / 9%),
+    0 1px 2px rgb(15 23 42 / 6%);
+  --android-elevation-3:
+    0 6px 16px rgb(15 23 42 / 11%),
+    0 2px 5px rgb(15 23 42 / 7%);
+  --android-elevation-4:
+    0 12px 28px rgb(15 23 42 / 14%),
+    0 3px 8px rgb(15 23 42 / 8%);
+  --android-nav-curve: cubic-bezier(0.2, 0, 0, 1);
+  --android-nav-duration: 240ms;
+}
+
+/* ---- Material 3 floating capsule PromptBox composer ---- */
+
+html.android-native .promptbar {
+  background: var(--android-surface-bg);
+  -webkit-backdrop-filter: var(--android-surface-blur);
+  backdrop-filter: var(--android-surface-blur);
+  border: 1px solid var(--android-surface-border);
+  border-radius: 28px;
+  box-shadow: var(--android-surface-specular), var(--android-elevation-3);
+  margin: 0 calc(12px + var(--safe-right)) calc(14px + var(--safe-bottom))
+    calc(12px + var(--safe-left));
+  transition:
+    box-shadow 180ms var(--android-nav-curve),
+    border-color 180ms ease,
+    background-color 180ms ease;
+}
+
+html.android-native .promptbar:focus-within {
+  background: var(--android-surface-bg-strong);
+  border-color: var(--android-surface-border-focus);
+  box-shadow: var(--android-surface-specular), var(--android-elevation-4);
+}
+
+html.android-native.android-native-tablet .promptbar {
+  border-radius: 28px;
+  margin: 0 calc(14px + var(--safe-right)) calc(16px + var(--safe-bottom))
+    calc(14px + var(--safe-left));
+}
+
+@media (max-width: 600px) {
+  html.android-native .promptbar {
+    border-radius: 24px;
+    margin: 0 calc(10px + var(--safe-right)) calc(12px + var(--safe-bottom))
+      calc(10px + var(--safe-left));
+    padding: 10px 12px 9px 14px;
+  }
+}
+
+/* Keep `/` and `@` pickers crisp above `.promptbar` without nesting a second
+   `backdrop-filter` inside `.promptbar`'s backdrop root on Chromium WebView. */
+html.android-native .slash-picker {
+  background: var(--android-surface-bg-picker);
+  border: 1px solid var(--android-surface-border);
+  border-radius: 20px;
+  box-shadow: var(--android-elevation-4);
+}
+
+/* ---- Pinned prompt bar (single-panel non-nested backdrop-filter invariant) ---- */
+
+html.android-native .transcript-glass-panel {
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  -webkit-backdrop-filter: var(--android-surface-blur);
+  backdrop-filter: var(--android-surface-blur);
+  border-bottom: 1px solid transparent;
+  transition:
+    opacity 200ms var(--android-nav-curve),
+    border-color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+html.android-native .transcript-glass-panel.visible {
+  border-bottom-color: var(--android-surface-border);
+  box-shadow: var(--android-elevation-2);
+}
+
+/* Docked pills sit directly over `.transcript-glass-panel` with zero nested
+   `backdrop-filter` so Chromium WebView composites cleanly at 60/120 Hz. */
+html.android-native .turn-header.pinned.docked {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-elev-2));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--android-surface-border));
+  box-shadow: 0 1px 4px rgb(15 23 42 / 7%);
+  transition:
+    background-color 180ms var(--android-nav-curve),
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+@media (hover: hover) {
+  html.android-native .turn-header.pinned.docked:hover {
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg-elev-2));
+    border-color: color-mix(in srgb, var(--accent) 44%, var(--android-surface-border));
+  }
+}
+
+html.android-native .turn-header.pinned.docked:active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-elev-2));
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--android-surface-border));
+}
+
+/* ---- Material 3 floating toolbars, bottom sheets, and dialogs ---- */
+
+html.android-native .ink-nb-fab-pill {
+  background: var(--android-surface-bg-strong);
+  -webkit-backdrop-filter: var(--android-surface-blur);
+  backdrop-filter: var(--android-surface-blur);
+  border: 1px solid var(--android-surface-border);
+  box-shadow: var(--android-elevation-3);
+}
+
+html.android-native .ink-nb-fab-launcher:not(.is-open) {
+  background: var(--android-surface-bg-strong);
+  -webkit-backdrop-filter: var(--android-surface-blur);
+  backdrop-filter: var(--android-surface-blur);
+  box-shadow: var(--android-elevation-3);
+}
+
+html.android-native .sheet,
+html.android-native .notes-capture-sheet {
+  background: var(--android-surface-bg-sheet);
+  -webkit-backdrop-filter: var(--android-surface-blur);
+  backdrop-filter: var(--android-surface-blur);
+  border: 1px solid var(--android-surface-border);
+  border-radius: 28px 28px 0 0;
+  box-shadow: var(--android-elevation-4);
+  padding-bottom: calc(14px + var(--safe-bottom));
+}
+
+html.android-native .approval-sheet,
+html.android-native .approval-pill,
+html.android-native .planner-approval-card {
+  background: var(--android-surface-bg-sheet);
+  -webkit-backdrop-filter: var(--android-surface-blur);
+  backdrop-filter: var(--android-surface-blur);
+  border-color: var(--android-surface-border);
+  box-shadow: var(--android-elevation-3);
+}
+
+html.android-native .dialog {
+  background: var(--android-surface-bg-sheet);
+  -webkit-backdrop-filter: var(--android-surface-blur);
+  backdrop-filter: var(--android-surface-blur);
+  border: 1px solid var(--android-surface-border);
+  border-radius: 28px 28px 0 0;
+  box-shadow: var(--android-elevation-4);
+}
+
+@media (min-width: 600px) {
+  html.android-native .dialog {
+    border-radius: 28px;
+  }
+}
+
+/* ---- Material 3 Shared-Axis X View Transitions (`document.startViewTransition`) ---- */
+
+@keyframes android-nav-push-in {
+  from {
+    opacity: 0;
+    transform: translate3d(28%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes android-nav-push-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0.72;
+    transform: translate3d(-12%, 0, 0);
+  }
+}
+
+@keyframes android-nav-pop-in {
+  from {
+    opacity: 0.72;
+    transform: translate3d(-12%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes android-nav-pop-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(28%, 0, 0);
+  }
+}
+
+html.android-native[data-native-nav-direction='push']::view-transition-old(root) {
+  animation: android-nav-push-out var(--android-nav-duration) var(--android-nav-curve) both;
+  z-index: 1;
+}
+
+html.android-native[data-native-nav-direction='push']::view-transition-new(root) {
+  animation: android-nav-push-in var(--android-nav-duration) var(--android-nav-curve) both;
+  box-shadow: -6px 0 20px rgb(15 23 42 / 12%);
+  z-index: 2;
+}
+
+html.android-native[data-native-nav-direction='pop']::view-transition-old(root) {
+  animation: android-nav-pop-out var(--android-nav-duration) var(--android-nav-curve) both;
+  box-shadow: -6px 0 20px rgb(15 23 42 / 12%);
+  z-index: 2;
+}
+
+html.android-native[data-native-nav-direction='pop']::view-transition-new(root) {
+  animation: android-nav-pop-in var(--android-nav-duration) var(--android-nav-curve) both;
+  z-index: 1;
+}
+
+/* ---- Android Reduced Transparency & Reduced Motion Accessibility ---- */
+
+@media (prefers-reduced-transparency: reduce) {
+  html.android-native .promptbar,
+  html.android-native .promptbar:focus-within,
+  html.android-native .slash-picker,
+  html.android-native .transcript-glass-panel,
+  html.android-native .ink-nb-fab-pill,
+  html.android-native .ink-nb-fab-launcher:not(.is-open),
+  html.android-native .sheet,
+  html.android-native .notes-capture-sheet,
+  html.android-native .approval-sheet,
+  html.android-native .approval-pill,
+  html.android-native .planner-approval-card,
+  html.android-native .dialog {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--bg-elev-2);
+    border-color: var(--border-strong);
+  }
+
+  html.android-native .transcript-glass-panel {
+    background: var(--bg);
+  }
+
+  html.android-native .turn-header.pinned.docked {
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--border-strong));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.android-native .promptbar,
+  html.android-native .transcript-glass-panel,
+  html.android-native .turn-header.pinned.docked,
+  html.android-native .ink-nb-fab-pill {
+    transition: none;
+  }
+
+  html.android-native[data-native-nav-direction]::view-transition-old(root),
+  html.android-native[data-native-nav-direction]::view-transition-new(root) {
+    animation: none;
+  }
+}
+
+/* ---- PA-346 / PA-373: Seamless dark surface chrome for full-screen native TerminalPage ---- */
 /* Only targets single-column full-viewport raw PTY `.terminal-page.terminal-page--pty`
    directly under `#root` (never `.agent-page` structured chats / previews, which share
    `.terminal-page` for layout, and never `.desktop-shell` split-pane tabs), matching
    the native `#0b0e13` status bar and safe areas set via `setThemeSurface`. Always
    pairs `--console` with `--console-text`, and restores `--text` on light sub-surfaces
    (`.disclosure-drawer`, `.dialog`) mounted inside the terminal view. */
-html.ios-native #root > .terminal-page.terminal-page--pty {
+html.ios-native #root > .terminal-page.terminal-page--pty,
+html.android-native #root > .terminal-page.terminal-page--pty {
   background: var(--console);
   color: var(--console-text);
 }
 
-html.ios-native #root > .terminal-page.terminal-page--pty > .topbar {
+html.ios-native #root > .terminal-page.terminal-page--pty > .topbar,
+html.android-native #root > .terminal-page.terminal-page--pty > .topbar {
   background: var(--console);
   color: var(--console-text);
   border-bottom-color: rgb(255 255 255 / 12%);
 }
 
 html.ios-native #root > .terminal-page.terminal-page--pty > .topbar .title > span,
-html.ios-native #root > .terminal-page.terminal-page--pty > .topbar .topbar-subtitle {
+html.ios-native #root > .terminal-page.terminal-page--pty > .topbar .topbar-subtitle,
+html.android-native #root > .terminal-page.terminal-page--pty > .topbar .title > span,
+html.android-native #root > .terminal-page.terminal-page--pty > .topbar .topbar-subtitle {
   color: rgb(230 237 243 / 72%);
 }
 
 html.ios-native #root > .terminal-page.terminal-page--pty > .topbar .round-btn,
-html.ios-native #root > .terminal-page.terminal-page--pty > .topbar .icon-btn:not(.danger) {
+html.ios-native #root > .terminal-page.terminal-page--pty > .topbar .icon-btn:not(.danger),
+html.android-native #root > .terminal-page.terminal-page--pty > .topbar .round-btn,
+html.android-native #root > .terminal-page.terminal-page--pty > .topbar .icon-btn:not(.danger) {
   color: var(--console-text);
   border-color: rgb(255 255 255 / 18%);
   background: rgb(255 255 255 / 8%);
 }
 
-html.ios-native #root > .terminal-page.terminal-page--pty > .keybar {
+html.ios-native #root > .terminal-page.terminal-page--pty > .keybar,
+html.android-native #root > .terminal-page.terminal-page--pty > .keybar {
   background: var(--console);
   color: var(--console-text);
   border-top-color: rgb(255 255 255 / 12%);
 }
 
-html.ios-native #root > .terminal-page.terminal-page--pty > .keybar button:not(.active) {
+html.ios-native #root > .terminal-page.terminal-page--pty > .keybar button:not(.active),
+html.android-native #root > .terminal-page.terminal-page--pty > .keybar button:not(.active) {
   background: rgb(255 255 255 / 10%);
   border-color: rgb(255 255 255 / 16%);
   color: var(--console-text);
 }
 
 html.ios-native #root > .terminal-page.terminal-page--pty .disclosure-drawer,
-html.ios-native #root > .terminal-page.terminal-page--pty .dialog {
+html.ios-native #root > .terminal-page.terminal-page--pty .dialog,
+html.android-native #root > .terminal-page.terminal-page--pty .disclosure-drawer,
+html.android-native #root > .terminal-page.terminal-page--pty .dialog {
   color: var(--text);
 }
 
-/* ---- PA-348: Bottom safe-area clearance while NativeBottomDockView is visible ---- */
-/* Applied strictly when the native shell sets `data-native-dock="visible"` on
-   `html.ios-native` (automatically cleared on Chat, Terminal, Notes/Ink Breakout,
-   soft keyboard open, App Lock, logout, and server switch). Zero impact in
-   regular desktop or mobile Safari browsers. */
-html.ios-native {
+/* ---- PA-348 / PA-368: Bottom safe-area clearance while native bottom dock is visible ---- */
+/* Applied strictly when a native shell sets `data-native-dock="visible"` on
+   `html.ios-native` or `html.android-native` (automatically cleared on Chat,
+   Terminal, Notes/Ink Breakout, soft keyboard open, App Lock, logout, and
+   server switch). Zero impact in regular desktop or mobile browsers. */
+html.ios-native,
+html.android-native {
   --ios-native-dock-inset: 0px;
+  --native-dock-inset: 0px;
 }
 
-html.ios-native[data-native-dock='visible'] {
+html.ios-native[data-native-dock='visible'],
+html.android-native[data-native-dock='visible'] {
   --ios-native-dock-inset: 76px;
-  --safe-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--ios-native-dock-inset));
+  --native-dock-inset: 76px;
+  --safe-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--native-dock-inset));
 }
 
 html.ios-native[data-native-dock='visible'] .hub-home .home-scroll,
 html.ios-native[data-native-dock='visible'] .fleet-page,
 html.ios-native[data-native-dock='visible'] .hub-agents-page,
-html.ios-native[data-native-dock='visible'] .notes-vault-page {
+html.ios-native[data-native-dock='visible'] .notes-vault-page,
+html.android-native[data-native-dock='visible'] .hub-home .home-scroll,
+html.android-native[data-native-dock='visible'] .fleet-page,
+html.android-native[data-native-dock='visible'] .hub-agents-page,
+html.android-native[data-native-dock='visible'] .notes-vault-page {
   padding-bottom: calc(16px + var(--safe-bottom));
 }
 
-html.ios-native[data-native-dock='visible'] .notes-floating-chat-launcher {
+html.ios-native[data-native-dock='visible'] .notes-floating-chat-launcher,
+html.android-native[data-native-dock='visible'] .notes-floating-chat-launcher {
   bottom: calc(44px + var(--safe-bottom));
 }
 
-html.ios-native[data-native-dock='visible'] .detected-question-chips--floating {
+html.ios-native[data-native-dock='visible'] .detected-question-chips--floating,
+html.android-native[data-native-dock='visible'] .detected-question-chips--floating {
   bottom: calc(94px + var(--safe-bottom));
 }
 
-html.ios-native[data-native-dock='visible'] .notes-floating-chat-window {
+html.ios-native[data-native-dock='visible'] .notes-floating-chat-window,
+html.android-native[data-native-dock='visible'] .notes-floating-chat-window {
   bottom: calc(12px + var(--safe-bottom));
   max-height: calc(100vh - 32px - var(--notes-floating-top-inset, 0px) - var(--safe-bottom));
 }

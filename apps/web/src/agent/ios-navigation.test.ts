@@ -90,20 +90,20 @@ describe('ios-navigation (PA-347 View Transitions & smart edge-swipe back)', () 
     ).toBeNull();
   });
 
-  it('guards View Transitions on html.ios-native, startViewTransition support, non-desktop layout, and reduced-motion', async () => {
+  it('guards View Transitions on html.ios-native or html.android-native, startViewTransition support, non-desktop layout, and reduced-motion', async () => {
     const startViewTransition = vi.fn((cb: () => void) => {
       cb();
       return { finished: Promise.resolve() };
     });
 
     function setupEnv(opts: {
-      iosNative: boolean;
+      nativeClass?: 'ios-native' | 'android-native' | null;
       hasApi: boolean;
       reducedMotion?: boolean;
       desktop?: boolean;
     }) {
       const dataset: Record<string, string | undefined> = {};
-      const classes = new Set<string>(opts.iosNative ? ['ios-native'] : []);
+      const classes = new Set<string>(opts.nativeClass ? [opts.nativeClass] : []);
       const doc: Record<string, unknown> = {
         documentElement: {
           dataset,
@@ -126,8 +126,8 @@ describe('ios-navigation (PA-347 View Transitions & smart edge-swipe back)', () 
       return { dataset };
     }
 
-    // Regular browser (no html.ios-native) -> never runs View Transitions
-    setupEnv({ iosNative: false, hasApi: true });
+    // Regular browser (neither html.ios-native nor html.android-native) -> never runs View Transitions
+    setupEnv({ nativeClass: null, hasApi: true });
     expect(canRunIosViewTransition()).toBe(false);
     const commit1 = vi.fn();
     expect(runIosViewTransition('push', commit1)).toBe(false);
@@ -135,30 +135,52 @@ describe('ios-navigation (PA-347 View Transitions & smart edge-swipe back)', () 
     expect(startViewTransition).not.toHaveBeenCalled();
 
     // Missing startViewTransition API -> synchronous commit
-    setupEnv({ iosNative: true, hasApi: false });
+    setupEnv({ nativeClass: 'ios-native', hasApi: false });
+    expect(canRunIosViewTransition()).toBe(false);
+    setupEnv({ nativeClass: 'android-native', hasApi: false });
     expect(canRunIosViewTransition()).toBe(false);
 
     // prefers-reduced-motion: reduce -> synchronous commit
-    setupEnv({ iosNative: true, hasApi: true, reducedMotion: true });
+    setupEnv({ nativeClass: 'ios-native', hasApi: true, reducedMotion: true });
+    expect(canRunIosViewTransition()).toBe(false);
+    setupEnv({ nativeClass: 'android-native', hasApi: true, reducedMotion: true });
     expect(canRunIosViewTransition()).toBe(false);
 
-    // Desktop / iPad split-pane layout -> synchronous commit
-    setupEnv({ iosNative: true, hasApi: true, desktop: true });
+    // Desktop / tablet split-pane layout -> synchronous commit
+    setupEnv({ nativeClass: 'ios-native', hasApi: true, desktop: true });
+    expect(canRunIosViewTransition()).toBe(false);
+    setupEnv({ nativeClass: 'android-native', hasApi: true, desktop: true });
     expect(canRunIosViewTransition()).toBe(false);
 
     // Native iOS phone with startViewTransition & motion allowed -> animates and cleans up dataset
-    const { dataset } = setupEnv({ iosNative: true, hasApi: true });
+    const { dataset: iosDataset } = setupEnv({ nativeClass: 'ios-native', hasApi: true });
     expect(canRunIosViewTransition()).toBe(true);
-    let capturedDirection: string | undefined;
+    let capturedIosDirection: string | undefined;
     const commit2 = vi.fn(() => {
-      capturedDirection = dataset.iosNavDirection;
+      capturedIosDirection = iosDataset.iosNavDirection;
     });
     expect(runIosViewTransition('push', commit2)).toBe(true);
-    expect(capturedDirection).toBe('push');
+    expect(capturedIosDirection).toBe('push');
     expect(startViewTransition).toHaveBeenCalledTimes(1);
     await Promise.resolve();
     await Promise.resolve();
-    expect(dataset.iosNavDirection).toBeUndefined();
+    expect(iosDataset.iosNavDirection).toBeUndefined();
+    expect(iosDataset.nativeNavDirection).toBeUndefined();
+
+    // Native Android phone (`html.android-native`, PA-374) -> animates and cleans up dataset
+    const { dataset: androidDataset } = setupEnv({ nativeClass: 'android-native', hasApi: true });
+    expect(canRunIosViewTransition()).toBe(true);
+    let capturedAndroidDirection: string | undefined;
+    const commit3 = vi.fn(() => {
+      capturedAndroidDirection = androidDataset.nativeNavDirection;
+    });
+    expect(runIosViewTransition('pop', commit3)).toBe(true);
+    expect(capturedAndroidDirection).toBe('pop');
+    expect(startViewTransition).toHaveBeenCalledTimes(2);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(androidDataset.iosNavDirection).toBeUndefined();
+    expect(androidDataset.nativeNavDirection).toBeUndefined();
   });
 
   it('enables smart swipe-back on safe detail routes and strictly disables it on Notes, Ink, xterm terminals, /code/, and home', () => {

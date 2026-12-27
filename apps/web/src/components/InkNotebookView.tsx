@@ -316,6 +316,9 @@ export default function InkNotebookView({
   const defaultWidthPt = background?.defaultSize[0] ?? 612;
   const defaultHeightPt = background?.defaultSize[1] ?? 792;
   const nativeInkAvailable = nativeBridge.capabilities.pencilKit;
+  const isAndroidNativeHost =
+    nativeBridge.platform === 'android' || nativeBridge.platform === 'android-tablet';
+  const nativeInkEngineLabel = isAndroidNativeHost ? 'Jetpack Ink' : 'PencilKit';
   const [nativeInkBusy, setNativeInkBusy] = useState(false);
   const [nativeInkPreview, setNativeInkPreview] = useState<{
     result: NativeInkDoneResult;
@@ -2310,13 +2313,13 @@ export default function InkNotebookView({
       {
         id: 'pencilkit',
         label: 'Native Ink',
-        title: 'Experimental: open native Apple PencilKit sheet (compare latency & export PNG/strokes)',
+        title: `Experimental: open native ${isAndroidNativeHost ? 'Jetpack Ink' : 'Apple PencilKit'} sheet (compare latency & export PNG/strokes)`,
         icon: 'pen-tool',
         disabled: nativeInkBusy,
         onClick: handleOpenNativeInk,
       },
     ];
-  }, [handleOpenNativeInk, nativeInkAvailable, nativeInkBusy]);
+  }, [handleOpenNativeInk, isAndroidNativeHost, nativeInkAvailable, nativeInkBusy]);
 
   // -------------------------------------------------------------------------
   // Export (Flattened PDF & PNG)
@@ -3740,10 +3743,10 @@ export default function InkNotebookView({
               className="dialog notes-small-dialog ink-nb-native-ink-dialog"
               role="dialog"
               aria-modal="true"
-              aria-label="Native PencilKit capture"
+              aria-label={`Native ${nativeInkEngineLabel} capture`}
               data-testid="ink-nb-native-ink-dialog"
             >
-              <h2>Native PencilKit capture</h2>
+              <h2>Native {nativeInkEngineLabel} capture</h2>
               <p className="muted ink-nb-native-ink-meta" data-testid="ink-nb-native-ink-meta">
                 {nativeInkPreview.result.widthPx}×{nativeInkPreview.result.heightPx} px @{' '}
                 {nativeInkPreview.result.scale}× · {formatByteSize(nativeInkPreview.byteLength)} ·{' '}
@@ -3755,7 +3758,7 @@ export default function InkNotebookView({
               <div className="ink-nb-native-ink-preview">
                 <img
                   src={nativeInkPreview.dataUrl}
-                  alt="Captured PencilKit sketch"
+                  alt={`Captured ${nativeInkEngineLabel} sketch`}
                   data-testid="ink-nb-native-ink-image"
                 />
               </div>
@@ -3854,7 +3857,7 @@ export default function InkNotebookView({
                       );
                       if (!file) return;
                       setNativeInkPreview(null);
-                      onAskAiWithImage(file, 'Here is a native PencilKit sketch.');
+                      onAskAiWithImage(file, `Here is a native ${nativeInkEngineLabel} sketch.`);
                     }}
                   >
                     Ask AI

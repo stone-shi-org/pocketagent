@@ -4,8 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ANDROID_PUSH_CHANNEL_APPROVALS,
+  ANDROID_PUSH_CHANNEL_CI,
+  DEFAULT_ANDROID_PACKAGE_ID,
   DEFAULT_IOS_BUNDLE_ID,
   MCP_SCOPES,
+  NativePushAndroidRelayEnvelope,
   NativePushRegisterBody,
   NativePushRelayEnvelope,
   NativePushUnregisterBody,
@@ -18,16 +22,25 @@ import {
   APNS_PRODUCTION_ORIGIN,
   APNS_SANDBOX_ORIGIN,
   APNS_TOKEN_REFRESH_MS,
+  AndroidPushConfigError,
   ApnsConfigError,
   ApnsTokenProvider,
+  FCM_MESSAGING_SCOPE,
+  FCM_TOKEN_REFRESH_MARGIN_MS,
+  FcmAccessTokenProvider,
   NativePushService,
+  buildAndroidPushNotification,
   buildApnsNotification,
   loadApnsPrivateKeyFromPem,
+  parseAndroidPushEnvConfig,
   parseApnsEnvConfig,
+  parseFcmServiceAccountJson,
+  type AndroidPushSender,
   type ApnsHttp2Request,
 } from '@pocketagent/node-kit';
 import type { InternalApiClient } from '../src/mcp-server/internal-api.js';
 import { ConfigError } from '../src/config/index.js';
+import { openDatabase } from '../src/db/index.js';
 import { createTestApp, makeConfig, TEST_TOKEN, type TestApp } from './helpers.js';
 
 const VALID_TOKEN_A = 'A1B2C3D4'.repeat(8); // 64 hex chars (mixed case -> lowercased in DB)
@@ -65,13 +78,53 @@ describe('PA-337: native APNs push protocol schemas', () => {
       }),
     ).toMatchObject({ relayUrl: 'https://relay.example.com/v1/apns' });
 
-    // Rejects invalid platform, non-hex/short token, bad bundleId, bad environment.
+    // Accepts valid Android FCM / UnifiedPush registration tokens (preserving case).
+    const ANDROID_FCM_TOKEN = 'dE2fGhIjKlMnOpQr:APA91bF-9xYz_1234567890AbCdEfGhIj';
+    expect(
+      NativePushRegisterBody.parse({
+        platform: 'android',
+        deviceToken: ANDROID_FCM_TOKEN,
+        environment: 'production',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      }),
+    ).toMatchObject({ platform: 'android', deviceToken: ANDROID_FCM_TOKEN });
+
+    expect(
+      NativePushRegisterBody.parse({
+        platform: 'android',
+        deviceToken: ANDROID_FCM_TOKEN,
+        environment: 'sandbox',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+        relayUrl: 'https://ntfy.example.com/up-pocketagent-1',
+      }),
+    ).toMatchObject({
+      platform: 'android',
+      relayUrl: 'https://ntfy.example.com/up-pocketagent-1',
+    });
+
+    // Rejects invalid platform, non-hex/short iOS token, invalid Android token, bad bundleId, bad environment.
     expect(
       NativePushRegisterBody.safeParse({
-        platform: 'android',
+        platform: 'windows',
         deviceToken: VALID_TOKEN_A,
         environment: 'production',
         bundleId: DEFAULT_IOS_BUNDLE_ID,
+      }).success,
+    ).toBe(false);
+    expect(
+      NativePushRegisterBody.safeParse({
+        platform: 'android',
+        deviceToken: 'too-short',
+        environment: 'production',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      }).success,
+    ).toBe(false);
+    expect(
+      NativePushRegisterBody.safeParse({
+        platform: 'android',
+        deviceToken: 'has spaces and /slashes/ invalid',
+        environment: 'production',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
       }).success,
     ).toBe(false);
     expect(
@@ -146,7 +199,16 @@ describe('PA-337: native APNs push protocol schemas', () => {
       NativePushUnregisterBody.safeParse({ platform: 'ios', deviceToken: VALID_TOKEN_A }).success,
     ).toBe(true);
     expect(
+      NativePushUnregisterBody.safeParse({
+        platform: 'android',
+        deviceToken: 'dE2fGhIjKlMnOpQr:APA91bF-9xYz_1234567890',
+      }).success,
+    ).toBe(true);
+    expect(
       NativePushUnregisterBody.safeParse({ platform: 'ios', deviceToken: 'xyz' }).success,
+    ).toBe(false);
+    expect(
+      NativePushUnregisterBody.safeParse({ platform: 'android', deviceToken: 'bad token!' }).success,
     ).toBe(false);
 
     expect(ResolveSessionPermissionRequest.safeParse({ decision: 'allow' }).success).toBe(true);
@@ -995,5 +1057,570 @@ describe('PA-337: server native push routes, auth boundaries, and delivery', () 
           bundleId: DEFAULT_IOS_BUNDLE_ID,
         }),
     ).toThrow(ApnsConfigError);
+  });
+});
+
+function generateTestFcmServiceAccountJson(projectId = 'pocketagent-demo-1'): {
+  json: string;
+  publicKey: crypto.KeyObject;
+} {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  return {
+    json: JSON.stringify({
+      type: 'service_account',
+      project_id: projectId,
+      private_key_id: 'fcmkey123',
+      private_key: privatePem,
+      client_email: `fcm-sender@${projectId}.iam.gserviceaccount.com`,
+      token_uri: 'https://oauth2.googleapis.com/token',
+    }),
+    publicKey,
+  };
+}
+
+describe('PA-371: Android push (FCM HTTP v1, UnifiedPush/ntfy relay, pluggable sender)', () => {
+  let testApp: TestApp | undefined;
+  let tempDir: string | undefined;
+
+  const FCM_TOKEN_A = 'cAb12_34-56:APA91bF9xYzAbCdEfGhIjKlMnOpQrStUvWx';
+  const FCM_TOKEN_B = 'zXy98_76-54:APA91bG0aBcDeFgHiJkLmNoPqRsTuVwXyZa';
+
+  afterEach(async () => {
+    await testApp?.cleanup();
+    testApp = undefined;
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      tempDir = undefined;
+    }
+  });
+
+  it('validates boot-time Android FCM and relay env config and signs RS256 OAuth2 JWTs', async () => {
+    expect(parseAndroidPushEnvConfig({}, 'POCKETAGENT_')).toBeNull();
+
+    const { json: saJson, publicKey } = generateTestFcmServiceAccountJson('pa-android-prod');
+    const fcmCfg = parseAndroidPushEnvConfig(
+      { POCKETAGENT_FCM_SERVICE_ACCOUNT_JSON: saJson },
+      'POCKETAGENT_',
+    );
+    expect(fcmCfg?.fcm?.serviceAccountJson).toBe(saJson);
+    expect(fcmCfg?.packageId).toBe(DEFAULT_ANDROID_PACKAGE_ID);
+
+    // Rejects mutually exclusive path+json, orphan projectId, non-HTTPS relay, orphan relay token.
+    expect(() =>
+      parseAndroidPushEnvConfig(
+        {
+          POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH: '/run/secrets/fcm.json',
+          POCKETAGENT_FCM_SERVICE_ACCOUNT_JSON: saJson,
+        },
+        'POCKETAGENT_',
+      ),
+    ).toThrow(AndroidPushConfigError);
+    expect(() =>
+      parseAndroidPushEnvConfig({ POCKETAGENT_FCM_PROJECT_ID: 'pa-only' }, 'POCKETAGENT_'),
+    ).toThrow(AndroidPushConfigError);
+    expect(() =>
+      parseAndroidPushEnvConfig(
+        { POCKETAGENT_ANDROID_PUSH_RELAY_URL: 'http://insecure.example.com/up' },
+        'POCKETAGENT_',
+      ),
+    ).toThrow(AndroidPushConfigError);
+    expect(() =>
+      parseAndroidPushEnvConfig(
+        { POCKETAGENT_ANDROID_PUSH_RELAY_TOKEN: 'secret-token-without-url' },
+        'POCKETAGENT_',
+      ),
+    ).toThrow(AndroidPushConfigError);
+    expect(() =>
+      makeConfig({ POCKETAGENT_ANDROID_PUSH_RELAY_URL: 'http://bad.example.com/relay' }),
+    ).toThrow(ConfigError);
+
+    // Service-account parser validates RSA key and rejects EC / malformed JSON without leaking secrets.
+    const { privateKey: ecKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    expect(() =>
+      parseFcmServiceAccountJson(
+        JSON.stringify({
+          project_id: 'pa-android-prod',
+          client_email: 'fcm@pa-android-prod.iam.gserviceaccount.com',
+          private_key: ecKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        }),
+      ),
+    ).toThrow(AndroidPushConfigError);
+
+    // RS256 JWT assertion verifies with the service-account public key and caches access token.
+    const parsedSa = parseFcmServiceAccountJson(saJson);
+    let nowMs = 1_750_000_000_000;
+    const tokenCalls: string[] = [];
+    const tokenFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const form = new URLSearchParams(String(init?.body ?? ''));
+      const assertion = form.get('assertion') ?? '';
+      tokenCalls.push(assertion);
+      const parts = assertion.split('.');
+      expect(parts).toHaveLength(3);
+      const header = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as {
+        alg: string;
+        kid: string;
+      };
+      const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as {
+        iss: string;
+        scope: string;
+        aud: string;
+      };
+      expect(header).toMatchObject({ alg: 'RS256', kid: 'fcmkey123' });
+      expect(claims.iss).toBe(parsedSa.clientEmail);
+      expect(claims.scope).toBe(FCM_MESSAGING_SCOPE);
+      expect(claims.aud).toBe('https://oauth2.googleapis.com/token');
+      const ok = crypto.verify(
+        'RSA-SHA256',
+        Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8'),
+        publicKey,
+        Buffer.from(parts[2]!, 'base64url'),
+      );
+      expect(ok).toBe(true);
+      return new Response(
+        JSON.stringify({ access_token: `ya29.tok-${tokenCalls.length}`, expires_in: 3600 }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const provider = new FcmAccessTokenProvider(parsedSa, tokenFetch, () => nowMs);
+    expect(await provider.getAccessToken()).toBe('ya29.tok-1');
+    nowMs += 3600 * 1000 - FCM_TOKEN_REFRESH_MARGIN_MS - 10_000;
+    expect(await provider.getAccessToken()).toBe('ya29.tok-1');
+    expect(tokenCalls).toHaveLength(1);
+
+    nowMs += 20_000;
+    expect(await provider.getAccessToken()).toBe('ya29.tok-2');
+    expect(tokenCalls).toHaveLength(2);
+  });
+
+  it('enforces generic-only privacy sanitization on Android push payloads across all kinds', () => {
+    const secrets = [
+      'sudo rm -rf /var/lib/prod-db',
+      'sk-secret-key-999999',
+      'feature/confidential-payroll',
+      '/home/alice/.ssh/id_ed25519',
+    ];
+    const approval = buildAndroidPushNotification(
+      {
+        title: `Approval needed: ${secrets[0]}`,
+        body: `Run ${secrets[0]} using ${secrets[1]} on ${secrets[3]}`,
+        url: '/#/h/dev01/s/sess-88',
+        tag: 'approval-sess-88',
+        approvalId: 'perm-55',
+      },
+      { serverId: 'srv_abcdef0123456789' },
+    );
+    expect(approval.priority).toBe('high');
+    expect(approval.payload).toMatchObject({
+      title: 'Approval needed',
+      body: 'Open PocketAgent to allow or deny.',
+      url: '/#/h/dev01/s/sess-88',
+      kind: 'approval',
+      channelId: ANDROID_PUSH_CHANNEL_APPROVALS,
+      serverId: 'srv_abcdef0123456789',
+      hostId: 'dev01',
+      sessionId: 'sess-88',
+      approvalId: 'perm-55',
+    });
+    const ci = buildAndroidPushNotification({
+      title: `Build failed · ${secrets[2]}`,
+      body: secrets[1]!,
+      url: '/#/breakout/notes/v1/private.md?token=abc',
+      tag: 'ci-watch-9',
+    });
+    expect(ci.priority).toBe('normal');
+    expect(ci.payload.channelId).toBe(ANDROID_PUSH_CHANNEL_CI);
+    expect(ci.payload.url).toBe('/');
+    expect(ci.payload.approvalId).toBeUndefined();
+
+    const combined = JSON.stringify({ approval, ci });
+    for (const secret of secrets) {
+      expect(combined).not.toContain(secret);
+    }
+  });
+
+  it('delivers FCM HTTP v1 pushes, preserves case-sensitive Android tokens, prunes UNREGISTERED, and clears on logout', async () => {
+    const { json: saJson } = generateTestFcmServiceAccountJson('pa-fcm-server');
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-fcm-test-'));
+    const saPath = path.join(tempDir, 'fcm-sa.json');
+    fs.writeFileSync(saPath, saJson, { mode: 0o600 });
+
+    const fcmRequests: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+    const fcmFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      if (urlStr === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.fcm-test-bearer', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        message: { token: string; data: Record<string, string>; android: Record<string, string> };
+      };
+      const headers = new Headers(init?.headers);
+      fcmRequests.push({ url: urlStr, auth: headers.get('authorization'), body: parsed });
+      if (parsed.message.token === FCM_TOKEN_B) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 404,
+              message: 'Requested entity was not found.',
+              status: 'NOT_FOUND',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError',
+                  errorCode: 'UNREGISTERED',
+                },
+              ],
+            },
+          }),
+          { status: 404 },
+        );
+      }
+      return new Response(JSON.stringify({ name: 'projects/pa-fcm-server/messages/1' }), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch;
+
+    testApp = await createTestApp(
+      { POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH: saPath },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { fetchImpl: fcmFetch } },
+    );
+
+    expect(testApp.context.nativePush.mode()).toBe('direct');
+
+    // Register Android devices over HTTP cookie session (case-sensitive tokens preserved!)
+    const regA = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/push/native/register',
+      headers: { cookie: testApp.cookie },
+      payload: {
+        platform: 'android',
+        deviceToken: FCM_TOKEN_A,
+        environment: 'production',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      },
+    });
+    expect(regA.statusCode).toBe(200);
+    expect(testApp.context.nativePush.get('android', FCM_TOKEN_A)?.deviceToken).toBe(FCM_TOKEN_A);
+    expect(testApp.context.nativePush.get('android', FCM_TOKEN_A.toLowerCase())).toBeNull();
+
+    const regB = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/push/native/register',
+      headers: { cookie: testApp.cookie },
+      payload: {
+        platform: 'android',
+        deviceToken: FCM_TOKEN_B,
+        environment: 'production',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      },
+    });
+    expect(regB.statusCode).toBe(200);
+    expect(testApp.context.nativePush.count()).toBe(2);
+
+    const res = await testApp.context.push.send({
+      title: 'PocketAgent — approval needed',
+      body: 'Secret command: cat ~/.ssh/id_rsa',
+      url: '/#/s/sess-android-1',
+      tag: 'approval-sess-android-1',
+      approvalId: 'perm-android-9',
+    });
+    expect(res).toEqual({ sent: 1, pruned: 1 });
+    expect(fcmRequests).toHaveLength(2);
+    expect(fcmRequests[0]!.url).toBe('https://fcm.googleapis.com/v1/projects/pa-fcm-server/messages:send');
+    expect(fcmRequests[0]!.auth).toBe('Bearer ya29.fcm-test-bearer');
+
+    const sentMsg = fcmRequests.find((r) => (r.body.message as { token: string }).token === FCM_TOKEN_A)!;
+    const msgObj = sentMsg.body.message as {
+      token: string;
+      data: Record<string, string>;
+      android: Record<string, string>;
+    };
+    expect(msgObj.android.priority).toBe('HIGH');
+    expect(msgObj.data).toMatchObject({
+      title: 'Approval needed',
+      body: 'Open PocketAgent to allow or deny.',
+      url: '/#/s/sess-android-1',
+      kind: 'approval',
+      channelId: ANDROID_PUSH_CHANNEL_APPROVALS,
+      serverId: testApp.context.nativePush.getServerId(),
+      sessionId: 'sess-android-1',
+      approvalId: 'perm-android-9',
+    });
+    expect(JSON.stringify(sentMsg.body)).not.toContain('id_rsa');
+
+    // UNREGISTERED FCM_TOKEN_B pruned; FCM_TOKEN_A survives until logout.
+    expect(testApp.context.nativePush.list().map((d) => d.deviceToken)).toEqual([FCM_TOKEN_A]);
+
+    // FCM service-account credentials are never exposed in GET /api/settings.
+    const settingsRes = await testApp.app.inject({
+      method: 'GET',
+      url: '/api/settings',
+      headers: { cookie: testApp.cookie },
+    });
+    expect(settingsRes.statusCode).toBe(200);
+    expect(settingsRes.body).not.toContain('fcm-sa.json');
+    expect(settingsRes.body).not.toContain('fcmkey123');
+    expect(settingsRes.body).not.toContain('pa-fcm-server');
+
+    // Logout removes the session's Android device automatically.
+    const logoutRes = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { cookie: testApp.cookie },
+    });
+    expect(logoutRes.statusCode).toBe(200);
+    expect(testApp.context.nativePush.count()).toBe(0);
+  });
+
+  it('delivers Android UnifiedPush/ntfy webhook relay with DNS SSRF guard and supports pluggable custom AndroidPushSender alongside APNs', async () => {
+    const relayCalls: Array<{ url: string; auth: string | null; body: unknown }> = [];
+    const relayFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      relayCalls.push({
+        url: url.toString(),
+        auth: headers.get('authorization'),
+        body: JSON.parse(String(init?.body ?? '{}')),
+      });
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    // 1. Per-device UnifiedPush relayUrl with SSRF guard: private DNS resolution blocked, public succeeds.
+    testApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        nativePushOptions: {
+          fetchImpl: relayFetch,
+          dnsLookup: async (host) =>
+            host === 'evil-private.example'
+              ? [{ address: '10.0.0.5', family: 4 }]
+              : [{ address: '93.184.216.34', family: 4 }],
+        },
+      },
+    );
+    testApp.context.nativePush.register({
+      platform: 'android',
+      deviceToken: FCM_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      relayUrl: 'https://ntfy.example.com/up-topic-1',
+    });
+    testApp.context.nativePush.register({
+      platform: 'android',
+      deviceToken: FCM_TOKEN_B,
+      environment: 'production',
+      bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      relayUrl: 'https://evil-private.example/up-topic-2',
+    });
+
+    const relayRes = await testApp.context.push.send({
+      title: 'PocketAgent — turn complete',
+      body: 'Secret diff summary',
+      url: '/#/s/sess-up-1',
+      tag: 'turn-complete-sess-up-1',
+    });
+    expect(relayRes).toEqual({ sent: 1, pruned: 0 });
+    expect(relayCalls).toHaveLength(1);
+    expect(relayCalls[0]!.url).toBe('https://ntfy.example.com/up-topic-1');
+    expect(relayCalls[0]!.auth).toBeNull();
+    const parsedEnvelope = NativePushAndroidRelayEnvelope.parse(relayCalls[0]!.body);
+    expect(parsedEnvelope.deviceToken).toBe(FCM_TOKEN_A);
+    expect(JSON.stringify(parsedEnvelope)).not.toContain('Secret diff summary');
+
+    // 2. Mixed iOS APNs + pluggable AndroidPushSender fan-out sharing `native_push_devices`.
+    await testApp.cleanup();
+    const apnsSent: ApnsHttp2Request[] = [];
+    const customAndroidSent: Array<{ token: string; approvalId?: string }> = [];
+    const customSender: AndroidPushSender = {
+      mode: 'direct',
+      async send(device, notification) {
+        customAndroidSent.push({
+          token: device.deviceToken,
+          ...(notification.payload.approvalId ? { approvalId: notification.payload.approvalId } : {}),
+        });
+        return { status: 200 };
+      },
+    };
+    const { privatePem } = generateTestApnsKeyPair();
+    testApp = await createTestApp(
+      {
+        POCKETAGENT_APNS_KEY_PATH: '/unused-via-privateKeyPem.p8',
+        POCKETAGENT_APNS_KEY_ID: 'TEST123456',
+        POCKETAGENT_APNS_TEAM_ID: 'TEAM654321',
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        nativePushOptions: {
+          privateKeyPem: privatePem,
+          apnsHttp2Send: async (req) => {
+            apnsSent.push(req);
+            return { status: 200 };
+          },
+          androidSender: customSender,
+        },
+      },
+    );
+
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+    testApp.context.nativePush.register({
+      platform: 'android',
+      deviceToken: FCM_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+    });
+
+    const mixedRes = await testApp.context.push.send({
+      title: 'PocketAgent — approval needed',
+      body: 'Deploy secret key',
+      url: '/#/s/sess-mixed',
+      tag: 'approval-sess-mixed',
+      approvalId: 'perm-mixed-1',
+    });
+    expect(mixedRes).toEqual({ sent: 2, pruned: 0 });
+    expect(apnsSent).toHaveLength(1);
+    expect(customAndroidSent).toEqual([{ token: FCM_TOKEN_A, approvalId: 'perm-mixed-1' }]);
+  });
+
+  it('PA-371 review fix: routes UnifiedPush relayUrl devices to relay sender (never FCM) when both FCM and relay are configured, without pruning them', async () => {
+    const db = openDatabase(':memory:');
+    const { json: saJson } = generateTestFcmServiceAccountJson('pa-both-senders');
+    const unifiedPushToken = 'up_7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d2c3b4a5f6e';
+    const unifiedPushEndpoint = 'https://ntfy.example.com/up-pocketagent-device?up=1';
+    const operatorRelayUrl = 'https://operator-relay.example.com/android-push';
+
+    const fcmTokensSeen: string[] = [];
+    const relayCalls: Array<{ url: string; auth: string | null; deviceToken: string; payload: unknown }> = [];
+
+    const stubFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      if (urlStr === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.both-test', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (urlStr.startsWith('https://fcm.googleapis.com/')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { message: { token: string } };
+        fcmTokensSeen.push(parsed.message.token);
+        // Real FCM rejects non-FCM UnifiedPush tokens with 404 UNREGISTERED.
+        if (parsed.message.token === unifiedPushToken) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 404,
+                status: 'NOT_FOUND',
+                details: [{ errorCode: 'UNREGISTERED' }],
+              },
+            }),
+            { status: 404 },
+          );
+        }
+        return new Response(JSON.stringify({ name: 'projects/pa-both-senders/messages/1' }), {
+          status: 200,
+        });
+      }
+      const headers = new Headers(init?.headers);
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { deviceToken: string; payload: unknown };
+      relayCalls.push({
+        url: urlStr,
+        auth: headers.get('authorization'),
+        deviceToken: parsed.deviceToken,
+        payload: parsed.payload,
+      });
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const service = new NativePushService(db, null, {
+      androidPush: {
+        fcm: {
+          serviceAccountPath: null,
+          serviceAccountJson: saJson,
+          projectIdOverride: null,
+        },
+        relayUrl: operatorRelayUrl,
+        relayAuthToken: 'operator-secret-bearer',
+        packageId: DEFAULT_ANDROID_PACKAGE_ID,
+      },
+      fetchImpl: stubFetch,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+
+    // Register one direct FCM device (no relayUrl) and one UnifiedPush device (with relayUrl).
+    service.register({
+      platform: 'android',
+      deviceToken: FCM_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+    });
+    service.register({
+      platform: 'android',
+      deviceToken: unifiedPushToken,
+      environment: 'production',
+      bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      relayUrl: unifiedPushEndpoint,
+    });
+
+    const result = await service.send({
+      title: 'PocketAgent — approval needed',
+      body: 'Secret command: rm -rf /prod',
+      url: '/#/s/sess-both-1',
+      tag: 'approval-sess-both-1',
+      approvalId: 'perm-both-1',
+    });
+
+    expect(result).toEqual({ sent: 2, pruned: 0 });
+    // FCM saw ONLY the FCM token, never the UnifiedPush token.
+    expect(fcmTokensSeen).toEqual([FCM_TOKEN_A]);
+    // UnifiedPush device routed directly to its registered endpoint WITHOUT leaking operator bearer auth.
+    expect(relayCalls).toHaveLength(1);
+    expect(relayCalls[0]).toMatchObject({
+      url: unifiedPushEndpoint,
+      auth: null,
+      deviceToken: unifiedPushToken,
+    });
+    expect(JSON.stringify(relayCalls[0]!.payload)).not.toContain('rm -rf');
+    // Both devices survive — UnifiedPush device was NOT pruned!
+    expect(service.list().map((d) => d.deviceToken).sort()).toEqual(
+      [FCM_TOKEN_A, unifiedPushToken].sort(),
+    );
+
+    service.close();
+    db.close();
   });
 });

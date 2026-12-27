@@ -225,12 +225,46 @@ export {
   type NativePushDeviceRecord,
   type NativePushEventInput,
   type NativePushLogger,
+  type NativePushPlatformType,
   type NativePushRegisterInput,
   type NativePushSendContext,
   type NativePushServiceOptions,
   type NativePushStatement,
   type NativePushStatusSnapshot,
 } from './apns.js';
+export { extractPushRouteIds } from './push-shared.js';
+// PA-371: Pluggable Android push sender (FCM HTTP v1 via boot-time service-account
+// credentials + UnifiedPush/ntfy webhook relay) sharing `native_push_devices` and
+// strict privacy-preserving generic payload rules with APNs.
+export {
+  ANDROID_PUSH_CHANNEL_ACTIVITY,
+  ANDROID_PUSH_CHANNEL_APPROVALS,
+  ANDROID_PUSH_CHANNEL_CI,
+  AndroidPushConfigError,
+  AndroidRelayPushSender,
+  DEFAULT_ANDROID_PACKAGE_ID,
+  FCM_DEFAULT_TOKEN_URI,
+  FCM_MESSAGING_SCOPE,
+  FCM_SEND_API_ORIGIN,
+  FCM_TOKEN_REFRESH_MARGIN_MS,
+  FcmAccessTokenProvider,
+  FcmHttpV1Sender,
+  buildAndroidPushNotification,
+  buildFcmV1MessageBody,
+  channelForAndroidPushKind,
+  loadFcmServiceAccountFromFile,
+  parseAndroidPushEnvConfig,
+  parseFcmServiceAccountJson,
+  shouldPruneAndroidPushDevice,
+  type AndroidPushChannelId,
+  type AndroidPushConfig,
+  type AndroidPushDeliveryResult,
+  type AndroidPushSender,
+  type AndroidPushWirePayload,
+  type BuiltAndroidPushNotification,
+  type FcmDirectConfig,
+  type ParsedFcmServiceAccount,
+} from './android-push.js';
 // PA-346: Immutable static asset Cache-Control policy and HTTP compression
 // bypass rules shared by backend (`apps/server`) and Hub (`apps/hub`).
 export {

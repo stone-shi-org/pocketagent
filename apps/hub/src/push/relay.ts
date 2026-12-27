@@ -84,6 +84,7 @@ export class PushNotificationRelay {
         if (timer) clearTimeout(timer);
         this.reconnectTimers.delete(id);
         this.hostStatus.delete(id);
+        this.options.pushService.clearPendingApprovalsForHost?.(id);
       }
     }
 
@@ -91,6 +92,7 @@ export class PushNotificationRelay {
       if (row.enabled !== 1) {
         this.disconnect(row.id);
         this.hostStatus.set(row.id, { ok: false, status: 'disabled' });
+        this.options.pushService.clearPendingApprovalsForHost?.(row.id);
         continue;
       }
       const credential = this.options.registry.credentialFor(row);
@@ -101,6 +103,7 @@ export class PushNotificationRelay {
           status: 'unbound',
           reason: 'Host is not bound or credential undecryptable',
         });
+        this.options.pushService.clearPendingApprovalsForHost?.(row.id);
         continue;
       }
 
@@ -197,6 +200,9 @@ export class PushNotificationRelay {
       }
 
       this.hostStatus.set(hostId, { ok: true, status: 'connected' });
+      // Clear stale cached approvals for this host right before consuming its
+      // fresh on-connect pending approval replay from `/api/push/events`.
+      this.options.pushService.clearPendingApprovalsForHost?.(hostId);
       this.options.log?.info({ hostId }, 'connected to host push events stream');
 
       const decoder = new TextDecoder();

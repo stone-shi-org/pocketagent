@@ -81,6 +81,13 @@ export function wireServerLiveActivityLifecycle(deps: {
         pendingApprovals: 0,
         ...(info.busySince != null ? { startedAtMs: info.busySince } : {}),
       });
+    } else if (info && !isTerminalStatus(info.status)) {
+      push.emitLiveActivity({
+        activityKind: 'agent',
+        targetId: sessionId,
+        phase: 'idle',
+        pendingApprovals: 0,
+      });
     }
   });
 
@@ -102,6 +109,8 @@ export function wireServerLiveActivityLifecycle(deps: {
     });
   });
 
+  const pendingBrowserHelpChats = new Set<string>();
+
   const unwirePlanner = plannerChats.observeAll((chatId, event) => {
     if (event.kind === 'permission_request') {
       push.emitLiveActivity({
@@ -113,6 +122,7 @@ export function wireServerLiveActivityLifecycle(deps: {
       return;
     }
     if (event.kind === 'browser_help_request') {
+      pendingBrowserHelpChats.add(chatId);
       push.emitLiveActivity({
         activityKind: 'agent',
         targetId: chatId,
@@ -122,7 +132,7 @@ export function wireServerLiveActivityLifecycle(deps: {
       });
       return;
     }
-    if (event.kind === 'permission_resolved' || event.kind === 'browser_help_resolved') {
+    if (event.kind === 'permission_resolved') {
       const chat = plannerChats.get(chatId);
       if (chat && chat.busy && !chat.awaitingApproval) {
         push.emitLiveActivity({
@@ -134,12 +144,33 @@ export function wireServerLiveActivityLifecycle(deps: {
       }
       return;
     }
+    if (event.kind === 'browser_help_resolved') {
+      pendingBrowserHelpChats.delete(chatId);
+      const chat = plannerChats.get(chatId);
+      if (!chat?.awaitingApproval) {
+        push.emitLiveActivity({
+          activityKind: 'agent',
+          targetId: chatId,
+          phase: chat && chat.busy ? 'running' : 'idle',
+          pendingApprovals: 0,
+          labelKind: 'browser-help',
+        });
+      }
+      return;
+    }
     if (event.kind === 'turn_complete') {
+      const hadBrowserHelp = pendingBrowserHelpChats.delete(chatId);
+      const phase = event.isError
+        ? 'failed'
+        : event.stopReason === 'interrupted'
+          ? 'cancelled'
+          : 'completed';
       push.emitLiveActivity({
         activityKind: 'agent',
         targetId: chatId,
-        phase: 'completed',
+        phase,
         pendingApprovals: 0,
+        ...(hadBrowserHelp ? { labelKind: 'browser-help' as const } : {}),
       });
     }
   });

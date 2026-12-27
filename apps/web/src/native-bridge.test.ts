@@ -3260,4 +3260,786 @@ describe('native-bridge (PA-335)', () => {
       { type: 'setTerminalTrackpadMode', enabled: false },
     ]);
   });
+
+  it('supports Android phone and tablet platforms in nativeBridge, BridgeScript.js, and bottom-dock CSS without browser regressions (PA-368)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const runAndroidScript = (opts: {
+      platform: 'android' | 'android-tablet';
+      locationOrigin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+    }) => {
+      const posted: Array<Record<string, unknown>> = [];
+      const classes = new Set<string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+            contains: (c: string) => classes.has(c),
+          },
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        location: { origin: opts.locationOrigin, hash: '' },
+        __pocketAgentAndroidChannel: {
+          postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+        },
+      });
+      const config = {
+        platform: opts.platform,
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        serverId: 'srv-android-1',
+        capabilities: {
+          localNotify: false,
+          nativeChrome: false,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, posted };
+    };
+
+    // 1) Android phone on allowed origin -> `android-native` only (never `ios-native` or `android-native-tablet`)
+    const phone = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(phone.classes.has('android-native')).toBe(true);
+    expect(phone.classes.has('android-native-tablet')).toBe(false);
+    expect(phone.classes.has('ios-native')).toBe(false);
+    expect(phone.sandboxWin.__pocketAgentNative?.platform).toBe('android');
+    expect(phone.sandboxWin.pocketAgentNative).toBe(phone.sandboxWin.__pocketAgentNative);
+
+    (globalThis as unknown as { window: unknown }).window = phone.sandboxWin;
+    expect(isNativeApp()).toBe(true);
+    expect(nativeBridge.platform).toBe('android');
+    nativeBridge.openServerSwitcher();
+    nativeBridge.setAuthenticated(true);
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#0B0E13' });
+    expect(phone.posted).toEqual([
+      { type: 'openServerSwitcher' },
+      { type: 'setAuthenticated', authenticated: true },
+      { type: 'setThemeSurface', surface: 'terminal', backgroundHex: '#0b0e13' },
+    ]);
+
+    // 2) Android tablet / unfolded foldable -> both `android-native` and `android-native-tablet`
+    const tablet = runAndroidScript({
+      platform: 'android-tablet',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(tablet.classes.has('android-native')).toBe(true);
+    expect(tablet.classes.has('android-native-tablet')).toBe(true);
+    expect(tablet.classes.has('ios-native')).toBe(false);
+    (globalThis as unknown as { window: unknown }).window = tablet.sandboxWin;
+    expect(nativeBridge.platform).toBe('android-tablet');
+
+    // 3) Off-origin or subframe -> NEVER tags `android-native` or installs bridge
+    const offOrigin = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://sso.other.example',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(offOrigin.classes.size).toBe(0);
+    expect(offOrigin.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    const subframe = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      isSubframe: true,
+    });
+    expect(subframe.classes.size).toBe(0);
+    expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    // 4) CSS dock clearance & PA-373 dark PTY terminal chrome generalized for `html.android-native`
+    const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
+    expect(css).toContain("html.android-native[data-native-dock='visible']");
+    expect(css).toContain("html.android-native[data-native-dock='visible'] .notes-floating-chat-launcher");
+    expect(css).toContain("html.android-native[data-native-dock='visible'] .detected-question-chips--floating");
+    expect(css).toContain("html.android-native[data-native-dock='visible'] .notes-floating-chat-window");
+    expect(css).not.toMatch(/html\.android-native\s+#root\s*>\s*\.terminal-page(?:\s*[{>])/);
+    expect(css).toContain('html.android-native #root > .terminal-page.terminal-page--pty');
+
+    // 5) Web sources never add `android-native` themselves
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry);
+        const st = statSync(full);
+        if (st.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(ts|tsx|js|jsx|html)$/.test(entry) && !/\.test\./.test(entry)) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+    for (const filePath of [...walk(here), resolve(here, '../index.html')]) {
+      const content = readFileSync(filePath, 'utf8');
+      expect(content, filePath).not.toMatch(/classList\.(?:add|toggle|replace)\([^)]*['"]android-native/);
+      expect(content, filePath).not.toMatch(/class=["'][^"']*android-native/);
+    }
+  });
+
+  it('supports Android Phase 1 capabilities and live fold/unfold layout sync in BridgeScript.js (PA-369)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const posted: Array<Record<string, unknown>> = [];
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const fakeDoc = {
+      documentElement: {
+        classList: {
+          add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+          remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      location: { origin: 'https://hub.example.com', hash: '' },
+      __pocketAgentAndroidChannel: {
+        postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+      },
+    });
+    const config = {
+      platform: 'android-tablet',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-fold-1',
+      posture: 'fold-open',
+      capabilities: {
+        localNotify: true,
+        multiWindow: true,
+        audioSession: true,
+      },
+    };
+    const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, fakeDoc, config);
+
+    (globalThis as unknown as { window: unknown }).window = sandboxWin;
+    expect(nativeBridge.platform).toBe('android-tablet');
+    expect(nativeBridge.capabilities.localNotify).toBe(true);
+    expect(nativeBridge.capabilities.multiWindow).toBe(true);
+    expect(nativeBridge.capabilities.audioSession).toBe(true);
+    expect(classes.has('android-native-tablet')).toBe(true);
+    expect(attrs.get('data-android-posture')).toBe('fold-open');
+
+    nativeBridge.setAudioActive(true);
+    nativeBridge.notify({
+      title: 'Approval',
+      body: 'Check',
+      url: '/#/s/sess-1',
+      tag: 'approval-sess-1',
+      kind: 'approval',
+    });
+    expect(nativeBridge.openWindow('#/breakout/ink/v1')).toBe(true);
+    nativeBridge.setTerminalFocused(true);
+
+    expect(posted).toEqual([
+      { type: 'setAudioActive', active: true },
+      {
+        type: 'notify',
+        title: 'Approval',
+        body: 'Check',
+        url: '/#/s/sess-1',
+        tag: 'approval-sess-1',
+        kind: 'approval',
+      },
+      { type: 'openWindow', hashOrUrl: '#/breakout/ink/v1' },
+      { type: 'setTerminalFocused', focused: true },
+    ]);
+
+    // Live fold closed without reload -> drops tablet class and multiWindow capability
+    sandboxWin.dispatchEvent(
+      new CustomEvent('__pa_android_layout_sync', {
+        detail: {
+          platform: 'android',
+          multiWindow: false,
+          posture: 'fold-closed',
+        },
+      }),
+    );
+    expect(nativeBridge.platform).toBe('android');
+    expect(nativeBridge.capabilities.multiWindow).toBe(false);
+    expect(classes.has('android-native-tablet')).toBe(false);
+    expect(attrs.get('data-android-posture')).toBe('fold-closed');
+    expect(nativeBridge.openWindow('#/breakout/notes/v1')).toBe(false);
+
+    // Live fold half-opened tabletop -> restores multiWindow & tablet class
+    sandboxWin.dispatchEvent(
+      new CustomEvent('__pa_android_layout_sync', {
+        detail: {
+          platform: 'android-tablet',
+          multiWindow: true,
+          posture: 'fold-tabletop',
+        },
+      }),
+    );
+    expect(nativeBridge.platform).toBe('android-tablet');
+    expect(nativeBridge.capabilities.multiWindow).toBe(true);
+    expect(classes.has('android-native-tablet')).toBe(true);
+    expect(attrs.get('data-android-posture')).toBe('fold-tabletop');
+  });
+
+  it('supports Android Phase 1.5 Jetpack Ink openNativeInkSheet, lazy result listener, and live capability sync (PA-370)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const posted: Array<Record<string, unknown>> = [];
+    const fakeDoc = {
+      documentElement: {
+        classList: {
+          add: vi.fn(),
+          remove: vi.fn(),
+        },
+        setAttribute: vi.fn(),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      location: { origin: 'https://hub.example.com', hash: '' },
+      __pocketAgentAndroidChannel: {
+        postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+      },
+    });
+    const config = {
+      platform: 'android-tablet',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-tab-1',
+      posture: 'tablet',
+      capabilities: {
+        localNotify: true,
+        multiWindow: true,
+        audioSession: true,
+        pencilKit: true,
+      },
+    };
+    const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, fakeDoc, config);
+
+    (globalThis as unknown as { window: unknown }).window = sandboxWin;
+    expect(nativeBridge.capabilities.pencilKit).toBe(true);
+
+    // Request with title sanitization resolves on pocketagent:native-ink-result and cleans up listener
+    const pending = nativeBridge.openNativeInkSheet({
+      requestId: 'android_ink_1',
+      title: 'Tablet\n\tSketch',
+      background: 'white',
+      drawingPolicy: 'pencilOnly',
+      canvasWidthPt: 612,
+      canvasHeightPt: 792,
+    });
+    expect(posted).toEqual([
+      {
+        type: 'openNativeInkSheet',
+        requestId: 'android_ink_1',
+        includeVectorStrokes: true,
+        title: 'Tablet Sketch',
+        background: 'white',
+        canvasWidthPt: 612,
+        canvasHeightPt: 792,
+        drawingPolicy: 'pencilOnly',
+      },
+    ]);
+    const inkAddCalls = addSpy.mock.calls.filter((c) => c[0] === NATIVE_INK_RESULT_EVENT);
+    expect(inkAddCalls).toHaveLength(1);
+
+    const doneDetail: NativeInkSheetResult = {
+      requestId: 'android_ink_1',
+      status: 'done',
+      pngBase64: 'iVBORw0KGgo=',
+      mimeType: 'image/png',
+      widthPx: 256,
+      heightPx: 128,
+      scale: 2,
+      canvasWidthPt: 612,
+      canvasHeightPt: 792,
+      boundsPt: { x: 10, y: 20, width: 128, height: 64 },
+      strokeCount: 1,
+      pointCount: 5,
+      exportDurationMs: 4.2,
+      background: 'white',
+      createdAt: '2026-12-26T21:00:00.000Z',
+    };
+    sandboxWin.dispatchEvent(new CustomEvent(NATIVE_INK_RESULT_EVENT, { detail: doneDetail }));
+    await expect(pending).resolves.toEqual(doneDetail);
+    const inkRemoveCalls = removeSpy.mock.calls.filter((c) => c[0] === NATIVE_INK_RESULT_EVENT);
+    expect(inkRemoveCalls).toHaveLength(1);
+
+    // Foldable closes without stylus -> pencilKit flips false dynamically and rejects new sheet requests
+    sandboxWin.dispatchEvent(
+      new CustomEvent('__pa_android_layout_sync', {
+        detail: {
+          platform: 'android',
+          multiWindow: false,
+          pencilKit: false,
+          posture: 'fold-closed',
+        },
+      }),
+    );
+    expect(nativeBridge.capabilities.pencilKit).toBe(false);
+    await expect(nativeBridge.openNativeInkSheet({ requestId: 'android_ink_2' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+  });
+
+  it('supports Android Phase 3B 7-style haptics, swipe-back bridge, html.android-native origin scoping, and Material CSS invariants (PA-374)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const runAndroidScript = (opts: {
+      platform: 'android' | 'android-tablet';
+      locationOrigin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+      haptics?: boolean;
+    }) => {
+      const posted: Array<Record<string, unknown>> = [];
+      const classes = new Set<string>();
+      const attrs = new Map<string, string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+            remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+            contains: (c: string) => classes.has(c),
+          },
+          setAttribute: (k: string, v: string) => attrs.set(k, v),
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        location: { origin: opts.locationOrigin, hash: '' },
+        __pocketAgentAndroidChannel: {
+          postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+        },
+      });
+      const config = {
+        platform: opts.platform,
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        serverId: 'srv-android-3b',
+        posture: opts.platform === 'android-tablet' ? 'fold-open' : 'phone',
+        capabilities: {
+          localNotify: true,
+          multiWindow: opts.platform === 'android-tablet',
+          audioSession: true,
+          liveActivities: true,
+          haptics: opts.haptics ?? true,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, attrs, posted };
+    };
+
+    // 1) Allowed main-frame origin on Android phone: tags `android-native` (not tablet),
+    //    advertises `capabilities.haptics = true`, accepts all 7 closed-enum styles, rejects
+    //    unknown styles, and forwards `setSwipeBackEnabled`.
+    const phone = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      haptics: true,
+    });
+    expect(phone.classes.has('android-native')).toBe(true);
+    expect(phone.classes.has('android-native-tablet')).toBe(false);
+    expect(phone.classes.has('ios-native')).toBe(false);
+
+    (globalThis as unknown as { window: unknown }).window = phone.sandboxWin;
+    expect(nativeBridge.capabilities.haptics).toBe(true);
+
+    const allStyles: NativeHapticStyle[] = [
+      'light',
+      'medium',
+      'heavy',
+      'selection',
+      'success',
+      'warning',
+      'error',
+    ];
+    for (const style of allStyles) {
+      nativeBridge.haptic(style);
+    }
+    // Invalid / uppercase styles are dropped silently in both wrapper and BridgeScript.js
+    nativeBridge.haptic('invalid-style' as NativeHapticStyle);
+    nativeBridge.haptic('LIGHT' as NativeHapticStyle);
+    phone.sandboxWin.__pocketAgentNative?.haptic?.('vibrate' as NativeHapticStyle);
+    nativeBridge.setSwipeBackEnabled(true);
+    nativeBridge.setSwipeBackEnabled(false);
+
+    expect(phone.posted).toEqual([
+      ...allStyles.map((style) => ({ type: 'haptic', style })),
+      { type: 'setSwipeBackEnabled', enabled: true },
+      { type: 'setSwipeBackEnabled', enabled: false },
+    ]);
+
+    // 2) Disabled haptics capability suppresses haptic calls cleanly
+    const noHaptics = runAndroidScript({
+      platform: 'android-tablet',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      haptics: false,
+    });
+    expect(noHaptics.classes.has('android-native')).toBe(true);
+    expect(noHaptics.classes.has('android-native-tablet')).toBe(true);
+    noHaptics.sandboxWin.__pocketAgentNative?.haptic?.('medium');
+    expect(noHaptics.posted).toEqual([]);
+
+    // 3) Off-origin and subframe documents NEVER receive `android-native` or bridge
+    const offOrigin = runAndroidScript({
+      platform: 'android-tablet',
+      locationOrigin: 'https://sso.other.example',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(offOrigin.classes.size).toBe(0);
+    expect(offOrigin.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    const subframe = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      isSubframe: true,
+    });
+    expect(subframe.classes.size).toBe(0);
+    expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    // 4) `styles.css` Material-aligned `html.android-native` polish preserves non-nested
+    //    `backdrop-filter: none` on `.turn-header.pinned.docked`, View Transitions, and
+    //    `prefers-reduced-transparency` / `prefers-reduced-motion` rules.
+    const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
+    expect(css).toContain('html.android-native .promptbar');
+    expect(css).toContain('html.android-native.android-native-tablet .promptbar');
+    expect(css).toContain('html.android-native .slash-picker');
+    expect(css).toContain('html.android-native .transcript-glass-panel');
+    expect(css).toContain('html.android-native .turn-header.pinned.docked');
+    expect(css).toContain('html.android-native .ink-nb-fab-pill');
+    expect(css).toContain('html.android-native .sheet,');
+    expect(css).toContain('html.android-native .approval-sheet,');
+    expect(css).toContain('html.android-native .dialog');
+    expect(css).toContain("html.android-native[data-native-nav-direction='push']::view-transition-new(root)");
+    expect(css).toContain("html.android-native[data-native-nav-direction='pop']::view-transition-old(root)");
+
+    const androidDockedRule = /html\.android-native\s+\.turn-header\.pinned\.docked\s*\{([^}]*)\}/.exec(css);
+    expect(androidDockedRule?.[1]).toBeTruthy();
+    expect(androidDockedRule![1]).toContain('backdrop-filter: none');
+    expect(androidDockedRule![1]).not.toMatch(/backdrop-filter:\s*(?:blur|var\(--android-surface-blur\))/);
+
+    const androidSlashRule = /html\.android-native\s+\.slash-picker\s*\{([^}]*)\}/.exec(css);
+    expect(androidSlashRule?.[1]).toBeTruthy();
+    expect(androidSlashRule![1]).not.toMatch(/backdrop-filter:/);
+
+    expect(css).toMatch(/@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*html\.android-native\s+\.promptbar/);
+    expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*html\.android-native\[data-native-nav-direction\]::view-transition-old\(root\)/);
+  });
+
+  it('supports Android Phase 3C nativeChrome bridge (syncNavState, approval banners, syncVoiceState) with strict origin & allowlist guards (PA-375)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const runAndroidScript = (opts: {
+      platform: 'android' | 'android-tablet';
+      locationOrigin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+      nativeChrome?: boolean;
+    }) => {
+      const posted: Array<Record<string, unknown>> = [];
+      const classes = new Set<string>();
+      const attrs = new Map<string, string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+            remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+            contains: (c: string) => classes.has(c),
+          },
+          setAttribute: (k: string, v: string) => attrs.set(k, v),
+          removeAttribute: (k: string) => attrs.delete(k),
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        location: { origin: opts.locationOrigin, hash: '' },
+        __pocketAgentAndroidChannel: {
+          postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+        },
+      });
+      const config = {
+        platform: opts.platform,
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        serverId: 'srv-android-3c',
+        posture: opts.platform === 'android-tablet' ? 'tablet' : 'phone',
+        capabilities: {
+          localNotify: true,
+          multiWindow: opts.platform === 'android-tablet',
+          audioSession: true,
+          liveActivities: true,
+          haptics: true,
+          nativeChrome: opts.nativeChrome ?? true,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, attrs, posted };
+    };
+
+    const phone = runAndroidScript({
+      platform: 'android',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      nativeChrome: true,
+    });
+    (globalThis as unknown as { window: unknown }).window = phone.sandboxWin;
+    expect(nativeBridge.capabilities.nativeChrome).toBe(true);
+
+    nativeBridge.syncNavState({
+      routeKind: 'notes',
+      isHub: true,
+      activeTab: 'notes',
+      pendingApprovals: 3,
+      runningAgents: 2,
+      showDock: true,
+    });
+    nativeBridge.showApprovalBanner({
+      approvalId: 'req-123',
+      sessionId: 'sess-456',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '#/h/dev01/s/sess-456',
+    });
+    // Invalid approval ID or bad agentKind dropped silently
+    nativeBridge.showApprovalBanner({
+      approvalId: '../bad',
+      sessionId: 'sess-456',
+      agentKind: 'coding',
+      url: '#/s/sess-456',
+    });
+    nativeBridge.dismissApprovalBanner({ approvalId: 'req-123' });
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0.42,
+      phase: 'listening',
+    });
+    // Active without mode dropped silently
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: null,
+      muted: false,
+      level: 0.5,
+    });
+    nativeBridge.syncVoiceState({
+      active: false,
+      mode: null,
+      muted: false,
+      level: 0,
+    });
+
+    expect(phone.posted).toEqual([
+      {
+        type: 'syncNavState',
+        routeKind: 'notes',
+        isHub: true,
+        activeTab: 'notes',
+        pendingApprovals: 3,
+        runningAgents: 2,
+        showDock: true,
+      },
+      {
+        type: 'showApprovalBanner',
+        approvalId: 'req-123',
+        sessionId: 'sess-456',
+        hostId: 'dev01',
+        agentKind: 'coding',
+        url: '#/h/dev01/s/sess-456',
+      },
+      {
+        type: 'dismissApprovalBanner',
+        approvalId: 'req-123',
+      },
+      {
+        type: 'syncVoiceState',
+        active: true,
+        mode: 'gemini-live',
+        muted: false,
+        level: 0.42,
+        phase: 'listening',
+      },
+      {
+        type: 'syncVoiceState',
+        active: false,
+        mode: null,
+        muted: false,
+        level: 0,
+      },
+    ]);
+
+    // Disabled nativeChrome capability suppresses all 4 chrome calls
+    const disabled = runAndroidScript({
+      platform: 'android-tablet',
+      locationOrigin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      nativeChrome: false,
+    });
+    disabled.sandboxWin.__pocketAgentNative?.syncNavState?.({
+      routeKind: 'home',
+      isHub: false,
+      activeTab: 'home',
+      pendingApprovals: 0,
+      runningAgents: 0,
+      showDock: true,
+    });
+    disabled.sandboxWin.__pocketAgentNative?.showApprovalBanner?.({
+      approvalId: 'a1',
+      sessionId: 's1',
+      agentKind: 'coding',
+      url: '#/s/s1',
+    });
+    disabled.sandboxWin.__pocketAgentNative?.dismissApprovalBanner?.({ approvalId: 'a1' });
+    disabled.sandboxWin.__pocketAgentNative?.syncVoiceState?.({
+      active: true,
+      mode: 'ptt',
+      muted: false,
+      level: 0.3,
+    });
+    expect(disabled.posted).toEqual([]);
+  });
+
+  it('supports Android Phase 4A showToast, setWindowTitle, setKeepAwake, network-change, and terminal-zoom via BridgeScript.js (PA-377)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const posted: Array<Record<string, unknown>> = [];
+    const classes = new Set<string>();
+    const fakeDoc = {
+      documentElement: {
+        classList: {
+          add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+          remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: vi.fn(),
+        removeAttribute: vi.fn(),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      location: { origin: 'https://hub.example.com', hash: '' },
+      __pocketAgentAndroidChannel: {
+        postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+      },
+    });
+    const config = {
+      platform: 'android',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-android-4a',
+      posture: 'phone',
+      capabilities: {
+        localNotify: true,
+        multiWindow: false,
+        audioSession: true,
+        liveActivities: true,
+        haptics: true,
+        nativeChrome: true,
+        documentScanner: true,
+        spotlight: true,
+      },
+    };
+    const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, fakeDoc, config);
+
+    (globalThis as unknown as { window: unknown }).window = sandboxWin;
+    expect(classes.has('android-native')).toBe(true);
+
+    nativeBridge.showToast({ kind: 'clipboard', message: '  Copied\nfrom\tterminal  ' });
+    nativeBridge.setWindowTitle({ title: '  Notes\n· Daily  ', subtitle: '  homesrv\t' });
+    nativeBridge.setKeepAwake(true);
+    nativeBridge.setKeepAwake(false);
+
+    expect(posted).toEqual([
+      { type: 'showToast', kind: 'clipboard', message: 'Copied from terminal' },
+      { type: 'setWindowTitle', title: 'Notes · Daily', subtitle: 'homesrv' },
+      { type: 'setKeepAwake', active: true },
+      { type: 'setKeepAwake', active: false },
+    ]);
+
+    const networkEvents: NativeNetworkChangeDetail[] = [];
+    const zoomEvents: NativeTerminalZoomDetail[] = [];
+    const offNet = nativeBridge.onNetworkChange((d) => networkEvents.push(d));
+    const offZoom = nativeBridge.onTerminalZoom((d) => zoomEvents.push(d));
+    try {
+      sandboxWin.dispatchEvent(
+        new CustomEvent(NATIVE_NETWORK_CHANGE_EVENT, {
+          detail: { online: true, interfaceType: 'wifi', generation: 2 },
+        }),
+      );
+      sandboxWin.dispatchEvent(
+        new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 1 } }),
+      );
+      sandboxWin.dispatchEvent(
+        new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: -1 } }),
+      );
+    } finally {
+      offNet();
+      offZoom();
+    }
+
+    expect(networkEvents).toEqual([{ online: true, interfaceType: 'wifi', generation: 2 }]);
+    expect(zoomEvents).toEqual([{ delta: 1 }, { delta: -1 }]);
+  });
 });

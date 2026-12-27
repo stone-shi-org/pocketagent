@@ -328,5 +328,25 @@ describe('PA-336 native-ink helpers & opt-in UI gating', () => {
         expect(qcHtml).not.toContain('data-testid="notes-capture-native-ink"');
       }
     }
+
+    // Android tablet host advertises Jetpack Ink copy while reusing the same bridge capability flag (PA-370)
+    const androidWin = makeWindow(true);
+    androidWin.__pocketAgentNative = {
+      ...androidWin.__pocketAgentNative!,
+      platform: 'android-tablet',
+    };
+    vi.stubGlobal('window', androidWin);
+    const androidQcHtml = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('local', '')}>
+        <NotesQuickCaptureSheet
+          vaults={vaults}
+          onClose={vi.fn()}
+          onCaptured={vi.fn()}
+          onApiError={vi.fn()}
+        />
+      </HostProvider>,
+    );
+    expect(androidQcHtml).toContain('data-testid="notes-capture-native-ink"');
+    expect(androidQcHtml).toContain('Sketch with native Jetpack Ink');
   });
 });

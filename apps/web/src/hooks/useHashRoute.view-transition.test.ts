@@ -118,6 +118,7 @@ interface DeferredTransition {
 function createTestEnv(opts: {
   initialHash?: string;
   iosNative?: boolean;
+  nativeClass?: 'ios-native' | 'android-native' | null;
   hasStartViewTransition?: boolean;
   reducedMotion?: boolean;
   desktop?: boolean;
@@ -126,7 +127,13 @@ function createTestEnv(opts: {
   const target = new EventTarget();
   let currentHash = opts.initialHash ?? '#/';
   const dataset: Record<string, string | undefined> = {};
-  const classes = new Set<string>(opts.iosNative === false ? [] : ['ios-native']);
+  const resolvedClass =
+    opts.nativeClass !== undefined
+      ? opts.nativeClass
+      : opts.iosNative === false
+        ? null
+        : 'ios-native';
+  const classes = new Set<string>(resolvedClass ? [resolvedClass] : []);
   const transitions: DeferredTransition[] = [];
 
   const startViewTransition = vi.fn((callback: () => void) => {
@@ -397,5 +404,43 @@ describe('useHashRoute View Transitions coordination (PA-347 Round 1)', () => {
     await Promise.resolve();
     [route] = renderUseHashRoute();
     expect(route).toEqual({ name: 'list' });
+  });
+
+  it('coordinates push/pop View Transitions cleanly under html.android-native (PA-374)', async () => {
+    const env = createTestEnv({ initialHash: '#/', nativeClass: 'android-native' });
+
+    const [initialRoute, navigate] = renderUseHashRoute();
+    let route = initialRoute;
+    expect(route).toEqual({ name: 'list' });
+
+    navigate({ name: 'chat', conversationId: 'conv-42' });
+    expect(env.win.location.hash).toBe('#/c/conv-42');
+    expect(env.startViewTransition).toHaveBeenCalledTimes(1);
+    expect(env.dataset.nativeNavDirection).toBe('push');
+
+    env.fireHashChange();
+    [route] = renderUseHashRoute();
+    expect(route).toEqual({ name: 'list' });
+
+    env.transitions[0]!.callback();
+    [route] = renderUseHashRoute();
+    expect(route).toEqual({ name: 'chat', conversationId: 'conv-42' });
+
+    env.transitions[0]!.resolveFinished();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(env.dataset.nativeNavDirection).toBeUndefined();
+
+    // Pop back to home (e.g. triggered by Android Predictive Back -> pocketagent:navigate action:'back')
+    navigate({ name: 'list' });
+    expect(env.dataset.nativeNavDirection).toBe('pop');
+    expect(env.startViewTransition).toHaveBeenCalledTimes(2);
+    env.transitions[1]!.callback();
+    [route] = renderUseHashRoute();
+    expect(route).toEqual({ name: 'list' });
+    env.transitions[1]!.resolveFinished();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(env.dataset.nativeNavDirection).toBeUndefined();
   });
 });

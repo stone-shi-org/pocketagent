@@ -13,9 +13,40 @@ import { auditConfigChange, refuseDisallowedPrincipal } from './shared.js';
 import { openSseStream } from './sse.js';
 
 export const pushRoutes: FastifyPluginAsync = async (app) => {
-  const { push, nativePush, sessions } = app.pocket;
+  const { auth, hubCredentials, push, nativePush, sessions } = app.pocket;
 
-  const activeStreams = new Set<ReturnType<typeof openSseStream>>();
+  const activeStreamClosers = new Set<() => void>();
+  const cookieStreamsBySession = new Map<string, Set<() => void>>();
+  const hubStreamsByCredential = new Map<string, Set<() => void>>();
+
+  const closeCookieStreamsForSession = (sessionId: string): void => {
+    const set = cookieStreamsBySession.get(sessionId);
+    if (!set) return;
+    for (const close of Array.from(set)) {
+      close();
+    }
+  };
+
+  const closeAllCookieStreams = (): void => {
+    for (const set of Array.from(cookieStreamsBySession.values())) {
+      for (const close of Array.from(set)) {
+        close();
+      }
+    }
+  };
+
+  const closeHubStreamsForCredential = (credentialId: string): void => {
+    const set = hubStreamsByCredential.get(credentialId);
+    if (!set) return;
+    for (const close of Array.from(set)) {
+      close();
+    }
+  };
+
+  const unsubSessionRevoked = auth.onSessionRevoked(closeCookieStreamsForSession);
+  const unsubAllSessionsRevoked = auth.onAllSessionsRevoked(closeAllCookieStreams);
+  const unsubHubCredentialRevoked = hubCredentials.onCredentialRevoked(closeHubStreamsForCredential);
+
   // `preClose`, not `onClose`: Fastify's own shutdown ends by calling the
   // underlying `http.Server.close()`, which does not resolve while a
   // connection is open and non-idle — exactly what a held-open SSE stream (the
@@ -27,10 +58,15 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
   // example: "Close all WebSocket connections so that server.close() can
   // complete").
   app.addHook('preClose', async () => {
-    for (const stream of activeStreams) {
-      stream.end();
+    unsubSessionRevoked();
+    unsubAllSessionsRevoked();
+    unsubHubCredentialRevoked();
+    for (const close of Array.from(activeStreamClosers)) {
+      close();
     }
-    activeStreams.clear();
+    activeStreamClosers.clear();
+    cookieStreamsBySession.clear();
+    hubStreamsByCredential.clear();
   });
 
   /** The VAPID public key the browser needs to create a subscription. */
@@ -94,7 +130,7 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
         platform: parsed.data.platform,
         environment: parsed.data.environment,
         bundleId: parsed.data.bundleId,
-        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken),
+        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken, parsed.data.platform),
         hasRelayUrl: Boolean(parsed.data.relayUrl),
       });
       return reply.header('cache-control', 'no-store').send({ ok: true });
@@ -122,7 +158,7 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
       nativePush.unregister(parsed.data.platform, parsed.data.deviceToken);
       auditConfigChange(request, 'native push device unregistered', {
         platform: parsed.data.platform,
-        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken),
+        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken, parsed.data.platform),
       });
       return reply.header('cache-control', 'no-store').send({ ok: true });
     },
@@ -223,22 +259,86 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
    * never drops an unanswered approval.
    */
   app.get('/api/push/events', async (request, reply) => {
+    const sessionId = request.authSession?.id;
+    const hubCredentialId = request.hubPrincipal?.id;
+    let cleanedUp = false;
+    let unsubscribe = (): void => {};
+    let unsubscribeLiveActivities = (): void => {};
+    let closeStream: () => void = () => {};
+
+    const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      activeStreamClosers.delete(closeStream);
+      if (sessionId) {
+        const bucket = cookieStreamsBySession.get(sessionId);
+        if (bucket) {
+          bucket.delete(closeStream);
+          if (bucket.size === 0) cookieStreamsBySession.delete(sessionId);
+        }
+      }
+      if (hubCredentialId) {
+        const bucket = hubStreamsByCredential.get(hubCredentialId);
+        if (bucket) {
+          bucket.delete(closeStream);
+          if (bucket.size === 0) hubStreamsByCredential.delete(hubCredentialId);
+        }
+      }
+      unsubscribe();
+      unsubscribeLiveActivities();
+    };
+
+    const ensureSessionValid = (): boolean => {
+      if (cleanedUp || stream.closed) return false;
+      if (sessionId && auth.validateSession(sessionId, auth.now(), { slide: false }) === null) {
+        closeStream();
+        return false;
+      }
+      return true;
+    };
+
     const stream = openSseStream(request, reply, {
       heartbeatMs: 15_000,
-      onClose: () => {
-        activeStreams.delete(stream);
-        unsubscribe();
-        unsubscribeLiveActivities();
-      },
+      onHeartbeat: () => ensureSessionValid(),
+      onClose: cleanup,
     });
-    activeStreams.add(stream);
 
-    const unsubscribe = push.subscribeEvents((payload) => {
+    closeStream = (): void => {
+      cleanup();
+      stream.end();
+    };
+
+    activeStreamClosers.add(closeStream);
+    if (sessionId) {
+      let bucket = cookieStreamsBySession.get(sessionId);
+      if (!bucket) {
+        bucket = new Set();
+        cookieStreamsBySession.set(sessionId, bucket);
+      }
+      bucket.add(closeStream);
+    }
+    if (hubCredentialId) {
+      let bucket = hubStreamsByCredential.get(hubCredentialId);
+      if (!bucket) {
+        bucket = new Set();
+        hubStreamsByCredential.set(hubCredentialId, bucket);
+      }
+      bucket.add(closeStream);
+    }
+
+    unsubscribe = push.subscribeEvents((payload) => {
+      if (!ensureSessionValid()) return;
       stream.write(payload);
     });
-    const unsubscribeLiveActivities = push.subscribeLiveActivities((update) => {
+    unsubscribeLiveActivities = push.subscribeLiveActivities((update) => {
+      if (!ensureSessionValid()) return;
       stream.writeEvent('live-activity', update);
     });
+
+    // PA-371: Advertise this server's opaque `serverId` so direct Foreground SSE
+    // clients (Android zero-cloud live connection) bind lock-screen actions strictly
+    // to the originating server. Ignored by Hub relays (`eventName !== 'message'`).
+    stream.writeEvent('ready', { serverId: nativePush.getServerId() });
 
     // Replay currently pending approvals on connect.
     const pending = [

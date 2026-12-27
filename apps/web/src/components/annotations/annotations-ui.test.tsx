@@ -954,6 +954,24 @@ describe('Native iOS bottom dock clearance for annotation overlays', () => {
         },
       };
       expect(getNativeDockBottomReserve()).toBe(100);
+
+      // Native Android with dock hidden -> 0
+      (globalThis as { document?: unknown }).document = {
+        documentElement: {
+          classList: { contains: (cls: string) => cls === 'android-native' },
+          dataset: {},
+        },
+      };
+      expect(getNativeDockBottomReserve()).toBe(0);
+
+      // Native Android with dock visible -> dock inset + gesture clearance
+      (globalThis as { document?: unknown }).document = {
+        documentElement: {
+          classList: { contains: (cls: string) => cls === 'android-native' },
+          dataset: { nativeDock: 'visible' },
+        },
+      };
+      expect(getNativeDockBottomReserve()).toBe(100);
     } finally {
       if (origDocument === undefined) delete (globalThis as { document?: unknown }).document;
       else (globalThis as { document?: unknown }).document = origDocument;

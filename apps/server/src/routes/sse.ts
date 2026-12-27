@@ -48,6 +48,12 @@ export interface SseStreamOptions {
    */
   onClose?: () => void;
   /**
+   * Optional hook invoked before each `: ping` heartbeat. Returning `false`
+   * suppresses the ping (for example when the caller ends the stream after
+   * detecting session expiry).
+   */
+  onHeartbeat?: () => boolean;
+  /**
    * Optional extra HTTP response headers (e.g. pinned extension CORS headers
    * on `/api/page-watch/commands`, since `reply.hijack()` bypasses `onSend`).
    */
@@ -139,6 +145,7 @@ export function openSseStream(
   if (options.heartbeatMs !== undefined) {
     heartbeat = setInterval(() => {
       if (closed || reply.raw.destroyed) return;
+      if (options.onHeartbeat && options.onHeartbeat() === false) return;
       reply.raw.write(': ping\n\n');
     }, options.heartbeatMs);
     heartbeat.unref?.();

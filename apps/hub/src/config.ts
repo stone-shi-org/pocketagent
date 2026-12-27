@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 import {
+  AndroidPushConfigError,
   ApnsConfigError,
   DEFAULT_SESSION_MAX_LIFETIME_HOURS,
   DEFAULT_SESSION_TTL_HOURS,
@@ -10,8 +11,10 @@ import {
   SETTINGS_ENC_KEY_HELP,
   SETTINGS_ENC_KEY_VAR,
   SecretKeyError,
+  parseAndroidPushEnvConfig,
   parseApnsEnvConfig,
   parseSettingsEncKey,
+  type AndroidPushConfig,
   type ApnsConfig,
 } from '@pocketagent/node-kit';
 
@@ -83,6 +86,13 @@ const RawEnv = z.object({
   POCKETAGENT_HUB_APNS_TEAM_ID: z.string().optional(),
   POCKETAGENT_HUB_APNS_BUNDLE_ID: z.string().optional(),
   POCKETAGENT_HUB_APNS_RELAY_URL: z.string().optional(),
+  /** PA-371: Boot-time-only Hub Android push settings (FCM HTTP v1 or UnifiedPush/ntfy relay). */
+  POCKETAGENT_HUB_FCM_SERVICE_ACCOUNT_PATH: z.string().optional(),
+  POCKETAGENT_HUB_FCM_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  POCKETAGENT_HUB_FCM_PROJECT_ID: z.string().optional(),
+  POCKETAGENT_HUB_ANDROID_PUSH_PACKAGE_ID: z.string().optional(),
+  POCKETAGENT_HUB_ANDROID_PUSH_RELAY_URL: z.string().optional(),
+  POCKETAGENT_HUB_ANDROID_PUSH_RELAY_TOKEN: z.string().optional(),
   POCKETAGENT_HUB_MDNS: z.string().optional(),
 });
 
@@ -110,6 +120,8 @@ export interface HubConfig {
   readonly pushContact: string;
   /** PA-337: Boot-time-only Hub APNs configuration (never stored in SQLite or exposed via API). */
   readonly apns?: ApnsConfig | null;
+  /** PA-371: Boot-time-only Hub Android push configuration (never stored in SQLite or exposed via API). */
+  readonly androidPush?: AndroidPushConfig | null;
   /**
    * PA-110: listen for backends advertising over mDNS. On by default, unlike
    * the backend's own `POCKETAGENT_MDNS_ADVERTISE`: hearing an advertisement
@@ -211,6 +223,13 @@ export function loadHubConfig(env: NodeJS.ProcessEnv = process.env): HubConfig {
     throw new HubConfigError(err instanceof ApnsConfigError ? err.message : String(err));
   }
 
+  let androidPush: AndroidPushConfig | null = null;
+  try {
+    androidPush = parseAndroidPushEnvConfig(env, 'POCKETAGENT_HUB_');
+  } catch (err) {
+    throw new HubConfigError(err instanceof AndroidPushConfigError ? err.message : String(err));
+  }
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -232,6 +251,7 @@ export function loadHubConfig(env: NodeJS.ProcessEnv = process.env): HubConfig {
     latestRelease: e.POCKETAGENT_HUB_LATEST_RELEASE?.trim() || null,
     pushContact: e.POCKETAGENT_HUB_PUSH_CONTACT.trim(),
     apns,
+    androidPush,
     mdnsDiscovery: boolish(true)(e.POCKETAGENT_HUB_MDNS),
   };
 }

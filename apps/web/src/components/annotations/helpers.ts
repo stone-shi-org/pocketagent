@@ -224,21 +224,25 @@ export function parseMarkAnnotationIds(markEl: Element): {
 }
 
 /**
- * Extra bottom clearance (px) occupied by the native iOS/iPadOS SwiftUI
- * `NativeBottomDockView` while `html.ios-native[data-native-dock="visible"]`
- * is active. Returns 0 in regular browsers, Node tests, and whenever the dock
- * is hidden (Breakout, Chat, Terminal, open soft keyboard, or App Lock).
+ * Extra bottom clearance (px) occupied by a native bottom dock while
+ * `html.ios-native[data-native-dock="visible"]` or
+ * `html.android-native[data-native-dock="visible"]` is active. Returns 0 in
+ * regular browsers, Node tests, and whenever the dock is hidden (Breakout,
+ * Chat, Terminal, open soft keyboard, or App Lock).
  */
 export function getNativeDockBottomReserve(): number {
   if (typeof document === 'undefined' || typeof window === 'undefined') return 0;
   const root = document.documentElement;
-  if (!root || !root.classList?.contains('ios-native') || root.dataset?.nativeDock !== 'visible') {
+  const isNativeDockHost =
+    root?.classList?.contains('ios-native') || root?.classList?.contains('android-native');
+  if (!root || !isNativeDockHost || root.dataset?.nativeDock !== 'visible') {
     return 0;
   }
+  const styles = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(root) : null;
   const raw =
-    typeof window.getComputedStyle === 'function'
-      ? window.getComputedStyle(root).getPropertyValue('--ios-native-dock-inset').trim()
-      : '';
+    styles?.getPropertyValue('--native-dock-inset').trim() ||
+    styles?.getPropertyValue('--ios-native-dock-inset').trim() ||
+    '';
   const parsed = Number.parseFloat(raw);
   const dockInset = Number.isFinite(parsed) && parsed > 0 ? parsed : 76;
   return Math.round(dockInset + 24);

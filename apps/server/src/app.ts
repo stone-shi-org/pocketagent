@@ -916,6 +916,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   push.init(config.pushContact);
   const nativePush = createServerNativePush(db, config.apns, {
     logger: app.log,
+    androidPush: config.androidPush ?? null,
     ...(options.nativePushOptions ?? {}),
   });
   auth.onSessionRevoked((sessionId) => {

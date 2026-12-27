@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">PocketAgent</string>
+    <string name="share_capture_label">Save to PocketAgent</string>
+    <string name="widget_small_label">PocketAgent Status (Small)</string>
+    <string name="widget_small_description">Live counts with one-tap Refresh, Quick Capture, and an optional pinned shortcut.</string>
+    <string name="widget_medium_label">PocketAgent Status (Medium)</string>
+    <string name="widget_medium_description">Live counts, host status, interactive Refresh, Quick Capture, and an optional pinned shortcut.</string>
+    <string name="widget_desk_monitor_label">PocketAgent Desk Monitor</string>
+    <string name="widget_desk_monitor_description">Large-format Hub Mode &amp; Lock Screen desk monitor for active agents, approvals, and CI status with automatic low-light dimming.</string>
+    <string name="dream_desk_monitor_label">PocketAgent Desk Monitor</string>
+    <string name="widget_config_label">Configure PocketAgent Widget</string>
+    <string name="tile_quick_capture_label">Quick Capture</string>
+    <string name="tile_voice_assist_label">Voice Mode</string>
+    <string name="tile_agents_status_label">PocketAgent</string>
+    <string name="shortcut_quick_capture_short">Quick Capture</string>
+    <string name="shortcut_quick_capture_long">Quick Capture &amp; Voice Memo</string>
+    <string name="shortcut_voice_mode_short">Voice Mode</string>
+    <string name="shortcut_voice_mode_long">Full-Screen Voice Mode</string>
+    <string name="shortcut_inbox_short">Attention Inbox</string>
+    <string name="shortcut_inbox_long">Open Attention &amp; Triage Inbox</string>
+    <string name="shortcut_scan_document_short">Scan Document</string>
+    <string name="shortcut_scan_document_long">Scan Document to Notes</string>
+    <string name="app_actions_label">PocketAgent Actions</string>
+</resources>

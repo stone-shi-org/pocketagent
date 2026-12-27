@@ -1,0 +1,387 @@
+package com.shifamily.pocketagent
+
+import android.app.Application
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.audio.SpokenCueService
+import com.shifamily.pocketagent.cache.WebCacheManager
+import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.AttentionInboxClient
+import com.shifamily.pocketagent.core.AttentionInboxStore
+import com.shifamily.pocketagent.core.KeepAwakeState
+import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.QuickLookLimits
+import com.shifamily.pocketagent.core.QuickLookTempStaging
+import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.VoiceMemoLimits
+import com.shifamily.pocketagent.core.VoiceMemoStagingStore
+import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
+import com.shifamily.pocketagent.display.KeepAwakeManager
+import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
+import com.shifamily.pocketagent.notifications.FcmPushManager
+import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
+import com.shifamily.pocketagent.notifications.LocalNotificationManager
+import com.shifamily.pocketagent.notifications.NativePushCoordinator
+import com.shifamily.pocketagent.offline.OfflineNotesCoordinator
+import com.shifamily.pocketagent.palette.CommandPaletteStore
+import com.shifamily.pocketagent.pip.PiPStatusCoordinator
+import com.shifamily.pocketagent.search.AppSearchIndexManager
+import com.shifamily.pocketagent.security.AppLockManager
+import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
+import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
+import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.security.ExternalAutomationManager
+import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
+import com.shifamily.pocketagent.watch.WatchDataLayerBridge
+import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import java.io.File
+
+/**
+ * Application container owning the encrypted [ServerStore], process-scoped [AppLockManager],
+ * ref-counted [AudioFocusManager], [LocalNotificationManager], [LiveUpdateNotificationManager],
+ * [NativePushCoordinator], [CaptureQueueCoordinator], [PocketAgentWidgetCoordinator],
+ * and [LastRouteStore].
+ *
+ * Uses [ProcessLifecycleOwner] so App Lock engages when the whole app backgrounds,
+ * without falsely locking on configuration changes, fold/unfold transitions, Split-Screen
+ * breakout launches, or BiometricPrompt overlays.
+ */
+class PocketAgentApplication : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    lateinit var serverStore: ServerStore
+        private set
+
+    lateinit var appLockManager: AppLockManager
+        private set
+
+    lateinit var audioFocusManager: AudioFocusManager
+        private set
+
+    lateinit var spokenCueService: SpokenCueService
+        private set
+
+    lateinit var localNotificationManager: LocalNotificationManager
+        private set
+
+    lateinit var liveUpdateNotificationManager: LiveUpdateNotificationManager
+        private set
+
+    lateinit var nativePushCoordinator: NativePushCoordinator
+        private set
+
+    lateinit var captureQueueCoordinator: CaptureQueueCoordinator
+        private set
+
+    lateinit var widgetCoordinator: PocketAgentWidgetCoordinator
+        private set
+
+    lateinit var lastRouteStore: LastRouteStore
+        private set
+
+    lateinit var webCacheManager: WebCacheManager
+        private set
+
+    lateinit var hapticsManager: HapticsManager
+        private set
+
+    lateinit var appSearchIndexManager: AppSearchIndexManager
+        private set
+
+    lateinit var keepAwakeManager: KeepAwakeManager
+        private set
+
+    lateinit var connectivityObserver: ConnectivityObserver
+        private set
+
+    lateinit var sessionCookieMirror: EncryptedSessionCookieMirror
+        private set
+
+    lateinit var externalAutomationManager: ExternalAutomationManager
+        private set
+
+    lateinit var quickLookTempStaging: QuickLookTempStaging
+        private set
+
+    lateinit var commandPaletteStore: CommandPaletteStore
+        private set
+
+    lateinit var offlineNotesCoordinator: OfflineNotesCoordinator
+        private set
+
+    lateinit var watchDataLayerBridge: WatchDataLayerBridge
+        private set
+
+    lateinit var attentionInboxStore: AttentionInboxStore
+        private set
+
+    lateinit var pipStatusCoordinator: PiPStatusCoordinator
+        private set
+
+    lateinit var diagnosticsHealthTracker: DiagnosticsHealthTracker
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
+        // client config was provided; strict no-op in default credential-free builds.
+        FcmPushManager.initializeIfConfigured(this)
+        webCacheManager = WebCacheManager(this)
+        diagnosticsHealthTracker = DiagnosticsHealthTracker()
+        hapticsManager = HapticsManager(this)
+        val encryptedPersistence = EncryptedServerStorePersistence(this)
+        serverStore = ServerStore(persistence = encryptedPersistence)
+        sessionCookieMirror = EncryptedSessionCookieMirror(this)
+        externalAutomationManager = ExternalAutomationManager(this)
+        quickLookTempStaging = QuickLookTempStaging(
+            baseDirectory = File(cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME),
+        )
+        appLockManager = AppLockManager(this)
+        pipStatusCoordinator = PiPStatusCoordinator(
+            context = this,
+            initialLocked = appLockManager.isLocked,
+            initialAppLockEnabled = appLockManager.isEnabled,
+        ).also { coordinator ->
+            coordinator.setExternalActivityLeaseActive(appLockManager.hasExternalActivityLease.value)
+            appLockManager.onExternalActivityLeaseChanged = { active ->
+                coordinator.setExternalActivityLeaseActive(active)
+            }
+        }
+        keepAwakeManager = KeepAwakeManager(
+            initialState = KeepAwakeState(isLocked = appLockManager.isLocked),
+        )
+        connectivityObserver = ConnectivityObserver(
+            context = this,
+            scope = appScope,
+            onOnlineStateChanged = { isOnline ->
+                keepAwakeManager.setNetworkConnected(isOnline)
+                if (isOnline && !appLockManager.isLocked) {
+                    appScope.launch(Dispatchers.IO) {
+                        val active = serverStore.activeProfile
+                        if (active != null && ::captureQueueCoordinator.isInitialized && captureQueueCoordinator.store.pendingCount(active.id) > 0) {
+                            captureQueueCoordinator.flushProfileNow(active)
+                        }
+                        if (active != null && ::offlineNotesCoordinator.isInitialized && offlineNotesCoordinator.studyQueue.pendingCount(active.id) > 0) {
+                            offlineNotesCoordinator.flushActiveProfileNow(active, isLocked = appLockManager.isLocked)
+                        }
+                    }
+                }
+            },
+        ).also { it.start() }
+        commandPaletteStore = CommandPaletteStore(initialLocked = appLockManager.isLocked)
+        offlineNotesCoordinator = OfflineNotesCoordinator(
+            context = this,
+            serverStore = serverStore,
+            cookieMirror = sessionCookieMirror,
+        ).also { it.setLocked(appLockManager.isLocked, serverStore.activeProfile) }
+        appSearchIndexManager = AppSearchIndexManager(this)
+        audioFocusManager = AudioFocusManager(this)
+        spokenCueService = SpokenCueService(
+            context = this,
+            audioFocusManager = audioFocusManager,
+        )
+        localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
+        liveUpdateNotificationManager = LiveUpdateNotificationManager(
+            context = this,
+            appLockManager = appLockManager,
+            localNotificationManager = localNotificationManager,
+        )
+        widgetCoordinator = PocketAgentWidgetCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            cookieMirror = sessionCookieMirror,
+        )
+        captureQueueCoordinator = CaptureQueueCoordinator(
+            context = this,
+            serverStore = serverStore,
+            cookieMirror = sessionCookieMirror,
+        )
+        nativePushCoordinator = NativePushCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            localNotificationManager = localNotificationManager,
+            liveUpdateNotificationManager = liveUpdateNotificationManager,
+            persistence = EncryptedPushStatePersistence(this),
+            onLiveActivitySignal = { widgetCoordinator.onLiveActivitySignal() },
+            onSpokenCue = { request -> spokenCueService.announce(request) },
+        )
+        watchDataLayerBridge = WatchDataLayerBridge(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            sessionCookieMirror = sessionCookieMirror,
+            nativePushCoordinator = nativePushCoordinator,
+            captureQueueCoordinator = captureQueueCoordinator,
+            widgetCoordinator = widgetCoordinator,
+        ).also {
+            it.syncInitialState(
+                activeProfile = serverStore.activeProfile,
+                isLocked = appLockManager.isLocked,
+            )
+        }
+        lastRouteStore = LastRouteStore()
+        attentionInboxStore = AttentionInboxStore(
+            service = AttentionInboxClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+        AppShortcutsManager.syncShortcuts(this)
+
+        // Sweep stale orphaned voice memo staging files, camera temp files, and Quick Look
+        // preview dirs left behind if the process was killed unexpectedly.
+        appScope.launch(Dispatchers.IO) {
+            VoiceMemoStagingStore(
+                stagingDirectory = File(noBackupFilesDir, "capture-queue/${VoiceMemoLimits.STAGING_SUBDIRECTORY_NAME}"),
+            ).pruneStaleFiles()
+            quickLookTempStaging.pruneStaleDirectories()
+            File(cacheDir, "quick-capture-camera").deleteRecursively()
+        }
+
+        // Collector A (full UI lock): abandon AudioFocus, wipe transient Quick Look / Quick Capture
+        // camera temp files, release FLAG_KEEP_SCREEN_ON, and gate in-app UI/search state ONLY on
+        // full lock (so timely in-app camera/scanner/SAF/file-chooser round-trips keep their staging
+        // intact, while lease expiry fires full lock and runs every wipe cleanly).
+        appScope.launch {
+            appLockManager.uiState
+                .distinctUntilChanged { a, b -> a.isEnabled == b.isEnabled && a.isLocked == b.isLocked }
+                .collect { state ->
+                    if (state.isLocked) {
+                        audioFocusManager.releaseAll()
+                        liveUpdateNotificationManager.clearAll()
+                        appScope.launch(Dispatchers.IO) {
+                            quickLookTempStaging.cleanupAll()
+                            File(cacheDir, "quick-capture-camera").deleteRecursively()
+                        }
+                    }
+                    keepAwakeManager.setLocked(state.isLocked)
+                    pipStatusCoordinator.setAppLockState(
+                        isEnabled = state.isEnabled,
+                        isLocked = state.isLocked,
+                    )
+                    appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
+                    commandPaletteStore.setLocked(state.isLocked)
+                    attentionInboxStore.setLocked(state.isLocked)
+                }
+        }
+
+        // Collector B (effective lock): reacts immediately to both explicit lock/unlock AND
+        // expected-external-activity lease background-consume / timely return consume / expiry
+        // so SSE live connection, OfflineNotesCoordinator, Glance widgets/tiles, Watch bridge,
+        // spoken cues, and Live Updates fail closed while backgrounded AND restore cleanly on return.
+        bindEffectiveLockObservers(
+            scope = appScope,
+            lockManager = appLockManager,
+            activeProfileProvider = { serverStore.activeProfile },
+            liveUpdateManager = liveUpdateNotificationManager,
+            spokenCues = spokenCueService,
+            pushCoordinator = nativePushCoordinator,
+            widgets = widgetCoordinator,
+            offlineNotes = offlineNotesCoordinator,
+            watchBridge = watchDataLayerBridge,
+        )
+
+        appScope.launch {
+            var seenInitialWidgetSnapshot = false
+            widgetCoordinator.effectiveSnapshotState.collect { snapshot ->
+                pipStatusCoordinator.applyWidgetSummarySnapshot(snapshot)
+                // Skip the unhydrated cold-start fallback emission (when widget-summary.json
+                // has never been written) so it cannot clobber Watch cold-start refresh with
+                // a phantom UNAUTHENTICATED wipe; WatchDataLayerBridge.syncInitialState handles startup.
+                if (seenInitialWidgetSnapshot) {
+                    watchDataLayerBridge.handleSummarySnapshotUpdated(
+                        snapshot = snapshot,
+                        profile = serverStore.activeProfile,
+                        isLocked = appLockManager.isLocked,
+                    )
+                } else {
+                    seenInitialWidgetSnapshot = true
+                }
+            }
+        }
+
+        appScope.launch {
+            var previousActiveId = serverStore.activeProfileId
+            var previousProfileIds = serverStore.profiles.map { it.id }.toSet()
+            serverStore.state.collect { snapshot ->
+                val currentProfileIds = snapshot.profiles.map { it.id }.toSet()
+                val switched = snapshot.activeProfileId != previousActiveId
+                val deleted = previousProfileIds.any { it !in currentProfileIds }
+                if (switched || deleted) {
+                    appLockManager.clearExpectedExternalActivityLease()
+                }
+                previousActiveId = snapshot.activeProfileId
+                previousProfileIds = currentProfileIds
+                appSearchIndexManager.syncServerProfiles(snapshot.profiles)
+            }
+        }
+
+        ProcessLifecycleOwner.get().lifecycle.addObserver(
+            object : DefaultLifecycleObserver {
+                override fun onStop(owner: LifecycleOwner) {
+                    keepAwakeManager.setBackgrounded(true)
+                    appLockManager.onAppBackgrounded()
+                }
+
+                override fun onStart(owner: LifecycleOwner) {
+                    keepAwakeManager.setBackgrounded(false)
+                    appLockManager.onAppForegrounded()
+                    captureQueueCoordinator.onAppForeground()
+                    offlineNotesCoordinator.onAppForeground(isLocked = appLockManager.isLocked)
+                    if (!appLockManager.isLocked) {
+                        appScope.launch {
+                            widgetCoordinator.refreshNow(force = false)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    companion object {
+        /**
+         * Connects [AppLockManager.effectiveLockState] to every component that caches lock state
+         * or owns background/external surfaces. Invoked from [PocketAgentApplication.onCreate]
+         * and reused directly by instrumented tests.
+         */
+        internal fun bindEffectiveLockObservers(
+            scope: CoroutineScope,
+            lockManager: AppLockManager,
+            activeProfileProvider: () -> com.shifamily.pocketagent.core.ServerProfile?,
+            liveUpdateManager: LiveUpdateNotificationManager? = null,
+            spokenCues: SpokenCueService? = null,
+            pushCoordinator: NativePushCoordinator? = null,
+            widgets: PocketAgentWidgetCoordinator? = null,
+            offlineNotes: OfflineNotesCoordinator? = null,
+            watchBridge: WatchDataLayerBridge? = null,
+        ): Job = scope.launch {
+            lockManager.effectiveLockState.collect { effectivelyLocked ->
+                if (effectivelyLocked) {
+                    liveUpdateManager?.clearAll()
+                }
+                spokenCues?.setLocked(effectivelyLocked)
+                pushCoordinator?.onAppLockChanged(effectivelyLocked)
+                widgets?.onAppLockChanged(effectivelyLocked)
+                val activeProfile = activeProfileProvider()
+                offlineNotes?.setLocked(effectivelyLocked, activeProfile)
+                watchBridge?.handleAppLockChanged(effectivelyLocked, activeProfile)
+            }
+        }
+    }
+}

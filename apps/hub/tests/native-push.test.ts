@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ANDROID_PUSH_CHANNEL_APPROVALS,
+  DEFAULT_ANDROID_PACKAGE_ID,
   DEFAULT_IOS_BUNDLE_ID,
+  NativePushAndroidRelayEnvelope,
   NativePushRelayEnvelope,
   type PushPayload,
 } from '@pocketagent/protocol';
@@ -10,9 +13,36 @@ import {
   NativePushService,
   type ApnsHttp2Request,
 } from '@pocketagent/node-kit';
+import { HUB_AUTH_COOKIE_NAME } from '../src/auth.js';
 import { HubConfigError, loadHubConfig } from '../src/config.js';
 import { PushNotificationRelay } from '../src/push/relay.js';
 import { createTestHub, HUB_TOKEN, testEncKey, type TestHub } from './helpers.js';
+
+async function waitForHubStreamEnd(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs = 3000,
+): Promise<{ ended: boolean; text: string }> {
+  const decoder = new TextDecoder();
+  let text = '';
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now());
+    const step = await Promise.race([
+      reader.read().then((r) => ({ kind: 'read' as const, r })),
+      new Promise<{ kind: 'timeout' }>((resolve) =>
+        setTimeout(() => resolve({ kind: 'timeout' }), remaining),
+      ),
+    ]);
+    if (step.kind === 'timeout') {
+      return { ended: false, text };
+    }
+    if (step.r.done) {
+      return { ended: true, text };
+    }
+    text += decoder.decode(step.r.value, { stream: true });
+  }
+  return { ended: false, text };
+}
 
 const TOKEN_A = 'aa11bb22'.repeat(8);
 const TOKEN_B = 'cc33dd44'.repeat(8);
@@ -304,5 +334,442 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
     expect(relayEnvelopes).toHaveLength(1);
     expect(() => NativePushRelayEnvelope.parse(relayEnvelopes[0])).not.toThrow();
     expect(JSON.stringify(relayEnvelopes[0])).not.toContain('Top-secret prompt summary');
+  });
+
+  it('PA-371: validates Hub Android push config, fans out relayed events to Android FCM/relay + iOS APNs, and streams /api/push/events SSE to cookie sessions only', async () => {
+    const baseEnv = {
+      POCKETAGENT_HUB_AUTH_TOKEN: HUB_TOKEN,
+      POCKETAGENT_SETTINGS_ENC_KEY: testEncKey().toString('base64'),
+    };
+    expect(loadHubConfig(baseEnv).androidPush).toBeNull();
+    expect(
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_ANDROID_PUSH_RELAY_URL: 'https://ntfy.example.com/hub-push',
+        POCKETAGENT_HUB_ANDROID_PUSH_RELAY_TOKEN: 'relay-secret-123',
+      }).androidPush,
+    ).toMatchObject({
+      relayUrl: 'https://ntfy.example.com/hub-push',
+      relayAuthToken: 'relay-secret-123',
+    });
+    expect(() =>
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_ANDROID_PUSH_RELAY_URL: 'http://insecure.example.com/hub-push',
+      }),
+    ).toThrow(HubConfigError);
+
+    const androidToken = 'hUbAndRoidTokEn1:APA91bF9xYzAbCdEfGhIjKlMnOpQr';
+    const androidRelayCalls: Array<{ auth: string | null; body: unknown }> = [];
+    hub = await createTestHub({
+      config: {
+        androidPush: {
+          fcm: null,
+          relayUrl: 'https://ntfy.example.com/hub-push',
+          relayAuthToken: 'hub-relay-bearer',
+          packageId: DEFAULT_ANDROID_PACKAGE_ID,
+        },
+      },
+      nativePushOptions: {
+        fetchImpl: (async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          androidRelayCalls.push({
+            auth: headers.get('authorization'),
+            body: JSON.parse(String(init?.body ?? '{}')),
+          });
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+
+    // Register Android device via Hub cookie session
+    const reg = await fetch(`${hub.baseUrl}/api/push/native/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: hub.cookie },
+      body: JSON.stringify({
+        platform: 'android',
+        deviceToken: androidToken,
+        environment: 'production',
+        bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      }),
+    });
+    expect(reg.status).toBe(200);
+    expect(hub.context.nativePush.get('android', androidToken)?.deviceToken).toBe(androidToken);
+
+    // /api/push/events rejects unauthenticated and phm_ Hub MCP token
+    expect((await fetch(`${hub.baseUrl}/api/push/events`)).status).toBe(401);
+    const phm = hub.context.mcpTokens.mint('hub-mcp-sse', 'client', ['read'], null);
+    expect(
+      (
+        await fetch(`${hub.baseUrl}/api/push/events`, {
+          headers: { authorization: `Bearer ${phm.token}` },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Cookie-authenticated client connects to Hub GET /api/push/events SSE stream
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${hub.baseUrl}/api/push/events`, {
+      headers: { cookie: hub.cookie, accept: 'text/event-stream' },
+      signal: sseController.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Emit a relayed host approval + live-activity transition through Hub push service
+    await new Promise((r) => setTimeout(r, 40));
+    const sendResult = await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — approval needed',
+        body: 'sudo rm -rf /secret/hub-test',
+        url: '/#/h/mac02/s/sess-hub-9',
+        tag: 'mac02-approval-sess-hub-9',
+        approvalId: 'perm-hub-42',
+      },
+      { hostId: 'mac02' },
+    );
+    expect(sendResult).toEqual({ sent: 1, pruned: 0 });
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'sess-hub-9',
+        phase: 'waiting_approval',
+        pendingApprovals: 1,
+      },
+      { hostId: 'mac02' },
+    );
+
+    let sseText = '';
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+      if (sseText.includes('event: live-activity') && sseText.includes('perm-hub-42')) break;
+    }
+    sseController.abort();
+    reader.releaseLock();
+
+    expect(sseText).toContain('event: ready');
+    expect(sseText).toContain(hub.context.nativePush.getServerId());
+    expect(sseText).toContain('perm-hub-42');
+    expect(sseText).toContain('event: live-activity');
+    expect(sseText).toContain('"hostId":"mac02"');
+
+    // Verify Android webhook relay received strictly generic privacy-safe envelope + operator auth
+    expect(androidRelayCalls).toHaveLength(1);
+    expect(androidRelayCalls[0]!.auth).toBe('Bearer hub-relay-bearer');
+    const parsedEnv = NativePushAndroidRelayEnvelope.parse(androidRelayCalls[0]!.body);
+    expect(parsedEnv.payload).toMatchObject({
+      title: 'Approval needed',
+      channelId: ANDROID_PUSH_CHANNEL_APPROVALS,
+      url: '/#/h/mac02/s/sess-hub-9',
+      hostId: 'mac02',
+      sessionId: 'sess-hub-9',
+      approvalId: 'perm-hub-42',
+      serverId: hub.context.nativePush.getServerId(),
+    });
+    expect(JSON.stringify(parsedEnv)).not.toContain('sudo rm -rf');
+
+    // Hub logout removes the registered Android device
+    await fetch(`${hub.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { cookie: hub.cookie },
+    });
+    expect(hub.context.nativePush.count()).toBe(0);
+  });
+
+  it('PA-371 review fix: replays deduplicated pending approvals on Hub /api/push/events connect and clears resolved ones', async () => {
+    hub = await createTestHub();
+
+    // Raise an approval on mac02 while NO SSE client is connected (simulating reconnect / App Lock pause).
+    await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — approval needed',
+        body: 'Session A waiting',
+        url: '/#/h/mac02/s/sess-a',
+        tag: 'mac02-approval-sess-a',
+        approvalId: 'perm-a-1',
+      },
+      { hostId: 'mac02' },
+    );
+    // Duplicate push for the same (hostId, session) updates/deduplicates rather than duplicating replay.
+    await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — approval needed',
+        body: 'Session A waiting (updated)',
+        url: '/#/h/mac02/s/sess-a',
+        tag: 'mac02-approval-sess-a',
+        approvalId: 'perm-a-2',
+      },
+      { hostId: 'mac02' },
+    );
+    // Second distinct pending approval on dev01.
+    await hub.context.push.send(
+      {
+        title: '[dev01] PocketAgent — approval needed',
+        body: 'Session B waiting',
+        url: '/#/h/dev01/s/sess-b',
+        tag: 'dev01-approval-sess-b',
+        approvalId: 'perm-b-1',
+      },
+      { hostId: 'dev01' },
+    );
+
+    // Client connects AFTER approvals were raised and immediately receives deduplicated replay.
+    const ctrl1 = new AbortController();
+    const res1 = await fetch(`${hub.baseUrl}/api/push/events`, {
+      headers: { cookie: hub.cookie, accept: 'text/event-stream' },
+      signal: ctrl1.signal,
+    });
+    expect(res1.status).toBe(200);
+    const reader1 = res1.body!.getReader();
+    const decoder = new TextDecoder();
+    let replay1 = '';
+    const deadline1 = Date.now() + 3000;
+    while (Date.now() < deadline1) {
+      const { done, value } = await reader1.read();
+      if (done) break;
+      replay1 += decoder.decode(value, { stream: true });
+      if (replay1.includes('perm-a-2') && replay1.includes('perm-b-1')) break;
+    }
+    ctrl1.abort();
+    reader1.releaseLock();
+
+    expect(replay1).toContain('event: ready');
+    expect(replay1).not.toContain('perm-a-1');
+    expect(replay1).toContain('perm-a-2');
+    expect(replay1).toContain('perm-b-1');
+    expect(replay1.match(/mac02-approval-sess-a/g)).toHaveLength(1);
+
+    // Resolve mac02/sess-a via live-activity transition (pendingApprovals: 0).
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'sess-a',
+        phase: 'running',
+        pendingApprovals: 0,
+      },
+      { hostId: 'mac02' },
+    );
+
+    // Reconnecting client receives ONLY still-pending perm-b-1 (never resolved perm-a-2).
+    const ctrl2 = new AbortController();
+    const res2 = await fetch(`${hub.baseUrl}/api/push/events`, {
+      headers: { cookie: hub.cookie, accept: 'text/event-stream' },
+      signal: ctrl2.signal,
+    });
+    expect(res2.status).toBe(200);
+    const reader2 = res2.body!.getReader();
+    let replay2 = '';
+    const deadline2 = Date.now() + 3000;
+    while (Date.now() < deadline2) {
+      const { done, value } = await reader2.read();
+      if (done) break;
+      replay2 += decoder.decode(value, { stream: true });
+      if (replay2.includes('perm-b-1')) break;
+    }
+    ctrl2.abort();
+    reader2.releaseLock();
+
+    expect(replay2).toContain('perm-b-1');
+    expect(replay2).not.toContain('perm-a-2');
+  });
+
+  it('PA-371 review fix: closes Hub /api/push/events SSE streams on logout, revocation, and session expiry', async () => {
+    let nowMs = Date.now();
+    hub = await createTestHub({
+      config: { sessionTtlMs: 60_000 },
+      authClock: () => nowMs,
+      sessionExpirySweepIntervalMs: 0,
+    });
+
+    const sessionB = hub.context.auth.createSession('hub-sibling-device');
+    const cookieB = `${HUB_AUTH_COOKIE_NAME}=${sessionB.id}`;
+    const sessionC = hub.context.auth.createSession('hub-expiring-device');
+    const cookieC = `${HUB_AUTH_COOKIE_NAME}=${sessionC.id}`;
+
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const ctrlC = new AbortController();
+
+    const [resA, resB, resC] = await Promise.all([
+      fetch(`${hub.baseUrl}/api/push/events`, {
+        headers: { cookie: hub.cookie, accept: 'text/event-stream' },
+        signal: ctrlA.signal,
+      }),
+      fetch(`${hub.baseUrl}/api/push/events`, {
+        headers: { cookie: cookieB, accept: 'text/event-stream' },
+        signal: ctrlB.signal,
+      }),
+      fetch(`${hub.baseUrl}/api/push/events`, {
+        headers: { cookie: cookieC, accept: 'text/event-stream' },
+        signal: ctrlC.signal,
+      }),
+    ]);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    expect(resC.status).toBe(200);
+
+    const readerA = resA.body!.getReader();
+    const readerB = resB.body!.getReader();
+    const readerC = resC.body!.getReader();
+    await Promise.all([readerA.read(), readerB.read(), readerC.read()]);
+
+    // 1) Logout session A closes stream A immediately; B and C remain live.
+    const logoutA = await fetch(`${hub.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { cookie: hub.cookie },
+    });
+    expect(logoutA.status).toBe(200);
+    expect((await waitForHubStreamEnd(readerA)).ended).toBe(true);
+
+    // 2) Revoke session B via auth.destroySession closes stream B immediately.
+    hub.context.auth.destroySession(sessionB.id);
+    expect((await waitForHubStreamEnd(readerB)).ended).toBe(true);
+
+    // 3) Advance clock past sessionC TTL and emit a push event: stream C closes without receiving it.
+    nowMs += 120_000;
+    await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — approval needed',
+        body: 'Must not reach expired Hub stream',
+        url: '/#/h/mac02/s/sess-exp',
+        tag: 'mac02-approval-sess-exp',
+        approvalId: 'perm-exp-hub',
+      },
+      { hostId: 'mac02' },
+    );
+    const endC = await waitForHubStreamEnd(readerC);
+    expect(endC.ended).toBe(true);
+    expect(endC.text).not.toContain('perm-exp-hub');
+
+    ctrlA.abort();
+    ctrlB.abort();
+    ctrlC.abort();
+    readerA.releaseLock();
+    readerB.releaseLock();
+    readerC.releaseLock();
+  });
+
+  it('PA-371 review round 2: replays pending browser-help requests on Hub SSE connect and evicts them on resolve and turn_complete/abort', async () => {
+    hub = await createTestHub();
+
+    const readReplay = async (waitForToken?: string): Promise<string> => {
+      const ctrl = new AbortController();
+      const res = await fetch(`${hub!.baseUrl}/api/push/events`, {
+        headers: { cookie: hub!.cookie, accept: 'text/event-stream' },
+        signal: ctrl.signal,
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = '';
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        const step = await Promise.race([
+          reader.read().then((r) => ({ kind: 'read' as const, r })),
+          new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 150)),
+        ]);
+        if (step.kind === 'timeout') {
+          if (!waitForToken && text.includes('event: ready')) break;
+          continue;
+        }
+        if (step.r.done) break;
+        text += decoder.decode(step.r.value, { stream: true });
+        if (waitForToken && text.includes(waitForToken)) break;
+      }
+      ctrl.abort();
+      reader.releaseLock();
+      return text;
+    };
+
+    // 1) Request browser help on chat-1 (br-1) and chat-2 (br-2) on host mac02.
+    await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — your help is needed in a browser',
+        body: 'Chat 1 is waiting for you to finish something in its browser.',
+        url: '/#/h/mac02/browser/br-1',
+        tag: 'mac02-browser-help-br-1',
+        sessionId: 'chat-1',
+      },
+      { hostId: 'mac02' },
+    );
+    await hub.context.push.send(
+      {
+        title: '[mac02] PocketAgent — your help is needed in a browser',
+        body: 'Chat 2 is waiting for you to finish something in its browser.',
+        url: '/#/h/mac02/browser/br-2',
+        tag: 'mac02-browser-help-br-2',
+        sessionId: 'chat-2',
+      },
+      { hostId: 'mac02' },
+    );
+
+    const replay1 = await readReplay('browser-help-br-2');
+    expect(replay1).toContain('mac02-browser-help-br-1');
+    expect(replay1).toContain('mac02-browser-help-br-2');
+
+    // 2) Resolve br-1 via browser_help_resolved live-activity (labelKind: 'browser-help') -> evicts ONLY br-1.
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'chat-1',
+        phase: 'running',
+        pendingApprovals: 0,
+        labelKind: 'browser-help',
+      },
+      { hostId: 'mac02' },
+    );
+
+    const replay2 = await readReplay('browser-help-br-2');
+    expect(replay2).not.toContain('mac02-browser-help-br-1');
+    expect(replay2).toContain('mac02-browser-help-br-2');
+
+    // 3) Turn completes/aborts while br-2 is still pending -> evicts br-2.
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'chat-2',
+        phase: 'completed',
+        pendingApprovals: 0,
+        labelKind: 'browser-help',
+      },
+      { hostId: 'mac02' },
+    );
+
+    const replay3 = await readReplay();
+    expect(replay3).toContain('event: ready');
+    expect(replay3).not.toContain('mac02-browser-help-br-1');
+    expect(replay3).not.toContain('mac02-browser-help-br-2');
+
+    // 4) Legacy browser-help payload (without sessionId) is also evicted on abort/failed with labelKind: 'browser-help'.
+    await hub.context.push.send(
+      {
+        title: '[dev01] PocketAgent — your help is needed in a browser',
+        body: 'Legacy chat waiting',
+        url: '/#/h/dev01/browser/br-legacy',
+        tag: 'dev01-browser-help-br-legacy',
+      },
+      { hostId: 'dev01' },
+    );
+    expect(await readReplay('browser-help-br-legacy')).toContain('dev01-browser-help-br-legacy');
+
+    hub.context.push.emitLiveActivity(
+      {
+        activityKind: 'agent',
+        targetId: 'chat-legacy',
+        phase: 'failed',
+        pendingApprovals: 0,
+        labelKind: 'browser-help',
+      },
+      { hostId: 'dev01' },
+    );
+    const replay4 = await readReplay();
+    expect(replay4).toContain('event: ready');
+    expect(replay4).not.toContain('dev01-browser-help-br-legacy');
   });
 });

@@ -1,0 +1,1343 @@
+package com.shifamily.pocketagent.ui.screens
+
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.PersistableBundle
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Book
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MonitorHeart
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import android.os.Build
+import com.shifamily.pocketagent.audio.SpokenCueUiState
+import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.LiveConnectionStatus
+import com.shifamily.pocketagent.core.LiveConnectionUiState
+import com.shifamily.pocketagent.core.RemotePushUiState
+import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
+import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.display.KeepAwakeUiState
+import com.shifamily.pocketagent.offline.OfflineNotesUiState
+import com.shifamily.pocketagent.security.AppLockUiState
+import com.shifamily.pocketagent.security.ExternalAutomationUiState
+import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * Native bottom sheet for switching/managing servers, reloading/clearing cache,
+ * and configuring opt-in BiometricPrompt App Lock.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ServerSwitcherSheet(
+    profiles: List<ServerProfile>,
+    activeProfileId: String?,
+    currentUrl: String?,
+    appLockState: AppLockUiState,
+    liveConnectionState: LiveConnectionUiState = LiveConnectionUiState(),
+    remotePushState: RemotePushUiState = RemotePushUiState(),
+    captureQueueCounts: ScopedCaptureQueueCounts = ScopedCaptureQueueCounts.ZERO,
+    canPostPromotedLiveUpdates: Boolean = false,
+    supportsMultiWindow: Boolean = false,
+    layoutPostureLabel: String? = null,
+    appSearchEnabled: Boolean = false,
+    keepAwakeState: KeepAwakeUiState = KeepAwakeUiState(),
+    spokenCueState: SpokenCueUiState = SpokenCueUiState(),
+    offlineNotesState: OfflineNotesUiState = OfflineNotesUiState(),
+    externalAutomationState: ExternalAutomationUiState = ExternalAutomationUiState(),
+    onOpenNewWindow: (() -> Unit)? = null,
+    onOpenCommandPalette: (() -> Unit)? = null,
+    onOpenKeyboardShortcuts: (() -> Unit)? = null,
+    onOpenDiagnostics: (() -> Unit)? = null,
+    onToggleAppSearch: (Boolean) -> Unit = {},
+    onToggleKeepAwake: (Boolean) -> Unit = {},
+    onToggleSpokenCues: (Boolean) -> Unit = {},
+    onToggleSpokenCuesWhileLocked: (Boolean) -> Unit = {},
+    onToggleOfflineNotes: (Boolean) -> Unit = {},
+    onOpenOfflineReader: (() -> Unit)? = null,
+    onClearOfflineNotes: () -> Unit = {},
+    onDiscardDetachedStudyUpdates: () -> Unit = {},
+    onToggleExternalAutomation: (Boolean) -> Unit = {},
+    onCopyExternalAutomationKey: () -> String? = { null },
+    onRotateExternalAutomationKey: () -> Unit = {},
+    onSelectServer: (ServerProfile) -> Unit,
+    onAddServer: () -> Unit,
+    onEditServer: (ServerProfile) -> Unit,
+    onDeleteServer: (ServerProfile) -> Unit,
+    onReload: () -> Unit,
+    onClearWebCache: suspend () -> Unit,
+    onRetryCapturesNow: () -> Unit = {},
+    onDiscardDetachedCaptures: () -> Unit = {},
+    onOpenLiveUpdateSettings: () -> Unit = {},
+    onToggleLiveConnection: (Boolean) -> Unit = {},
+    onToggleUnifiedPush: (Boolean) -> Unit = {},
+    onToggleFcm: (Boolean) -> Unit = {},
+    onToggleAppLock: (Boolean) -> Unit,
+    onLockNow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var copiedUrl by remember { mutableStateOf(false) }
+    var copiedAutomationKey by remember { mutableStateOf(false) }
+    var isClearingCache by remember { mutableStateOf(false) }
+    var cacheCleared by remember { mutableStateOf(false) }
+    var confirmingDiscardDetachedStudy by remember { mutableStateOf(false) }
+    val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
+    val urlToCopy = currentUrl ?: activeProfile?.urlString
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = PocketColors.Background,
+        contentColor = PocketColors.Text,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Servers & Security",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PocketColors.Text,
+                )
+                if (!layoutPostureLabel.isNullOrBlank()) {
+                    Text(
+                        text = layoutPostureLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.TextDim,
+                        modifier = Modifier.testTag("switcher.layoutPostureLabel"),
+                    )
+                }
+            }
+
+            if (activeProfile != null) {
+                SectionHeader("Current Page")
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PocketColors.Elevated,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (supportsMultiWindow && onOpenNewWindow != null) {
+                            SwitcherActionRow(
+                                icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                                label = "Open in Adjacent Window",
+                                testTag = "switcher.openNewWindowButton",
+                                onClick = {
+                                    onOpenNewWindow()
+                                    onDismiss()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenCommandPalette != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Search,
+                                label = "Command Palette (Ctrl+K)",
+                                enabled = !appLockState.isLocked,
+                                testTag = "switcher.commandPaletteButton",
+                                onClick = {
+                                    onDismiss()
+                                    onOpenCommandPalette()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenKeyboardShortcuts != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Keyboard,
+                                label = "Keyboard Shortcuts",
+                                enabled = !appLockState.isLocked,
+                                testTag = "switcher.keyboardShortcutsButton",
+                                onClick = {
+                                    onDismiss()
+                                    onOpenKeyboardShortcuts()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        SwitcherActionRow(
+                            icon = Icons.Rounded.Refresh,
+                            label = "Reload",
+                            testTag = "switcher.reloadButton",
+                            onClick = {
+                                onReload()
+                                onDismiss()
+                            },
+                        )
+                        HorizontalDivider(color = PocketColors.Border)
+                        SwitcherActionRow(
+                            icon = if (copiedUrl) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            label = if (copiedUrl) "URL Copied" else "Copy Current URL",
+                            tint = if (copiedUrl) PocketColors.Ok else PocketColors.Text,
+                            enabled = urlToCopy != null,
+                            testTag = "switcher.copyUrlButton",
+                            onClick = {
+                                if (urlToCopy != null) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("PocketAgent URL", urlToCopy))
+                                    copiedUrl = true
+                                }
+                            },
+                        )
+                        HorizontalDivider(color = PocketColors.Border)
+                        SwitcherActionRow(
+                            icon = if (cacheCleared) Icons.Rounded.Check else Icons.Rounded.DeleteSweep,
+                            label = if (cacheCleared) "Web Cache Cleared" else "Clear Web Cache",
+                            tint = if (cacheCleared) PocketColors.Ok else PocketColors.Text,
+                            enabled = !appLockState.isLocked && !isClearingCache,
+                            trailingBusy = isClearingCache,
+                            testTag = "switcher.clearCacheButton",
+                            onClick = {
+                                if (!appLockState.isLocked && !isClearingCache) {
+                                    isClearingCache = true
+                                    cacheCleared = false
+                                    coroutineScope.launch {
+                                        try {
+                                            onClearWebCache()
+                                            cacheCleared = true
+                                        } finally {
+                                            isClearingCache = false
+                                        }
+                                        delay(1_800L)
+                                        cacheCleared = false
+                                    }
+                                }
+                            },
+                        )
+                        if (onOpenDiagnostics != null) {
+                            HorizontalDivider(color = PocketColors.Border)
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.MonitorHeart,
+                                label = "Diagnostics",
+                                enabled = AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.diagnosticsButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenDiagnostics()
+                                    }
+                                },
+                            )
+                        }
+                        if (urlToCopy != null) {
+                            HorizontalDivider(color = PocketColors.Border)
+                            Text(
+                                text = urlToCopy,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = PocketColors.TextDim,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (activeProfile == null && onOpenDiagnostics != null) {
+                SectionHeader("Troubleshooting")
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PocketColors.Elevated,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                ) {
+                    SwitcherActionRow(
+                        icon = Icons.Rounded.MonitorHeart,
+                        label = "Diagnostics",
+                        enabled = AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked),
+                        testTag = "switcher.diagnosticsButton",
+                        onClick = {
+                            if (AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockState.isLocked)) {
+                                onDismiss()
+                                onOpenDiagnostics()
+                            }
+                        },
+                    )
+                }
+            }
+
+            SectionHeader("Saved Servers")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    profiles.forEachIndexed { idx, profile ->
+                        if (idx > 0) HorizontalDivider(color = PocketColors.Border)
+                        val isActive = profile.id == activeProfileId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSelectServer(profile)
+                                    onDismiss()
+                                }
+                                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp)
+                                .testTag("switcher.serverRow.${profile.id}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (isActive) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Active",
+                                            tint = PocketColors.Accent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = profile.name,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = PocketColors.Text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = profile.urlString,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = PocketColors.TextDim,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val metaParts = buildList {
+                                    add(profile.kind.displayName)
+                                    profile.lastVersion?.let { add("v$it") }
+                                }
+                                Text(
+                                    text = metaParts.joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PocketColors.TextDim,
+                                )
+                            }
+                            IconButton(
+                                onClick = { onEditServer(profile) },
+                                modifier = Modifier
+                                    .testTag("switcher.editServer.${profile.id}")
+                                    .semantics { contentDescription = "Edit ${profile.name}" },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Edit",
+                                    tint = PocketColors.TextDim,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = { onDeleteServer(profile) },
+                                modifier = Modifier
+                                    .testTag("switcher.deleteServer.${profile.id}")
+                                    .semantics { contentDescription = "Delete ${profile.name}" },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete",
+                                    tint = PocketColors.Danger,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (profiles.isNotEmpty()) {
+                        HorizontalDivider(color = PocketColors.Border)
+                    }
+
+                    SwitcherActionRow(
+                        icon = Icons.Rounded.AddCircleOutline,
+                        label = "Add Server",
+                        tint = PocketColors.Accent,
+                        testTag = "switcher.addServerButton",
+                        onClick = onAddServer,
+                    )
+                }
+            }
+
+            SectionHeader("Notifications")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Background Live Connection",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Keep a low-priority LAN/Tailscale stream to /api/push/events for instant generic approval alerts without Firebase.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = liveConnectionState.enabled,
+                            onCheckedChange = { requested -> onToggleLiveConnection(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.liveConnectionToggle")
+                                .semantics { contentDescription = "Background Live Connection" },
+                        )
+                    }
+                    Text(
+                        text = "Status: ${liveConnectionState.statusBadgeLabel()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when (liveConnectionState.status) {
+                            LiveConnectionStatus.CONNECTED -> PocketColors.Ok
+                            LiveConnectionStatus.AUTH_REQUIRED -> PocketColors.Danger
+                            else -> PocketColors.TextDim
+                        },
+                        modifier = Modifier.testTag("switcher.liveConnectionStatus"),
+                    )
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "UnifiedPush",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = if (remotePushState.availableDistributors.isEmpty()) {
+                                    "Install a UnifiedPush distributor (e.g. ntfy or NextPush) for wake-from-doze push without Google."
+                                } else {
+                                    val names = remotePushState.availableDistributors.joinToString(", ") { it.second }
+                                    "Receive generic wake-up alerts via UnifiedPush ($names)."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = remotePushState.unifiedPushEnabled,
+                            enabled = remotePushState.unifiedPushEnabled || remotePushState.availableDistributors.isNotEmpty(),
+                            onCheckedChange = { requested -> onToggleUnifiedPush(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.unifiedPushToggle")
+                                .semantics { contentDescription = "UnifiedPush" },
+                        )
+                    }
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Firebase Cloud Messaging (FCM)",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = if (remotePushState.fcmBuildConfigured) {
+                                    "Deliver generic wake-up alerts through your configured Firebase project."
+                                } else {
+                                    "Disabled in credential-free builds (no google-services.json bundled). Use Background Live Connection or UnifiedPush, or build with your own POCKETAGENT_FCM_* config."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = remotePushState.fcmEnabled && remotePushState.fcmBuildConfigured,
+                            enabled = remotePushState.fcmBuildConfigured,
+                            onCheckedChange = { requested -> onToggleFcm(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.fcmToggle")
+                                .semantics { contentDescription = "Firebase Cloud Messaging" },
+                        )
+                    }
+                    if (remotePushState.unifiedPushEnabled || remotePushState.fcmEnabled || remotePushState.lastError != null) {
+                        Text(
+                            text = "Remote push: ${remotePushState.statusSummary()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (remotePushState.isRegisteredOnActiveServer) {
+                                PocketColors.Ok
+                            } else if (remotePushState.lastError != null) {
+                                PocketColors.Danger
+                            } else {
+                                PocketColors.TextDim
+                            },
+                            modifier = Modifier.testTag("switcher.remotePushStatus"),
+                        )
+                    }
+                    if (Build.VERSION.SDK_INT >= 36) {
+                        HorizontalDivider(color = PocketColors.Border)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Live Updates (Android 16+)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = PocketColors.Text,
+                                )
+                                Text(
+                                    text = if (canPostPromotedLiveUpdates) {
+                                        "Promoted progress notifications are enabled."
+                                    } else {
+                                        "Enable promoted Live Updates in Android Settings for lock-screen & status chip progress."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PocketColors.TextDim,
+                                )
+                            }
+                            if (!canPostPromotedLiveUpdates) {
+                                OutlinedButton(
+                                    onClick = onOpenLiveUpdateSettings,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier.testTag("switcher.liveUpdateSettingsButton"),
+                                ) {
+                                    Text("Settings", color = PocketColors.Text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (captureQueueCounts.allServersTotal > 0) {
+                SectionHeader("Offline Capture Queue")
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PocketColors.Elevated,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                    modifier = Modifier.testTag("switcher.captureQueueCard"),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("${captureQueueCounts.activePending} pending")
+                                if (captureQueueCounts.activeFailed > 0) {
+                                    append(" · ${captureQueueCounts.activeFailed} failed")
+                                }
+                                if (captureQueueCounts.detachedCount > 0) {
+                                    append(" · ${captureQueueCounts.detachedCount} detached")
+                                }
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = PocketColors.Text,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (captureQueueCounts.activeTotal > 0) {
+                                OutlinedButton(
+                                    onClick = onRetryCapturesNow,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.retryCapturesButton"),
+                                ) {
+                                    Text("Retry Now", color = PocketColors.Text)
+                                }
+                            }
+                            if (captureQueueCounts.detachedCount > 0) {
+                                OutlinedButton(
+                                    onClick = onDiscardDetachedCaptures,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.Danger),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.discardDetachedButton"),
+                                ) {
+                                    Text("Discard Detached", color = PocketColors.Danger)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            SectionHeader("Voice & Headphones")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Announce Status on Headphones",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Speaks strictly generic cues (\"Agent finished\", \"Approval needed\", \"Build failed\", \"Build passed\") with optional host label only on connected wired or Bluetooth headphones when no voice session is active. Never reads prompts, commands, diffs, file paths, or secrets.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = spokenCueState.isEnabled,
+                            onCheckedChange = { requested -> onToggleSpokenCues(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.spokenCuesToggle")
+                                .semantics { contentDescription = "Announce Status on Headphones" },
+                        )
+                    }
+
+                    if (spokenCueState.isEnabled) {
+                        HorizontalDivider(color = PocketColors.Border)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Allow Cues While App Locked",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = PocketColors.Text,
+                                )
+                                Text(
+                                    text = "Off by default. When enabled, generic headphone cues still play while PocketAgent App Lock is engaged.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PocketColors.TextDim,
+                                )
+                            }
+                            Switch(
+                                checked = spokenCueState.allowWhileLocked,
+                                onCheckedChange = { requested -> onToggleSpokenCuesWhileLocked(requested) },
+                                enabled = !appLockState.isLocked,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = PocketColors.OnAccent,
+                                    checkedTrackColor = PocketColors.Accent,
+                                ),
+                                modifier = Modifier
+                                    .testTag("switcher.spokenCuesLockedToggle")
+                                    .semantics { contentDescription = "Allow Cues While App Locked" },
+                            )
+                        }
+                        Text(
+                            text = if (spokenCueState.hasHeadphoneRoute) {
+                                "Headphones connected · Ready to duck & announce"
+                            } else {
+                                "Waiting for wired or Bluetooth headphones (never speaks over built-in speaker)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (spokenCueState.hasHeadphoneRoute) PocketColors.Ok else PocketColors.TextDim,
+                            modifier = Modifier.testTag("switcher.spokenCuesRouteStatus"),
+                        )
+                    }
+                }
+            }
+
+            SectionHeader("Display")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Keep Screen Awake",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Prevents screen timeout while monitoring a live session. Releases automatically when locked, backgrounded, or offline.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = keepAwakeState.isUserToggleEnabled,
+                            onCheckedChange = { requested -> onToggleKeepAwake(requested) },
+                            enabled = !appLockState.isLocked && keepAwakeState.canEnable,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.keepAwakeToggle")
+                                .semantics { contentDescription = "Keep Screen Awake" },
+                        )
+                    }
+                    if (!keepAwakeState.isUserToggleEnabled &&
+                        keepAwakeState.shouldKeepScreenOn &&
+                        keepAwakeState.activeLeaseCount > 0
+                    ) {
+                        Text(
+                            text = "Kept awake by active live session (${keepAwakeState.activeLeaseCount})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.Ok,
+                            modifier = Modifier.testTag("switcher.keepAwakeLeaseNote"),
+                        )
+                    }
+                }
+            }
+
+            SectionHeader("Local Title Search")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Index Titles for Quick Search",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Stores only saved server names, recent note titles, and project/workspace names in an app-private, local-only Android AppSearch index (zero cloud sync, not exposed to system-wide search; never bodies, transcripts, prompts, terminal output, or secrets) to power in-app Quick Search (Ctrl+K). Wipes immediately on logout, server deletion, or toggle off.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = appSearchEnabled,
+                            onCheckedChange = { requested -> onToggleAppSearch(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.appSearchToggle")
+                                .semantics { contentDescription = "Index Titles for Quick Search" },
+                        )
+                    }
+
+                    if (appSearchEnabled && !appLockState.isLocked && onOpenCommandPalette != null) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenCommandPalette()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("switcher.searchIndexedTitlesButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Search Indexed Titles")
+                        }
+                    }
+                }
+            }
+
+            SectionHeader("Offline Notes")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Cache Recent Notes Offline",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Stores up to 50 recent Markdown notes (10 MiB LRU per server) and Knowledge Studio metadata encrypted with Android Keystore + Tink AEAD in backup-excluded private storage — never terminal logs, transcripts, or secrets. Wipes immediately on logout, server deletion, or toggle off.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = offlineNotesState.isEnabled,
+                            onCheckedChange = { requested -> onToggleOfflineNotes(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.offlineNotesToggle")
+                                .semantics { contentDescription = "Cache Recent Notes Offline" },
+                        )
+                    }
+
+                    if (offlineNotesState.isEnabled && !appLockState.isLocked) {
+                        val stats = offlineNotesState.stats
+                        val kb = (stats.totalBytes + 1023) / 1024
+                        Text(
+                            text = "${stats.noteCount} cached note${if (stats.noteCount == 1) "" else "s"} · ${stats.lessonCount} study lesson${if (stats.lessonCount == 1) "" else "s"} · $kb KB" +
+                                if (offlineNotesState.pendingMasteryCount > 0) " · ${offlineNotesState.pendingMasteryCount} study sync pending" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                            modifier = Modifier.testTag("switcher.offlineNotesStats"),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (onOpenOfflineReader != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenOfflineReader()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.openOfflineReaderButton"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Book,
+                                        contentDescription = null,
+                                        tint = PocketColors.Accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open Reader", color = PocketColors.Accent, maxLines = 1)
+                                }
+                            }
+                            if (stats.noteCount > 0) {
+                                OutlinedButton(
+                                    onClick = onClearOfflineNotes,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier.testTag("switcher.clearOfflineNotesButton"),
+                                ) {
+                                    Text("Clear", color = PocketColors.Text)
+                                }
+                            }
+                        }
+                    }
+
+                    if (offlineNotesState.detachedStudyUpdates.isNotEmpty() && !appLockState.isLocked) {
+                        HorizontalDivider(color = PocketColors.Border)
+                        Text(
+                            text = "${offlineNotesState.detachedStudyUpdates.size} unsent study edit(s) belong to a removed or URL-changed server and will not sync automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.Warn,
+                        )
+                        OutlinedButton(
+                            onClick = { confirmingDiscardDetachedStudy = true },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.Danger),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("switcher.discardDetachedStudyButton"),
+                        ) {
+                            Text("Discard Detached Study Edits", color = PocketColors.Danger)
+                        }
+                    }
+                }
+            }
+
+            if (confirmingDiscardDetachedStudy) {
+                AlertDialog(
+                    onDismissRequest = { confirmingDiscardDetachedStudy = false },
+                    title = { Text("Discard Detached Study Edits?") },
+                    text = {
+                        Text(
+                            "Permanently remove ${offlineNotesState.detachedStudyUpdates.size} unsent offline mastery update(s) from removed or URL-changed servers?",
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                confirmingDiscardDetachedStudy = false
+                                onDiscardDetachedStudyUpdates()
+                            },
+                        ) {
+                            Text("Discard", color = PocketColors.Danger)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmingDiscardDetachedStudy = false }) {
+                            Text("Cancel")
+                        }
+                    },
+                )
+            }
+
+            SectionHeader("External Automation")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Tasker & Intent Automation",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Requires this install's secret automation_key extra to run headless Capture, Status Check, or Ask Pocket Agent. Never runs shell commands or auto-approves tool calls. Wipes automatically on disable, logout, or server removal.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = externalAutomationState.isEnabled,
+                            onCheckedChange = { requested ->
+                                copiedAutomationKey = false
+                                onToggleExternalAutomation(requested)
+                            },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.externalAutomationToggle")
+                                .semantics { contentDescription = "Tasker & Intent Automation" },
+                        )
+                    }
+
+                    if (externalAutomationState.isEnabled && !appLockState.isLocked) {
+                        externalAutomationState.maskedSecretPreview?.let { preview ->
+                            Text(
+                                text = "Key: $preview",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = PocketColors.TextDim,
+                                modifier = Modifier.testTag("switcher.externalAutomationKeyPreview"),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val secret = onCopyExternalAutomationKey()
+                                    if (!secret.isNullOrBlank()) {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val clip = ClipData.newPlainText("PocketAgent Automation Key", secret).apply {
+                                            description.extras = PersistableBundle().apply {
+                                                putBoolean(
+                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                        ClipDescription.EXTRA_IS_SENSITIVE
+                                                    } else {
+                                                        "android.content.extra.IS_SENSITIVE"
+                                                    },
+                                                    true,
+                                                )
+                                            }
+                                        }
+                                        cm?.setPrimaryClip(clip)
+                                        copiedAutomationKey = true
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("switcher.copyAutomationKeyButton"),
+                            ) {
+                                Icon(
+                                    imageVector = if (copiedAutomationKey) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    tint = if (copiedAutomationKey) PocketColors.Ok else PocketColors.Accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (copiedAutomationKey) "Key Copied" else "Copy Key",
+                                    color = if (copiedAutomationKey) PocketColors.Ok else PocketColors.Accent,
+                                    maxLines = 1,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    copiedAutomationKey = false
+                                    onRotateExternalAutomationKey()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                modifier = Modifier.testTag("switcher.rotateAutomationKeyButton"),
+                            ) {
+                                Text("Rotate", color = PocketColors.Text)
+                            }
+                        }
+                    }
+                }
+            }
+
+            SectionHeader("Security")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "App Lock",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Require ${appLockState.authDisplayName} when opening PocketAgent and hide Recents previews when locked.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = appLockState.isEnabled,
+                            onCheckedChange = { requested -> onToggleAppLock(requested) },
+                            enabled = !appLockState.isAuthenticating,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.appLockToggle")
+                                .semantics { contentDescription = "App Lock" },
+                        )
+                    }
+
+                    if (!appLockState.lastErrorMessage.isNullOrBlank()) {
+                        Text(
+                            text = appLockState.lastErrorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.Danger,
+                            modifier = Modifier.testTag("switcher.appLockError"),
+                        )
+                    }
+
+                    if (appLockState.isEnabled) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onLockNow()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .testTag("switcher.lockNowButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = PocketColors.Text,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Lock Now",
+                                color = PocketColors.Text,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title.uppercase(),
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = PocketColors.TextDim,
+    )
+}
+
+@Composable
+private fun SwitcherActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: androidx.compose.ui.graphics.Color = PocketColors.Text,
+    enabled: Boolean = true,
+    trailingBusy: Boolean = false,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pocketHoverAndFocusRing(
+                shape = RoundedCornerShape(10.dp),
+                enabled = enabled,
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 14.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (enabled) tint else PocketColors.TextDim,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = if (enabled) tint else PocketColors.TextDim,
+            modifier = Modifier.weight(1f),
+        )
+        if (trailingBusy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = PocketColors.Accent,
+            )
+        }
+    }
+}

@@ -1,5 +1,10 @@
 import webpush from 'web-push';
-import type { PushPayload } from '@pocketagent/protocol';
+import type { NativeLiveActivityStreamEvent, PushPayload } from '@pocketagent/protocol';
+import {
+  classifyApnsPushKind,
+  extractPushRouteIds,
+  sanitizeApnsUrl,
+} from '@pocketagent/node-kit';
 import type { HubDb } from '../db.js';
 
 export interface HubPushSendContext {
@@ -11,11 +16,23 @@ export type HubPushEventListener = (
   payload: PushPayload,
   context?: HubPushSendContext,
 ) => void | HubPushDeliveryCounts | Promise<void | HubPushDeliveryCounts>;
+export type HubLiveActivityEventListener = (
+  update: NativeLiveActivityStreamEvent,
+  context?: HubPushSendContext,
+) => void | Promise<void>;
 
 interface SubscriptionRow {
   endpoint: string;
   p256dh: string;
   auth: string;
+}
+
+interface PendingHubApprovalEntry {
+  readonly hostId: string;
+  readonly targetId: string;
+  readonly chatId?: string;
+  readonly kind: 'approval' | 'browser-help';
+  readonly payload: PushPayload;
 }
 
 /**
@@ -32,6 +49,14 @@ export class HubPushService {
   private publicKey: string | null = null;
   private enabled = false;
   private readonly listeners = new Set<HubPushEventListener>();
+  private readonly liveActivityListeners = new Set<HubLiveActivityEventListener>();
+  /**
+   * PA-371: In-memory cache of currently pending approval / browser-help payloads
+   * keyed by `(hostId, kind, targetId)` so clients reconnecting to Hub
+   * `GET /api/push/events` (after a network blip or App Lock pause) immediately
+   * receive deduplicated replays mirroring standalone server behaviour.
+   */
+  private readonly pendingApprovals = new Map<string, PendingHubApprovalEntry>();
 
   constructor(
     private readonly db: HubDb,
@@ -108,11 +133,146 @@ export class HubPushService {
     };
   }
 
+  /**
+   * PA-371: Subscribe to generic Live Activity state transitions relayed from
+   * bound backends so Hub `/api/push/events` SSE clients (Android zero-cloud
+   * Background Live Connection) receive instant live status updates.
+   */
+  subscribeLiveActivities(listener: HubLiveActivityEventListener): () => void {
+    this.liveActivityListeners.add(listener);
+    return () => {
+      this.liveActivityListeners.delete(listener);
+    };
+  }
+
+  emitLiveActivity(update: NativeLiveActivityStreamEvent, context?: HubPushSendContext): void {
+    this.reconcilePendingApprovalsFromLiveActivity(update, context);
+    for (const listener of this.liveActivityListeners) {
+      try {
+        const res = listener(update, context);
+        if (res && typeof (res as Promise<unknown>).catch === 'function') {
+          void (res as Promise<unknown>).catch((err: unknown) => {
+            this.logger?.warn({ err }, 'hub live activity listener rejected');
+          });
+        }
+      } catch (err) {
+        this.logger?.warn({ err }, 'hub live activity listener threw');
+      }
+    }
+  }
+
+  /**
+   * PA-371: Returns deduplicated pending approval & browser-help payloads for
+   * immediate on-connect replay on Hub `GET /api/push/events`.
+   */
+  getPendingApprovals(): PushPayload[] {
+    return Array.from(this.pendingApprovals.values(), (entry) => entry.payload);
+  }
+
+  /**
+   * PA-371: Clears cached pending approvals for one host when that host
+   * reconnects (about to send its authoritative fresh replay), is disabled,
+   * unbound, or removed.
+   */
+  clearPendingApprovalsForHost(hostId: string): void {
+    for (const [key, entry] of this.pendingApprovals.entries()) {
+      if (entry.hostId === hostId) {
+        this.pendingApprovals.delete(key);
+      }
+    }
+  }
+
+  private trackPendingApprovalFromEvent(
+    payload: PushPayload,
+    context?: HubPushSendContext,
+  ): void {
+    const kind = classifyApnsPushKind(payload);
+    const sanitizedUrl = sanitizeApnsUrl(payload.url);
+    const routeIds = extractPushRouteIds(sanitizedUrl);
+    const hostId = context?.hostId ?? payload.hostId ?? routeIds.hostId ?? '';
+
+    if (kind === 'approval' || kind === 'browser-help') {
+      let targetId: string | undefined;
+      if (kind === 'browser-help') {
+        const browserMatch = /^\/#\/(?:h\/[^/]+\/)?browser\/([^/]+)/.exec(sanitizedUrl);
+        if (browserMatch?.[1]) {
+          try {
+            targetId = decodeURIComponent(browserMatch[1]);
+          } catch {
+            targetId = browserMatch[1];
+          }
+        }
+      } else {
+        targetId = payload.sessionId ?? routeIds.sessionId;
+      }
+      const normalizedTarget = targetId || payload.tag || sanitizedUrl;
+      const key = `${hostId}|${kind}|${normalizedTarget}`;
+      const storedPayload: PushPayload = {
+        ...payload,
+        ...(hostId && !payload.hostId ? { hostId } : {}),
+      };
+      this.pendingApprovals.set(key, {
+        hostId,
+        targetId: normalizedTarget,
+        ...(payload.sessionId ? { chatId: payload.sessionId } : {}),
+        kind,
+        payload: storedPayload,
+      });
+      return;
+    }
+
+    if (kind === 'turn-complete' || kind === 'idle') {
+      const targetId = payload.sessionId ?? routeIds.sessionId;
+      if (targetId) {
+        this.pendingApprovals.delete(`${hostId}|approval|${targetId}`);
+      }
+    }
+  }
+
+  private reconcilePendingApprovalsFromLiveActivity(
+    update: NativeLiveActivityStreamEvent,
+    context?: HubPushSendContext,
+  ): void {
+    const hostId = context?.hostId ?? '';
+    const isResolved =
+      update.phase !== 'waiting_approval' &&
+      ((update.pendingApprovals ?? 0) === 0 ||
+        update.phase === 'completed' ||
+        update.phase === 'passed' ||
+        update.phase === 'failed' ||
+        update.phase === 'cancelled' ||
+        update.phase === 'no_build' ||
+        update.phase === 'idle');
+    if (!isResolved) return;
+
+    this.pendingApprovals.delete(`${hostId}|approval|${update.targetId}`);
+
+    let matchedBrowserHelpByChatOrTarget = false;
+    for (const [key, entry] of this.pendingApprovals.entries()) {
+      if (
+        entry.hostId === hostId &&
+        entry.kind === 'browser-help' &&
+        (entry.chatId === update.targetId || entry.targetId === update.targetId)
+      ) {
+        this.pendingApprovals.delete(key);
+        matchedBrowserHelpByChatOrTarget = true;
+      }
+    }
+    if (update.labelKind === 'browser-help' && !matchedBrowserHelpByChatOrTarget) {
+      for (const [key, entry] of this.pendingApprovals.entries()) {
+        if (entry.hostId === hostId && entry.kind === 'browser-help' && !entry.chatId) {
+          this.pendingApprovals.delete(key);
+        }
+      }
+    }
+  }
+
   /** Deliver to every browser subscription, pruning any the push service rejects. */
   async send(
     payload: PushPayload,
     context?: HubPushSendContext,
   ): Promise<{ sent: number; pruned: number }> {
+    this.trackPendingApprovalFromEvent(payload, context);
     let sent = 0;
     let pruned = 0;
 
