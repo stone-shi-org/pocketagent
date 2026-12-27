@@ -88,6 +88,7 @@ import com.shifamily.pocketagent.core.CachedBotEntityRecord
 import com.shifamily.pocketagent.core.CaptureHostOption
 import com.shifamily.pocketagent.core.CaptureVaultOption
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
+import com.shifamily.pocketagent.core.MeetingAudioFocusPolicy
 import com.shifamily.pocketagent.core.MeetingNotesDestination
 import com.shifamily.pocketagent.core.MeetingRecorderLimits
 import com.shifamily.pocketagent.core.MeetingRecordingSession
@@ -380,11 +381,17 @@ fun MeetingRecorderScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                val (pillLabel, pillColor) = when {
-                                    uiState.isRecording -> "Recording (Background Safe)" to PocketColors.Danger
-                                    uiState.isPausedByInterruption -> "Paused — Phone Call" to PocketColors.Warn
-                                    uiState.isPaused -> "Paused" to PocketColors.Warn
-                                    else -> "Ready · Max 120 min" to PocketColors.TextDim
+                                val statusCopy = MeetingAudioFocusPolicy.statusCopyFor(
+                                    state = uiState.activeRecordingState,
+                                    elapsedFormatted = uiState.formattedElapsedTotal,
+                                    segmentNumber = uiState.activeChunkIndex + 1,
+                                )
+                                val pillLabel = statusCopy.statusPill
+                                val pillColor = when {
+                                    uiState.isRecording -> PocketColors.Danger
+                                    uiState.isPausedByFocusLoss -> PocketColors.Danger
+                                    uiState.isPausedByInterruption || uiState.isPaused -> PocketColors.Warn
+                                    else -> PocketColors.TextDim
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -584,10 +591,15 @@ fun MeetingRecorderScreen(
                             }
 
                             uiState.lastStatusMessage?.let { status ->
+                                val statusColor = when {
+                                    uiState.isPausedByFocusLoss -> PocketColors.Danger
+                                    uiState.isPausedByInterruption -> PocketColors.Warn
+                                    else -> PocketColors.Ok
+                                }
                                 Text(
                                     text = status,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.Ok,
+                                    color = statusColor,
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.testTag("meetingRecorder.statusMessage"),
                                 )

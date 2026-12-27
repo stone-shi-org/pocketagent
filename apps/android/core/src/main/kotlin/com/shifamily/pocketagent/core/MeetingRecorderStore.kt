@@ -202,6 +202,9 @@ enum class MeetingRecordingState {
     @SerialName("paused_interruption")
     PAUSED_INTERRUPTION,
 
+    @SerialName("paused_focus_loss")
+    PAUSED_FOCUS_LOSS,
+
     @SerialName("paused_user")
     PAUSED_USER,
 
@@ -218,7 +221,10 @@ enum class MeetingRecordingState {
     COMPLETED;
 
     val isActiveSession: Boolean
-        get() = this == RECORDING || this == PAUSED_INTERRUPTION || this == PAUSED_USER
+        get() = this == RECORDING ||
+            this == PAUSED_INTERRUPTION ||
+            this == PAUSED_FOCUS_LOSS ||
+            this == PAUSED_USER
 }
 
 /** Typed errors surfaced by [MeetingRecorderStore] and [MeetingRecorderUploader]. */
@@ -1172,6 +1178,7 @@ class MeetingRecorderStore(
             when (session.state) {
                 MeetingRecordingState.RECORDING,
                 MeetingRecordingState.PAUSED_INTERRUPTION,
+                MeetingRecordingState.PAUSED_FOCUS_LOSS,
                 MeetingRecordingState.PAUSED_USER,
                 -> {
                     mutated = true
@@ -1332,6 +1339,26 @@ class MeetingRecorderStore(
     }
 
     /**
+     * Remaining seconds allowed before [maxTotalDurationSeconds] is reached.
+     */
+    fun remainingDurationSeconds(completedDurationSeconds: Double): Double =
+        max(0.0, maxTotalDurationSeconds - max(0.0, completedDurationSeconds))
+
+    /**
+     * Returns `true` when the active chunk should roll over (reached [chunkDurationSeconds])
+     * OR immediately stop at the session cap (`completedDurationBeforeChunkSeconds + elapsedChunkSeconds >= maxTotalDurationSeconds`),
+     * preventing pauses from pushing a session past the 120-minute cap.
+     */
+    fun shouldRolloverOrCapChunk(
+        completedDurationBeforeChunkSeconds: Double,
+        elapsedChunkSeconds: Double,
+    ): Boolean {
+        val safeElapsed = max(0.0, elapsedChunkSeconds)
+        if (safeElapsed >= chunkDurationSeconds) return true
+        return max(0.0, completedDurationBeforeChunkSeconds) + safeElapsed >= maxTotalDurationSeconds
+    }
+
+    /**
      * Closes the active chunk (encrypting it at rest when [cipher] is active) and atomically
      * allocates the next sequential chunk, or transitions cleanly to `PENDING_UPLOAD` when
      * `maxTotalDurationSeconds` (120 min) or `maxTotalDiskBytes` (128 MiB) is reached.
@@ -1413,6 +1440,41 @@ class MeetingRecorderStore(
         val paused = session.copy(
             state = MeetingRecordingState.PAUSED_INTERRUPTION,
             interruptionCount = session.interruptionCount + 1,
+            updatedAtEpochMs = nowEpochMs,
+        )
+        replaceSessionLocked(sIdx, paused, nowEpochMs)
+        paused
+    }
+
+    /**
+     * Handles permanent AudioFocus loss (`AudioManager.AUDIOFOCUS_LOSS`), where Android does
+     * not deliver a subsequent `AUDIOFOCUS_GAIN`. Finalizes any active chunk and enters
+     * [MeetingRecordingState.PAUSED_FOCUS_LOSS] so the user is alerted to tap Resume manually
+     * with no auto-resume expectation.
+     */
+    @Throws(MeetingRecorderError::class)
+    fun handlePermanentFocusLoss(
+        sessionId: String,
+        activeChunkId: String?,
+        elapsedChunkSeconds: Double,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): MeetingRecordingSession = lock.withLock {
+        val sIdx = manifest.sessions.indexOfFirst { it.id == sessionId }
+        if (sIdx < 0) throw MeetingRecorderError.SessionNotFound
+        var session = manifest.sessions[sIdx]
+        if (session.state != MeetingRecordingState.RECORDING &&
+            session.state != MeetingRecordingState.PAUSED_INTERRUPTION
+        ) {
+            return@withLock session
+        }
+
+        val wasRecording = session.state == MeetingRecordingState.RECORDING
+        if (wasRecording && activeChunkId != null) {
+            session = finalizeChunkLocked(session, activeChunkId, elapsedChunkSeconds, nowEpochMs)
+        }
+        val paused = session.copy(
+            state = MeetingRecordingState.PAUSED_FOCUS_LOSS,
+            interruptionCount = if (wasRecording) session.interruptionCount + 1 else session.interruptionCount,
             updatedAtEpochMs = nowEpochMs,
         )
         replaceSessionLocked(sIdx, paused, nowEpochMs)
@@ -1538,7 +1600,8 @@ class MeetingRecorderStore(
             if (sIdx < 0) throw MeetingRecorderError.SessionNotFound
             val session = manifest.sessions[sIdx]
             if (session.state != MeetingRecordingState.PAUSED_USER &&
-                session.state != MeetingRecordingState.PAUSED_INTERRUPTION
+                session.state != MeetingRecordingState.PAUSED_INTERRUPTION &&
+                session.state != MeetingRecordingState.PAUSED_FOCUS_LOSS
             ) {
                 throw MeetingRecorderError.InvalidState("Recording is not paused.")
             }
@@ -2424,13 +2487,22 @@ class MeetingRecorderUploader(
             null
         }
 
-        val effectiveVaultId = resolveVaultId(
-            session = session,
-            profile = profile,
-            hostId = effectiveHostId,
-            originGuard = originGuard,
-            cookieHeader = cookieHeader,
-        )
+        val effectiveVaultId = try {
+            resolveVaultId(
+                session = session,
+                profile = profile,
+                hostId = effectiveHostId,
+                originGuard = originGuard,
+                cookieHeader = cookieHeader,
+            )
+        } catch (err: MeetingRecorderError) {
+            store.markUploadFailed(sessionId, err.userMessage, nowEpochMs)
+            throw err
+        } catch (err: Throwable) {
+            val wrapped = MeetingRecorderError.NotesSaveFailed(err.message.orEmpty())
+            store.markUploadFailed(sessionId, wrapped.userMessage, nowEpochMs)
+            throw wrapped
+        }
         if (effectiveVaultId == null) {
             store.markUploadFailed(sessionId, MeetingRecorderError.NoVaultAvailable.userMessage, nowEpochMs)
             throw MeetingRecorderError.NoVaultAvailable

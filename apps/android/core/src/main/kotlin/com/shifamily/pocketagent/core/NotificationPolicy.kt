@@ -55,6 +55,12 @@ enum class NotificationChannelSpec(
         displayName = "Meeting Recorder",
         description = "Ongoing background audio recording status with Pause, Resume, and Stop controls",
         importance = NotificationChannelImportance.LOW,
+    ),
+    MEETING_RECORDER_ALERTS(
+        channelId = "pocketagent_meeting_recorder_alerts",
+        displayName = "Meeting Recorder Alerts",
+        description = "Alerts when background meeting recording pauses permanently and requires tapping Resume",
+        importance = NotificationChannelImportance.HIGH,
     );
 
     val highImportance: Boolean

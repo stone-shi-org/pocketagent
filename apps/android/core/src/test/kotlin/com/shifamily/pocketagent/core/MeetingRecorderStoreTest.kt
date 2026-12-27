@@ -727,4 +727,198 @@ class MeetingRecorderStoreTest {
         assertFalse(begun.file.exists())
         assertFalse(cont.nextFile.exists())
     }
+
+    // ---- 7. AudioFocusPolicy Permanent Focus Loss vs Transient Phone Call (Round 1 Rework) ----
+
+    @Test
+    fun meetingAudioFocusPolicySeparatesPermanentFocusLossFromTransientPhoneCall() {
+        // Transient phone call / duckable loss pauses for transient interruption and expects auto-resume
+        assertEquals(
+            MeetingAudioFocusAction.PAUSE_FOR_TRANSIENT_INTERRUPTION,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.RECORDING,
+                MeetingAudioFocusEvent.LOSS_TRANSIENT,
+            ),
+        )
+        assertEquals(
+            MeetingAudioFocusAction.PAUSE_FOR_TRANSIENT_INTERRUPTION,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.RECORDING,
+                MeetingAudioFocusEvent.LOSS_TRANSIENT_CAN_DUCK,
+            ),
+        )
+        assertEquals(
+            MeetingAudioFocusAction.AUTO_RESUME_FROM_TRANSIENT_INTERRUPTION,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.PAUSED_INTERRUPTION,
+                MeetingAudioFocusEvent.GAIN,
+            ),
+        )
+
+        val callCopy = MeetingAudioFocusPolicy.statusCopyFor(
+            state = MeetingRecordingState.PAUSED_INTERRUPTION,
+            elapsedFormatted = "05:12",
+            segmentNumber = 2,
+        )
+        assertTrue(callCopy.expectsAutoResume)
+        assertFalse(callCopy.shouldPostAlertNotification)
+        assertTrue(callCopy.notificationBody.contains("call ends", ignoreCase = true))
+
+        // Permanent AUDIOFOCUS_LOSS pauses without auto-resume expectation and triggers an alerting notification
+        assertEquals(
+            MeetingAudioFocusAction.PAUSE_FOR_PERMANENT_FOCUS_LOSS,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.RECORDING,
+                MeetingAudioFocusEvent.LOSS_PERMANENT,
+            ),
+        )
+        // Escalating from transient call pause to permanent focus loss also transitions to permanent loss
+        assertEquals(
+            MeetingAudioFocusAction.PAUSE_FOR_PERMANENT_FOCUS_LOSS,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.PAUSED_INTERRUPTION,
+                MeetingAudioFocusEvent.LOSS_PERMANENT,
+            ),
+        )
+        // Subsequent GAIN must NEVER auto-resume PAUSED_FOCUS_LOSS or PAUSED_USER
+        assertEquals(
+            MeetingAudioFocusAction.NO_OP,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.PAUSED_FOCUS_LOSS,
+                MeetingAudioFocusEvent.GAIN,
+            ),
+        )
+        assertEquals(
+            MeetingAudioFocusAction.NO_OP,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.PAUSED_USER,
+                MeetingAudioFocusEvent.GAIN,
+            ),
+        )
+        assertEquals(
+            MeetingAudioFocusAction.NO_OP,
+            MeetingAudioFocusPolicy.evaluate(
+                MeetingRecordingState.PAUSED_FOCUS_LOSS,
+                MeetingAudioFocusEvent.LOSS_PERMANENT,
+            ),
+        )
+
+        val permanentCopy = MeetingAudioFocusPolicy.statusCopyFor(
+            state = MeetingRecordingState.PAUSED_FOCUS_LOSS,
+            elapsedFormatted = "12:34",
+            segmentNumber = 3,
+        )
+        assertFalse(permanentCopy.expectsAutoResume)
+        assertTrue(permanentCopy.shouldPostAlertNotification)
+        val permanentMsg = requireNotNull(permanentCopy.statusMessage)
+        assertTrue(permanentMsg.contains("Tap Resume", ignoreCase = true))
+        assertTrue(permanentCopy.notificationBody.contains("Tap Resume", ignoreCase = true))
+        assertFalse(permanentMsg.contains("call ends", ignoreCase = true))
+        assertFalse(permanentCopy.notificationBody.contains("call ends", ignoreCase = true))
+        assertEquals(NotificationChannelImportance.HIGH, NotificationChannelSpec.MEETING_RECORDER_ALERTS.importance)
+        assertEquals(NotificationChannelImportance.LOW, NotificationChannelSpec.MEETING_RECORDER.importance)
+    }
+
+    @Test
+    fun permanentFocusLossStoreStateNeverAutoResumesAllowsManualResumeAndSurvivesCrashRecovery() {
+        val dir = tempFolder.newFolder("staging-permanent-focus-loss")
+        val store = MeetingRecorderStore(stagingDirectory = dir)
+        val begun = store.beginSession(profileId = "p1", vaultId = "v1", title = "Design Review", isLocked = false)
+        begun.file.writeBytes(ByteArray(4096) { 0x1A })
+
+        val paused = store.handlePermanentFocusLoss(
+            sessionId = begun.session.id,
+            activeChunkId = begun.chunk.id,
+            elapsedChunkSeconds = 65.0,
+        )
+        assertEquals(MeetingRecordingState.PAUSED_FOCUS_LOSS, paused.state)
+        assertTrue(paused.state.isActiveSession)
+        assertEquals(1, paused.interruptionCount)
+        assertEquals(MeetingChunkStatus.STAGED, paused.chunks.first().status)
+
+        // Interruption-ended callback must NOT auto-resume PAUSED_FOCUS_LOSS
+        val autoResumeAttempt = store.handleInterruptionEnded(begun.session.id, shouldResume = true)
+        assertTrue(autoResumeAttempt is MeetingInterruptionEndOutcome.StayedPaused)
+        assertEquals(MeetingRecordingState.PAUSED_FOCUS_LOSS, store.session(begun.session.id)?.state)
+
+        // Manual user resume succeeds from PAUSED_FOCUS_LOSS
+        val resumed = store.resumeByUser(begun.session.id, isLocked = false)
+        assertEquals(MeetingRecordingState.RECORDING, resumed.session.state)
+        assertEquals(1, resumed.chunk.index)
+        assertEquals(65.0, resumed.chunk.startOffsetSeconds, 0.01)
+
+        // Permanent focus loss followed by OS crash recovers cleanly to PENDING_UPLOAD
+        resumed.file.writeBytes(ByteArray(2048) { 0x2B })
+        store.handlePermanentFocusLoss(begun.session.id, resumed.chunk.id, 30.0)
+        val reloaded = MeetingRecorderStore(stagingDirectory = dir)
+        val recovered = reloaded.session(begun.session.id)
+        assertNotNull(recovered)
+        assertEquals(MeetingRecordingState.PENDING_UPLOAD, recovered!!.state)
+        assertEquals(2, recovered.chunks.size)
+        assertEquals(95.0, recovered.totalDurationSeconds, 0.01)
+    }
+
+    @Test
+    fun shouldRolloverOrCapChunkStopsAtExact120MinuteCapAfterPauses() {
+        val dir = tempFolder.newFolder("staging-cap-after-pauses")
+        val store = MeetingRecorderStore(
+            stagingDirectory = dir,
+            chunkDurationSeconds = 300.0,
+            maxTotalDurationSeconds = 7200.0,
+        )
+        // Normal early chunk: rolls over at 300s
+        assertFalse(store.shouldRolloverOrCapChunk(completedDurationBeforeChunkSeconds = 600.0, elapsedChunkSeconds = 299.0))
+        assertTrue(store.shouldRolloverOrCapChunk(completedDurationBeforeChunkSeconds = 600.0, elapsedChunkSeconds = 300.0))
+
+        // After earlier pauses left 7140s completed (60s remaining before 120-min cap):
+        // must trigger cap rollover at 60s instead of letting the chunk run to 300s (124 min).
+        assertEquals(60.0, store.remainingDurationSeconds(7140.0), 0.01)
+        assertFalse(store.shouldRolloverOrCapChunk(completedDurationBeforeChunkSeconds = 7140.0, elapsedChunkSeconds = 59.0))
+        assertTrue(store.shouldRolloverOrCapChunk(completedDurationBeforeChunkSeconds = 7140.0, elapsedChunkSeconds = 60.0))
+    }
+
+    @Test
+    fun signOutDuringVaultLookupMarksSessionFailedInsteadOfLeavingStuckUploading() = runTest {
+        val dir = tempFolder.newFolder("staging-vault-401")
+        val store = MeetingRecorderStore(stagingDirectory = dir)
+        val profile = testProfile()
+        val begun = store.beginSession(
+            profileId = profile.id,
+            vaultId = null, // Forces resolveVaultId network lookup
+            title = "Signed Out During Vault Lookup",
+            originSerialized = profile.origin?.serialized,
+            isLocked = false,
+        )
+        begun.file.writeBytes(ByteArray(40_000) { 0x33 })
+        store.stopSession(begun.session.id, begun.chunk.id, 30.0)
+
+        val transport = FakeTransport(
+            onExecute = { req ->
+                when {
+                    req.url.endsWith("/api/notes/vaults") ->
+                        HttpResponse(401, """{"error":"unauthorized"}""".toByteArray())
+                    else -> HttpResponse(500, ByteArray(0))
+                }
+            },
+        )
+        val uploader = MeetingRecorderUploader(
+            store = store,
+            transport = transport,
+            cookieHeaderProvider = { "pocketagent_sid=expired" },
+            lockChecker = StaticHeadlessAppLockChecker(false),
+            transcoder = { _, _, _ -> DecodedPcmAudio(ByteArray(64_000) { 0x01 }, 2_000) },
+        )
+
+        try {
+            uploader.upload(begun.session.id, profile)
+            fail("Expected SignedOut")
+        } catch (_: MeetingRecorderError.SignedOut) {
+        }
+
+        val sessionAfter = store.session(begun.session.id)
+        assertNotNull(sessionAfter)
+        assertEquals(MeetingRecordingState.FAILED, sessionAfter!!.state)
+        assertTrue("Session must remain retryable (not stuck in UPLOADING)", sessionAfter.canUpload)
+        assertTrue("Audio must remain preserved for retry after re-auth", begun.file.exists())
+    }
 }

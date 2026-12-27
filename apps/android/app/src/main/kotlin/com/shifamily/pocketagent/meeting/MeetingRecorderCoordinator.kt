@@ -60,6 +60,7 @@ data class MeetingRecorderUiState(
     val isRecording: Boolean = false,
     val isPaused: Boolean = false,
     val isPausedByInterruption: Boolean = false,
+    val isPausedByFocusLoss: Boolean = false,
     val elapsedTotalSeconds: Double = 0.0,
     val elapsedChunkSeconds: Double = 0.0,
     val activeChunkIndex: Int = 0,
@@ -72,6 +73,15 @@ data class MeetingRecorderUiState(
 ) {
     val activeSession: MeetingRecordingSession?
         get() = sessions.firstOrNull { it.state.isActiveSession }
+
+    val activeRecordingState: MeetingRecordingState
+        get() = when {
+            isRecording -> MeetingRecordingState.RECORDING
+            isPausedByFocusLoss -> MeetingRecordingState.PAUSED_FOCUS_LOSS
+            isPausedByInterruption -> MeetingRecordingState.PAUSED_INTERRUPTION
+            isPaused -> MeetingRecordingState.PAUSED_USER
+            else -> MeetingRecordingState.PENDING_UPLOAD
+        }
 
     val formattedElapsedTotal: String
         get() = MeetingTranscriptStitcher.formatTimestamp(elapsedTotalSeconds)
@@ -265,6 +275,7 @@ class MeetingRecorderCoordinator(
         isRecording: Boolean,
         isPaused: Boolean,
         isPausedByInterruption: Boolean,
+        isPausedByFocusLoss: Boolean = false,
         elapsedTotalSeconds: Double,
         elapsedChunkSeconds: Double,
         activeChunkIndex: Int,
@@ -279,6 +290,7 @@ class MeetingRecorderCoordinator(
                 isRecording = isRecording,
                 isPaused = isPaused,
                 isPausedByInterruption = isPausedByInterruption,
+                isPausedByFocusLoss = isPausedByFocusLoss,
                 elapsedTotalSeconds = elapsedTotalSeconds,
                 elapsedChunkSeconds = elapsedChunkSeconds,
                 activeChunkIndex = activeChunkIndex,
@@ -328,6 +340,7 @@ class MeetingRecorderCoordinator(
                 isRecording = false,
                 isPaused = false,
                 isPausedByInterruption = false,
+                isPausedByFocusLoss = false,
                 elapsedTotalSeconds = 0.0,
                 elapsedChunkSeconds = 0.0,
                 activeChunkIndex = 0,
@@ -360,6 +373,7 @@ class MeetingRecorderCoordinator(
                 isRecording = false,
                 isPaused = false,
                 isPausedByInterruption = false,
+                isPausedByFocusLoss = false,
                 elapsedTotalSeconds = 0.0,
                 elapsedChunkSeconds = 0.0,
                 activeChunkIndex = 0,
@@ -379,6 +393,7 @@ class MeetingRecorderCoordinator(
                 isRecording = false,
                 isPaused = false,
                 isPausedByInterruption = false,
+                isPausedByFocusLoss = false,
                 normalizedLevel = 0.0,
             )
         }
@@ -414,6 +429,7 @@ class MeetingRecorderCoordinator(
     suspend fun uploadSessionNow(
         sessionId: String,
         profile: ServerProfile? = serverStore.activeProfile,
+        scheduleRetryOnFailure: Boolean = true,
     ) = withContext(Dispatchers.IO) {
         if (!AppLockPolicy.allowsMeetingRecordingUpload(isLocked = appLockManager.isLocked)) {
             reportError(MeetingRecorderError.AppLocked.userMessage)
@@ -506,6 +522,10 @@ class MeetingRecorderCoordinator(
                     )
                 }
             } finally {
+                val stillPendingRetry = scheduleRetryOnFailure && store.session(sessionId)?.canUpload == true
+                if (stillPendingRetry) {
+                    scheduleBackgroundUpload(initialDelayMs = DIRECT_FAILURE_RETRY_DELAY_MS, replaceExisting = false)
+                }
                 _uiState.update { prev ->
                     prev.copy(
                         sessions = store.allSessions(),
@@ -555,7 +575,7 @@ class MeetingRecorderCoordinator(
         var uploaded = 0
         var shouldRetry = false
         for (session in pending) {
-            uploadSessionNow(session.id, active)
+            uploadSessionNow(session.id, active, scheduleRetryOnFailure = false)
             if (store.session(session.id) == null) {
                 uploaded += 1
             } else {
@@ -690,5 +710,6 @@ class MeetingRecorderCoordinator(
         private const val UNIQUE_WORK_NAME = "pocketagent_meeting_upload"
         private const val WORK_TAG = "meeting_upload"
         private const val EXPORT_TMP_DIR = "meeting-export"
+        private const val DIRECT_FAILURE_RETRY_DELAY_MS = 30_000L
     }
 }

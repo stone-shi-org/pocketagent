@@ -1312,7 +1312,9 @@ private fun BreakoutShellScreen(
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
             shellState.isTerminalFocused = false
-            app.audioFocusManager.releaseAll()
+            app.audioFocusManager.releaseAll(
+                preserveMeetingRecorder = app.meetingRecorderCoordinator.hasActiveRecording,
+            )
             chromeStore.applyAudioLease(false)
             downloadManager.cancelAllAndClear()
         }

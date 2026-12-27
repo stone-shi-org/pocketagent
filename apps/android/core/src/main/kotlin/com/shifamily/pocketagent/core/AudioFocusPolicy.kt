@@ -180,3 +180,132 @@ class AudioFocusLeaseTracker {
         else -> AudioFocusTransition.NO_CHANGE
     }
 }
+
+/** Platform-agnostic AudioFocus change events delivered to `MeetingRecorderService` (`PA-389`). */
+enum class MeetingAudioFocusEvent {
+    GAIN,
+    LOSS_TRANSIENT,
+    LOSS_TRANSIENT_CAN_DUCK,
+    LOSS_PERMANENT,
+}
+
+/** Policy action returned by [MeetingAudioFocusPolicy.evaluate]. */
+enum class MeetingAudioFocusAction {
+    /** Pause for a transient interruption (e.g. incoming phone call) and expect auto-resume on `GAIN`. */
+    PAUSE_FOR_TRANSIENT_INTERRUPTION,
+
+    /**
+     * Pause for permanent focus loss (e.g. another media/voice app took focus permanently).
+     * Android does not follow `AUDIOFOCUS_LOSS` with `AUDIOFOCUS_GAIN`, so the UI & notification
+     * must alert the user to tap Resume manually with zero auto-resume expectation.
+     */
+    PAUSE_FOR_PERMANENT_FOCUS_LOSS,
+
+    /** Resume automatically after a transient interruption ends. */
+    AUTO_RESUME_FROM_TRANSIENT_INTERRUPTION,
+
+    NO_OP,
+}
+
+/** Generic, zero-secret status copy & alerting metadata for meeting recorder UI and notifications. */
+data class MeetingRecorderStatusCopy(
+    val statusPill: String,
+    val statusMessage: String?,
+    val notificationTitle: String,
+    val notificationBody: String,
+    val shouldPostAlertNotification: Boolean,
+    val expectsAutoResume: Boolean,
+)
+
+/**
+ * Pure-JVM decision logic for Meeting Recorder AudioFocus transitions (`PA-389`).
+ *
+ * Distinguishes transient interruptions (phone calls: auto-pause and auto-resume on `GAIN`)
+ * from permanent focus loss (`AUDIOFOCUS_LOSS`: pause cleanly, alert the user with explicit
+ * "Tap Resume" guidance, and never auto-resume on a later `GAIN`).
+ */
+object MeetingAudioFocusPolicy {
+
+    fun evaluate(
+        currentState: MeetingRecordingState,
+        event: MeetingAudioFocusEvent,
+    ): MeetingAudioFocusAction = when (event) {
+        MeetingAudioFocusEvent.LOSS_TRANSIENT,
+        MeetingAudioFocusEvent.LOSS_TRANSIENT_CAN_DUCK,
+        -> if (currentState == MeetingRecordingState.RECORDING) {
+            MeetingAudioFocusAction.PAUSE_FOR_TRANSIENT_INTERRUPTION
+        } else {
+            MeetingAudioFocusAction.NO_OP
+        }
+
+        MeetingAudioFocusEvent.LOSS_PERMANENT -> when (currentState) {
+            MeetingRecordingState.RECORDING,
+            MeetingRecordingState.PAUSED_INTERRUPTION,
+            -> MeetingAudioFocusAction.PAUSE_FOR_PERMANENT_FOCUS_LOSS
+
+            else -> MeetingAudioFocusAction.NO_OP
+        }
+
+        MeetingAudioFocusEvent.GAIN -> if (currentState == MeetingRecordingState.PAUSED_INTERRUPTION) {
+            MeetingAudioFocusAction.AUTO_RESUME_FROM_TRANSIENT_INTERRUPTION
+        } else {
+            // Never auto-resume after permanent focus loss (`PAUSED_FOCUS_LOSS`) or manual pause (`PAUSED_USER`).
+            MeetingAudioFocusAction.NO_OP
+        }
+    }
+
+    fun statusCopyFor(
+        state: MeetingRecordingState,
+        elapsedFormatted: String,
+        segmentNumber: Int,
+    ): MeetingRecorderStatusCopy = when (state) {
+        MeetingRecordingState.RECORDING -> MeetingRecorderStatusCopy(
+            statusPill = "Recording (Background Safe)",
+            statusMessage = null,
+            notificationTitle = "PocketAgent · Recording ($elapsedFormatted)",
+            notificationBody = "Segment $segmentNumber · Background audio active",
+            shouldPostAlertNotification = false,
+            expectsAutoResume = false,
+        )
+
+        MeetingRecordingState.PAUSED_INTERRUPTION -> MeetingRecorderStatusCopy(
+            statusPill = "Paused — Phone Call",
+            statusMessage = "Paused for phone call — will resume automatically when call ends.",
+            notificationTitle = "PocketAgent · Paused for call ($elapsedFormatted)",
+            notificationBody = "Will resume automatically when the call ends",
+            shouldPostAlertNotification = false,
+            expectsAutoResume = true,
+        )
+
+        MeetingRecordingState.PAUSED_FOCUS_LOSS -> MeetingRecorderStatusCopy(
+            statusPill = "Paused — Audio Focus Lost",
+            statusMessage = "Recording paused because another app took audio focus. Tap Resume to continue.",
+            notificationTitle = "PocketAgent · Recording paused ($elapsedFormatted)",
+            notificationBody = "Another app took audio focus. Tap Resume to continue.",
+            shouldPostAlertNotification = true,
+            expectsAutoResume = false,
+        )
+
+        MeetingRecordingState.PAUSED_USER -> MeetingRecorderStatusCopy(
+            statusPill = "Paused",
+            statusMessage = null,
+            notificationTitle = "PocketAgent · Recording paused ($elapsedFormatted)",
+            notificationBody = "Segment $segmentNumber saved locally",
+            shouldPostAlertNotification = false,
+            expectsAutoResume = false,
+        )
+
+        else -> MeetingRecorderStatusCopy(
+            statusPill = "Ready · Max 120 min",
+            statusMessage = null,
+            notificationTitle = "PocketAgent · Meeting Recorder",
+            notificationBody = "Preparing background recording…",
+            shouldPostAlertNotification = false,
+            expectsAutoResume = false,
+        )
+    }
+
+    const val PERMANENT_FOCUS_LOSS_ALERT_TITLE: String = "Meeting recording paused"
+    const val PERMANENT_FOCUS_LOSS_ALERT_BODY: String =
+        "Another app took audio focus. Tap Resume to continue recording."
+}

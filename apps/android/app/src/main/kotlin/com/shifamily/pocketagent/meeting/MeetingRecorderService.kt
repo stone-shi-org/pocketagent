@@ -25,6 +25,9 @@ import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.R
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AudioMicOwnerKind
+import com.shifamily.pocketagent.core.MeetingAudioFocusAction
+import com.shifamily.pocketagent.core.MeetingAudioFocusEvent
+import com.shifamily.pocketagent.core.MeetingAudioFocusPolicy
 import com.shifamily.pocketagent.core.MeetingInterruptionEndOutcome
 import com.shifamily.pocketagent.core.MeetingNotesDestination
 import com.shifamily.pocketagent.core.MeetingRecorderError
@@ -74,6 +77,7 @@ class MeetingRecorderService : Service() {
     private var completedDurationBeforeChunk: Double = 0.0
     private var isPausedByUser: Boolean = false
     private var isPausedByInterruption: Boolean = false
+    private var isPausedByFocusLoss: Boolean = false
     private var isRollingOver: Boolean = false
     private var meteringJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -90,18 +94,28 @@ class MeetingRecorderService : Service() {
         get() = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
-            AudioManager.AUDIOFOCUS_LOSS,
-            -> {
-                handleAudioInterruptionBegan()
-            }
-
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                handleAudioInterruptionEnded()
-            }
+        val event = when (change) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> MeetingAudioFocusEvent.LOSS_TRANSIENT
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> MeetingAudioFocusEvent.LOSS_TRANSIENT_CAN_DUCK
+            AudioManager.AUDIOFOCUS_LOSS -> MeetingAudioFocusEvent.LOSS_PERMANENT
+            AudioManager.AUDIOFOCUS_GAIN -> MeetingAudioFocusEvent.GAIN
+            else -> return@OnAudioFocusChangeListener
         }
+        when (MeetingAudioFocusPolicy.evaluate(currentServiceRecordingState(), event)) {
+            MeetingAudioFocusAction.PAUSE_FOR_TRANSIENT_INTERRUPTION -> handleAudioInterruptionBegan()
+            MeetingAudioFocusAction.PAUSE_FOR_PERMANENT_FOCUS_LOSS -> handlePermanentFocusLoss()
+            MeetingAudioFocusAction.AUTO_RESUME_FROM_TRANSIENT_INTERRUPTION -> handleAudioInterruptionEnded()
+            MeetingAudioFocusAction.NO_OP -> Unit
+        }
+    }
+
+    private fun currentServiceRecordingState(): MeetingRecordingState = when {
+        activeSessionId == null -> MeetingRecordingState.PENDING_UPLOAD
+        mediaRecorder != null -> MeetingRecordingState.RECORDING
+        isPausedByFocusLoss -> MeetingRecordingState.PAUSED_FOCUS_LOSS
+        isPausedByInterruption -> MeetingRecordingState.PAUSED_INTERRUPTION
+        isPausedByUser -> MeetingRecordingState.PAUSED_USER
+        else -> MeetingRecordingState.PENDING_UPLOAD
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -115,9 +129,7 @@ class MeetingRecorderService : Service() {
         // Always enter foreground promptly when invoked via startForegroundService.
         if (activeSessionId == null && mediaRecorder == null) {
             startForegroundNow(
-                isRecording = false,
-                isPaused = false,
-                isPausedByInterruption = false,
+                state = MeetingRecordingState.PENDING_UPLOAD,
                 segmentNumber = 1,
                 elapsedSeconds = 0.0,
             )
@@ -141,6 +153,7 @@ class MeetingRecorderService : Service() {
     override fun onDestroy() {
         meteringJob?.cancel()
         meteringJob = null
+        cancelFocusLossAlertNotification()
         stopAndReleaseMediaRecorderQuietly()
         abandonAudioFocus()
         releaseWakeLock()
@@ -229,11 +242,14 @@ class MeetingRecorderService : Service() {
         activeChunkStartedAtMs = SystemClock.elapsedRealtime()
         isPausedByUser = false
         isPausedByInterruption = false
+        isPausedByFocusLoss = false
+        cancelFocusLossAlertNotification()
 
         coordinator.onRecordingStateUpdated(
             isRecording = true,
             isPaused = false,
             isPausedByInterruption = false,
+            isPausedByFocusLoss = false,
             elapsedTotalSeconds = 0.0,
             elapsedChunkSeconds = 0.0,
             activeChunkIndex = activeChunkIndex,
@@ -242,9 +258,7 @@ class MeetingRecorderService : Service() {
             errorMessage = null,
         )
         startForegroundNow(
-            isRecording = true,
-            isPaused = false,
-            isPausedByInterruption = false,
+            state = MeetingRecordingState.RECORDING,
             segmentNumber = activeChunkIndex + 1,
             elapsedSeconds = 0.0,
         )
@@ -273,11 +287,13 @@ class MeetingRecorderService : Service() {
             completedDurationBeforeChunk = updated.totalDurationSeconds
             isPausedByUser = true
             isPausedByInterruption = false
+            isPausedByFocusLoss = false
             val segCount = updated.chunks.size
             coordinator.onRecordingStateUpdated(
                 isRecording = false,
                 isPaused = true,
                 isPausedByInterruption = false,
+                isPausedByFocusLoss = false,
                 elapsedTotalSeconds = updated.totalDurationSeconds,
                 elapsedChunkSeconds = 0.0,
                 activeChunkIndex = activeChunkIndex,
@@ -286,9 +302,7 @@ class MeetingRecorderService : Service() {
                 errorMessage = null,
             )
             updateForegroundNotification(
-                isRecording = false,
-                isPaused = true,
-                isPausedByInterruption = false,
+                state = MeetingRecordingState.PAUSED_USER,
                 segmentNumber = activeChunkIndex + 1,
                 elapsedSeconds = updated.totalDurationSeconds,
             )
@@ -299,7 +313,7 @@ class MeetingRecorderService : Service() {
 
     private fun handleResumeAction() {
         val sessionId = activeSessionId ?: return
-        if (!isPausedByUser && !isPausedByInterruption) return
+        if (!isPausedByUser && !isPausedByInterruption && !isPausedByFocusLoss) return
 
         val isLocked = app.appLockManager.isLocked
         if (!AppLockPolicy.allowsMeetingRecordingStart(isLocked = isLocked)) {
@@ -324,14 +338,15 @@ class MeetingRecorderService : Service() {
         requestRecordingAudioFocus()
         if (!startMediaRecorderForChunk(resumed.file)) {
             try {
+                val fallback = when {
+                    isPausedByFocusLoss -> MeetingRecordingState.PAUSED_FOCUS_LOSS
+                    isPausedByInterruption -> MeetingRecordingState.PAUSED_INTERRUPTION
+                    else -> MeetingRecordingState.PAUSED_USER
+                }
                 coordinator.store.discardFailedStartChunk(
                     sessionId = sessionId,
                     chunkId = resumed.chunk.id,
-                    fallbackState = if (isPausedByInterruption) {
-                        MeetingRecordingState.PAUSED_INTERRUPTION
-                    } else {
-                        MeetingRecordingState.PAUSED_USER
-                    },
+                    fallbackState = fallback,
                 )
             } catch (_: Exception) {
             }
@@ -342,17 +357,20 @@ class MeetingRecorderService : Service() {
         }
 
         acquireWakeLock()
+        cancelFocusLossAlertNotification()
         activeChunkId = resumed.chunk.id
         activeChunkIndex = resumed.chunk.index
         completedDurationBeforeChunk = resumed.chunk.startOffsetSeconds
         activeChunkStartedAtMs = SystemClock.elapsedRealtime()
         isPausedByUser = false
         isPausedByInterruption = false
+        isPausedByFocusLoss = false
 
         coordinator.onRecordingStateUpdated(
             isRecording = true,
             isPaused = false,
             isPausedByInterruption = false,
+            isPausedByFocusLoss = false,
             elapsedTotalSeconds = completedDurationBeforeChunk,
             elapsedChunkSeconds = 0.0,
             activeChunkIndex = activeChunkIndex,
@@ -361,9 +379,7 @@ class MeetingRecorderService : Service() {
             errorMessage = null,
         )
         updateForegroundNotification(
-            isRecording = true,
-            isPaused = false,
-            isPausedByInterruption = false,
+            state = MeetingRecordingState.RECORDING,
             segmentNumber = activeChunkIndex + 1,
             elapsedSeconds = completedDurationBeforeChunk,
         )
@@ -384,6 +400,8 @@ class MeetingRecorderService : Service() {
         completedDurationBeforeChunk = 0.0
         isPausedByUser = false
         isPausedByInterruption = false
+        isPausedByFocusLoss = false
+        cancelFocusLossAlertNotification()
         meteringJob?.cancel()
         meteringJob = null
         releaseWakeLock()
@@ -415,6 +433,8 @@ class MeetingRecorderService : Service() {
         completedDurationBeforeChunk = 0.0
         isPausedByUser = false
         isPausedByInterruption = false
+        isPausedByFocusLoss = false
+        cancelFocusLossAlertNotification()
         meteringJob?.cancel()
         meteringJob = null
         releaseWakeLock()
@@ -430,7 +450,7 @@ class MeetingRecorderService : Service() {
 
     private fun handleAudioInterruptionBegan() {
         val sessionId = activeSessionId ?: return
-        if (mediaRecorder == null || isPausedByInterruption || isPausedByUser) return
+        if (mediaRecorder == null || isPausedByInterruption || isPausedByUser || isPausedByFocusLoss) return
 
         val chunkElapsed = stopCurrentRecorderAndMeasureDuration()
         val chunkId = activeChunkId
@@ -448,21 +468,26 @@ class MeetingRecorderService : Service() {
             completedDurationBeforeChunk = updated.totalDurationSeconds
             isPausedByInterruption = true
             isPausedByUser = false
+            isPausedByFocusLoss = false
+            val copy = MeetingAudioFocusPolicy.statusCopyFor(
+                state = MeetingRecordingState.PAUSED_INTERRUPTION,
+                elapsedFormatted = MeetingTranscriptStitcher.formatTimestamp(updated.totalDurationSeconds),
+                segmentNumber = activeChunkIndex + 1,
+            )
             coordinator.onRecordingStateUpdated(
                 isRecording = false,
                 isPaused = true,
                 isPausedByInterruption = true,
+                isPausedByFocusLoss = false,
                 elapsedTotalSeconds = updated.totalDurationSeconds,
                 elapsedChunkSeconds = 0.0,
                 activeChunkIndex = activeChunkIndex,
                 normalizedLevel = 0.0,
-                statusMessage = "Paused for phone call — will resume automatically when call ends.",
+                statusMessage = copy.statusMessage,
                 errorMessage = null,
             )
             updateForegroundNotification(
-                isRecording = false,
-                isPaused = true,
-                isPausedByInterruption = true,
+                state = MeetingRecordingState.PAUSED_INTERRUPTION,
                 segmentNumber = activeChunkIndex + 1,
                 elapsedSeconds = updated.totalDurationSeconds,
             )
@@ -471,9 +496,68 @@ class MeetingRecorderService : Service() {
         }
     }
 
+    /**
+     * Handles permanent `AUDIOFOCUS_LOSS`: Android will NOT send a follow-up `AUDIOFOCUS_GAIN`.
+     * Pauses & saves the active segment, releases hardware focus/mic leases, updates the UI &
+     * foreground notification to explicitly ask the user to tap Resume, and posts an alerting
+     * high-importance notification so the user notices immediately.
+     */
+    private fun handlePermanentFocusLoss() {
+        val sessionId = activeSessionId ?: return
+        if (isPausedByFocusLoss || isPausedByUser) return
+        val wasRecording = mediaRecorder != null
+        val chunkElapsed = if (wasRecording) stopCurrentRecorderAndMeasureDuration() else 0.0
+        val chunkId = if (wasRecording) activeChunkId else null
+        activeChunkId = null
+        meteringJob?.cancel()
+        meteringJob = null
+        releaseWakeLock()
+        abandonAudioFocus()
+        app.audioFocusManager.releaseMicLease(micLeaseId)
+
+        try {
+            val updated = coordinator.store.handlePermanentFocusLoss(
+                sessionId = sessionId,
+                activeChunkId = chunkId,
+                elapsedChunkSeconds = chunkElapsed,
+            )
+            completedDurationBeforeChunk = updated.totalDurationSeconds
+            isPausedByFocusLoss = true
+            isPausedByInterruption = false
+            isPausedByUser = false
+            val copy = MeetingAudioFocusPolicy.statusCopyFor(
+                state = MeetingRecordingState.PAUSED_FOCUS_LOSS,
+                elapsedFormatted = MeetingTranscriptStitcher.formatTimestamp(updated.totalDurationSeconds),
+                segmentNumber = activeChunkIndex + 1,
+            )
+            coordinator.onRecordingStateUpdated(
+                isRecording = false,
+                isPaused = true,
+                isPausedByInterruption = false,
+                isPausedByFocusLoss = true,
+                elapsedTotalSeconds = updated.totalDurationSeconds,
+                elapsedChunkSeconds = 0.0,
+                activeChunkIndex = activeChunkIndex,
+                normalizedLevel = 0.0,
+                statusMessage = copy.statusMessage,
+                errorMessage = null,
+            )
+            updateForegroundNotification(
+                state = MeetingRecordingState.PAUSED_FOCUS_LOSS,
+                segmentNumber = activeChunkIndex + 1,
+                elapsedSeconds = updated.totalDurationSeconds,
+            )
+            if (copy.shouldPostAlertNotification) {
+                postPermanentFocusLossAlertNotification()
+            }
+        } catch (err: MeetingRecorderError) {
+            coordinator.reportError(err.userMessage)
+        }
+    }
+
     private fun handleAudioInterruptionEnded() {
         val sessionId = activeSessionId ?: return
-        if (!isPausedByInterruption) return
+        if (!isPausedByInterruption || isPausedByFocusLoss) return
 
         val outcome = try {
             coordinator.store.handleInterruptionEnded(sessionId = sessionId, shouldResume = true)
@@ -503,10 +587,12 @@ class MeetingRecorderService : Service() {
                 activeChunkStartedAtMs = SystemClock.elapsedRealtime()
                 isPausedByInterruption = false
                 isPausedByUser = false
+                isPausedByFocusLoss = false
                 coordinator.onRecordingStateUpdated(
                     isRecording = true,
                     isPaused = false,
                     isPausedByInterruption = false,
+                    isPausedByFocusLoss = false,
                     elapsedTotalSeconds = completedDurationBeforeChunk,
                     elapsedChunkSeconds = 0.0,
                     activeChunkIndex = activeChunkIndex,
@@ -515,9 +601,7 @@ class MeetingRecorderService : Service() {
                     errorMessage = null,
                 )
                 updateForegroundNotification(
-                    isRecording = true,
-                    isPaused = false,
-                    isPausedByInterruption = false,
+                    state = MeetingRecordingState.RECORDING,
                     segmentNumber = activeChunkIndex + 1,
                     elapsedSeconds = completedDurationBeforeChunk,
                 )
@@ -530,6 +614,7 @@ class MeetingRecorderService : Service() {
                 activeSessionId = null
                 activeChunkId = null
                 isPausedByInterruption = false
+                isPausedByFocusLoss = false
                 abandonAudioFocus()
                 app.audioFocusManager.releaseMicLease(micLeaseId)
                 coordinator.onRecordingStopped(finalized = outcome.session, autoUpload = true)
@@ -566,15 +651,15 @@ class MeetingRecorderService : Service() {
                 if (nowMs - lastNotificationUpdateMs >= NOTIFICATION_UPDATE_INTERVAL_MS) {
                     lastNotificationUpdateMs = nowMs
                     updateForegroundNotification(
-                        isRecording = true,
-                        isPaused = false,
-                        isPausedByInterruption = false,
+                        state = MeetingRecordingState.RECORDING,
                         segmentNumber = activeChunkIndex + 1,
                         elapsedSeconds = totalElapsed,
                     )
                 }
 
-                if (chunkElapsed >= coordinator.store.chunkDurationSeconds && !isRollingOver) {
+                if (coordinator.store.shouldRolloverOrCapChunk(completedDurationBeforeChunk, chunkElapsed) &&
+                    !isRollingOver
+                ) {
                     performChunkRollover()
                 }
             }
@@ -626,9 +711,7 @@ class MeetingRecorderService : Service() {
                     activeChunkId = outcome.nextChunk.id
                     activeChunkStartedAtMs = SystemClock.elapsedRealtime()
                     updateForegroundNotification(
-                        isRecording = true,
-                        isPaused = false,
-                        isPausedByInterruption = false,
+                        state = MeetingRecordingState.RECORDING,
                         segmentNumber = activeChunkIndex + 1,
                         elapsedSeconds = completedDurationBeforeChunk,
                     )
@@ -801,16 +884,12 @@ class MeetingRecorderService : Service() {
     }
 
     private fun startForegroundNow(
-        isRecording: Boolean,
-        isPaused: Boolean,
-        isPausedByInterruption: Boolean,
+        state: MeetingRecordingState,
         segmentNumber: Int,
         elapsedSeconds: Double,
     ) {
         val notification = buildNotification(
-            isRecording = isRecording,
-            isPaused = isPaused,
-            isPausedByInterruption = isPausedByInterruption,
+            state = state,
             segmentNumber = segmentNumber,
             elapsedSeconds = elapsedSeconds,
         )
@@ -828,9 +907,7 @@ class MeetingRecorderService : Service() {
     }
 
     private fun updateForegroundNotification(
-        isRecording: Boolean,
-        isPaused: Boolean,
-        isPausedByInterruption: Boolean,
+        state: MeetingRecordingState,
         segmentNumber: Int,
         elapsedSeconds: Double,
     ) {
@@ -838,32 +915,96 @@ class MeetingRecorderService : Service() {
         try {
             NotificationManagerCompat.from(this).notify(
                 FOREGROUND_NOTIFICATION_ID,
-                buildNotification(isRecording, isPaused, isPausedByInterruption, segmentNumber, elapsedSeconds),
+                buildNotification(state, segmentNumber, elapsedSeconds),
             )
         } catch (_: SecurityException) {
         }
     }
 
+    private fun postPermanentFocusLossAlertNotification() {
+        if (!app.localNotificationManager.hasNotificationPermission()) return
+        app.localNotificationManager.ensureChannels()
+
+        val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("pocketagent://meeting-recorder"), this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val openPending = PendingIntent.getActivity(
+            this,
+            FOCUS_LOSS_ALERT_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val resumePi = PendingIntent.getService(
+            this,
+            FOCUS_LOSS_ALERT_NOTIFICATION_ID + 1,
+            Intent(this, MeetingRecorderService::class.java).setAction(ACTION_RESUME),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopPi = PendingIntent.getService(
+            this,
+            FOCUS_LOSS_ALERT_NOTIFICATION_ID + 2,
+            Intent(this, MeetingRecorderService::class.java)
+                .setAction(ACTION_STOP)
+                .putExtra(EXTRA_AUTO_UPLOAD, true),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val publicPlaceholder = NotificationCompat.Builder(this, NotificationChannelSpec.MEETING_RECORDER_ALERTS.channelId)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("PocketAgent")
+            .setContentText("Recording paused")
+            .build()
+
+        val alertNotification = NotificationCompat.Builder(this, NotificationChannelSpec.MEETING_RECORDER_ALERTS.channelId)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(MeetingAudioFocusPolicy.PERMANENT_FOCUS_LOSS_ALERT_TITLE)
+            .setContentText(MeetingAudioFocusPolicy.PERMANENT_FOCUS_LOSS_ALERT_BODY)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(MeetingAudioFocusPolicy.PERMANENT_FOCUS_LOSS_ALERT_BODY))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicPlaceholder)
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .addAction(
+                NotificationCompat.Action.Builder(0, "Resume", resumePi)
+                    .setAuthenticationRequired(true)
+                    .setShowsUserInterface(false)
+                    .build(),
+            )
+            .addAction(
+                NotificationCompat.Action.Builder(0, "Stop", stopPi)
+                    .setShowsUserInterface(false)
+                    .build(),
+            )
+            .build()
+
+        try {
+            NotificationManagerCompat.from(this).notify(FOCUS_LOSS_ALERT_NOTIFICATION_ID, alertNotification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun cancelFocusLossAlertNotification() {
+        try {
+            NotificationManagerCompat.from(this).cancel(FOCUS_LOSS_ALERT_NOTIFICATION_ID)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun buildNotification(
-        isRecording: Boolean,
-        isPaused: Boolean,
-        isPausedByInterruption: Boolean,
+        state: MeetingRecordingState,
         segmentNumber: Int,
         elapsedSeconds: Double,
     ): Notification {
         val stamp = MeetingTranscriptStitcher.formatTimestamp(elapsedSeconds)
-        val title = when {
-            isRecording -> "PocketAgent · Recording ($stamp)"
-            isPausedByInterruption -> "PocketAgent · Paused for call ($stamp)"
-            isPaused -> "PocketAgent · Recording paused ($stamp)"
-            else -> "PocketAgent · Meeting Recorder"
-        }
-        val body = when {
-            isRecording -> "Segment $segmentNumber · Background audio active"
-            isPausedByInterruption -> "Will resume automatically when the call ends"
-            isPaused -> "Segment $segmentNumber saved locally"
-            else -> "Preparing background recording…"
-        }
+        val copy = MeetingAudioFocusPolicy.statusCopyFor(
+            state = state,
+            elapsedFormatted = stamp,
+            segmentNumber = segmentNumber,
+        )
+        val isRecording = state == MeetingRecordingState.RECORDING
+        val isPaused = state == MeetingRecordingState.PAUSED_USER ||
+            state == MeetingRecordingState.PAUSED_INTERRUPTION ||
+            state == MeetingRecordingState.PAUSED_FOCUS_LOSS
 
         val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("pocketagent://meeting-recorder"), this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -877,13 +1018,13 @@ class MeetingRecorderService : Service() {
         val publicPlaceholder = NotificationCompat.Builder(this, NotificationChannelSpec.MEETING_RECORDER.channelId)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("PocketAgent")
-            .setContentText("Recording in progress")
+            .setContentText(if (isPaused) "Recording paused" else "Recording in progress")
             .build()
 
         val builder = NotificationCompat.Builder(this, NotificationChannelSpec.MEETING_RECORDER.channelId)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(title)
-            .setContentText(body)
+            .setContentTitle(copy.notificationTitle)
+            .setContentText(copy.notificationBody)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -938,6 +1079,7 @@ class MeetingRecorderService : Service() {
 
     companion object {
         const val FOREGROUND_NOTIFICATION_ID: Int = 9_489
+        const val FOCUS_LOSS_ALERT_NOTIFICATION_ID: Int = 9_490
 
         const val ACTION_START = "com.shifamily.pocketagent.meeting.ACTION_START"
         const val ACTION_PAUSE = "com.shifamily.pocketagent.meeting.ACTION_PAUSE"
