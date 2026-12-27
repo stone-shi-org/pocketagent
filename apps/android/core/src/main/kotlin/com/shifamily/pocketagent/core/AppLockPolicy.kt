@@ -33,6 +33,55 @@ data class AppLockState(
     val isLocked: Boolean,
 )
 
+/**
+ * Closed allowlist of app-initiated `startActivityForResult` system flows that temporarily
+ * send the app to the background while waiting for a direct in-flow result.
+ *
+ * External/other-app handoffs (Chrome Custom Tabs, Share/Open-With, arbitrary intents)
+ * are intentionally excluded so they always lock normally.
+ */
+enum class ExpectedExternalActivityKind {
+    WEB_FILE_CHOOSER,
+    WEB_PERMISSION_PROMPT,
+    DOCUMENT_SCANNER,
+    SAF_SAVE_AS,
+    QUICK_CAPTURE_CAMERA,
+    QUICK_CAPTURE_PHOTO_PICKER,
+    PERMISSION_PROMPT,
+}
+
+/**
+ * Single-use, time-limited lease for a specific app-initiated system activity launch.
+ *
+ * Strictly scoped to suppressing ONE `ON_STOP` background lock while awaiting the direct
+ * `ActivityResult` callback for [token]. Never bypasses App Lock once locked, expired,
+ * interrupted by an external intent, or resumed without delivering the result.
+ */
+data class ExpectedExternalActivityLease(
+    val token: String,
+    val kind: ExpectedExternalActivityKind,
+    val issuedAtMs: Long,
+    val expiresAtMs: Long,
+    val consumedOnBackground: Boolean = false,
+) {
+    fun isExpiredAt(nowMs: Long): Boolean = nowMs >= expiresAtMs || nowMs < issuedAtMs
+}
+
+/** Immutable holder for at most one active [ExpectedExternalActivityLease]. */
+data class ExpectedExternalActivityState(
+    val activeLease: ExpectedExternalActivityLease? = null,
+) {
+    companion object {
+        val NONE = ExpectedExternalActivityState(null)
+    }
+}
+
+/** Outcome of evaluating App Lock at a lifecycle boundary with an expected external activity. */
+data class ExpectedActivityLockDecision(
+    val shouldLock: Boolean,
+    val nextState: ExpectedExternalActivityState,
+)
+
 /** A launch/navigation event received while App Lock was active, held until unlock. */
 sealed class DeferredUnlockEvent {
     data class DeepLink(val link: PocketAgentDeepLink) : DeferredUnlockEvent()
@@ -276,6 +325,165 @@ object AppLockPolicy {
     }
 
     fun shouldLockOnBackground(isEnabled: Boolean): Boolean = isEnabled
+
+    const val DEFAULT_EXPECTED_ACTIVITY_TTL_MS: Long = 120_000L
+    const val MIN_EXPECTED_ACTIVITY_TTL_MS: Long = 1_000L
+    const val MAX_EXPECTED_ACTIVITY_TTL_MS: Long = 300_000L
+
+    /**
+     * Issues a single-use, time-limited [ExpectedExternalActivityLease] strictly when the app
+     * is currently unlocked and App Lock is enabled. Returns [ExpectedExternalActivityState.NONE]
+     * if already locked, disabled, or [token] is blank so the lock can never be weakened.
+     */
+    fun beginExpectedExternalActivity(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        kind: ExpectedExternalActivityKind,
+        token: String,
+        nowMs: Long,
+        ttlMs: Long = DEFAULT_EXPECTED_ACTIVITY_TTL_MS,
+    ): ExpectedExternalActivityState {
+        if (!isEnabled || isLocked || token.isBlank()) {
+            return ExpectedExternalActivityState.NONE
+        }
+        val boundedTtl = ttlMs.coerceIn(MIN_EXPECTED_ACTIVITY_TTL_MS, MAX_EXPECTED_ACTIVITY_TTL_MS)
+        return ExpectedExternalActivityState(
+            activeLease = ExpectedExternalActivityLease(
+                token = token,
+                kind = kind,
+                issuedAtMs = nowMs,
+                expiresAtMs = nowMs + boundedTtl,
+                consumedOnBackground = false,
+            ),
+        )
+    }
+
+    /**
+     * Evaluates `ProcessLifecycleOwner.ON_STOP` against an optional single-use expected activity lease.
+     *
+     * Suppresses background lock ONLY once for an unexpired, unconsumed lease issued while unlocked.
+     * Any second background transition, expired lease, or missing lease locks immediately.
+     */
+    fun evaluateBackgroundLock(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+        nowMs: Long,
+    ): ExpectedActivityLockDecision {
+        if (!isEnabled) {
+            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+        }
+        if (isLocked) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        val lease = expectedActivity.activeLease
+            ?: return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+
+        if (lease.consumedOnBackground || lease.isExpiredAt(nowMs)) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        return ExpectedActivityLockDecision(
+            shouldLock = false,
+            nextState = ExpectedExternalActivityState(lease.copy(consumedOnBackground = true)),
+        )
+    }
+
+    /**
+     * Evaluates `ProcessLifecycleOwner.ON_START` when returning to the foreground.
+     *
+     * If a background-consumed lease expired while the app was away, locks immediately BEFORE
+     * any `ActivityResultCallback` executes so stale results are discarded under lock.
+     */
+    fun evaluateForegroundReturn(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+        nowMs: Long,
+    ): ExpectedActivityLockDecision {
+        if (!isEnabled) {
+            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+        }
+        if (isLocked) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        val lease = expectedActivity.activeLease
+            ?: return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+
+        if (lease.isExpiredAt(nowMs)) {
+            return ExpectedActivityLockDecision(
+                shouldLock = lease.consumedOnBackground,
+                nextState = ExpectedExternalActivityState.NONE,
+            )
+        }
+        return ExpectedActivityLockDecision(shouldLock = false, nextState = expectedActivity)
+    }
+
+    /**
+     * Consumes a single-use lease when its matching `ActivityResultCallback` runs (or launch fails).
+     * Non-matching tokens leave the state unchanged.
+     */
+    fun consumeExpectedExternalActivity(
+        expectedActivity: ExpectedExternalActivityState,
+        token: String?,
+    ): ExpectedExternalActivityState {
+        val lease = expectedActivity.activeLease ?: return ExpectedExternalActivityState.NONE
+        if (token == null || lease.token != token) return expectedActivity
+        return ExpectedExternalActivityState.NONE
+    }
+
+    /**
+     * Evaluates `Activity.onResume()` after Android's synchronous `deliverResults` phase.
+     *
+     * If a lease was consumed on background (`ON_STOP`) and STILL remains unconsumed at `onResume()`,
+     * the user returned to PocketAgent without completing the expected ActivityResult — lock immediately.
+     */
+    fun evaluateResumeWithoutExpectedResult(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+        nowMs: Long,
+    ): ExpectedActivityLockDecision {
+        if (!isEnabled) {
+            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+        }
+        if (isLocked) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        val lease = expectedActivity.activeLease
+            ?: return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+
+        if (lease.consumedOnBackground) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        if (lease.isExpiredAt(nowMs)) {
+            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+        }
+        return ExpectedActivityLockDecision(shouldLock = false, nextState = expectedActivity)
+    }
+
+    /**
+     * Evaluates an unexpected external intent (`onNewIntent` from launcher, notification tap,
+     * deep link, or app shortcut). Never allows an external trigger to ride on an in-flight
+     * expected-activity lease.
+     */
+    fun evaluateUnexpectedExternalIntent(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+    ): ExpectedActivityLockDecision {
+        if (!isEnabled) {
+            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+        }
+        if (isLocked) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        val lease = expectedActivity.activeLease
+        val mustLock = lease != null && lease.consumedOnBackground
+        return ExpectedActivityLockDecision(
+            shouldLock = mustLock,
+            nextState = ExpectedExternalActivityState.NONE,
+        )
+    }
 
     /**
      * Ensures `WindowManager.LayoutParams.FLAG_SECURE` is active whenever App Lock is locked

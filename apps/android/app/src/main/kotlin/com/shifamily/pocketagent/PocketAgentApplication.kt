@@ -288,12 +288,12 @@ class PocketAgentApplication : Application() {
             object : DefaultLifecycleObserver {
                 override fun onStop(owner: LifecycleOwner) {
                     keepAwakeManager.setBackgrounded(true)
-                    appLockManager.lockIfEnabled()
+                    appLockManager.onAppBackgrounded()
                 }
 
                 override fun onStart(owner: LifecycleOwner) {
                     keepAwakeManager.setBackgrounded(false)
-                    appLockManager.refreshAvailability()
+                    appLockManager.onAppForegrounded()
                     captureQueueCoordinator.onAppForeground()
                     offlineNotesCoordinator.onAppForeground(isLocked = appLockManager.isLocked)
                     if (!appLockManager.isLocked) {

@@ -7,7 +7,6 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -98,6 +97,8 @@ import com.shifamily.pocketagent.core.CaptureDestinationPolicy
 import com.shifamily.pocketagent.core.CaptureHostOption
 import com.shifamily.pocketagent.core.CaptureSubmissionBlocker
 import com.shifamily.pocketagent.core.CaptureSubmissionInput
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.core.CaptureSubmissionValidation
 import com.shifamily.pocketagent.core.CaptureVaultOption
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
@@ -367,7 +368,8 @@ fun NativeQuickCaptureSheet(
 
     // ---- Activity Result Launchers: Audio Permission, Photo Picker, Camera, ML Kit Scanner ----
 
-    val micPermissionLauncher = rememberLauncherForActivityResult(
+    val micPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted && !isLocked) {
@@ -377,7 +379,8 @@ fun NativeQuickCaptureSheet(
         }
     }
 
-    val dictationPermissionLauncher = rememberLauncherForActivityResult(
+    val dictationPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted && !isLocked) {
@@ -388,10 +391,11 @@ fun NativeQuickCaptureSheet(
         }
     }
 
-    val photoPickerLauncher = rememberLauncherForActivityResult(
+    val photoPickerLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.QUICK_CAPTURE_PHOTO_PICKER,
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = SharePayloadExtractor.MAX_ATTACHMENTS),
     ) { uris ->
-        if (uris.isEmpty() || isLocked) return@rememberLauncherForActivityResult
+        if (uris.isEmpty() || isLocked) return@rememberAppLockAwareLauncherForActivityResult
         scope.launch {
             val slots = CaptureDestinationPolicy.remainingAttachmentSlots(
                 stagedFileCount = attachments.size,
@@ -419,12 +423,13 @@ fun NativeQuickCaptureSheet(
         }
     }
 
-    val takePictureLauncher = rememberLauncherForActivityResult(
+    val takePictureLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.QUICK_CAPTURE_CAMERA,
         contract = ActivityResultContracts.TakePicture(),
     ) { captured ->
         val tempFile = pendingCameraTempFile
         pendingCameraTempFile = null
-        if (tempFile == null) return@rememberLauncherForActivityResult
+        if (tempFile == null) return@rememberAppLockAwareLauncherForActivityResult
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
@@ -599,7 +604,14 @@ fun NativeQuickCaptureSheet(
             )
             wipePendingCameraTemp()
             pendingCameraTempFile = tempFile
-            takePictureLauncher.launch(contentUri)
+            if (!takePictureLauncher.launch(contentUri)) {
+                pendingCameraTempFile = null
+                try {
+                    tempFile.delete()
+                } catch (_: Exception) {
+                }
+                errorMessage = "Could not launch the camera on this device."
+            }
         } catch (_: Exception) {
             try {
                 tempFile.delete()

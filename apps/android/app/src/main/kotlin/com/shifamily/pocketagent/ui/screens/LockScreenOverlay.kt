@@ -27,6 +27,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -59,6 +62,10 @@ fun LockScreenOverlay(
                 indication = null,
                 onClick = {},
             )
+            .semantics {
+                paneTitle = "PocketAgent Lock Screen"
+                isTraversalGroup = true
+            }
             .testTag("lock.screen"),
         contentAlignment = Alignment.Center,
     ) {

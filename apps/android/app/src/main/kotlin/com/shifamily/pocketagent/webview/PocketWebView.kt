@@ -1,5 +1,6 @@
 package com.shifamily.pocketagent.webview
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -18,8 +19,10 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -38,6 +41,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
@@ -82,6 +86,7 @@ import com.shifamily.pocketagent.core.NetworkChangeEventPayload
 import com.shifamily.pocketagent.core.OfflineNotesResyncEventPayload
 import com.shifamily.pocketagent.core.OfflineNotesResyncReason
 import com.shifamily.pocketagent.core.Origin
+import com.shifamily.pocketagent.core.OriginCookieExpiryPlanner
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackDecision
@@ -92,6 +97,10 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.TerminalPinchQuantizer
 import com.shifamily.pocketagent.core.TerminalZoomEventPayload
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
+import com.shifamily.pocketagent.core.WebFileChooserMimePolicy
+import com.shifamily.pocketagent.core.WebMediaPermissionDecision
+import com.shifamily.pocketagent.core.WebMediaPermissionPolicy
+import com.shifamily.pocketagent.core.WebMediaResource
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import kotlinx.serialization.encodeToString
@@ -153,6 +162,8 @@ class PocketWebViewController(
         mimeType: String,
     ) -> Unit = { _, _, _, _ -> },
     private val onVisitedUrl: (profileId: String, url: String) -> Unit = { _, _ -> },
+    private val onLaunchFileChooser: ((intent: Intent, onResult: (Array<Uri>?) -> Unit) -> Boolean)? = null,
+    private val onRequestMediaPermissions: ((permissions: Array<String>, onResult: (Map<String, Boolean>) -> Unit) -> Boolean)? = null,
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -183,6 +194,9 @@ class PocketWebViewController(
     private var pendingOfflineNotesResyncReason: OfflineNotesResyncReason? = null
     private var pendingNetworkChange: NetworkChangeEventPayload? = null
     private var pendingNavigateRequest: PendingNavigateRequest? = null
+    private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingWebPermissionAllowedResources: Set<WebMediaResource> = emptySet()
     private val terminalPinchQuantizer = TerminalPinchQuantizer()
     private var isTerminalPinchInProgress: Boolean = false
     private var consumedMultiTouchGesture: Boolean = false
@@ -305,6 +319,13 @@ class PocketWebViewController(
             webChromeClient = PocketWebChromeClient()
             setOnTouchListener { _, event -> handleWebViewTouch(event) }
             addOnLayoutChangeListener(layoutChangeListener)
+
+            if (isLockedProvider()) {
+                visibility = View.INVISIBLE
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                isFocusable = false
+                isFocusableInTouchMode = false
+            }
         }
     }
 
@@ -332,6 +353,8 @@ class PocketWebViewController(
         val desiredOrigin = guard?.allowedOrigin?.serialized
         val bridgeOriginChanged = installedBridgeProfileId != profile.id || installedBridgeOrigin != desiredOrigin
         if (bridgeOriginChanged) {
+            completePendingFileChooser(null)
+            cancelPendingWebPermissionRequest()
             // Only (re-)register WebMessageListener and DocumentStartJavaScript when the profile
             // or allowed origin actually changes. Removing/re-adding them mid-navigation on posture
             // updates triggers a Chromium WebView native crash (OriginMatcher / JsCommunicationHost).
@@ -406,12 +429,20 @@ class PocketWebViewController(
         webView.clearCache(true)
     }
 
-    fun clearSessionCookiesAndState() {
-        if (isDestroyed) return
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
-        webView.clearCache(true)
-        webView.clearHistory()
+    /**
+     * Expires cookies strictly for [origin] in Chromium's [CookieManager] without calling
+     * `removeAllCookies` (so other saved PocketAgent servers remain signed in).
+     */
+    fun clearSessionCookiesForOrigin(
+        origin: Origin,
+        profileUrlString: String? = null,
+        clearWebViewHistoryAndCache: Boolean = true,
+    ) {
+        expireCookiesForOrigin(origin = origin, profileUrlString = profileUrlString)
+        if (!isDestroyed && clearWebViewHistoryAndCache) {
+            webView.clearCache(true)
+            webView.clearHistory()
+        }
     }
 
     fun flushCookies() {
@@ -1192,17 +1223,27 @@ class PocketWebViewController(
         webView.onResume()
     }
 
-    /** Prevents hardware keystrokes or focus from leaking into the hidden WebView while locked. */
+    /**
+     * Hides the WebView completely from TalkBack/accessibility services, focus traversal,
+     * and visual rendering while locked (preserving live DOM/WebSocket state), and restores
+     * it cleanly upon unlock.
+     */
     fun setLockedMode(locked: Boolean) {
         if (isDestroyed) return
         if (locked) {
             shellState.isTerminalFocused = false
             pendingNavigateRequest = null
             cancelActiveTerminalPinch()
+            completePendingFileChooser(null)
+            cancelPendingWebPermissionRequest()
+            webView.visibility = View.INVISIBLE
+            webView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             webView.clearFocus()
             webView.isFocusable = false
             webView.isFocusableInTouchMode = false
         } else {
+            webView.visibility = View.VISIBLE
+            webView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             webView.isFocusable = true
             webView.isFocusableInTouchMode = true
             flushPendingSpotlightResyncIfNeeded()
@@ -1216,6 +1257,8 @@ class PocketWebViewController(
     fun destroy() {
         if (isDestroyed) return
         isDestroyed = true
+        completePendingFileChooser(null)
+        cancelPendingWebPermissionRequest()
         cancelInitialPaintTimers()
         cancelActiveTerminalPinch()
         pendingNetworkChange = null
@@ -1229,6 +1272,40 @@ class PocketWebViewController(
         webView.stopLoading()
         webView.destroy()
     }
+
+    private fun completePendingFileChooser(uris: Array<Uri>?) {
+        val callback = pendingFilePathCallback ?: return
+        pendingFilePathCallback = null
+        try {
+            callback.onReceiveValue(uris)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelPendingWebPermissionRequest() {
+        val request = pendingWebPermissionRequest ?: return
+        pendingWebPermissionRequest = null
+        pendingWebPermissionAllowedResources = emptySet()
+        try {
+            request.deny()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun hasAndroidPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun toWebKitPermissionResources(resources: Set<WebMediaResource>): Array<String> =
+        buildList {
+            if (WebMediaResource.AUDIO in resources) add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+            if (WebMediaResource.VIDEO in resources) add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+        }.toTypedArray()
+
+    private fun toAndroidRuntimePermissions(resources: Set<WebMediaResource>): Array<String> =
+        buildList {
+            if (WebMediaResource.AUDIO in resources) add(Manifest.permission.RECORD_AUDIO)
+            if (WebMediaResource.VIDEO in resources) add(Manifest.permission.CAMERA)
+        }.toTypedArray()
 
     private fun applyThemeSurface(payload: ThemeSurfacePayload) {
         if (shellState.themeSurface != payload) {
@@ -1730,21 +1807,179 @@ class PocketWebViewController(
             }
         }
 
+        override fun onShowFileChooser(
+            webView: WebView,
+            filePathCallback: ValueCallback<Array<Uri>>,
+            fileChooserParams: FileChooserParams,
+        ): Boolean {
+            val guard = activeOriginGuard
+            val launcher = onLaunchFileChooser
+            if (isDestroyed ||
+                isLockedProvider() ||
+                launcher == null ||
+                guard == null ||
+                !guard.isAllowed(webView.url, isMainFrame = true)
+            ) {
+                try {
+                    filePathCallback.onReceiveValue(null)
+                } catch (_: Throwable) {
+                }
+                return true
+            }
+
+            // Guarantee single-completion if an older chooser callback was somehow left dangling.
+            completePendingFileChooser(null)
+            pendingFilePathCallback = filePathCallback
+
+            val mimeSpec = WebFileChooserMimePolicy.resolve(
+                rawAcceptTypes = fileChooserParams.acceptTypes?.toList().orEmpty(),
+                extensionResolver = { ext ->
+                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                },
+            )
+            val allowMultiple = fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = mimeSpec.primaryType
+                if (mimeSpec.extraMimeTypes.isNotEmpty()) {
+                    putExtra(Intent.EXTRA_MIME_TYPES, mimeSpec.extraMimeTypes.toTypedArray())
+                }
+                if (allowMultiple) {
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+            }
+
+            val launched = try {
+                launcher(intent) { uris ->
+                    if (isDestroyed || isLockedProvider()) {
+                        completePendingFileChooser(null)
+                    } else {
+                        completePendingFileChooser(uris)
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            if (!launched) {
+                completePendingFileChooser(null)
+            }
+            return true
+        }
+
         override fun onPermissionRequest(request: PermissionRequest) {
             val guard = activeOriginGuard
             val originStr = request.origin?.toString()
-            val allowedResources = request.resources.filter {
-                it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
-                    it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
+            val requestedMedia = buildSet {
+                for (res in request.resources) {
+                    when (res) {
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> add(WebMediaResource.AUDIO)
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> add(WebMediaResource.VIDEO)
+                    }
+                }
             }
-            if (guard != null &&
-                !isLockedProvider() &&
-                allowedResources.isNotEmpty() &&
+            val originAllowed = !isDestroyed &&
+                guard != null &&
                 guard.isAllowedOriginString(originStr, isMainFrame = true, frameUrl = webView.url)
+
+            when (
+                val decision = WebMediaPermissionPolicy.evaluateInitial(
+                    requestedResources = requestedMedia,
+                    isLocked = isLockedProvider(),
+                    isOriginAllowed = originAllowed,
+                    hasRecordAudioPermission = hasAndroidPermission(Manifest.permission.RECORD_AUDIO),
+                    hasCameraPermission = hasAndroidPermission(Manifest.permission.CAMERA),
+                )
             ) {
-                request.grant(allowedResources.toTypedArray())
-            } else {
-                request.deny()
+                WebMediaPermissionDecision.Deny -> {
+                    try {
+                        request.deny()
+                    } catch (_: Exception) {
+                    }
+                }
+
+                is WebMediaPermissionDecision.GrantNow -> {
+                    try {
+                        request.grant(toWebKitPermissionResources(decision.resources))
+                    } catch (_: Exception) {
+                    }
+                }
+
+                is WebMediaPermissionDecision.RequestRuntimePermissions -> {
+                    val permRequester = onRequestMediaPermissions
+                    if (permRequester == null) {
+                        val alreadyGranted = WebMediaPermissionPolicy.resolveAfterRuntimePrompt(
+                            requestedResources = decision.requestedAllowedResources,
+                            isLocked = isLockedProvider(),
+                            isOriginAllowed = originAllowed,
+                            hasRecordAudioPermission = hasAndroidPermission(Manifest.permission.RECORD_AUDIO),
+                            hasCameraPermission = hasAndroidPermission(Manifest.permission.CAMERA),
+                        )
+                        try {
+                            if (alreadyGranted.isNotEmpty()) {
+                                request.grant(toWebKitPermissionResources(alreadyGranted))
+                            } else {
+                                request.deny()
+                            }
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
+
+                    cancelPendingWebPermissionRequest()
+                    pendingWebPermissionRequest = request
+                    pendingWebPermissionAllowedResources = decision.requestedAllowedResources
+                    val androidPerms = toAndroidRuntimePermissions(decision.missingResources)
+
+                    val launched = try {
+                        permRequester(androidPerms) { grantMap ->
+                            if (pendingWebPermissionRequest !== request) return@permRequester
+                            pendingWebPermissionRequest = null
+                            val requestedSet = pendingWebPermissionAllowedResources
+                            pendingWebPermissionAllowedResources = emptySet()
+
+                            val liveGuard = activeOriginGuard
+                            val stillAllowedOrigin = !isDestroyed &&
+                                liveGuard != null &&
+                                liveGuard.isAllowedOriginString(
+                                    request.origin?.toString(),
+                                    isMainFrame = true,
+                                    frameUrl = webView.url,
+                                )
+                            val hasAudio = hasAndroidPermission(Manifest.permission.RECORD_AUDIO) ||
+                                grantMap[Manifest.permission.RECORD_AUDIO] == true
+                            val hasCamera = hasAndroidPermission(Manifest.permission.CAMERA) ||
+                                grantMap[Manifest.permission.CAMERA] == true
+
+                            val grantedResources = WebMediaPermissionPolicy.resolveAfterRuntimePrompt(
+                                requestedResources = requestedSet,
+                                isLocked = isLockedProvider(),
+                                isOriginAllowed = stillAllowedOrigin,
+                                hasRecordAudioPermission = hasAudio,
+                                hasCameraPermission = hasCamera,
+                            )
+                            try {
+                                if (grantedResources.isNotEmpty()) {
+                                    request.grant(toWebKitPermissionResources(grantedResources))
+                                } else {
+                                    request.deny()
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!launched && pendingWebPermissionRequest === request) {
+                        cancelPendingWebPermissionRequest()
+                    }
+                }
+            }
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+            if (pendingWebPermissionRequest === request) {
+                pendingWebPermissionRequest = null
+                pendingWebPermissionAllowedResources = emptySet()
             }
         }
 
@@ -1868,6 +2103,33 @@ class PocketWebViewController(
 
         @Volatile
         private var webContentsDebuggingEnabled: Boolean = false
+
+        /**
+         * Expires cookies strictly for [origin] in Chromium's [CookieManager] without calling
+         * `removeAllCookies`, preserving authenticated sessions on all other saved servers.
+         */
+        fun expireCookiesForOrigin(origin: Origin, profileUrlString: String? = null) {
+            try {
+                val cm = CookieManager.getInstance()
+                val rawOrigin = cm.getCookie(origin.serialized)
+                val rawProfile = profileUrlString
+                    ?.takeIf { it.isNotBlank() && it != origin.serialized }
+                    ?.let { cm.getCookie(it) }
+                val combinedRaw = listOfNotNull(rawOrigin, rawProfile)
+                    .filter { it.isNotBlank() }
+                    .joinToString("; ")
+                val plan = OriginCookieExpiryPlanner.buildExpiryPlan(
+                    origin = origin,
+                    rawCookieHeader = combinedRaw.ifBlank { null },
+                    profileUrlString = profileUrlString,
+                )
+                for (header in plan.setCookieHeaders) {
+                    cm.setCookie(plan.targetUrl, header)
+                }
+                cm.flush()
+            } catch (_: Exception) {
+            }
+        }
     }
 }
 

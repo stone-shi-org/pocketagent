@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.webkit.CookieManager
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -93,6 +92,7 @@ import com.shifamily.pocketagent.core.DeviceAuthClient
 import com.shifamily.pocketagent.core.DeviceAuthPairingState
 import com.shifamily.pocketagent.core.DeviceAuthPairingStateMachine
 import com.shifamily.pocketagent.core.DeviceAuthSessionCookie
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.HealthProbeClient
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.HealthProbeResult
@@ -116,6 +116,7 @@ import com.shifamily.pocketagent.network.NsdBrowserStatus
 import com.shifamily.pocketagent.network.NsdBrowserUiState
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.onboarding.QRPairingScannerScreen
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -180,7 +181,8 @@ fun ServerOnboardingScreen(
     var hasLocalNetworkPermission by remember(context, isEditing) {
         mutableStateOf(hasLocalNetworkDiscoveryPermission(context))
     }
-    val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
+    val localNetworkPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasLocalNetworkPermission = granted || hasLocalNetworkDiscoveryPermission(context)

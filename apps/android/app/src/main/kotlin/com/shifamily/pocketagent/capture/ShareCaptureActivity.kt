@@ -111,6 +111,8 @@ class ShareCaptureActivity : AppCompatActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        // Never let an external Share target entry ride on an in-flight expected-external-activity lease.
+        app.appLockManager.onUnexpectedExternalIntent()
         incomingIntentState.value = intent
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
 
@@ -150,12 +152,13 @@ class ShareCaptureActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        app.appLockManager.onUnexpectedExternalIntent()
         incomingIntentState.value = intent
     }
 
     override fun onResume() {
         super.onResume()
-        app.appLockManager.refreshAvailability()
+        app.appLockManager.onActivityResumed()
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
     }
 

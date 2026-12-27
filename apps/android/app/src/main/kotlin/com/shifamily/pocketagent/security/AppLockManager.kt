@@ -1,6 +1,7 @@
 package com.shifamily.pocketagent.security
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -8,10 +9,13 @@ import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.core.AppLockAuthRequirement
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AppLockState
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
+import com.shifamily.pocketagent.core.ExpectedExternalActivityState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 data class AppLockUiState(
@@ -34,11 +38,20 @@ data class AppLockUiState(
  * - Locks automatically when the app moves to background while enabled, invalidating any
  *   in-flight prompt via a monotonic generation counter so a backgrounded disable prompt
  *   can never complete on return.
+ * - Tracks a narrow, single-use, time-limited [ExpectedExternalActivityState] lease for
+ *   app-initiated `startActivityForResult` system flows (file chooser, ML Kit scanner,
+ *   SAF Save As, Quick Capture camera/photo picker, runtime permission dialogs) via
+ *   [AppLockPolicy], never weakening App Lock for external triggers or expired returns.
  */
-class AppLockManager(context: Context) {
+class AppLockManager(
+    context: Context,
+    private val elapsedRealtimeClockMs: () -> Long = { SystemClock.elapsedRealtime() },
+) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val promptGeneration = AtomicLong(0L)
+    private val leaseLock = Any()
+    private var expectedExternalActivity: ExpectedExternalActivityState = ExpectedExternalActivityState.NONE
 
     private val _uiState: MutableStateFlow<AppLockUiState>
     val uiState: StateFlow<AppLockUiState>
@@ -80,10 +93,143 @@ class AppLockManager(context: Context) {
     }
 
     /**
-     * Locks immediately when App Lock is enabled and invalidates any in-flight prompt.
-     * Called when the application moves to the background or when the user taps "Lock Now".
+     * Begins a single-use, time-limited expected-external-activity lease strictly for an
+     * app-initiated `startActivityForResult` flow while unlocked. Returns the single-use
+     * token (or `null` if locked or App Lock is disabled).
+     */
+    fun beginExpectedExternalActivity(
+        kind: ExpectedExternalActivityKind,
+        ttlMs: Long = AppLockPolicy.DEFAULT_EXPECTED_ACTIVITY_TTL_MS,
+    ): String? = synchronized(leaseLock) {
+        val current = _uiState.value
+        val token = UUID.randomUUID().toString()
+        val next = AppLockPolicy.beginExpectedExternalActivity(
+            isEnabled = current.isEnabled,
+            isLocked = current.isLocked,
+            kind = kind,
+            token = token,
+            nowMs = elapsedRealtimeClockMs(),
+            ttlMs = ttlMs,
+        )
+        expectedExternalActivity = next
+        next.activeLease?.token
+    }
+
+    /**
+     * Consumes the single-use lease once the matching `ActivityResultCallback` fires (or
+     * if launching the external activity throws).
+     */
+    fun consumeExpectedExternalActivity(token: String?) = synchronized(leaseLock) {
+        expectedExternalActivity = AppLockPolicy.consumeExpectedExternalActivity(
+            expectedActivity = expectedExternalActivity,
+            token = token,
+        )
+    }
+
+    /**
+     * Called from `ProcessLifecycleOwner.ON_STOP`. Locks unless a valid, unexpired,
+     * unconsumed app-initiated external-activity lease exists (in which case that lease
+     * is marked consumed on background so it can never be reused).
+     */
+    fun onAppBackgrounded() {
+        val shouldLock = synchronized(leaseLock) {
+            val current = _uiState.value
+            val decision = AppLockPolicy.evaluateBackgroundLock(
+                isEnabled = current.isEnabled,
+                isLocked = current.isLocked,
+                expectedActivity = expectedExternalActivity,
+                nowMs = elapsedRealtimeClockMs(),
+            )
+            expectedExternalActivity = decision.nextState
+            decision.shouldLock
+        }
+        if (shouldLock) {
+            engageLockInternal()
+        }
+    }
+
+    /**
+     * Called from `ProcessLifecycleOwner.ON_START` before `ActivityResultCallback`s run.
+     * If a background-consumed lease expired while away, locks immediately before any
+     * returned scan/file/camera result can be processed.
+     */
+    fun onAppForegrounded() {
+        val shouldLock = synchronized(leaseLock) {
+            val current = _uiState.value
+            val decision = AppLockPolicy.evaluateForegroundReturn(
+                isEnabled = current.isEnabled,
+                isLocked = current.isLocked,
+                expectedActivity = expectedExternalActivity,
+                nowMs = elapsedRealtimeClockMs(),
+            )
+            expectedExternalActivity = decision.nextState
+            decision.shouldLock
+        }
+        if (shouldLock) {
+            engageLockInternal()
+        }
+        refreshAvailability()
+    }
+
+    /**
+     * Called from `Activity.onResume()` (strictly AFTER Android delivers pending
+     * `ActivityResult`s). If a background-consumed lease was NOT consumed by an expected
+     * `ActivityResultCallback`, locks immediately.
+     */
+    fun onActivityResumed() {
+        val shouldLock = synchronized(leaseLock) {
+            val current = _uiState.value
+            val decision = AppLockPolicy.evaluateResumeWithoutExpectedResult(
+                isEnabled = current.isEnabled,
+                isLocked = current.isLocked,
+                expectedActivity = expectedExternalActivity,
+                nowMs = elapsedRealtimeClockMs(),
+            )
+            expectedExternalActivity = decision.nextState
+            decision.shouldLock
+        }
+        if (shouldLock) {
+            engageLockInternal()
+        }
+        refreshAvailability()
+    }
+
+    /**
+     * Called when an external intent arrives (`onNewIntent`: launcher, deep link, shortcut,
+     * notification tap). Never allows an external trigger to bypass App Lock via an in-flight
+     * expected-activity lease.
+     */
+    fun onUnexpectedExternalIntent() {
+        val shouldLock = synchronized(leaseLock) {
+            val current = _uiState.value
+            val decision = AppLockPolicy.evaluateUnexpectedExternalIntent(
+                isEnabled = current.isEnabled,
+                isLocked = current.isLocked,
+                expectedActivity = expectedExternalActivity,
+            )
+            expectedExternalActivity = decision.nextState
+            decision.shouldLock
+        }
+        if (shouldLock) {
+            engageLockInternal()
+        }
+    }
+
+    /**
+     * Locks immediately whenever App Lock is enabled, clearing any expected-activity lease
+     * and invalidating any in-flight BiometricPrompt. Used by explicit "Lock Now" actions,
+     * keyboard shortcuts (`Ctrl+Shift+L`), and tests.
      */
     fun lockIfEnabled() {
+        val current = _uiState.value
+        if (!AppLockPolicy.shouldLockOnBackground(current.isEnabled)) return
+        synchronized(leaseLock) {
+            expectedExternalActivity = ExpectedExternalActivityState.NONE
+        }
+        engageLockInternal()
+    }
+
+    private fun engageLockInternal() {
         val current = _uiState.value
         if (!AppLockPolicy.shouldLockOnBackground(current.isEnabled)) return
         promptGeneration.incrementAndGet()
@@ -120,6 +266,9 @@ class AppLockManager(context: Context) {
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     if (promptGeneration.get() != generation) return
+                    synchronized(leaseLock) {
+                        expectedExternalActivity = ExpectedExternalActivityState.NONE
+                    }
                     _uiState.update {
                         it.copy(
                             isLocked = false,
@@ -209,6 +358,9 @@ class AppLockManager(context: Context) {
                     )
                     if (stillValid && next.isEnabled != after.isEnabled) {
                         prefs.edit().putBoolean(KEY_ENABLED, next.isEnabled).apply()
+                    }
+                    synchronized(leaseLock) {
+                        expectedExternalActivity = ExpectedExternalActivityState.NONE
                     }
                     _uiState.update {
                         it.copy(

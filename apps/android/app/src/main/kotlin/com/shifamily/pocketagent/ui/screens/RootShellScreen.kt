@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -57,12 +56,15 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -92,6 +94,7 @@ import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.DropEligibilityPolicy
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.LastRouteStore
@@ -117,6 +120,7 @@ import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeVoiceMode
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.Origin
+import com.shifamily.pocketagent.core.OriginCookieExpiryPlanner
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PiPRemoteActionEffect
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
@@ -172,6 +176,9 @@ import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
+import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
@@ -390,7 +397,8 @@ fun RootShellScreen(
         activeLiveTextRequest != null
     val latestHasNativeModal by rememberUpdatedState(hasNativeModalNow)
 
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+    val notificationPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         localNotificationManager.onPermissionResult(granted)
@@ -402,7 +410,8 @@ fun RootShellScreen(
         }
     }
 
-    val safCreateDocLauncher = rememberLauncherForActivityResult(
+    val safCreateDocLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.SAF_SAVE_AS,
         contract = CreateDocumentWithMimeContract(),
     ) { destUri ->
         val source = pendingSafSource
@@ -416,6 +425,11 @@ fun RootShellScreen(
             )
         }
     }
+
+    val webFileChooserLauncher = rememberWebViewFileChooserLauncher(
+        isLockedProvider = { appLockManager.isLocked },
+    )
+    val webMediaPermissionLauncher = rememberWebViewMediaPermissionLauncher()
 
     fun requestPostNotificationsOnce() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -952,6 +966,12 @@ fun RootShellScreen(
                     loadedProfile.origin?.let { sessionCookieMirror.syncFromCookieManager(it) }
                     nativePushCoordinator.onActiveProfileChanged(loadedProfile)
                 }
+            },
+            onLaunchFileChooser = { intent, callback ->
+                webFileChooserLauncher.launch(intent, callback)
+            },
+            onRequestMediaPermissions = { permissions, callback ->
+                webMediaPermissionLauncher.request(permissions, callback)
             },
             onBridgeMessage = { message ->
                 when (message) {
@@ -1858,7 +1878,16 @@ fun RootShellScreen(
                     .fillMaxSize()
                     .statusBarsPadding()
                     .navigationBarsPadding()
-                    .imePadding(),
+                    .imePadding()
+                    .then(
+                        if (appLockState.isLocked) {
+                            Modifier
+                                .alpha(0f)
+                                .clearAndSetSemantics { hideFromAccessibility() }
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 // Expanded screens (tablet / unfolded fold): persistent Material 3 NavigationRail
                 AnimatedVisibility(
@@ -2200,7 +2229,9 @@ fun RootShellScreen(
                                 state = activeBanner,
                                 onSaveAsSaf = { completed ->
                                     pendingSafSource = completed
-                                    safCreateDocLauncher.launch(completed.filename to completed.mimeType)
+                                    if (!safCreateDocLauncher.launch(completed.filename to completed.mimeType)) {
+                                        pendingSafSource = null
+                                    }
                                 },
                                 onDismiss = { downloadManager.dismissBanner() },
                                 modifier = Modifier
@@ -2332,7 +2363,16 @@ fun RootShellScreen(
                                 toProfile = saved,
                                 isLocked = appLockManager.isLocked,
                             )
-                            controller.clearSessionCookiesAndState()
+                            val oldOrigin = activeOnboarding.profile.origin
+                            if (oldOrigin != null &&
+                                OriginCookieExpiryPlanner.shouldExpireOriginCookies(oldOrigin, store.profiles)
+                            ) {
+                                controller.clearSessionCookiesForOrigin(
+                                    origin = oldOrigin,
+                                    profileUrlString = activeOnboarding.profile.urlString,
+                                )
+                                sessionCookieMirror.clearOrigin(oldOrigin)
+                            }
                             lastRouteStore.clear(saved.id)
                             localNotificationManager.cancelAll()
                         }
@@ -2429,6 +2469,16 @@ fun RootShellScreen(
                     attentionInboxStore.handleServerDeleted()
                     offlineNotesCoordinator.handleServerDeleted(target)
                     store.delete(target.id)
+                    val deletedOrigin = target.origin
+                    if (deletedOrigin != null &&
+                        OriginCookieExpiryPlanner.shouldExpireOriginCookies(deletedOrigin, store.profiles)
+                    ) {
+                        PocketWebViewController.expireCookiesForOrigin(
+                            origin = deletedOrigin,
+                            profileUrlString = target.urlString,
+                        )
+                        sessionCookieMirror.clearOrigin(deletedOrigin)
+                    }
                     watchDataLayerBridge?.handleServerDeleted(
                         deletedProfile = target,
                         remainingActiveProfile = store.activeProfile,

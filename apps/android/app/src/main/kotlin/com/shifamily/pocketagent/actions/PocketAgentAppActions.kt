@@ -301,6 +301,10 @@ class PocketAgentAppActionsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // External App Actions / Tasker invocations must never ride on an in-flight
+        // expected-external-activity lease.
+        app.appLockManager.onUnexpectedExternalIntent()
+
         val incoming = intent
         val kind = HeadlessActionKind.fromActionName(incoming?.action)
         if (kind == HeadlessActionKind.OPEN_QUICK_CAPTURE) {

@@ -82,6 +82,8 @@ import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import com.shifamily.pocketagent.scanner.LiveTextScannerScreen
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
+import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
@@ -140,6 +142,10 @@ fun InAppWebSheet(
         activeInkRequest != null || activeQuickLookRequest != null || activeLiveTextRequest != null,
     )
     val hostActivity = context as? FragmentActivity
+    val webFileChooserLauncher = rememberWebViewFileChooserLauncher(
+        isLockedProvider = isLockedProvider,
+    )
+    val webMediaPermissionLauncher = rememberWebViewMediaPermissionLauncher()
     val documentScannerLauncher = if (hostActivity != null) {
         rememberDocumentScannerLauncher(
             activity = hostActivity,
@@ -173,6 +179,12 @@ fun InAppWebSheet(
             },
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { _, _ -> },
+            onLaunchFileChooser = { intent, callback ->
+                webFileChooserLauncher.launch(intent, callback)
+            },
+            onRequestMediaPermissions = { permissions, callback ->
+                webMediaPermissionLauncher.request(permissions, callback)
+            },
             onBridgeMessage = { message ->
                 if (message is BridgeMessage.OpenNativeInkSheet) {
                     val req = message.request

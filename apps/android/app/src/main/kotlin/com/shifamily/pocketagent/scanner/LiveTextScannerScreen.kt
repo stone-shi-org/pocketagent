@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.core.CameraSelector
@@ -93,6 +92,7 @@ import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.LiveTextCameraAuthStatus
 import com.shifamily.pocketagent.core.LiveTextDetectedBlock
 import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
@@ -104,6 +104,7 @@ import com.shifamily.pocketagent.core.LiveTextScanRequest
 import com.shifamily.pocketagent.core.LiveTextScanResultPayload
 import com.shifamily.pocketagent.core.LiveTextScannerPolicy
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import java.time.Instant
@@ -194,7 +195,8 @@ fun LiveTextScannerScreen(
         onComplete(payload)
     }
 
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+    val cameraPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         when (

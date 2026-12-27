@@ -140,6 +140,9 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        // Never let an external launcher/deep-link/notification trigger ride on an
+        // in-flight expected-external-activity lease.
+        app.appLockManager.onUnexpectedExternalIntent()
         handleIncomingIntent(intent)
     }
 
@@ -248,7 +251,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        app.appLockManager.refreshAvailability()
+        app.appLockManager.onActivityResumed()
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
         applyKeepScreenOn(app.keepAwakeManager.shouldKeepScreenOn)
         syncPictureInPictureParams(app.pipStatusCoordinator.state.value)

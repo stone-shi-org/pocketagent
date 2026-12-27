@@ -3,7 +3,6 @@ package com.shifamily.pocketagent.palette
 import android.Manifest
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -93,9 +92,11 @@ import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.CommandPaletteItemKind
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
@@ -147,10 +148,11 @@ fun CommandPaletteDialog(
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
 
-    val micPermissionLauncher = rememberLauncherForActivityResult(
+    val micPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        val rec = speechRecognizer ?: return@rememberLauncherForActivityResult
+        val rec = speechRecognizer ?: return@rememberAppLockAwareLauncherForActivityResult
         if (granted && !isLocked) {
             rec.start(isLocked = false, allowCloudFallback = false)
         } else {

@@ -12,7 +12,6 @@ import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.util.Base64
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -35,6 +34,8 @@ import com.shifamily.pocketagent.core.DocumentScanOutputFormat
 import com.shifamily.pocketagent.core.DocumentScanRequest
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DocumentScannerPolicy
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -55,7 +56,7 @@ class DocumentScannerLauncher(
     private val activity: FragmentActivity,
     private val scope: CoroutineScope,
     private val isLockedProvider: () -> Boolean,
-    private val launchIntentSender: (IntentSenderRequest) -> Unit,
+    private val launchIntentSender: (IntentSenderRequest) -> Boolean,
     private val onResult: (DocumentScanResultPayload) -> Unit,
 ) {
     private val appContext = activity.applicationContext
@@ -127,7 +128,16 @@ class DocumentScannerLauncher(
                         return@addOnSuccessListener
                     }
                     try {
-                        launchIntentSender(IntentSenderRequest.Builder(intentSender).build())
+                        val started = launchIntentSender(IntentSenderRequest.Builder(intentSender).build())
+                        if (!started) {
+                            activeRequest = null
+                            val reason = if (isLockedProvider()) {
+                                DocumentScanCancelReason.LOCKED
+                            } else {
+                                DocumentScanCancelReason.UNAVAILABLE
+                            }
+                            onResult(DocumentScanResultPayload.cancelled(request.requestId, reason))
+                        }
                     } catch (_: Throwable) {
                         activeRequest = null
                         onResult(
@@ -688,7 +698,8 @@ fun rememberDocumentScannerLauncher(
     val latestOnResult by rememberUpdatedState(onResult)
 
     var launcherRef: DocumentScannerLauncher? = remember { null }
-    val activityResultLauncher = rememberLauncherForActivityResult(
+    val activityResultLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.DOCUMENT_SCANNER,
         contract = ActivityResultContracts.StartIntentSenderForResult(),
     ) { activityResult ->
         launcherRef?.handleActivityResult(activityResult.resultCode, activityResult.data)

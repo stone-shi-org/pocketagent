@@ -1,13 +1,13 @@
 package com.shifamily.pocketagent
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
 import android.view.Menu
 import android.view.WindowManager
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -56,10 +56,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +82,7 @@ import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.DropEligibilityPolicy
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
@@ -131,6 +135,9 @@ import com.shifamily.pocketagent.palette.CommandPaletteDialog
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import com.shifamily.pocketagent.scanner.LiveTextScannerScreen
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
+import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
@@ -305,9 +312,15 @@ class BreakoutActivity : AppCompatActivity() {
         data.addAll(groups)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        app.appLockManager.onUnexpectedExternalIntent()
+    }
+
     override fun onResume() {
         super.onResume()
-        app.appLockManager.refreshAvailability()
+        app.appLockManager.onActivityResumed()
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
         applyKeepScreenOn(app.keepAwakeManager.shouldKeepScreenOn)
         webViewController?.onResume()
@@ -448,13 +461,15 @@ private fun BreakoutShellScreen(
             chromeStore.isVoiceModePresented,
     )
 
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+    val notificationPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         app.localNotificationManager.onPermissionResult(granted)
     }
 
-    val safCreateDocLauncher = rememberLauncherForActivityResult(
+    val safCreateDocLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.SAF_SAVE_AS,
         contract = CreateDocumentWithMimeContract(),
     ) { destUri ->
         val source = pendingSafSource
@@ -468,6 +483,11 @@ private fun BreakoutShellScreen(
             )
         }
     }
+
+    val webFileChooserLauncher = rememberWebViewFileChooserLauncher(
+        isLockedProvider = { app.appLockManager.isLocked },
+    )
+    val webMediaPermissionLauncher = rememberWebViewMediaPermissionLauncher()
 
     fun routeSecondaryNewWindow(urlString: String) {
         val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
@@ -657,6 +677,12 @@ private fun BreakoutShellScreen(
             onDidFinishLoad = { profileId, epochMs ->
                 app.serverStore.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
                 profile.origin?.let { app.sessionCookieMirror.syncFromCookieManager(it) }
+            },
+            onLaunchFileChooser = { intent, callback ->
+                webFileChooserLauncher.launch(intent, callback)
+            },
+            onRequestMediaPermissions = { permissions, callback ->
+                webMediaPermissionLauncher.request(permissions, callback)
             },
             onBridgeMessage = { message ->
                 when (message) {
@@ -1306,7 +1332,16 @@ private fun BreakoutShellScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .imePadding(),
+                .imePadding()
+                .then(
+                    if (appLockState.isLocked) {
+                        Modifier
+                            .alpha(0f)
+                            .clearAndSetSemantics { hideFromAccessibility() }
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
             Row(
                 modifier = Modifier
@@ -1619,7 +1654,9 @@ private fun BreakoutShellScreen(
                         state = activeBanner,
                         onSaveAsSaf = { completed ->
                             pendingSafSource = completed
-                            safCreateDocLauncher.launch(completed.filename to completed.mimeType)
+                            if (!safCreateDocLauncher.launch(completed.filename to completed.mimeType)) {
+                                pendingSafSource = null
+                            }
                         },
                         onDismiss = { downloadManager.dismissBanner() },
                         modifier = Modifier.align(Alignment.BottomCenter),
