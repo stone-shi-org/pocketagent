@@ -78,7 +78,7 @@ public struct NativeChatView: View {
         switch target {
         case .plannerChat(_, _, _, _, let skip): return skip
         case .codingSession(_, _, _, _, _, _, let skip): return skip
-        case .conversation, .notesVault: return false
+        case .conversation, .notesVault, .terminalSession: return false
         }
     }
 
@@ -106,7 +106,7 @@ public struct NativeChatView: View {
                     askAgentTransport: nil
                 )
             )
-        case .plannerChat, .notesVault:
+        case .plannerChat, .notesVault, .terminalSession:
             return nil
         }
     }

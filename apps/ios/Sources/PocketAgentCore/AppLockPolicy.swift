@@ -299,6 +299,30 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Native 120 Hz CoreText PTY Terminal view (`PA-394`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsNativeTerminalPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native PTY WebSocket connections, reconnects, and stop calls are strictly
+    /// refused while App Lock is active (`PA-394`).
+    public static func allowsNativeTerminalNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native PTY keyboard, macro, trackpad, paste, and signal dispatch are strictly
+    /// refused while App Lock is active (`PA-394`).
+    public static func allowsNativeTerminalInput(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
+    /// OSC 52 clipboard writes from a remote PTY are strictly refused while App Lock
+    /// is active (`PA-394`).
+    public static func allowsNativeTerminalClipboardWrite(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

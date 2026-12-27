@@ -19,6 +19,8 @@ public struct NativeHomeView: View {
     @ObservedObject public var homeStore: NativeHomeStore
     @ObservedObject public var chatStore: NativeChatStore
     @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject public var terminalStore: NativeTerminalStore
+    @ObservedObject public var macroStore: TerminalMacroStore
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
 
     public let profile: ServerProfile
@@ -28,6 +30,9 @@ public struct NativeHomeView: View {
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
     public let onOpenOpsConsole: (NativeOpsConsoleTab, String?) -> Void
+    public let onOpenMacroEditor: () -> Void
+    public let onSummarizeTerminalLog: ((String) -> Void)?
+    public let onShowToast: (NativeToastPayload) -> Void
     public let onOpenServerSwitcher: () -> Void
     public let onOpenQuickCapture: (String?) -> Void
     public let onOpenAttentionInbox: () -> Void
@@ -48,6 +53,8 @@ public struct NativeHomeView: View {
         homeStore: NativeHomeStore,
         chatStore: NativeChatStore,
         notesStore: NativeNotesBrowserStore,
+        terminalStore: NativeTerminalStore,
+        macroStore: TerminalMacroStore = .shared,
         profile: ServerProfile,
         isMultiWindowSupported: Bool,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
@@ -55,6 +62,9 @@ public struct NativeHomeView: View {
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void = { _ in },
         onOpenOpsConsole: @escaping (NativeOpsConsoleTab, String?) -> Void = { _, _ in },
+        onOpenMacroEditor: @escaping () -> Void = {},
+        onSummarizeTerminalLog: ((String) -> Void)? = nil,
+        onShowToast: @escaping (NativeToastPayload) -> Void = { _ in },
         onOpenServerSwitcher: @escaping () -> Void,
         onOpenQuickCapture: @escaping (String?) -> Void,
         onOpenAttentionInbox: @escaping () -> Void,
@@ -69,6 +79,8 @@ public struct NativeHomeView: View {
         self.homeStore = homeStore
         self.chatStore = chatStore
         self.notesStore = notesStore
+        self.terminalStore = terminalStore
+        self.macroStore = macroStore
         self.profile = profile
         self.isMultiWindowSupported = isMultiWindowSupported
         self.onOpenWebRoute = onOpenWebRoute
@@ -76,6 +88,9 @@ public struct NativeHomeView: View {
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenFileBrowser = onOpenFileBrowser
         self.onOpenOpsConsole = onOpenOpsConsole
+        self.onOpenMacroEditor = onOpenMacroEditor
+        self.onSummarizeTerminalLog = onSummarizeTerminalLog
+        self.onShowToast = onShowToast
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenQuickCapture = onOpenQuickCapture
         self.onOpenAttentionInbox = onOpenAttentionInbox
@@ -833,43 +848,66 @@ public struct NativeHomeView: View {
         }
     }
 
+    @ViewBuilder
     private func terminalShellRow(_ shell: FleetSessionItem) -> some View {
-        Button {
-            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-            onOpenWebRoute(shell.hashRoute, .terminal)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "terminal.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(shell.isLive ? PocketTheme.ok : PocketTheme.textDim)
-                    .frame(width: 18)
+        let nativeTarget = shell.nativeTerminalTarget
+        let useNative = router.shouldUseNativeTerminal && nativeTarget != nil
+        let isSelected = useNative && router.selectedTarget == nativeTarget
+        let primaryColor: Color = isSelected ? .white : PocketTheme.text
+        let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        if shell.pinned {
-                            Image(systemName: "pin.fill")
-                                .font(.caption2)
-                                .foregroundStyle(PocketTheme.accent)
-                        }
-                        Text(shell.displayTitle)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PocketTheme.text)
-                            .lineLimit(1)
+        let rowContent = HStack(spacing: 10) {
+            Image(systemName: "terminal.fill")
+                .font(.subheadline)
+                .foregroundStyle(isSelected ? .white : (shell.isLive ? PocketTheme.ok : PocketTheme.textDim))
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    if shell.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(isSelected ? .white : PocketTheme.accent)
                     }
-                    Text(shell.workspaceLabel.isEmpty ? "Terminal (WebView)" : "\(shell.workspaceLabel) · Terminal")
-                        .font(.caption)
-                        .foregroundStyle(PocketTheme.textDim)
+                    Text(shell.displayTitle)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(primaryColor)
                         .lineLimit(1)
                 }
-                Spacer()
+                Text(
+                    shell.workspaceLabel.isEmpty
+                        ? (useNative ? "Native Terminal" : "Terminal (WebView)")
+                        : "\(shell.workspaceLabel) · \(useNative ? "Native PTY" : "Terminal")"
+                )
+                .font(.caption)
+                .foregroundStyle(secondaryColor)
+                .lineLimit(1)
+            }
+            Spacer()
+            if !useNative {
                 Image(systemName: "arrow.up.right.square")
                     .font(.caption)
-                    .foregroundStyle(PocketTheme.textDim)
+                    .foregroundStyle(secondaryColor)
             }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+
+        Group {
+            if useNative, let nativeTarget {
+                NavigationLink(value: nativeTarget) {
+                    rowContent
+                }
+            } else {
+                Button {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    onOpenWebRoute(shell.hashRoute, .terminal)
+                } label: {
+                    rowContent
+                }
+                .buttonStyle(.plain)
+            }
+        }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
@@ -890,15 +928,22 @@ public struct NativeHomeView: View {
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
             } label: {
-                Label("Open in Terminal", systemImage: "terminal")
+                Label("Web Terminal", systemImage: "safari")
             }
             .tint(.indigo)
         }
         .contextMenu {
+            if let nativeTarget {
+                Button {
+                    router.selectNativeTarget(nativeTarget)
+                } label: {
+                    Label("Open Native Terminal", systemImage: "terminal.fill")
+                }
+            }
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
             } label: {
-                Label("Open Full Web View", systemImage: "terminal")
+                Label("Open Web Terminal (xterm.js)", systemImage: "safari")
             }
             if isMultiWindowSupported {
                 Button {
@@ -1327,6 +1372,11 @@ public struct NativeHomeView: View {
                             projectChatSubrow(chatRef)
                         }
                         .padding(.leading, 22)
+                    } else if router.shouldUseNativeTerminal, let termTarget = chatRef.nativeTerminalTarget {
+                        NavigationLink(value: termTarget) {
+                            projectChatSubrow(chatRef)
+                        }
+                        .padding(.leading, 22)
                     } else {
                         Button {
                             onOpenWebRoute(chatRef.hashRoute, .terminal)
@@ -1384,6 +1434,52 @@ public struct NativeHomeView: View {
                         onOpenWebRoute(hashRoute, .notes)
                     },
                     onStartFlashcardStudy: onStartFlashcardStudy,
+                    onShareRouteQR: onShareRouteQR
+                )
+                .id(target.id)
+            case .terminalSession(
+                let sessionID,
+                let hostID,
+                let title,
+                let agentDisplayName,
+                let cwd,
+                let isLive,
+                let adopted,
+                let skipPermissionsEnabled
+            ):
+                NativeTerminalView(
+                    terminalStore: terminalStore,
+                    macroStore: macroStore,
+                    appLock: appLock,
+                    profile: profile,
+                    sessionID: sessionID,
+                    hostID: hostID,
+                    initialTitle: title,
+                    agentDisplayName: agentDisplayName,
+                    cwd: cwd,
+                    isLive: isLive,
+                    adopted: adopted,
+                    skipPermissionsEnabled: skipPermissionsEnabled,
+                    onBack: horizontalSizeClass == .compact ? {
+                        router.selectNativeTarget(nil)
+                    } : nil,
+                    onOpenWebFallback: { hashRoute in
+                        onOpenWebRoute(hashRoute, .terminal)
+                    },
+                    onOpenDiffViewer: { diffReq in
+                        onOpenDiffViewer(diffReq)
+                    },
+                    onOpenFileBrowser: { fileReq in
+                        onOpenFileBrowser(fileReq)
+                    },
+                    onOpenMacroEditor: onOpenMacroEditor,
+                    onSummarizeTerminalLog: onSummarizeTerminalLog,
+                    onShowToast: onShowToast,
+                    onSessionStopped: {
+                        Task {
+                            await homeStore.refresh(for: profile)
+                        }
+                    },
                     onShareRouteQR: onShareRouteQR
                 )
                 .id(target.id)

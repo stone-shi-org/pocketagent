@@ -547,7 +547,7 @@ public final class NativeChatStore: ObservableObject {
             return true
         case .codingSession:
             return sessionIsLive && structuredSocket != nil
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .terminalSession:
             return false
         }
     }
@@ -668,7 +668,7 @@ public final class NativeChatStore: ObservableObject {
             needsReconnect = wasBackgrounded || !isConnectedStream || isReconnecting || observerTask == nil
         case .codingSession:
             needsReconnect = sessionIsLive && (wasBackgrounded || !isConnectedStream || isReconnecting || structuredSocket == nil)
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .terminalSession:
             needsReconnect = false
         }
         if needsReconnect {
@@ -783,7 +783,7 @@ public final class NativeChatStore: ObservableObject {
             sessionIsLive = true
         case .codingSession(_, _, _, _, _, let isLive, _):
             sessionIsLive = isLive
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .terminalSession:
             sessionIsLive = false
         }
 
@@ -1092,7 +1092,7 @@ public final class NativeChatStore: ObservableObject {
                 errorMessage = error.localizedDescription
             }
 
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .terminalSession:
             isSending = false
             errorMessage = "Finished transcript — tap Full View to resume."
         }
@@ -1187,7 +1187,7 @@ public final class NativeChatStore: ObservableObject {
                         return []
                     }
                 )
-            case .conversation, .notesVault:
+            case .conversation, .notesVault, .terminalSession:
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
@@ -1246,7 +1246,7 @@ public final class NativeChatStore: ObservableObject {
                     direction: direction,
                     for: key
                 )
-            case .conversation, .notesVault:
+            case .conversation, .notesVault, .terminalSession:
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
@@ -1305,7 +1305,7 @@ public final class NativeChatStore: ObservableObject {
                         }
                     }
                 )
-            case .conversation, .notesVault:
+            case .conversation, .notesVault, .terminalSession:
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
@@ -1372,7 +1372,7 @@ public final class NativeChatStore: ObservableObject {
             }
         case .codingSession:
             try? await structuredSocket?.sendInterrupt()
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .terminalSession:
             break
         }
     }
@@ -1498,7 +1498,7 @@ public final class NativeChatStore: ObservableObject {
                 return false
             }
 
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .terminalSession:
             return false
         }
     }
@@ -2130,7 +2130,7 @@ public final class NativeChatStore: ObservableObject {
             return
         }
         switch currentTarget {
-        case .conversation, .notesVault:
+        case .conversation, .notesVault, .terminalSession:
             return
         case .codingSession where !sessionIsLive:
             return

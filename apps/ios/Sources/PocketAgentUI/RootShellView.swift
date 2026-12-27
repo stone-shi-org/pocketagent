@@ -53,6 +53,9 @@ public struct RootShellView: View {
     @StateObject private var opsConsoleStore = NativeOpsConsoleStore(
         service: NativeOpsClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var nativeTerminalStore = NativeTerminalStore(
+        service: NativeTerminalClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -168,8 +171,17 @@ public struct RootShellView: View {
             && fastPathRouter.shouldShowNativeSurface
     }
 
+    private var isNativeTerminalFullScreenCompact: Bool {
+        isShowingNativeFastPath
+            && fastPathRouter.selectedTarget?.isTerminalSession == true
+            && UIDevice.current.userInterfaceIdiom == .phone
+    }
+
     private var isDarkSurfaceActive: Bool {
         if chromeStore.isVoiceModePresented {
+            return true
+        }
+        if isNativeTerminalFullScreenCompact {
             return true
         }
         if isShowingNativeFastPath {
@@ -184,6 +196,9 @@ public struct RootShellView: View {
     private var activeSurfaceColor: Color {
         guard activeProfile != nil, !appLock.isLocked, shellState.loadError == nil else {
             return PocketTheme.background
+        }
+        if isNativeTerminalFullScreenCompact {
+            return NativeTerminalTheme.background
         }
         if isShowingNativeFastPath {
             return PocketTheme.background
@@ -493,6 +508,7 @@ public struct RootShellView: View {
                                         fileBrowserStore.setAuthenticated(authenticated)
                                         ciLogStore.setAuthenticated(authenticated)
                                         opsConsoleStore.setAuthenticated(authenticated)
+                                        nativeTerminalStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -641,6 +657,8 @@ public struct RootShellView: View {
                             homeStore: nativeHomeStore,
                             chatStore: nativeChatStore,
                             notesStore: nativeNotesStore,
+                            terminalStore: nativeTerminalStore,
+                            macroStore: terminalMacroStore,
                             profile: activeProfile,
                             isMultiWindowSupported: isMultiWindowSupported,
                             onOpenWebRoute: { hashRoute, reason in
@@ -661,6 +679,29 @@ public struct RootShellView: View {
                             },
                             onOpenOpsConsole: { tab, hostID in
                                 openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
+                            },
+                            onOpenMacroEditor: {
+                                openMacroEditorIfUnlocked()
+                            },
+                            onSummarizeTerminalLog: { text in
+                                guard OnDeviceSummaryManager.shared.summarize(
+                                    rawText: text,
+                                    kind: .terminalErrorLog,
+                                    sourceTitle: "\(activeProfile.name) terminal",
+                                    isLocked: appLock.isLocked
+                                ) else {
+                                    if let err = OnDeviceSummaryManager.shared.errorMessage {
+                                        toastPresenter.show(
+                                            NativeToastPayload(kind: .info, message: err),
+                                            isLocked: appLock.isLocked
+                                        )
+                                    }
+                                    return
+                                }
+                                presentNativeSheet(.onDeviceSummary)
+                            },
+                            onShowToast: { toast in
+                                toastPresenter.show(toast, isLocked: appLock.isLocked)
                             },
                             onOpenServerSwitcher: {
                                 openServerSwitcherIfUnlocked()
@@ -711,7 +752,7 @@ public struct RootShellView: View {
                         if let toast = toastPresenter.currentToast {
                             ToastOverlayView(
                                 toast: toast,
-                                isDarkSurface: false
+                                isDarkSurface: fastPathRouter.selectedTarget?.isTerminalSession == true
                             )
                             .padding(.top, 8)
                             .transition(.move(edge: .top).combined(with: .opacity))
@@ -1314,6 +1355,7 @@ public struct RootShellView: View {
             fileBrowserStore.setLocked(newLocked)
             ciLogStore.setLocked(newLocked)
             opsConsoleStore.setLocked(newLocked)
+            nativeTerminalStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1367,10 +1409,16 @@ public struct RootShellView: View {
                 nativeHomeStore.clearAll()
                 nativeChatStore.clearAll()
                 nativeNotesStore.clearAll()
+                nativeTerminalStore.disconnectAndWipe()
             } else if let profile = activeProfile, !appLock.isLocked {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
                 }
+            }
+        }
+        .onChange(of: fastPathRouter.isNativeTerminalEnabled) { _, enabled in
+            if !enabled {
+                nativeTerminalStore.disconnectAndWipe()
             }
         }
         .onChange(of: intentRouter.pending) { _, newRequest in
@@ -1391,6 +1439,7 @@ public struct RootShellView: View {
                 fileBrowserStore.handleServerSwitched()
                 ciLogStore.handleServerSwitched()
                 opsConsoleStore.handleServerSwitched()
+                nativeTerminalStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1437,6 +1486,7 @@ public struct RootShellView: View {
                 fileBrowserStore.handleServerDeleted()
                 ciLogStore.handleServerDeleted()
                 opsConsoleStore.handleServerDeleted()
+                nativeTerminalStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -1500,6 +1550,12 @@ public struct RootShellView: View {
                     offlineNotesStore.refresh(for: profile)
                     if fastPathRouter.shouldShowNativeSurface && !appLock.isLocked {
                         nativeChatStore.handleSceneDidBecomeActive(profile: profile)
+                        if nativeTerminalStore.activeSessionID != nil {
+                            nativeTerminalStore.handleNetworkPathChanged(
+                                isOnline: NetworkPathObserver.shared.isOnline,
+                                profile: profile
+                            )
+                        }
                     }
                     Task { @MainActor in
                         await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
@@ -1524,9 +1580,11 @@ public struct RootShellView: View {
                 // Record true OS reachability without treating App Lock or WebView
                 // handoff as offline, and strictly perform zero network activity.
                 nativeChatStore.recordNetworkReachability(isOnline: isOnline)
+                nativeTerminalStore.recordNetworkReachability(isOnline: isOnline)
                 return
             }
             nativeChatStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
+            nativeTerminalStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
             if isOnline, let profile = activeProfile {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
@@ -1541,6 +1599,9 @@ public struct RootShellView: View {
             nativeChatStore.configureNetworkOnlineProvider {
                 NetworkPathObserver.shared.isOnline
             }
+            nativeTerminalStore.configureNetworkOnlineProvider {
+                NetworkPathObserver.shared.isOnline
+            }
             chromeStore.setLocked(appLock.isLocked)
             attentionInboxStore.setLocked(appLock.isLocked)
             fastPathRouter.setLocked(appLock.isLocked)
@@ -1548,6 +1609,7 @@ public struct RootShellView: View {
             nativeChatStore.setLocked(appLock.isLocked)
             nativeNotesStore.setLocked(appLock.isLocked)
             studyDeckStore.setLocked(appLock.isLocked)
+            nativeTerminalStore.setLocked(appLock.isLocked)
             nativeHomeStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
@@ -1555,6 +1617,9 @@ public struct RootShellView: View {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             nativeNotesStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            nativeTerminalStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             studyDeckStore.onUnauthorized = {
@@ -2330,6 +2395,19 @@ public struct RootShellView: View {
             switch activeTarget {
             case .codingSession(let sid, let hid, _, _, _, _, _):
                 matchesTarget = payload.kind == .session && sid == payload.sessionId && hid == payload.hostId
+            case .terminalSession(let sid, let hid, _, _, _, _, _, _):
+                if payload.kind == .session && sid == payload.sessionId && hid == payload.hostId {
+                    if nativeTerminalStore.insertSanitizedPromptReference(payload.promptText) {
+                        toastPresenter.show(
+                            NativeToastPayload(kind: .success, message: "Inserted reference (not submitted)"),
+                            isLocked: appLock.isLocked
+                        )
+                        return .deliveredToNativeComposer
+                    } else {
+                        return .unavailable("Terminal is not connected — reference was not inserted. Use Copy instead.")
+                    }
+                }
+                matchesTarget = false
             case .plannerChat(let cid, let hid, _, _, _):
                 matchesTarget = payload.kind == .plannerChat && cid == payload.sessionId && hid == payload.hostId
             case .conversation, .notesVault:
@@ -2564,8 +2642,21 @@ public struct RootShellView: View {
             openNewWindow(for: profile)
         case .lockApp:
             appLock.lockIfEnabled()
-        case .forwardToWeb, .navigateBack:
-            hardwareKeyCommand = WebHardwareKeyCommand(action: action)
+        case .forwardToWeb(let payload):
+            if isShowingNativeFastPath,
+               fastPathRouter.selectedTarget?.isTerminalSession == true,
+               let seq = payload.sequence,
+               !seq.isEmpty {
+                _ = nativeTerminalStore.sendInput(seq)
+            } else {
+                hardwareKeyCommand = WebHardwareKeyCommand(action: action)
+            }
+        case .navigateBack:
+            if isShowingNativeFastPath, fastPathRouter.selectedTarget != nil {
+                fastPathRouter.selectNativeTarget(nil)
+            } else {
+                hardwareKeyCommand = WebHardwareKeyCommand(action: action)
+            }
         }
     }
 

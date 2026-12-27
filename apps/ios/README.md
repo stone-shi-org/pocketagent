@@ -66,7 +66,9 @@ apps/ios/
 │   │                             #   NativeChatClient, NativeChatStore, MTLSChallengeHandler,
 │   │                             #   ClientIdentityStore, ICloudProfileSync, HostColorTag,
 │   │                             #   RouteHandoffQR, NativePromptQueueStore, OnDeviceSummaryPolicy,
-│   │                             #   NativeNotesClient, NativeStudyDeckStore
+│   │                             #   NativeNotesClient, NativeStudyDeckStore,
+│   │                             #   NativeFileBrowserClient, NativeOpsClient,
+│   │                             #   TerminalBufferEngine, NativeTerminalClient
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -84,6 +86,8 @@ apps/ios/
 │   │   │                         #   NativeHomeView, NativeChatView, ICloudProfileSyncManager,
 │   │   │                         #   HostColorBadgeView, RouteHandoffQRView, OnDeviceSummaryService,
 │   │   │                         #   NativeNotesBrowserView, NativeNoteReaderView, NativeFlashcardStudyView,
+│   │   │                         #   NativeCodeReaderView, NativeCiLogView, NativeCronWebhooksView,
+│   │   │                         #   NativeTerminalView,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
@@ -108,10 +112,15 @@ apps/ios/
                                   #   MTLSChallengePolicyTests, ICloudProfileSyncTests,
                                   #   HostColorTagTests, RouteHandoffQRTests,
                                   #   NativePromptQueueStoreTests, OnDeviceSummaryPolicyTests,
-                                  #   NativeNotesClientTests, NativeStudyDeckStoreTests, ...)
+                                  #   NativeNotesClientTests, NativeStudyDeckStoreTests,
+                                  #   NativeFileBrowserAndOpsTests, NativeTerminalTests, ...)
 ```
 
 ### Key shell behaviors
+
+- **Native 120 Hz SwiftUI/CoreText PTY terminal renderer (PA-394, `FreeDev` / `FreeRelease` / `PaidRelease`, zero new backend endpoints):**
+  - **Pure-Swift VT100/ANSI Buffer & Direct PTY WebSocket Client (`TerminalBufferEngine.swift`, `NativeTerminalClient.swift`):** Connects directly to existing cookie-authenticated `WS [/h/<hostId>]/api/ws?v=21` (`attach`, `input`, `resize`, `signal`, `detach`, `ping`/`pong` with `afterSeq`+`epoch` replay on `NetworkPathObserver` recovery, `OriginGuard` + `SameOriginRedirectDelegate` + mTLS). Supports VT100/xterm-256color/24-bit truecolor rendering matching `#0b0e13` GitHub Dark, alternate screen buffer (`vim`/`tmux`/`htop`), bracketed paste, write-only OSC 52 clipboard toast + light haptic (refusing `?` reads, never logging payloads), exact `cols × rows` resize negotiation, and a 5,000-line strictly memory-only circular scrollback buffer wiped immediately on dismiss, App Lock, logout, server switch, or deletion.
+  - **120 Hz CoreText Terminal View & Touch Ergonomics (`NativeTerminalView.swift`):** Full `#0b0e13` dark chrome + automatic white status bar, `9...28 pt` pinch-to-zoom (`TerminalPinchQuantizer`), hardware keyboard pass-through (`Esc`, `Ctrl+C/D/Z/L/R`, arrows, `Tab`, `Meta`), native `UIInputView` accessory unifying `TerminalMacroBarView` + 1-finger Touch Trackpad without WebView overlap, Native Touch Selection Mode (long-press or **Select** freezes scrollback into a colorized `UITextView` with native handles/loupe + detected URL/commit-hash quick-copy chips), top toolbar (`Select`, `Pad`, `Diff`, `Wake`, `Web` 1-tap `xterm.js` fallback, `QR`, `Stop` confirm dialog), and opt-in **Native PTY Terminal** toggle in `ServerSwitcherView` (default ON when Native Fast-Path is enabled, switchable anytime).
 
 - **Native Workspace File Browser, syntax-highlighted Code Reader, CI Build Log Viewer & Cron/Webhook Ops Console (PA-395, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Workspace File Browser & Code Reader (`NativeFileBrowserClient.swift`, `NativeCodeReaderView.swift`):** Accessible from `NativeHomeView` projects, `NativeChatView`, `TerminalMacroBarView` (**Files**), and `NativeDiffViewerView` over read-only, strictly `resolveWorkspacePath`-contained `GET [/h/<hostId>]/api/sessions/:id/{files,file}` and `/api/workspaces/{files,file}` (`<= 256 KiB`, `Cache-Control: no-store`, cookie/Hub-only, skipping `.git/`/`node_modules/` and rejecting escaping symlinks, binary files, and `.env`/secret key files). Features iPad split-view / iPhone push tree navigation, breadcrumbs, fuzzy filename search, syntax-highlighted read-only code reading with line numbers, wrap toggle, copy snippet, and tap-any-line **Ask Agent** pre-filling `NativeChatView` / `PromptBox` without ever auto-sending.

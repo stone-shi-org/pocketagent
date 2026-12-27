@@ -917,6 +917,19 @@ private struct ServerSwitcherFastPathSection: View {
             .disabled(isLocked)
             .accessibilityIdentifier("switcher.fastPathToggle")
 
+            Toggle(isOn: Binding(
+                get: { router.isNativeTerminalEnabled },
+                set: { newValue in
+                    router.setNativeTerminalEnabled(newValue)
+                }
+            )) {
+                Label("Native PTY Terminal", systemImage: "terminal")
+                    .foregroundStyle(PocketTheme.text)
+            }
+            .tint(PocketTheme.accent)
+            .disabled(isLocked)
+            .accessibilityIdentifier("switcher.nativeTerminalToggle")
+
             if router.canReturnToNativeHome {
                 Button {
                     onReturnToNativeHome()
@@ -931,7 +944,7 @@ private struct ServerSwitcherFastPathSection: View {
         } header: {
             Text("Native Fast-Path")
         } footer: {
-            Text("Opt-in. Launches directly into a pure SwiftUI Home/Fleet browser and 120 Hz streaming Chat while pre-warming the full WebView silently in the background for terminals, Notes, Ink, and /code/. Chat transcripts stay strictly in memory and clear on lock, logout, or server switch.")
+            Text("Opt-in. Launches directly into a pure SwiftUI Home/Fleet browser, 120 Hz streaming Chat, and native CoreText PTY Terminal (with 1-tap WebView xterm.js fallback) while pre-warming the full WebView silently in the background. Chat transcripts and terminal buffers stay strictly in memory and wipe immediately on dismiss, lock, logout, or server switch.")
         }
     }
 }
