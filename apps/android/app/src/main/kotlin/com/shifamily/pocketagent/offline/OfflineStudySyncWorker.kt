@@ -21,11 +21,12 @@ class OfflineStudySyncWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? PocketAgentApplication ?: return Result.success()
-        val lockState = app.appLockManager.uiState.value
-        if (!AppLockPolicy.allowsHeadlessExecution(lockState.isEnabled, lockState.isLocked)) {
+        val isAppLockEnabled = app.appLockManager.isEnabled
+        val isAppLocked = app.appLockManager.isLocked
+        if (!AppLockPolicy.allowsHeadlessExecution(isAppLockEnabled, isAppLocked)) {
             return Result.success()
         }
-        val outcome = app.offlineNotesCoordinator.flushAllConfiguredProfiles(isLocked = lockState.isLocked)
+        val outcome = app.offlineNotesCoordinator.flushAllConfiguredProfiles(isLocked = isAppLocked)
         return if (outcome.shouldRetryLater) Result.retry() else Result.success()
     }
 }

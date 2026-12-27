@@ -1051,6 +1051,7 @@ fun RootShellScreen(
                             isLocked = appLockManager.isLocked,
                         )
                         if (!message.authenticated) {
+                            appLockManager.clearExpectedExternalActivityLease()
                             toastPresenter.dismiss()
                             webControllerRef?.clearPendingNetworkChange()
                             webControllerRef?.clearPendingCommandPaletteResync()
@@ -1582,6 +1583,7 @@ fun RootShellScreen(
             showingAttentionInbox = false
             attentionInboxSection = null
             inAppSheetUrl = null
+            appLockManager.clearExpectedExternalActivityLease()
             attentionInboxStore.handleServerSwitched()
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
@@ -2427,6 +2429,7 @@ fun RootShellScreen(
                                 wasActiveProfile = true,
                                 remainingProfilesEmpty = false,
                             )
+                            appLockManager.clearExpectedExternalActivityLease()
                             windowTitleMachine = windowTitleMachine.resetForServerSwitch()
                             toastPresenter.dismiss()
                             pipStatusCoordinator.resetOnServerSwitchOrDelete()
@@ -2559,6 +2562,7 @@ fun RootShellScreen(
                     attentionInboxStore.handleServerDeleted()
                     offlineNotesCoordinator.handleServerDeleted(target)
                     store.delete(target.id)
+                    appLockManager.clearExpectedExternalActivityLease()
                     val deletedOrigin = target.origin
                     if (deletedOrigin != null &&
                         OriginCookieExpiryPlanner.shouldExpireOriginCookies(deletedOrigin, store.profiles)

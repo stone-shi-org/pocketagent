@@ -41,6 +41,7 @@ import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -256,29 +257,31 @@ class PocketAgentApplication : Application() {
         // temp files, redact Glance widgets, release FLAG_KEEP_SCREEN_ON, gate local AppSearch
         // indexing, and pause/redact live SSE notifications whenever App Lock engages.
         appScope.launch {
-            appLockManager.uiState.collect { state ->
-                if (state.isLocked) {
-                    audioFocusManager.releaseAll()
-                    liveUpdateNotificationManager.clearAll()
-                    appScope.launch(Dispatchers.IO) {
-                        quickLookTempStaging.cleanupAll()
-                        File(cacheDir, "quick-capture-camera").deleteRecursively()
+            appLockManager.uiState
+                .distinctUntilChanged { a, b -> a.isEnabled == b.isEnabled && a.isLocked == b.isLocked }
+                .collect { state ->
+                    if (state.isLocked) {
+                        audioFocusManager.releaseAll()
+                        liveUpdateNotificationManager.clearAll()
+                        appScope.launch(Dispatchers.IO) {
+                            quickLookTempStaging.cleanupAll()
+                            File(cacheDir, "quick-capture-camera").deleteRecursively()
+                        }
                     }
+                    keepAwakeManager.setLocked(state.isLocked)
+                    spokenCueService.setLocked(state.isLocked)
+                    pipStatusCoordinator.setAppLockState(
+                        isEnabled = state.isEnabled,
+                        isLocked = state.isLocked,
+                    )
+                    nativePushCoordinator.onAppLockChanged(state.isLocked)
+                    widgetCoordinator.onAppLockChanged(state.isLocked)
+                    appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
+                    commandPaletteStore.setLocked(state.isLocked)
+                    attentionInboxStore.setLocked(state.isLocked)
+                    offlineNotesCoordinator.setLocked(state.isLocked, serverStore.activeProfile)
+                    watchDataLayerBridge.handleAppLockChanged(state.isLocked, serverStore.activeProfile)
                 }
-                keepAwakeManager.setLocked(state.isLocked)
-                spokenCueService.setLocked(state.isLocked)
-                pipStatusCoordinator.setAppLockState(
-                    isEnabled = state.isEnabled,
-                    isLocked = state.isLocked,
-                )
-                nativePushCoordinator.onAppLockChanged(state.isLocked)
-                widgetCoordinator.onAppLockChanged(state.isLocked)
-                appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
-                commandPaletteStore.setLocked(state.isLocked)
-                attentionInboxStore.setLocked(state.isLocked)
-                offlineNotesCoordinator.setLocked(state.isLocked, serverStore.activeProfile)
-                watchDataLayerBridge.handleAppLockChanged(state.isLocked, serverStore.activeProfile)
-            }
         }
 
         appScope.launch {
@@ -301,7 +304,17 @@ class PocketAgentApplication : Application() {
         }
 
         appScope.launch {
+            var previousActiveId = serverStore.activeProfileId
+            var previousProfileIds = serverStore.profiles.map { it.id }.toSet()
             serverStore.state.collect { snapshot ->
+                val currentProfileIds = snapshot.profiles.map { it.id }.toSet()
+                val switched = snapshot.activeProfileId != previousActiveId
+                val deleted = previousProfileIds.any { it !in currentProfileIds }
+                if (switched || deleted) {
+                    appLockManager.clearExpectedExternalActivityLease()
+                }
+                previousActiveId = snapshot.activeProfileId
+                previousProfileIds = currentProfileIds
                 appSearchIndexManager.syncServerProfiles(snapshot.profiles)
             }
         }

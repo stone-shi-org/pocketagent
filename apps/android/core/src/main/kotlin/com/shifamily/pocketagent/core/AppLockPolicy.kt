@@ -332,8 +332,11 @@ object AppLockPolicy {
 
     /**
      * Issues a single-use, time-limited [ExpectedExternalActivityLease] strictly when the app
-     * is currently unlocked and App Lock is enabled. Returns [ExpectedExternalActivityState.NONE]
-     * if already locked, disabled, or [token] is blank so the lock can never be weakened.
+     * is currently unlocked and App Lock is enabled.
+     *
+     * Returns [ExpectedExternalActivityState.NONE] if already locked, disabled, or [token] is
+     * blank. If [currentExpectedActivity] already holds a background-consumed lease, refuses to
+     * replace or extend it so an external trigger can never re-arm a backgrounded lease.
      */
     fun beginExpectedExternalActivity(
         isEnabled: Boolean,
@@ -342,9 +345,13 @@ object AppLockPolicy {
         token: String,
         nowMs: Long,
         ttlMs: Long = DEFAULT_EXPECTED_ACTIVITY_TTL_MS,
+        currentExpectedActivity: ExpectedExternalActivityState = ExpectedExternalActivityState.NONE,
     ): ExpectedExternalActivityState {
         if (!isEnabled || isLocked || token.isBlank()) {
             return ExpectedExternalActivityState.NONE
+        }
+        if (currentExpectedActivity.activeLease?.consumedOnBackground == true) {
+            return currentExpectedActivity
         }
         val boundedTtl = ttlMs.coerceIn(MIN_EXPECTED_ACTIVITY_TTL_MS, MAX_EXPECTED_ACTIVITY_TTL_MS)
         return ExpectedExternalActivityState(
@@ -356,6 +363,79 @@ object AppLockPolicy {
                 consumedOnBackground = false,
             ),
         )
+    }
+
+    /**
+     * Single authoritative lock predicate accounting for both explicit App Lock state and any
+     * in-flight [ExpectedExternalActivityState] lease.
+     *
+     * Returns `true` whenever:
+     * 1. Explicit App Lock is engaged (`isLocked == true`), OR
+     * 2. App Lock is enabled AND a lease has already been consumed on background (`ON_STOP`),
+     *    so every background/headless surface (notification Allow/Deny, Wear OS watch decisions,
+     *    headless automation, widgets, SSE, Live Updates, Quick Settings tiles, Desk Monitor,
+     *    offline sync) fails closed immediately upon leaving the app.
+     *
+     * Only the foreground `ActivityResultCallback` consuming the matching, unexpired single-use
+     * token clears the background-consumed lease and restores unlocked access.
+     */
+    fun isEffectivelyLocked(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+        nowMs: Long,
+    ): Boolean {
+        if (isLocked) return true
+        if (!isEnabled) return false
+        val lease = expectedActivity.activeLease ?: return false
+        return lease.consumedOnBackground
+    }
+
+    /**
+     * Returns the remaining milliseconds until a background-consumed lease expires at [nowMs],
+     * or `null` when no background-consumed lease is active. Returns `0L` if already expired.
+     */
+    fun remainingBackgroundLeaseMs(
+        expectedActivity: ExpectedExternalActivityState,
+        nowMs: Long,
+    ): Long? {
+        val lease = expectedActivity.activeLease ?: return null
+        if (!lease.consumedOnBackground) return null
+        return (lease.expiresAtMs - nowMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * Evaluates whether an active [ExpectedExternalActivityLease] has reached its deadline at
+     * [nowMs]. Invoked both by the armed background deadline timer and synchronously on lock-state
+     * reads so the app permanently locks at expiry even if it remains backgrounded indefinitely.
+     *
+     * - If App Lock is enabled and a background-consumed lease has expired (`nowMs >= expiresAtMs`),
+     *   transitions permanently to `shouldLock = true` and clears the lease (`NONE`).
+     * - If an unconsumed (still-foreground) lease has expired, prunes it (`NONE`) without locking
+     *   so a stale lease can never suppress a future `ON_STOP`.
+     */
+    fun evaluateLeaseDeadline(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+        nowMs: Long,
+    ): ExpectedActivityLockDecision {
+        if (!isEnabled) {
+            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+        }
+        if (isLocked) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        val lease = expectedActivity.activeLease
+            ?: return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+
+        if (lease.isExpiredAt(nowMs)) {
+            return ExpectedActivityLockDecision(
+                shouldLock = lease.consumedOnBackground,
+                nextState = ExpectedExternalActivityState.NONE,
+            )
+        }
+        return ExpectedActivityLockDecision(shouldLock = false, nextState = expectedActivity)
     }
 
     /**
@@ -399,24 +479,12 @@ object AppLockPolicy {
         isLocked: Boolean,
         expectedActivity: ExpectedExternalActivityState,
         nowMs: Long,
-    ): ExpectedActivityLockDecision {
-        if (!isEnabled) {
-            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
-        }
-        if (isLocked) {
-            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
-        }
-        val lease = expectedActivity.activeLease
-            ?: return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
-
-        if (lease.isExpiredAt(nowMs)) {
-            return ExpectedActivityLockDecision(
-                shouldLock = lease.consumedOnBackground,
-                nextState = ExpectedExternalActivityState.NONE,
-            )
-        }
-        return ExpectedActivityLockDecision(shouldLock = false, nextState = expectedActivity)
-    }
+    ): ExpectedActivityLockDecision = evaluateLeaseDeadline(
+        isEnabled = isEnabled,
+        isLocked = isLocked,
+        expectedActivity = expectedActivity,
+        nowMs = nowMs,
+    )
 
     /**
      * Consumes a single-use lease when its matching `ActivityResultCallback` runs (or launch fails).
@@ -429,6 +497,62 @@ object AppLockPolicy {
         val lease = expectedActivity.activeLease ?: return ExpectedExternalActivityState.NONE
         if (token == null || lease.token != token) return expectedActivity
         return ExpectedExternalActivityState.NONE
+    }
+
+    /**
+     * Evaluates consuming a single-use lease with deadline enforcement at [nowMs].
+     *
+     * - If a background-consumed lease has already expired at [nowMs], locks permanently
+     *   (`shouldLock = true`, `nextState = NONE`) even if [token] matches.
+     * - If [token] matches an unexpired lease, clears it (`shouldLock = false`, `nextState = NONE`)
+     *   so the in-app callback proceeds unlocked and the lease cannot be reused.
+     * - Non-matching tokens leave an unexpired lease untouched (while still locking if expired).
+     */
+    fun evaluateConsumeExpectedExternalActivity(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+        token: String?,
+        nowMs: Long,
+    ): ExpectedActivityLockDecision {
+        val deadline = evaluateLeaseDeadline(
+            isEnabled = isEnabled,
+            isLocked = isLocked,
+            expectedActivity = expectedActivity,
+            nowMs = nowMs,
+        )
+        if (deadline.shouldLock || deadline.nextState.activeLease == null) {
+            return deadline
+        }
+        return ExpectedActivityLockDecision(
+            shouldLock = false,
+            nextState = consumeExpectedExternalActivity(deadline.nextState, token),
+        )
+    }
+
+    /**
+     * Clears any in-flight expected-external-activity lease on security-boundary transitions
+     * (logout, server switch, server origin edit, or server deletion).
+     *
+     * If a background-consumed lease was already pending while App Lock is enabled, fails closed
+     * by locking permanently (`shouldLock = true`).
+     */
+    fun clearExpectedExternalActivityLease(
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        expectedActivity: ExpectedExternalActivityState,
+    ): ExpectedActivityLockDecision {
+        if (!isEnabled) {
+            return ExpectedActivityLockDecision(shouldLock = false, nextState = ExpectedExternalActivityState.NONE)
+        }
+        if (isLocked) {
+            return ExpectedActivityLockDecision(shouldLock = true, nextState = ExpectedExternalActivityState.NONE)
+        }
+        val mustLock = expectedActivity.activeLease?.consumedOnBackground == true
+        return ExpectedActivityLockDecision(
+            shouldLock = mustLock,
+            nextState = ExpectedExternalActivityState.NONE,
+        )
     }
 
     /**

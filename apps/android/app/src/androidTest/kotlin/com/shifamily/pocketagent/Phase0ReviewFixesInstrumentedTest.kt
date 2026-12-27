@@ -33,6 +33,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.shifamily.pocketagent.core.AppLockAction
+import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.Origin
@@ -41,6 +43,8 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.security.AppLockAwareActivityLauncher
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.AppLockUiState
+import com.shifamily.pocketagent.security.LeaseDeadlineScheduler
+import com.shifamily.pocketagent.security.LeaseTimerHandle
 import com.shifamily.pocketagent.security.parseFileChooserActivityResult
 import com.shifamily.pocketagent.ui.screens.LockScreenOverlay
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
@@ -484,6 +488,181 @@ class Phase0ReviewFixesInstrumentedTest {
         composeRule.onNode(
             SemanticsMatcher.keyIsDefined(SemanticsProperties.HideFromAccessibility),
         ).assertExists()
+    }
+
+    @Test
+    fun round2_backgroundConsumedLeaseImmediatelyLocksBackgroundSurfacesAndAllowsTimelyInAppReturn() {
+        var fakeNowMs = 50_000L
+        var armedDelayMs: Long? = null
+        var timerCancelled = false
+        val scheduler = LeaseDeadlineScheduler { delayMs, _ ->
+            armedDelayMs = delayMs
+            timerCancelled = false
+            LeaseTimerHandle { timerCancelled = true }
+        }
+        val manager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+            elapsedRealtimeClockMs = { fakeNowMs },
+            leaseDeadlineScheduler = scheduler,
+        )
+
+        // Foreground before launch: unlocked everywhere
+        assertFalse(manager.isLocked)
+        assertFalse(manager.uiState.value.isLocked)
+        assertFalse(manager.uiState.value.isBackgroundSurfaceLocked)
+
+        // Launch file chooser -> lease acquired, still in foreground (unlocked)
+        val token = manager.beginExpectedExternalActivity(
+            kind = ExpectedExternalActivityKind.WEB_FILE_CHOOSER,
+            ttlMs = 60_000L,
+        )
+        assertNotNull(token)
+        assertFalse(manager.isLocked)
+
+        // ON_STOP: lease consumed on background -> ALL background surfaces MUST fail closed immediately,
+        // deadline timer MUST be armed, while uiState.isLocked remains false for in-app return.
+        fakeNowMs += 500L
+        manager.onAppBackgrounded()
+        assertEquals(59_500L, armedDelayMs)
+        assertFalse("In-app UI lock stays false during timely round-trip", manager.uiState.value.isLocked)
+        assertTrue("Background surface flag must flip true immediately on ON_STOP", manager.uiState.value.isBackgroundSurfaceLocked)
+        assertTrue("FLAG_SECURE must engage while backgrounded under lease", manager.uiState.value.shouldSetFlagSecure)
+        assertTrue("Authoritative isLocked must return true immediately while backgrounded", manager.isLocked)
+
+        // Verify notification Allow/Deny, Watch decisions, and headless automation ALL fail closed
+        assertEquals(
+            AppLockAction.DENY,
+            AppLockPolicy.evaluateBackgroundApprovalAction(manager.isEnabled, manager.isLocked),
+        )
+        assertFalse(AppLockPolicy.allowsWatchCompanionExecution(manager.isEnabled, manager.isLocked))
+        assertFalse(AppLockPolicy.allowsHeadlessExecution(manager.isEnabled, manager.isLocked))
+        assertTrue(AppLockPolicy.shouldPauseLiveConnection(manager.isEnabled, manager.isLocked))
+        assertTrue(AppLockPolicy.shouldRedactWidgetSummary(manager.isEnabled, manager.isLocked))
+        assertTrue(AppLockPolicy.shouldSuspendLiveUpdates(manager.isEnabled, manager.isLocked))
+        assertTrue(AppLockPolicy.shouldRedactDeskMonitor(manager.isEnabled, manager.isLocked))
+
+        // Cannot re-arm or extend while background-consumed
+        assertNull(manager.beginExpectedExternalActivity(ExpectedExternalActivityKind.DOCUMENT_SCANNER))
+
+        // Wrong token cannot consume the lease
+        manager.consumeExpectedExternalActivity("wrong-token")
+        assertTrue(manager.isLocked)
+
+        // Timely in-app return within window: ON_START -> ActivityResult consumes matching token -> onResume
+        fakeNowMs += 10_000L
+        manager.onAppForegrounded()
+        assertFalse(manager.uiState.value.isLocked)
+
+        manager.consumeExpectedExternalActivity(token)
+        assertTrue("Deadline timer must cancel once expected result consumes lease", timerCancelled)
+        assertFalse("Authoritative isLocked must return false immediately after matching result consumes lease", manager.isLocked)
+        assertFalse(manager.uiState.value.isLocked)
+        assertFalse(manager.uiState.value.isBackgroundSurfaceLocked)
+
+        manager.onActivityResumed()
+        assertFalse(manager.isLocked)
+        assertFalse(manager.uiState.value.isLocked)
+
+        // Single-use: next ON_STOP with no fresh lease locks permanently
+        fakeNowMs += 1_000L
+        manager.onAppBackgrounded()
+        assertTrue(manager.isLocked)
+        assertTrue(manager.uiState.value.isLocked)
+    }
+
+    @Test
+    fun round2_backgroundConsumedLeaseExpiresViaRealTimerAndViaDeepSleepReadAndClearsOnBoundaries() {
+        // 1. Real background timer fires automatically at TTL expiry even without returning to foreground
+        val timedManager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+        )
+        val timedToken = timedManager.beginExpectedExternalActivity(
+            kind = ExpectedExternalActivityKind.QUICK_CAPTURE_CAMERA,
+            ttlMs = AppLockPolicy.MIN_EXPECTED_ACTIVITY_TTL_MS, // 1_000ms
+        )
+        assertNotNull(timedToken)
+        timedManager.onAppBackgrounded()
+        assertFalse(timedManager.uiState.value.isLocked)
+        assertTrue(timedManager.isLocked)
+
+        // Stay backgrounded (no onAppForegrounded / onActivityResumed) — timer must lock uiState permanently
+        val deadline = SystemClock.elapsedRealtime() + 4_000L
+        while (!timedManager.uiState.value.isLocked && SystemClock.elapsedRealtime() < deadline) {
+            Thread.sleep(50L)
+        }
+        assertTrue("Expected real deadline timer to lock app while still backgrounded", timedManager.uiState.value.isLocked)
+        assertTrue(timedManager.isLocked)
+
+        // Late consumption of the old token can never unlock
+        timedManager.consumeExpectedExternalActivity(timedToken)
+        assertTrue(timedManager.uiState.value.isLocked)
+        assertTrue(timedManager.isLocked)
+
+        // 2. Deep-sleep / Doze resilience: even if timer never fired, first isLocked read after TTL locks permanently
+        var fakeNowMs = 100_000L
+        val noopScheduler = LeaseDeadlineScheduler { _, _ -> LeaseTimerHandle {} }
+        val dozeManager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+            elapsedRealtimeClockMs = { fakeNowMs },
+            leaseDeadlineScheduler = noopScheduler,
+        )
+        val dozeToken = dozeManager.beginExpectedExternalActivity(
+            kind = ExpectedExternalActivityKind.SAF_SAVE_AS,
+            ttlMs = 30_000L,
+        )
+        assertNotNull(dozeToken)
+        dozeManager.onAppBackgrounded()
+        assertFalse(dozeManager.uiState.value.isLocked)
+
+        // Advance monotonic clock by 3 days while staying backgrounded
+        fakeNowMs += 3L * 86_400_000L
+        assertTrue("isLocked read after expiry must return true", dozeManager.isLocked)
+        assertTrue("isLocked read after expiry must permanently engage uiState.isLocked", dozeManager.uiState.value.isLocked)
+
+        // 3. Security boundary invalidations: logout / server switch / delete / unexpected external intent
+        val fgBoundaryManager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+            elapsedRealtimeClockMs = { fakeNowMs },
+            leaseDeadlineScheduler = noopScheduler,
+        )
+        assertNotNull(fgBoundaryManager.beginExpectedExternalActivity(ExpectedExternalActivityKind.WEB_FILE_CHOOSER))
+        fgBoundaryManager.clearExpectedExternalActivityLease()
+        assertFalse(fgBoundaryManager.uiState.value.isLocked)
+        fgBoundaryManager.onAppBackgrounded()
+        assertTrue("Cleared foreground lease must not suppress subsequent ON_STOP", fgBoundaryManager.uiState.value.isLocked)
+
+        val bgBoundaryManager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+            elapsedRealtimeClockMs = { fakeNowMs },
+            leaseDeadlineScheduler = noopScheduler,
+        )
+        assertNotNull(bgBoundaryManager.beginExpectedExternalActivity(ExpectedExternalActivityKind.DOCUMENT_SCANNER))
+        bgBoundaryManager.onAppBackgrounded()
+        assertFalse(bgBoundaryManager.uiState.value.isLocked)
+        bgBoundaryManager.clearExpectedExternalActivityLease()
+        assertTrue("Clearing a background-consumed lease must fail closed and lock immediately", bgBoundaryManager.uiState.value.isLocked)
+
+        val externalIntentManager = AppLockManager.createForTesting(
+            context = context,
+            isEnabled = true,
+            isLocked = false,
+            elapsedRealtimeClockMs = { fakeNowMs },
+            leaseDeadlineScheduler = noopScheduler,
+        )
+        assertNotNull(externalIntentManager.beginExpectedExternalActivity(ExpectedExternalActivityKind.SAF_SAVE_AS))
+        externalIntentManager.onAppBackgrounded()
+        externalIntentManager.onUnexpectedExternalIntent()
+        assertTrue("Unexpected external intent during background lease must lock immediately", externalIntentManager.uiState.value.isLocked)
     }
 
     private fun dispatchTap(view: View, x: Float, y: Float) {

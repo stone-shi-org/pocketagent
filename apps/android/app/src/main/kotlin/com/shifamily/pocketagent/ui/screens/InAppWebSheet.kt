@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.core.AttentionInboxOpenRequest
 import com.shifamily.pocketagent.core.BridgeMessage
@@ -302,6 +303,9 @@ fun InAppWebSheet(
                 } else if (message is BridgeMessage.SetAuthenticated) {
                     windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
                     if (!message.authenticated) {
+                        (context.applicationContext as? PocketAgentApplication)
+                            ?.appLockManager
+                            ?.clearExpectedExternalActivityLease()
                         toastPresenter.dismiss()
                         sheetControllerRef?.clearPendingNetworkChange()
                         keepAwakeManager?.handleLogout(ownerId = sheetOwnerId, profileId = profile.id)

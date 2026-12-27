@@ -732,6 +732,7 @@ private fun BreakoutShellScreen(
                             app.commandPaletteStore.handleLogin(profile)
                             app.offlineNotesCoordinator.handleLogin(profile, isLocked = app.appLockManager.isLocked)
                         } else {
+                            app.appLockManager.clearExpectedExternalActivityLease()
                             toastPresenter.dismiss()
                             webControllerRef?.clearPendingNetworkChange()
                             webControllerRef?.clearPendingCommandPaletteResync()

@@ -156,7 +156,7 @@ class PocketAgentDeskMonitorDreamService :
                         displayMode = displayMode,
                         isDockedFullBleed = true,
                         isAppLockEnabled = lockUi?.isEnabled ?: true,
-                        isAppLocked = lockUi?.isLocked ?: true,
+                        isAppLocked = lockUi?.isBackgroundSurfaceLocked ?: true,
                     )
                     val burnInOffset = DeskMonitorBurnInOffset.forMinuteBucket(nowMs / 60_000L)
 
