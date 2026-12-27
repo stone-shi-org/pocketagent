@@ -32,6 +32,7 @@ public struct WebShellView: View {
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
     public var onOpenServerSwitcher: (() -> Void)?
     public var onOpenCommandPalette: (() -> Void)?
+    public var onOpenGlobalSearch: (() -> Void)?
     public var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
     public var onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public var onTerminalTextCaptured: ((String) -> Void)?
@@ -60,6 +61,7 @@ public struct WebShellView: View {
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenCommandPalette: (() -> Void)? = nil,
+        onOpenGlobalSearch: (() -> Void)? = nil,
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onTerminalTextCaptured: ((String) -> Void)? = nil,
@@ -87,6 +89,7 @@ public struct WebShellView: View {
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenGlobalSearch = onOpenGlobalSearch
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onTerminalTextCaptured = onTerminalTextCaptured
@@ -122,6 +125,7 @@ public struct WebShellView: View {
                 onDidFinishLoad: onDidFinishLoad,
                 onOpenServerSwitcher: onOpenServerSwitcher,
                 onOpenCommandPalette: onOpenCommandPalette,
+                onOpenGlobalSearch: onOpenGlobalSearch,
                 onOpenAttentionInbox: onOpenAttentionInbox,
                 onOpenDiffViewer: onOpenDiffViewer,
                 onTerminalTextCaptured: onTerminalTextCaptured,
@@ -166,6 +170,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let onDidFinishLoad: ((UUID, Date) -> Void)?
     let onOpenServerSwitcher: (() -> Void)?
     let onOpenCommandPalette: (() -> Void)?
+    let onOpenGlobalSearch: (() -> Void)?
     let onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
     let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     let onTerminalTextCaptured: ((String) -> Void)?
@@ -222,6 +227,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenCommandPalette: onOpenCommandPalette,
+            onOpenGlobalSearch: onOpenGlobalSearch,
             onOpenAttentionInbox: onOpenAttentionInbox,
             onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,
@@ -256,6 +262,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenCommandPalette: onOpenCommandPalette,
+            onOpenGlobalSearch: onOpenGlobalSearch,
             onOpenAttentionInbox: onOpenAttentionInbox,
             onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,

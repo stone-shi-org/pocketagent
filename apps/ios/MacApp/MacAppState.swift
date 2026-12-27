@@ -72,6 +72,7 @@ extension Notification.Name {
     static let pocketAgentMacAttentionAction = Notification.Name("com.shifamily.pocketagent.macos.attentionAction")
     static let pocketAgentMacToggleInspectorActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.toggleInspector")
     static let pocketAgentMacOpenWorktreesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openWorktrees")
+    static let pocketAgentMacOpenGlobalSearchActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openGlobalSearch")
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -511,6 +512,14 @@ public final class MacAppState: ObservableObject {
         var candidates: [CommandPaletteItem] = []
 
         // Built-in macOS quick actions
+        candidates.append(CommandPaletteItem(
+            id: CommandPaletteBuiltInAction.globalSearch.itemID,
+            kind: .action,
+            title: CommandPaletteBuiltInAction.globalSearch.title,
+            subtitle: CommandPaletteBuiltInAction.globalSearch.subtitle,
+            route: "#/",
+            builtInAction: .globalSearch
+        ))
         candidates.append(CommandPaletteItem(
             id: CommandPaletteBuiltInAction.quickCapture.itemID,
             kind: .action,

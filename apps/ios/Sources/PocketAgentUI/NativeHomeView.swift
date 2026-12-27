@@ -52,6 +52,7 @@ public struct NativeHomeView: View {
     public let onOpenQuickCapture: (String?) -> Void
     public let onOpenAttentionInbox: () -> Void
     public let onOpenCommandPalette: () -> Void
+    public let onOpenGlobalSearch: (String?) -> Void
     public let onOpenVoiceMode: () -> Void
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
     public let onOpenImportTriage: (String, String, String?) -> Void
@@ -101,6 +102,7 @@ public struct NativeHomeView: View {
         onOpenQuickCapture: @escaping (String?) -> Void,
         onOpenAttentionInbox: @escaping () -> Void,
         onOpenCommandPalette: @escaping () -> Void,
+        onOpenGlobalSearch: @escaping (String?) -> Void = { _ in },
         onOpenVoiceMode: @escaping () -> Void,
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void = { _, _, _, _ in },
         onOpenImportTriage: @escaping (String, String, String?) -> Void = { _, _, _ in },
@@ -144,6 +146,7 @@ public struct NativeHomeView: View {
         self.onOpenQuickCapture = onOpenQuickCapture
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenGlobalSearch = onOpenGlobalSearch
         self.onOpenVoiceMode = onOpenVoiceMode
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onOpenImportTriage = onOpenImportTriage
@@ -283,6 +286,35 @@ public struct NativeHomeView: View {
                 summaryHeaderSection
             }
 
+            if !appLock.isLocked && !homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Section {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenGlobalSearch(homeStore.searchQuery)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .foregroundStyle(PocketTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Search all transcripts & notes")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(PocketTheme.text)
+                                Text("Full-text search for \"\(homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))\"")
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.textDim)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nativeHome.searchAllBannerButton")
+                }
+            }
+
             if let error = homeStore.errorMessage, !homeStore.requiresWebLogin {
                 Section {
                     HStack(spacing: 10) {
@@ -398,6 +430,15 @@ public struct NativeHomeView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenGlobalSearch(homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : homeStore.searchQuery)
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .accessibilityLabel("Global Search Transcripts and Notes")
+                .accessibilityIdentifier("nativeHome.globalSearchButton")
+
                 Menu {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)

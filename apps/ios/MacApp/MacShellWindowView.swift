@@ -877,6 +877,7 @@ public struct MacShellWindowView: View {
     @StateObject private var inspectorStore = WorkspaceInspectorStore()
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
+    @State private var showGlobalSearch = false
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
@@ -1085,15 +1086,30 @@ public struct MacShellWindowView: View {
             }
             .frame(width: 520, height: 440)
         }
+        .sheet(isPresented: $showGlobalSearch) {
+            MacGlobalSearchView(
+                appState: appState,
+                onOpenRoute: { hashRoute in
+                    appState.openRouteInWindow(hashRoute, preferNewWindow: false)
+                },
+                onDismiss: {
+                    showGlobalSearch = false
+                }
+            )
+        }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
             inspectorStore.toggleInspector(isLocked: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
             showWorktreeManager = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
+            showGlobalSearch = true
+        }
         .onChange(of: activeProfile?.id) { _, _ in
             inspectorStore.clearTransientState()
             showWorktreeManager = false
+            showGlobalSearch = false
         }
     }
 

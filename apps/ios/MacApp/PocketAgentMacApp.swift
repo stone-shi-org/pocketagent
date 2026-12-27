@@ -140,6 +140,11 @@ struct MacMenuCommands: Commands {
             }
             .keyboardShortcut("k", modifiers: [.command])
 
+            Button("Global Search") {
+                NotificationCenter.default.post(name: .pocketAgentMacOpenGlobalSearchActiveWindow, object: nil)
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+
             Button("Reload") {
                 NotificationCenter.default.post(name: .pocketAgentMacReloadActiveWindow, object: nil)
             }

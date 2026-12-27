@@ -490,6 +490,18 @@ public enum AppLockPolicy {
         allows(.bridgeAction, isLocked: isLocked)
     }
 
+    /// Unified 120 Hz Native Global Search (`PA-399`) must stay hidden and
+    /// immediately wipe all queries and result snippets from memory while App Lock is active.
+    public static func allowsGlobalSearchPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Global Search network requests (`/api/transcripts/search*`, `/api/notes/search`,
+    /// `/api/hub/{transcripts,notes}/search`) are strictly refused while App Lock is active (`PA-399`).
+    public static func allowsGlobalSearchNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

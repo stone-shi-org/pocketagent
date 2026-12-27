@@ -43,6 +43,7 @@ public enum HardwareKeyInput: Equatable, Hashable, Sendable {
 public enum HardwareKeyAction: Equatable, Hashable, Sendable {
     case forwardToWeb(NativeKeyEventPayload)
     case openCommandPalette
+    case openGlobalSearch
     case reload
     case navigateBack
     case newWindow
@@ -108,6 +109,14 @@ public enum HardwareKeyCatalog {
             discoverabilityTitle: "Quick Search / Command",
             menuGroup: .navigation,
             action: .openCommandPalette
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-f",
+            input: .character("f"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "Global Search",
+            menuGroup: .navigation,
+            action: .openGlobalSearch
         ),
         HardwareKeyCommandSpec(
             id: "cmd-r",

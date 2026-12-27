@@ -183,6 +183,7 @@ final class CommandPaletteTests: XCTestCase {
             hasOfflineNotes: true,
             isLocked: false
         )
+        XCTAssertTrue(unlocked.contains { $0.builtInAction == .globalSearch })
         XCTAssertTrue(unlocked.contains { $0.builtInAction == .quickCapture })
         XCTAssertTrue(unlocked.contains { $0.builtInAction == .switchServer })
         XCTAssertTrue(unlocked.contains { $0.builtInAction == .newWindow })

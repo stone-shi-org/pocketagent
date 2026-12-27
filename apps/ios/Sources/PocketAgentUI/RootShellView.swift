@@ -100,6 +100,9 @@ public struct RootShellView: View {
     @StateObject private var browserStore = NativeBrowserStore(
         service: NativeBrowserClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var globalSearchStore = NativeGlobalSearchStore(
+        service: NativeGlobalSearchClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
     private let workspaceLauncherService = NativeSessionLauncherClient(
         cookieProvider: ZeroLoadSessionCookieProvider()
     )
@@ -190,6 +193,8 @@ public struct RootShellView: View {
         case importTriage(ImportTriageRequest)
         case worktreeManager(WorktreeManagerRequest)
         case browserViewer(NativeBrowserOpenRequest)
+        case globalSearch(initialQuery: String?)
+        case globalSearchTarget(FastPathTargetSelection)
     }
 
     @State private var showingSwitcher = false
@@ -218,6 +223,8 @@ public struct RootShellView: View {
     @State private var activeImportTriageRequest: ImportTriageRequest?
     @State private var activeWorktreeManagerRequest: WorktreeManagerRequest?
     @State private var activeBrowserRequest: NativeBrowserOpenRequest?
+    @State private var showingGlobalSearch = false
+    @State private var activeGlobalSearchTarget: FastPathTargetSelection?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -607,6 +614,40 @@ public struct RootShellView: View {
         )
     }
 
+    private var globalSearchBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingGlobalSearch
+                    && AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked)
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) || !newValue {
+                    showingGlobalSearch = false
+                    globalSearchStore.clearAll()
+                } else {
+                    showingGlobalSearch = true
+                }
+            }
+        )
+    }
+
+    private var globalSearchTargetBinding: Binding<FastPathTargetSelection?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked)
+                    ? activeGlobalSearchTarget
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeGlobalSearchTarget = nil
+                } else {
+                    activeGlobalSearchTarget = newValue
+                }
+            }
+        )
+    }
+
     private var showReturnToNativeHomeBar: Bool {
         !isShowingNativeFastPath
             && !appLock.isLocked
@@ -684,6 +725,9 @@ public struct RootShellView: View {
                                     onOpenCommandPalette: {
                                         toggleCommandPaletteIfUnlocked()
                                     },
+                                    onOpenGlobalSearch: {
+                                        openGlobalSearchIfUnlocked(initialQuery: nil)
+                                    },
                                     onOpenAttentionInbox: { section in
                                         openAttentionInboxIfUnlocked(section: section)
                                     },
@@ -727,6 +771,7 @@ public struct RootShellView: View {
                                         importTriageStore.setAuthenticated(authenticated)
                                         docWorkspacesStore.setAuthenticated(authenticated)
                                         browserStore.setAuthenticated(authenticated)
+                                        globalSearchStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -747,7 +792,10 @@ public struct RootShellView: View {
                                             activeImportTriageRequest = nil
                                             activeWorktreeManagerRequest = nil
                                             activeBrowserRequest = nil
+                                            showingGlobalSearch = false
+                                            activeGlobalSearchTarget = nil
                                             browserStore.disconnectAndWipe()
+                                            globalSearchStore.clearAll()
                                             diffViewerStore.clearAll()
                                             inspectorDiffStore.clearAll()
                                             fileBrowserStore.clearAll()
@@ -989,6 +1037,9 @@ public struct RootShellView: View {
                             },
                             onOpenCommandPalette: {
                                 toggleCommandPaletteIfUnlocked()
+                            },
+                            onOpenGlobalSearch: { initialQuery in
+                                openGlobalSearchIfUnlocked(initialQuery: initialQuery)
                             },
                             onOpenVoiceMode: {
                                 openVoiceModeOverlay(for: activeProfile, triggerWebStart: !chromeStore.voice.voice.active)
@@ -1819,6 +1870,128 @@ public struct RootShellView: View {
                 .presentationDragIndicator(.visible)
             }
         }
+        .sheet(isPresented: globalSearchBinding, onDismiss: {
+            globalSearchStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) {
+            if let profile = activeProfile {
+                NativeGlobalSearchView(
+                    searchStore: globalSearchStore,
+                    appLock: appLock,
+                    profile: profile,
+                    knownHosts: nativeHomeStore.hosts,
+                    knownVaultNames: nativeHomeStore.vaults.map(\.name),
+                    onSelectTranscriptHit: { hit in
+                        openGlobalSearchTranscriptHit(hit, profile: profile)
+                    },
+                    onSelectNoteHit: { hit in
+                        openGlobalSearchNoteHit(hit, profile: profile)
+                    },
+                    onOpenFullWebView: { hashRoute, reason in
+                        showingGlobalSearch = false
+                        globalSearchStore.clearAll()
+                        handoffFromFastPathToWebView(
+                            hashRoute: hashRoute,
+                            reason: reason,
+                            profile: profile
+                        )
+                    },
+                    onDismiss: {
+                        showingGlobalSearch = false
+                        globalSearchStore.clearAll()
+                    }
+                )
+                .modifier(DiffViewerSheetSizingModifier())
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(item: globalSearchTargetBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) { target in
+            if let profile = activeProfile {
+                NavigationStack {
+                    switch target {
+                    case .plannerChat, .codingSession, .conversation:
+                        NativeChatView(
+                            chatStore: nativeChatStore,
+                            appLock: appLock,
+                            profile: profile,
+                            target: target,
+                            onOpenFullWebView: { hashRoute in
+                                activeGlobalSearchTarget = nil
+                                handoffFromFastPathToWebView(
+                                    hashRoute: hashRoute,
+                                    reason: .fullWebView,
+                                    profile: profile
+                                )
+                            },
+                            onOpenDiffViewer: { diffReq in
+                                openDiffViewerIfUnlocked(diffReq)
+                            },
+                            onOpenFileBrowser: { fileReq in
+                                openFileBrowserIfUnlocked(fileReq)
+                            },
+                            onOpenBrowser: { browserReq in
+                                openNativeBrowserIfUnlocked(browserReq)
+                            },
+                            onOpenVoiceMode: {
+                                activeGlobalSearchTarget = nil
+                                openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
+                            }
+                        )
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Done") {
+                                    activeGlobalSearchTarget = nil
+                                }
+                            }
+                        }
+                    case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
+                        NativeNotesBrowserView(
+                            notesStore: nativeNotesStore,
+                            editorStore: noteEditorStore,
+                            annotationsStore: annotationsStore,
+                            appLock: appLock,
+                            profile: profile,
+                            vaultID: vaultID,
+                            vaultName: name,
+                            hostID: hostID,
+                            initialNotePath: initialNotePath,
+                            onOpenFullWebView: { hashRoute in
+                                activeGlobalSearchTarget = nil
+                                handoffFromFastPathToWebView(
+                                    hashRoute: hashRoute,
+                                    reason: .notes,
+                                    profile: profile
+                                )
+                            },
+                            onStartFlashcardStudy: { vid, vname, hid, focusPath in
+                                openFlashcardStudyIfUnlocked(
+                                    vaultID: vid,
+                                    vaultName: vname,
+                                    hostID: hid,
+                                    focusPath: focusPath
+                                )
+                            },
+                            onOpenImportTriage: { vid, vname, hid in
+                                openImportTriageIfUnlocked(vaultID: vid, vaultName: vname, hostID: hid)
+                            }
+                        )
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Done") {
+                                    activeGlobalSearchTarget = nil
+                                }
+                            }
+                        }
+                    case .terminalSession, .docWorkspace:
+                        EmptyView()
+                    }
+                }
+                .modifier(DiffViewerSheetSizingModifier())
+                .presentationDragIndicator(.visible)
+            }
+        }
         .fullScreenCover(item: browserViewerBinding, onDismiss: {
             browserStore.disconnectAndWipe()
             promotePendingNextSheetIfAllowed()
@@ -1883,6 +2056,7 @@ public struct RootShellView: View {
             workspaceInspectorStore.setLocked(newLocked)
             worktreeManagerStore.setLocked(newLocked)
             browserStore.setLocked(newLocked)
+            globalSearchStore.setLocked(newLocked)
             pairedTerminalStore.setLocked(newLocked)
             inspectorFileBrowserStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
@@ -2024,6 +2198,7 @@ public struct RootShellView: View {
                 workspaceInspectorStore.clearTransientState()
                 worktreeManagerStore.clearAll()
                 browserStore.disconnectAndWipe()
+                globalSearchStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -2086,6 +2261,7 @@ public struct RootShellView: View {
                 workspaceInspectorStore.clearTransientState()
                 worktreeManagerStore.clearAll()
                 browserStore.handleServerDeleted()
+                globalSearchStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -2225,6 +2401,7 @@ public struct RootShellView: View {
             workspaceInspectorStore.setLocked(appLock.isLocked)
             worktreeManagerStore.setLocked(appLock.isLocked)
             browserStore.setLocked(appLock.isLocked)
+            globalSearchStore.setLocked(appLock.isLocked)
             pairedTerminalStore.setLocked(appLock.isLocked)
             inspectorFileBrowserStore.setLocked(appLock.isLocked)
             noteEditorStore.onUnauthorized = {
@@ -2261,6 +2438,11 @@ public struct RootShellView: View {
             }
             browserStore.onUnauthorized = {
                 activeBrowserRequest = nil
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            globalSearchStore.onUnauthorized = {
+                showingGlobalSearch = false
+                activeGlobalSearchTarget = nil
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             usageStore.onUnauthorized = {
@@ -2629,6 +2811,8 @@ public struct RootShellView: View {
             || activeImportTriageRequest != nil
             || activeWorktreeManagerRequest != nil
             || activeBrowserRequest != nil
+            || showingGlobalSearch
+            || activeGlobalSearchTarget != nil
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -2664,6 +2848,8 @@ public struct RootShellView: View {
         activeImportTriageRequest = nil
         activeWorktreeManagerRequest = nil
         activeBrowserRequest = nil
+        showingGlobalSearch = false
+        activeGlobalSearchTarget = nil
         diffViewerStore.clearAll()
         inspectorDiffStore.clearAll()
         fileBrowserStore.clearAll()
@@ -2677,6 +2863,7 @@ public struct RootShellView: View {
         importTriageStore.clearAll()
         worktreeManagerStore.clearAll()
         browserStore.disconnectAndWipe()
+        globalSearchStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -2743,6 +2930,10 @@ public struct RootShellView: View {
         case .worktreeManager(let req) where activeWorktreeManagerRequest?.hostID == req.hostID && activeWorktreeManagerRequest?.focusedProjectCwd == req.focusedProjectCwd:
             return
         case .browserViewer(let req) where activeBrowserRequest?.browserID == req.browserID && activeBrowserRequest?.hostID == req.hostID:
+            return
+        case .globalSearch where showingGlobalSearch:
+            return
+        case .globalSearchTarget(let target) where activeGlobalSearchTarget == target:
             return
         default:
             break
@@ -2860,6 +3051,90 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             activeBrowserRequest = req
+        case .globalSearch(let initialQuery):
+            guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            if let initialQuery {
+                let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    globalSearchStore.query = trimmed
+                }
+            }
+            showingGlobalSearch = true
+        case .globalSearchTarget(let target):
+            guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeGlobalSearchTarget = target
+        }
+    }
+
+    private func openGlobalSearchIfUnlocked(initialQuery: String? = nil) {
+        guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.globalSearch(initialQuery: initialQuery))
+    }
+
+    private func openGlobalSearchTranscriptHit(
+        _ hit: NativeGlobalSearchTranscriptHit,
+        profile: ServerProfile
+    ) {
+        guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            return
+        }
+        guard let target = hit.resolveNativeTarget() else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            handoffFromFastPathToWebView(
+                hashRoute: hit.fullWebHashRoute(),
+                reason: .fullWebView,
+                profile: profile
+            )
+            return
+        }
+        nativeChatStore.requestJumpToTurn(
+            profileID: profile.id,
+            targetID: target.id,
+            turnIndex: hit.turnIndex,
+            eventID: hit.eventID
+        )
+        if fastPathRouter.isFastPathEnabled {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            fastPathRouter.returnToNativeHome()
+            fastPathRouter.selectNativeTarget(target)
+        } else {
+            presentNativeSheet(.globalSearchTarget(target))
+        }
+    }
+
+    private func openGlobalSearchNoteHit(
+        _ hit: NativeGlobalSearchNoteHit,
+        profile: ServerProfile
+    ) {
+        guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            return
+        }
+        guard let target = hit.resolveNativeTarget() else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            handoffFromFastPathToWebView(
+                hashRoute: hit.fullWebHashRoute(),
+                reason: .notes,
+                profile: profile
+            )
+            return
+        }
+        if fastPathRouter.isFastPathEnabled {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            fastPathRouter.returnToNativeHome()
+            fastPathRouter.selectNativeTarget(target)
+        } else {
+            presentNativeSheet(.globalSearchTarget(target))
         }
     }
 
@@ -3074,6 +3349,8 @@ public struct RootShellView: View {
 
         if let builtIn = item.builtInAction {
             switch builtIn {
+            case .globalSearch:
+                openGlobalSearchIfUnlocked(initialQuery: nil)
             case .quickCapture:
                 openNativeQuickCaptureIfUnlocked(hostID: nil)
             case .switchServer:
@@ -3482,6 +3759,8 @@ public struct RootShellView: View {
         switch action {
         case .openCommandPalette:
             toggleCommandPaletteIfUnlocked()
+        case .openGlobalSearch:
+            openGlobalSearchIfUnlocked(initialQuery: nil)
         case .reload:
             reloadToken &+= 1
         case .openServerSwitcher:

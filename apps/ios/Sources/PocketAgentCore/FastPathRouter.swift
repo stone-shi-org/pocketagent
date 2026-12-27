@@ -314,6 +314,29 @@ public enum FastPathRouteBuilder {
         return "#/h/\(encodeSegment(safeHost))/\(leaf)"
     }
 
+    /// Appends `?turn=<n>&event=<id>` jump parameters to a chat/session hash route
+    /// matching `apps/web/src/components/TranscriptSearch.tsx` (`PA-399`).
+    public static func withJumpParams(
+        baseHash: String,
+        turnIndex: Int?,
+        eventID: String?
+    ) -> String {
+        var params: [String] = []
+        if let turnIndex, turnIndex >= 0 {
+            params.append("turn=\(turnIndex)")
+        }
+        if let eventID {
+            let trimmed = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty,
+               trimmed.rangeOfCharacter(from: .controlCharacters) == nil {
+                params.append("event=\(AttentionInboxRequestBuilder.encodeQueryValue(trimmed))")
+            }
+        }
+        guard !params.isEmpty else { return baseHash }
+        let separator = baseHash.contains("?") ? "&" : "?"
+        return "\(baseHash)\(separator)\(params.joined(separator: "&"))"
+    }
+
     public static func classifyWebHandoffReason(for hashRoute: String) -> WebViewHandoffReason {
         let normalized = DeepLinkRouter.normalizeHashRoute(hashRoute) ?? hashRoute
         let withoutHost: String

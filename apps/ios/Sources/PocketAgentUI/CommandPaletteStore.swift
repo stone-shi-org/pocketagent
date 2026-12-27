@@ -167,6 +167,7 @@ public final class CommandPaletteStore: ObservableObject {
         hasOfflineNotes: Bool
     ) -> [CommandPaletteItem] {
         var actions: [CommandPaletteBuiltInAction] = [
+            .globalSearch,
             .quickCapture,
             .openApprovals,
             .switchServer,

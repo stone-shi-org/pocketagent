@@ -64,6 +64,7 @@ public enum CommandPaletteItemKind: String, Codable, Equatable, Hashable, Sendab
 
 /// Native quick actions built directly into the `⌘K` Command Palette.
 public enum CommandPaletteBuiltInAction: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case globalSearch = "global-search"
     case quickCapture = "quick-capture"
     case switchServer = "switch-server"
     case newWindow = "new-window"
@@ -76,6 +77,7 @@ public enum CommandPaletteBuiltInAction: String, Codable, Equatable, Hashable, S
 
     public var title: String {
         switch self {
+        case .globalSearch: return "Search all transcripts & notes…"
         case .quickCapture: return "Quick Capture"
         case .switchServer: return "Switch Server"
         case .newWindow: return "New iPad Window"
@@ -86,6 +88,7 @@ public enum CommandPaletteBuiltInAction: String, Codable, Equatable, Hashable, S
 
     public var subtitle: String {
         switch self {
+        case .globalSearch: return "Full-text search Fleet chat transcripts & Notes vaults (⌘⇧F)"
         case .quickCapture: return "Capture a note, clip, or voice memo"
         case .switchServer: return "Switch PocketAgent server or settings"
         case .newWindow: return "Open another PocketAgent window"
@@ -96,6 +99,7 @@ public enum CommandPaletteBuiltInAction: String, Codable, Equatable, Hashable, S
 
     public var systemImage: String {
         switch self {
+        case .globalSearch: return "magnifyingglass.circle.fill"
         case .quickCapture: return "plus.circle.fill"
         case .switchServer: return "server.rack"
         case .newWindow: return "macwindow.badge.plus"
@@ -108,7 +112,7 @@ public enum CommandPaletteBuiltInAction: String, Codable, Equatable, Hashable, S
         switch self {
         case .openApprovals:
             return true
-        case .quickCapture, .switchServer, .newWindow, .openOfflineReader:
+        case .globalSearch, .quickCapture, .switchServer, .newWindow, .openOfflineReader:
             return false
         }
     }

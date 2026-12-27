@@ -506,8 +506,24 @@ public struct NativeChatView: View {
                         emptyChatPlaceholder
                     } else {
                         ForEach(chatStore.timeline) { item in
+                            let isJumpHighlighted = chatStore.highlightedTimelineItemID == item.id
                             timelineRow(item)
+                                .padding(isJumpHighlighted ? 6 : 0)
+                                .background {
+                                    if isJumpHighlighted {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(PocketTheme.accent.opacity(0.11))
+                                    }
+                                }
+                                .overlay {
+                                    if isJumpHighlighted {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(PocketTheme.accent.opacity(0.65), lineWidth: 1.5)
+                                    }
+                                }
+                                .animation(.easeInOut(duration: 0.25), value: isJumpHighlighted)
                                 .id(item.id)
+                                .accessibilityAddTraits(isJumpHighlighted ? [.isSelected] : [])
                         }
                     }
 
@@ -531,8 +547,22 @@ public struct NativeChatView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: chatStore.streamTick) { _, _ in
+                guard chatStore.highlightedTimelineItemID == nil else { return }
                 withAnimation(.easeOut(duration: 0.12)) {
                     proxy.scrollTo("nativeChat.bottomAnchor", anchor: .bottom)
+                }
+            }
+            .onChange(of: chatStore.jumpScrollTick) { _, _ in
+                guard let jumpID = chatStore.highlightedTimelineItemID else { return }
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    proxy.scrollTo(jumpID, anchor: .center)
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    if chatStore.highlightedTimelineItemID == jumpID {
+                        chatStore.clearJumpHighlight()
+                    }
                 }
             }
         }

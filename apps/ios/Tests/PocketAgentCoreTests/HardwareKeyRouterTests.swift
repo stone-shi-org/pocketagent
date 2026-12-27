@@ -25,11 +25,12 @@ final class HardwareKeyRouterTests: XCTestCase {
             XCTAssertTrue(spec.wantsPriorityOverSystemBehavior, "Command \(spec.id) should prioritize over system behavior")
         }
 
-        // Verify required Navigation shortcuts: ⌘K, ⌘R, ⌘⇧S, ⌘[
+        // Verify required Navigation shortcuts: ⌘K, ⌘⇧F, ⌘R, ⌘⇧S, ⌘[
         let navSpecs = HardwareKeyCatalog.specs(in: .navigation, isPad: true, isLocked: false)
-        XCTAssertEqual(navSpecs.map(\.id), ["cmd-k", "cmd-r", "cmd-shift-s", "cmd-left-bracket"])
+        XCTAssertEqual(navSpecs.map(\.id), ["cmd-k", "cmd-shift-f", "cmd-r", "cmd-shift-s", "cmd-left-bracket"])
         XCTAssertEqual(navSpecs.map(\.discoverabilityTitle), [
             "Quick Search / Command",
+            "Global Search",
             "Reload",
             "Server Switcher",
             "Back",
@@ -110,6 +111,15 @@ final class HardwareKeyRouterTests: XCTestCase {
         XCTAssertEqual(cmdK.flatMap { router.resolve($0, isLocked: false) }, .openCommandPalette)
         XCTAssertEqual(HardwareKeyCatalog.cmdKFallbackWebPayload.key, "k")
         XCTAssertTrue(HardwareKeyCatalog.cmdKFallbackWebPayload.metaKey)
+
+        // ⌘⇧F resolves to `.openGlobalSearch` in `.navigation` and is blocked when locked.
+        let cmdShiftF = padCommands.first { ($0.propertyList as? String) == "cmd-shift-f" }
+        XCTAssertEqual(cmdShiftF?.input, "f")
+        XCTAssertEqual(cmdShiftF?.modifierFlags, [.command, .shift])
+        XCTAssertEqual(cmdShiftF?.discoverabilityTitle, "Global Search")
+        XCTAssertEqual(cmdShiftF.flatMap { router.resolve($0, isLocked: false) }, .openGlobalSearch)
+        XCTAssertNil(cmdShiftF.flatMap { router.resolve($0, isLocked: true) })
+        XCTAssertEqual(cmdShiftF.flatMap { router.menuGroup(for: $0) }, .navigation)
 
         // iPhone omits iPad-only Window commands (⌘N, ⌥⌘I).
         let phoneCommands = router.keyCommands(action: dummySelector, isPad: false, isLocked: false)

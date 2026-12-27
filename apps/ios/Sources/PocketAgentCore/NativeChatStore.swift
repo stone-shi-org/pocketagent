@@ -135,6 +135,42 @@ public enum NativeChatTimelineItem: Identifiable, Equatable, Sendable {
         case .turnFooter(let id, _): return "footer:\(id)"
         }
     }
+
+    /// Raw underlying event/tool ID without the visual row prefix (used by jump-to-turn matching).
+    public var rawEventID: String {
+        switch self {
+        case .message(let id, _, _, _, _, _): return id
+        case .thinking(let id, _, _): return id
+        case .toolCall(let tool): return tool.id
+        case .browserHelp(let help): return help.id
+        case .notice(let id, _, _): return id
+        case .turnFooter(let id, _): return id
+        }
+    }
+}
+
+/// Strictly in-memory jump target passed from Global Search (`PA-399`) so
+/// `NativeChatView` scrolls to and highlights the matched session/chat turn.
+public struct NativeChatJumpTarget: Equatable, Hashable, Sendable {
+    public let profileID: UUID
+    public let targetID: String
+    public let turnIndex: Int?
+    public let eventID: String?
+    public let nonce: UInt64
+
+    public init(
+        profileID: UUID,
+        targetID: String,
+        turnIndex: Int? = nil,
+        eventID: String? = nil,
+        nonce: UInt64 = 0
+    ) {
+        self.profileID = profileID
+        self.targetID = targetID
+        self.turnIndex = turnIndex
+        self.eventID = eventID
+        self.nonce = nonce
+    }
 }
 
 public enum NativeChatStreamSource: Equatable, Sendable {
@@ -472,6 +508,11 @@ public final class NativeChatStore: ObservableObject {
 
     /// Monotonic revision counter bumped whenever tokens stream so scroll-to-bottom stays silky at 120 Hz.
     @Published public private(set) var streamTick: UInt64 = 0
+    /// Currently highlighted timeline item ID when jumping from Global Search (`PA-399`).
+    /// Strictly memory-only; cleared on dismiss, App Lock, logout, server switch, or deletion.
+    @Published public private(set) var highlightedTimelineItemID: String?
+    /// Monotonic tick bumped whenever `highlightedTimelineItemID` should scroll into view.
+    @Published public private(set) var jumpScrollTick: UInt64 = 0
 
     /// Strictly memory-only per-session draft & prompt queue store (PA-397).
     public let promptQueueStore: NativePromptQueueStore
@@ -514,6 +555,9 @@ public final class NativeChatStore: ObservableObject {
     /// (PA-393) when the user explicitly enters an opening prompt during session creation.
     /// Wiped immediately on App Lock, logout, server switch, or deletion.
     private var pendingLaunchInitialPrompt: (profileID: UUID, targetID: String, text: String)?
+    /// Strictly memory-only pending jump target from Global Search (`PA-399`).
+    private var pendingJumpTarget: NativeChatJumpTarget?
+    private var jumpNonceCounter: UInt64 = 0
 
     private var effectiveNetworkOnline: Bool {
         networkOnlineProvider?() ?? isNetworkOnline
@@ -652,6 +696,125 @@ public final class NativeChatStore: ObservableObject {
         pendingLaunchInitialPrompt = (profileID: profileID, targetID: targetID, text: trimmed)
     }
 
+    /// Requests scrolling to and highlighting a matched session/chat turn when jumping
+    /// from Global Search (`PA-399`). Strictly memory-only; wiped on App Lock/logout/switch/delete.
+    public func requestJumpToTurn(
+        profileID: UUID,
+        targetID: String,
+        turnIndex: Int?,
+        eventID: String?
+    ) {
+        guard !isLocked, AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked) else {
+            pendingJumpTarget = nil
+            highlightedTimelineItemID = nil
+            return
+        }
+        jumpNonceCounter &+= 1
+        let jump = NativeChatJumpTarget(
+            profileID: profileID,
+            targetID: targetID,
+            turnIndex: turnIndex,
+            eventID: eventID?.trimmingCharacters(in: .whitespacesAndNewlines),
+            nonce: jumpNonceCounter
+        )
+        pendingJumpTarget = jump
+        // If already open on this exact target with loaded timeline, resolve immediately.
+        if activeProfile?.id == profileID, target?.id == targetID, !isLoadingHistory, !timeline.isEmpty {
+            applyPendingJumpTargetIfMatching(profileID: profileID, targetID: targetID)
+        }
+    }
+
+    public func clearJumpHighlight() {
+        highlightedTimelineItemID = nil
+    }
+
+    private func applyPendingJumpTargetIfMatching(profileID: UUID, targetID: String) {
+        guard !isLocked,
+              let pending = pendingJumpTarget,
+              pending.profileID == profileID,
+              pending.targetID == targetID else {
+            return
+        }
+        pendingJumpTarget = nil
+        if let matchedID = Self.resolveJumpTargetTimelineItemID(in: timeline, target: pending) {
+            highlightedTimelineItemID = matchedID
+            jumpScrollTick &+= 1
+        }
+    }
+
+    /// Resolves a Global Search hit's `eventID` / `turnIndex` to a concrete
+    /// `NativeChatTimelineItem.id` inside `timeline` (matching `eventID` first,
+    /// mirroring `Transcript.tsx`'s `findJumpTargetTurnIndex`, then falling back to
+    /// searchable turn index).
+    public nonisolated static func resolveJumpTargetTimelineItemID(
+        in timeline: [NativeChatTimelineItem],
+        target: NativeChatJumpTarget
+    ) -> String? {
+        guard !timeline.isEmpty else { return nil }
+
+        if let rawEvent = target.eventID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawEvent.isEmpty {
+            let candidates: Set<String> = [
+                rawEvent,
+                "u_\(rawEvent)",
+                "t_\(rawEvent)",
+                "x_\(rawEvent)",
+                "k_\(rawEvent)",
+                "cc_\(rawEvent)",
+                "co_\(rawEvent)",
+            ]
+            if let match = timeline.first(where: { item in
+                let raw = item.rawEventID
+                if candidates.contains(raw) || item.id == rawEvent {
+                    return true
+                }
+                for prefix in ["u_", "t_", "x_", "k_", "cc_", "co_"] where raw.hasPrefix(prefix) {
+                    if String(raw.dropFirst(prefix.count)) == rawEvent {
+                        return true
+                    }
+                }
+                return false
+            }) {
+                return match.id
+            }
+        }
+
+        if let turnIndex = target.turnIndex, turnIndex >= 0 {
+            // Partition timeline into searchable turns (each `.user` prompt starts a new turn;
+            // leading assistant/tool items before the first user prompt also count as turn 0).
+            var turnStartIDs: [String] = []
+            var inTurn = false
+            for item in timeline {
+                switch item {
+                case .message(_, .user, _, _, _, _):
+                    turnStartIDs.append(item.id)
+                    inTurn = true
+                case .message(_, .assistant, let text, _, _, _):
+                    if !inTurn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        turnStartIDs.append(item.id)
+                        inTurn = true
+                    }
+                case .toolCall:
+                    if !inTurn {
+                        turnStartIDs.append(item.id)
+                        inTurn = true
+                    }
+                case .message(_, .system, _, _, _, _), .thinking, .browserHelp, .notice, .turnFooter:
+                    break
+                }
+            }
+            if turnIndex < turnStartIDs.count {
+                return turnStartIDs[turnIndex]
+            }
+            if let lastTurn = turnStartIDs.last {
+                return lastTurn
+            }
+            return timeline.first?.id
+        }
+
+        return nil
+    }
+
     // MARK: - Lifecycle & Memory-Only Wipes
 
     public func clearAll() {
@@ -669,6 +832,8 @@ public final class NativeChatStore: ObservableObject {
             promptQueueStore.clearAll()
         }
         pendingLaunchInitialPrompt = nil
+        pendingJumpTarget = nil
+        highlightedTimelineItemID = nil
         activeProfile = nil
         target = nil
         timeline = []
@@ -944,6 +1109,8 @@ public final class NativeChatStore: ObservableObject {
                 syncPublishedQueueFromStore()
             }
             isLoadingHistory = false
+            highlightedTimelineItemID = nil
+            applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
             Task { [service] in
                 await service.markRead(profile: profile, target: newTarget)
             }
