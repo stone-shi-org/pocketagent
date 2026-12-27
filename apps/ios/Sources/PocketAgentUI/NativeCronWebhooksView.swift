@@ -72,12 +72,22 @@ public struct NativeCronWebhooksView: View {
         _activeHostID = State(initialValue: initialHostID)
     }
 
+    private var enabledHosts: [FleetHostItem] {
+        availableHosts.filter(\.enabled)
+    }
+
+    private var isHubHostSelectionRequired: Bool {
+        NativeOpsConsoleStore.requiresHostSelection(for: profile, hostID: activeHostID)
+    }
+
     private var selectedHostLabel: String {
-        guard let activeHostID,
-              let match = availableHosts.first(where: { $0.id == activeHostID }) else {
-            return profile?.kind == .hub ? "Default Host" : (profile?.name ?? "Server")
+        guard let activeHostID, !activeHostID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return profile?.kind == .hub ? "Select Host" : (profile?.name ?? "Server")
         }
-        return match.label
+        if let match = availableHosts.first(where: { $0.id == activeHostID }) {
+            return match.label
+        }
+        return activeHostID
     }
 
     public var body: some View {
@@ -115,16 +125,11 @@ public struct NativeCronWebhooksView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if profile?.kind == .hub && availableHosts.count > 1 {
+                    if profile?.kind == .hub && !enabledHosts.isEmpty {
                         Menu {
-                            ForEach(availableHosts.filter(\.enabled)) { host in
+                            ForEach(enabledHosts) { host in
                                 Button {
-                                    activeHostID = host.id
-                                    expandedJobIDs.removeAll()
-                                    expandedWebhookIDs.removeAll()
-                                    Task {
-                                        await opsStore.refresh(profile: profile, hostID: host.id)
-                                    }
+                                    selectHost(host.id)
                                 } label: {
                                     Label(
                                         host.label,
@@ -295,12 +300,74 @@ public struct NativeCronWebhooksView: View {
         .accessibilityIdentifier("opsConsole.list")
     }
 
+    // MARK: - Hub Explicit Host Selection Prompt
+
+    @ViewBuilder
+    private func hubHostSelectionSection(kindLabel: String) -> some View {
+        Section {
+            VStack(spacing: 10) {
+                Image(systemName: "server.rack")
+                    .font(.title2)
+                    .foregroundStyle(PocketTheme.accent)
+                Text("Select a Hub host")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PocketTheme.text)
+                Text("Choose which backend host to inspect \(kindLabel) on. Hub mode never queries the Hub server itself for per-host automation.")
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .multilineTextAlignment(.center)
+                if enabledHosts.isEmpty {
+                    Text("No enabled Hub hosts are loaded yet. Open a host from Home or Full Web View first.")
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.textDim)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+
+            ForEach(enabledHosts) { host in
+                Button {
+                    selectHost(host.id)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(PocketTheme.accent)
+                        Text(host.label)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PocketTheme.text)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                }
+                .accessibilityIdentifier("opsConsole.selectHost.\(host.id)")
+            }
+        } header: {
+            Text("Host Required")
+        }
+        .accessibilityIdentifier("opsConsole.hostSelectionRequired")
+    }
+
+    private func selectHost(_ hostID: String) {
+        guard !appLock.isLocked else { return }
+        activeHostID = hostID
+        expandedJobIDs.removeAll()
+        expandedWebhookIDs.removeAll()
+        Task {
+            await opsStore.refresh(profile: profile, hostID: hostID)
+        }
+    }
+
     // MARK: - Cron Jobs Tab
 
     @ViewBuilder
     private var cronJobsSection: some View {
         let jobs = opsStore.filteredCronJobs
-        if opsStore.isLoading && jobs.isEmpty {
+        if isHubHostSelectionRequired {
+            hubHostSelectionSection(kindLabel: "scheduled cron jobs")
+        } else if opsStore.isLoading && jobs.isEmpty {
             Section {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -546,7 +613,9 @@ public struct NativeCronWebhooksView: View {
     @ViewBuilder
     private var webhooksSection: some View {
         let hooks = opsStore.filteredWebhooks
-        if opsStore.isLoading && hooks.isEmpty {
+        if isHubHostSelectionRequired {
+            hubHostSelectionSection(kindLabel: "inbound webhooks")
+        } else if opsStore.isLoading && hooks.isEmpty {
             Section {
                 HStack(spacing: 10) {
                     ProgressView()

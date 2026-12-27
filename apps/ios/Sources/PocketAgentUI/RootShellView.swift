@@ -996,6 +996,7 @@ public struct RootShellView: View {
                 },
                 onOpenOpsConsole: {
                     let hostID = activeProfile.flatMap { lastRouteStore.lastHostID(for: $0.id) }
+                        ?? nativeHomeStore.selectedHostID
                     openOpsConsoleIfUnlocked(tab: .cron, hostID: hostID)
                 },
                 onShareRouteQR: { payload, serverName, badge in

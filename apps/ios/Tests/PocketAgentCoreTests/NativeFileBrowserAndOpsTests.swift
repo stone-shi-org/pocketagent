@@ -147,6 +147,8 @@ final class NativeFileBrowserAndOpsTests: XCTestCase {
         let run1 = try JSONDecoder().decode(OpsCronRunItem.self, from: Data(cronRunSessionJSON.utf8))
         XCTAssertEqual(run1.transcriptHashRoute(hostID: "dev01"), "#/h/dev01/s/sess-run-1")
 
+        // Mirrors real server shape from `apps/server/src/cron/index.ts`:
+        // `session_id = "planner_<chatId>"` and `agent_session_id = "<chatId>"`.
         let runPlanner = OpsCronRunItem(
             id: "run-2",
             jobId: "cron-2",
@@ -156,10 +158,11 @@ final class NativeFileBrowserAndOpsTests: XCTestCase {
             trigger: "scheduled",
             scheduledFor: 0,
             startedAt: 0,
-            sessionId: "chat-42",
-            agentSessionId: nil
+            sessionId: "planner_chat-42",
+            agentSessionId: "chat-42"
         )
         XCTAssertEqual(runPlanner.transcriptHashRoute(hostID: nil), "#/planner/chat-42")
+        XCTAssertEqual(runPlanner.transcriptHashRoute(hostID: "dev01"), "#/h/dev01/planner/chat-42")
 
         let runConvOnly = OpsCronRunItem(
             id: "run-3",
@@ -665,6 +668,139 @@ final class NativeFileBrowserAndOpsTests: XCTestCase {
         XCTAssertTrue(AppLockPolicy.allowsOpsMutation(isLocked: false))
         XCTAssertFalse(AppLockPolicy.allowsOpsMutation(isLocked: true))
     }
+
+    func testPocketAgentCronRunTranscriptRoutingMirrorsRealServerShapes() throws {
+        // 1. Canonical server JSON for a Pocket Agent cron run (`apps/server/src/cron/index.ts`):
+        //    `agent: "pocketagent"`, `sessionId: "planner_<chatId>"`, `agentSessionId: "<chatId>"`.
+        let serverPocketAgentRunJSON = """
+        {
+          "id": "run-pa-1",
+          "jobId": "cron-pa-1",
+          "jobName": "Daily Brief",
+          "agent": "pocketagent",
+          "status": "succeeded",
+          "trigger": "schedule",
+          "scheduledFor": 1735200000000,
+          "startedAt": 1735200001000,
+          "finishedAt": 1735200040000,
+          "sessionId": "planner_pchat-abc123",
+          "agentSessionId": "pchat-abc123",
+          "cwd": "/srv/repo",
+          "error": null
+        }
+        """
+        let decoded = try JSONDecoder().decode(OpsCronRunItem.self, from: Data(serverPocketAgentRunJSON.utf8))
+        XCTAssertEqual(decoded.transcriptHashRoute(hostID: nil), "#/planner/pchat-abc123")
+        XCTAssertEqual(decoded.transcriptHashRoute(hostID: "homesrv"), "#/h/homesrv/planner/pchat-abc123")
+
+        // 2. Fallback when `agentSessionId` is absent: strips the `"planner_"` prefix from `sessionId`.
+        let prefixedOnly = OpsCronRunItem(
+            id: "run-pa-2",
+            jobId: "cron-pa-1",
+            jobName: "Daily Brief",
+            agent: "pocketagent",
+            status: "running",
+            trigger: "manual",
+            scheduledFor: 0,
+            startedAt: 0,
+            sessionId: "planner_pchat-xyz789",
+            agentSessionId: nil
+        )
+        XCTAssertEqual(prefixedOnly.transcriptHashRoute(hostID: nil), "#/planner/pchat-xyz789")
+        XCTAssertEqual(prefixedOnly.transcriptHashRoute(hostID: "dev01"), "#/h/dev01/planner/pchat-xyz789")
+
+        // 3. `pocket:<workspaceId>` agent format or any run with `"planner_"` sessionId prefix.
+        let workspacePrefixedAgent = OpsCronRunItem(
+            id: "run-pa-3",
+            jobId: "cron-pa-2",
+            jobName: "Vault Triage",
+            agent: "pocket:ws-notes",
+            status: "succeeded",
+            trigger: "schedule",
+            scheduledFor: 0,
+            startedAt: 0,
+            sessionId: "planner_pchat-vault-1",
+            agentSessionId: "pchat-vault-1"
+        )
+        XCTAssertEqual(workspacePrefixedAgent.transcriptHashRoute(hostID: nil), "#/planner/pchat-vault-1")
+
+        // 4. Bare `"planner_"` with no chat ID returns nil instead of a broken empty route.
+        let emptyPrefixed = OpsCronRunItem(
+            id: "run-pa-4",
+            jobId: "cron-pa-1",
+            jobName: "Broken",
+            agent: "pocketagent",
+            status: "failed",
+            trigger: "schedule",
+            scheduledFor: 0,
+            startedAt: 0,
+            sessionId: "planner_",
+            agentSessionId: nil
+        )
+        XCTAssertNil(emptyPrefixed.transcriptHashRoute(hostID: nil))
+    }
+
+    @MainActor
+    func testHubOpsConsoleRequiresExplicitHostSelectionBeforeCronOrWebhookCalls() async throws {
+        let hubProfile = try ServerProfile(name: "Hub", urlString: "https://hub.example.com", kind: .hub)
+        let fake = FakeNativeOpsService()
+        let store = NativeOpsConsoleStore(service: fake)
+
+        XCTAssertTrue(NativeOpsConsoleStore.requiresHostSelection(for: hubProfile, hostID: nil))
+        XCTAssertTrue(NativeOpsConsoleStore.requiresHostSelection(for: hubProfile, hostID: "   "))
+        XCTAssertFalse(NativeOpsConsoleStore.requiresHostSelection(for: hubProfile, hostID: "dev01"))
+
+        // Refreshing on a Hub with no selected host must NOT hit cron or webhook routes,
+        // while still loading Hub-wide aggregate CI builds.
+        await store.refresh(profile: hubProfile, hostID: nil)
+        XCTAssertTrue(store.requiresHostSelection)
+        XCTAssertEqual(fake.fetchCronJobsCallCount, 0)
+        XCTAssertEqual(fake.fetchWebhooksCallCount, 0)
+        XCTAssertEqual(fake.fetchCiBuildsCallCount, 1)
+        XCTAssertTrue(store.cronJobs.isEmpty)
+        XCTAssertTrue(store.webhooks.isEmpty)
+        XCTAssertEqual(store.ciBuilds.count, 1)
+
+        // All per-host actions refuse with zero network calls when no Hub host is selected.
+        await store.loadRuns(forJobID: "cron-1", profile: hubProfile)
+        await store.loadDeliveries(forWebhookID: "wh-1", profile: hubProfile)
+        let toggledWithoutHost = await store.toggleCronJobEnabled(jobID: "cron-1", enabled: false, profile: hubProfile)
+        let triggeredWithoutHost = await store.triggerManualCronRun(
+            jobID: "cron-1",
+            explicitUserConfirmed: true,
+            profile: hubProfile
+        )
+        XCTAssertFalse(toggledWithoutHost)
+        XCTAssertNil(triggeredWithoutHost)
+        XCTAssertEqual(fake.fetchCronRunsCallCount, 0)
+        XCTAssertEqual(fake.fetchWebhookDeliveriesCallCount, 0)
+        XCTAssertEqual(fake.toggleEnabledCallCount, 0)
+        XCTAssertEqual(fake.triggerRunCallCount, 0)
+
+        // Direct client-level guard also rejects Hub cron/webhook requests with nil hostID.
+        let client = NativeOpsClient(cookieProvider: StubOpsCookieProvider())
+        do {
+            _ = try await client.fetchCronJobs(profile: hubProfile, hostID: nil)
+            XCTFail("Expected NativeOpsError.hostSelectionRequired")
+        } catch let err as NativeOpsError {
+            XCTAssertEqual(err, .hostSelectionRequired)
+        }
+        do {
+            _ = try await client.fetchWebhooks(profile: hubProfile, hostID: "")
+            XCTFail("Expected NativeOpsError.hostSelectionRequired")
+        } catch let err as NativeOpsError {
+            XCTAssertEqual(err, .hostSelectionRequired)
+        }
+
+        // Selecting an explicit host enables cron & webhook inspection and actions cleanly.
+        await store.refresh(profile: hubProfile, hostID: "dev01")
+        XCTAssertFalse(store.requiresHostSelection)
+        XCTAssertEqual(store.selectedHostID, "dev01")
+        XCTAssertEqual(fake.fetchCronJobsCallCount, 1)
+        XCTAssertEqual(fake.fetchWebhooksCallCount, 1)
+        XCTAssertEqual(store.cronJobs.count, 1)
+        XCTAssertEqual(store.webhooks.count, 1)
+    }
 }
 
 // MARK: - Test Doubles
@@ -713,12 +849,25 @@ private final class FakeNativeFileBrowserService: NativeFileBrowserService, @unc
     }
 }
 
+private final class StubOpsCookieProvider: SessionCookieProvider, @unchecked Sendable {
+    func cookieHeader(for url: URL) async -> String? {
+        "pocketagent_hub_sid=test-cookie"
+    }
+}
+
 private final class FakeNativeOpsService: NativeOpsService, @unchecked Sendable {
+    var fetchCiBuildsCallCount = 0
+    var fetchCronJobsCallCount = 0
+    var fetchCronRunsCallCount = 0
+    var fetchWebhooksCallCount = 0
+    var fetchWebhookDeliveriesCallCount = 0
+    var toggleEnabledCallCount = 0
     var sendFailureCallCount = 0
     var triggerRunCallCount = 0
 
     func fetchCiBuilds(profile: ServerProfile, hostID: String?) async throws -> [OpsCiBuildWatchItem] {
-        [
+        fetchCiBuildsCallCount += 1
+        return [
             OpsCiBuildWatchItem(
                 watchID: "w-1",
                 hostID: hostID,
@@ -784,7 +933,8 @@ private final class FakeNativeOpsService: NativeOpsService, @unchecked Sendable 
     }
 
     func fetchCronJobs(profile: ServerProfile, hostID: String?) async throws -> [OpsCronJobItem] {
-        [
+        fetchCronJobsCallCount += 1
+        return [
             OpsCronJobItem(
                 id: "cron-1",
                 name: "Nightly Smoke",
@@ -807,7 +957,8 @@ private final class FakeNativeOpsService: NativeOpsService, @unchecked Sendable 
         jobID: String,
         limit: Int
     ) async throws -> [OpsCronRunItem] {
-        [
+        fetchCronRunsCallCount += 1
+        return [
             OpsCronRunItem(
                 id: "run-0",
                 jobId: jobID,
@@ -829,7 +980,8 @@ private final class FakeNativeOpsService: NativeOpsService, @unchecked Sendable 
         jobID: String,
         enabled: Bool
     ) async throws -> OpsCronJobItem {
-        OpsCronJobItem(
+        toggleEnabledCallCount += 1
+        return OpsCronJobItem(
             id: jobID,
             name: "Nightly Smoke",
             enabled: enabled,
@@ -864,7 +1016,8 @@ private final class FakeNativeOpsService: NativeOpsService, @unchecked Sendable 
     }
 
     func fetchWebhooks(profile: ServerProfile, hostID: String?) async throws -> [OpsWebhookItem] {
-        [
+        fetchWebhooksCallCount += 1
+        return [
             OpsWebhookItem(
                 id: "wh-1",
                 name: "Jira Triage",
@@ -888,6 +1041,7 @@ private final class FakeNativeOpsService: NativeOpsService, @unchecked Sendable 
         webhookID: String,
         limit: Int
     ) async throws -> [OpsWebhookDeliveryItem] {
-        []
+        fetchWebhookDeliveriesCallCount += 1
+        return []
     }
 }

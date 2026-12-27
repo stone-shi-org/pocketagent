@@ -63,12 +63,28 @@ const BLOCKED_SECRET_BASENAMES: ReadonlySet<string> = new Set([
   '.pgpass',
   '.htpasswd',
   '.dockercfg',
+  '.git-credentials',
+  '.credentials',
+  '.credentials.json',
+  'credentials.json',
+  '.secrets',
+  '.secrets.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml',
+  '.vault-token',
+  'master.key',
   'id_rsa',
   'id_ed25519',
+  'id_ed25519_sk',
   'id_ecdsa',
+  'id_ecdsa_sk',
   'id_dsa',
-  'credentials.json',
 ]);
+
+/** Secondary `.env.<suffix>` patterns (e.g. `prod.env.local`, `app.env.prod`) that never match source extensions like `.env.ts`. */
+const BLOCKED_ENV_QUALIFIED_RE =
+  /\.env\.(local|dev|development|prod|production|staging|stage|test|secret|secrets|private|live|override|bak|backup)$/i;
 
 const BLOCKED_SECRET_EXTENSIONS: ReadonlySet<string> = new Set([
   '.pem',
@@ -258,11 +274,12 @@ export function isBlockedWorkspaceFilePath(relPath: string): boolean {
     if (lower === '.git') return true;
   }
 
-  // Block `.aws/credentials` or `.ssh/*` private key files inside a repo.
+  // Block `.aws/credentials`, `.docker/config.json`, or `.ssh/*` private key files inside a repo.
   for (let i = 0; i < segments.length - 1; i += 1) {
     const dir = segments[i]!.toLowerCase();
     const next = segments[i + 1]!.toLowerCase();
     if (dir === '.aws' && (next === 'credentials' || next === 'config')) return true;
+    if (dir === '.docker' && next === 'config.json') return true;
     if (dir === '.ssh') return true;
   }
 
@@ -270,7 +287,12 @@ export function isBlockedWorkspaceFilePath(relPath: string): boolean {
   if (ALLOWED_ENV_TEMPLATE_NAMES.has(base)) {
     return false;
   }
-  if (base === '.env' || base.startsWith('.env.')) {
+  if (
+    base === '.env' ||
+    base.startsWith('.env.') ||
+    base.endsWith('.env') ||
+    BLOCKED_ENV_QUALIFIED_RE.test(base)
+  ) {
     return true;
   }
   if (BLOCKED_SECRET_BASENAMES.has(base)) {
@@ -611,9 +633,29 @@ export async function readWorkspaceFilePreview(
 
   const maxBytes = clampWorkspaceFileMaxBytes(opts.maxBytes);
 
+  // Pre-check that the resolved target is a regular file before opening so
+  // non-regular files (FIFOs/named pipes, sockets, device nodes, directories)
+  // are rejected immediately and never block an I/O thread.
+  let preStat: fs.Stats;
+  try {
+    preStat = await fsp.lstat(realTarget);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new WorkspaceFileError('not_found', 404, 'File not found.');
+    }
+    throw new WorkspaceFileError('forbidden', 403, 'File is not accessible.');
+  }
+  if (!preStat.isFile()) {
+    throw new WorkspaceFileError('bad_request', 400, 'Requested path is not a regular file.');
+  }
+
+  // Open with O_NONBLOCK (where supported on POSIX) in addition to O_NOFOLLOW
+  // so even a TOCTOU swap to a FIFO between lstat and open cannot block a thread.
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   let fh: fsp.FileHandle;
   try {
-    fh = await openNoFollowAsync(realTarget, fs.constants.O_RDONLY);
+    fh = await openNoFollowAsync(realTarget, openFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') {
@@ -621,6 +663,9 @@ export async function readWorkspaceFilePreview(
     }
     if (code === 'ELOOP' || code === 'EACCES' || code === 'EPERM') {
       throw new WorkspaceFileError('forbidden', 403, 'File is not accessible.');
+    }
+    if (code === 'ENXIO' || code === 'EISDIR') {
+      throw new WorkspaceFileError('bad_request', 400, 'Requested path is not a regular file.');
     }
     throw new WorkspaceFileError('bad_request', 400, 'Could not open requested file.');
   }

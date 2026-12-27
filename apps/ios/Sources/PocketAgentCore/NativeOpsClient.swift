@@ -456,18 +456,45 @@ public struct OpsCronRunItem: Identifiable, Codable, Equatable, Hashable, Sendab
         self.error = error
     }
 
-    /// Follows `docs/architecture/automation.md` 3-tier transcript rule:
-    /// prefer `sessionId` (or planner chat when `agent == "pocketagent"`),
-    /// fall back to `agentSessionId`, else `nil`.
+    /// Follows `docs/architecture/automation.md` and `CronJobEditorPage.openRun`:
+    /// - For Pocket Agent / planner runs (`agent == "pocketagent"`, `agent.hasPrefix("pocket:")`,
+    ///   or `sessionId` prefixed with `"planner_"`), the server records
+    ///   `session_id = "planner_<chatId>"` and `agent_session_id = "<chatId>"`
+    ///   (`apps/server/src/cron/index.ts`). Route to the unprefixed planner chat ID
+    ///   (preferring `agentSessionId`, falling back to `sessionId` with `"planner_"` stripped).
+    /// - For coding agent runs, prefer `sessionId`, fall back to `agentSessionId`, else `nil`.
     public func transcriptHashRoute(hostID: String?) -> String? {
-        if let sessionId, !sessionId.isEmpty {
-            if agent == "pocketagent" {
-                return FastPathRouteBuilder.plannerChatHash(chatID: sessionId, hostID: hostID)
+        let trimmedSessionID = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAgentSessionID = agentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPlannerRun = agent == "pocketagent"
+            || agent.hasPrefix("pocket:")
+            || (trimmedSessionID?.hasPrefix("planner_") ?? false)
+
+        if isPlannerRun {
+            let rawChatID: String?
+            if let trimmedAgentSessionID, !trimmedAgentSessionID.isEmpty {
+                rawChatID = trimmedAgentSessionID
+            } else if let trimmedSessionID, !trimmedSessionID.isEmpty {
+                rawChatID = trimmedSessionID
+            } else {
+                rawChatID = nil
             }
-            return FastPathRouteBuilder.sessionHash(sessionID: sessionId, hostID: hostID)
+            if let rawChatID {
+                let chatID = rawChatID.hasPrefix("planner_")
+                    ? String(rawChatID.dropFirst("planner_".count))
+                    : rawChatID
+                if !chatID.isEmpty {
+                    return FastPathRouteBuilder.plannerChatHash(chatID: chatID, hostID: hostID)
+                }
+            }
+            return nil
         }
-        if let agentSessionId, !agentSessionId.isEmpty {
-            return FastPathRouteBuilder.conversationHash(conversationID: agentSessionId, hostID: hostID)
+
+        if let trimmedSessionID, !trimmedSessionID.isEmpty {
+            return FastPathRouteBuilder.sessionHash(sessionID: trimmedSessionID, hostID: hostID)
+        }
+        if let trimmedAgentSessionID, !trimmedAgentSessionID.isEmpty {
+            return FastPathRouteBuilder.conversationHash(conversationID: trimmedAgentSessionID, hostID: hostID)
         }
         return nil
     }
@@ -617,6 +644,7 @@ public struct OpsWebhookDeliveryItem: Identifiable, Codable, Equatable, Hashable
 public enum NativeOpsError: Error, Equatable, LocalizedError, Sendable {
     case appLocked
     case confirmationRequired
+    case hostSelectionRequired
     case notConfigured
     case signedOut
     case notFound(String)
@@ -632,6 +660,8 @@ public enum NativeOpsError: Error, Equatable, LocalizedError, Sendable {
             return "Unlock PocketAgent to view or manage CI builds, cron jobs, and webhooks."
         case .confirmationRequired:
             return "Explicit confirmation is required before triggering a manual job run."
+        case .hostSelectionRequired:
+            return "Select a Hub host to inspect or manage scheduled jobs and webhooks."
         case .notConfigured:
             return "No PocketAgent server is configured."
         case .signedOut:
@@ -1052,6 +1082,7 @@ public final class NativeOpsClient: NativeOpsService, @unchecked Sendable {
         profile: ServerProfile,
         hostID: String?
     ) async throws -> [OpsCronJobItem] {
+        try requireExplicitHostIfHub(profile: profile, hostID: hostID)
         let (normalized, originGuard, cookieHeader) = try await resolveAuthContext(for: profile)
         guard let req = NativeOpsRequestBuilder.cronJobsRequest(
             baseURLString: normalized,
@@ -1075,6 +1106,7 @@ public final class NativeOpsClient: NativeOpsService, @unchecked Sendable {
         jobID: String,
         limit: Int = 25
     ) async throws -> [OpsCronRunItem] {
+        try requireExplicitHostIfHub(profile: profile, hostID: hostID)
         let (normalized, originGuard, cookieHeader) = try await resolveAuthContext(for: profile)
         guard let req = NativeOpsRequestBuilder.cronJobRunsRequest(
             baseURLString: normalized,
@@ -1100,6 +1132,7 @@ public final class NativeOpsClient: NativeOpsService, @unchecked Sendable {
         jobID: String,
         enabled: Bool
     ) async throws -> OpsCronJobItem {
+        try requireExplicitHostIfHub(profile: profile, hostID: hostID)
         let (normalized, originGuard, cookieHeader) = try await resolveAuthContext(for: profile)
         guard let req = NativeOpsRequestBuilder.patchCronJobEnabledRequest(
             baseURLString: normalized,
@@ -1124,6 +1157,7 @@ public final class NativeOpsClient: NativeOpsService, @unchecked Sendable {
         hostID: String?,
         jobID: String
     ) async throws -> OpsCronRunItem {
+        try requireExplicitHostIfHub(profile: profile, hostID: hostID)
         let (normalized, originGuard, cookieHeader) = try await resolveAuthContext(for: profile)
         guard let req = NativeOpsRequestBuilder.triggerCronJobRunRequest(
             baseURLString: normalized,
@@ -1146,6 +1180,7 @@ public final class NativeOpsClient: NativeOpsService, @unchecked Sendable {
         profile: ServerProfile,
         hostID: String?
     ) async throws -> [OpsWebhookItem] {
+        try requireExplicitHostIfHub(profile: profile, hostID: hostID)
         let (normalized, originGuard, cookieHeader) = try await resolveAuthContext(for: profile)
         guard let req = NativeOpsRequestBuilder.webhooksRequest(
             baseURLString: normalized,
@@ -1169,6 +1204,7 @@ public final class NativeOpsClient: NativeOpsService, @unchecked Sendable {
         webhookID: String,
         limit: Int = 20
     ) async throws -> [OpsWebhookDeliveryItem] {
+        try requireExplicitHostIfHub(profile: profile, hostID: hostID)
         let (normalized, originGuard, cookieHeader) = try await resolveAuthContext(for: profile)
         guard let req = NativeOpsRequestBuilder.webhookDeliveriesRequest(
             baseURLString: normalized,
@@ -1185,6 +1221,15 @@ public final class NativeOpsClient: NativeOpsService, @unchecked Sendable {
             return try JSONDecoder().decode(OpsWebhookDeliveryListDTO.self, from: data).deliveries
         } catch {
             throw NativeOpsError.decodingError("Could not decode webhook deliveries.")
+        }
+    }
+
+    private func requireExplicitHostIfHub(profile: ServerProfile, hostID: String?) throws {
+        if profile.kind == .hub {
+            let trimmed = hostID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmed.isEmpty {
+                throw NativeOpsError.hostSelectionRequired
+            }
         }
     }
 
@@ -1430,6 +1475,7 @@ public final class NativeOpsConsoleStore: ObservableObject {
 
     @Published public var searchQuery: String = ""
     @Published public private(set) var selectedHostID: String?
+    @Published public private(set) var requiresHostSelection: Bool = false
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var partialWarnings: [String] = []
@@ -1441,6 +1487,14 @@ public final class NativeOpsConsoleStore: ObservableObject {
 
     public init(service: NativeOpsService) {
         self.service = service
+    }
+
+    /// Hub profiles do not host per-machine cron jobs or webhooks directly;
+    /// require an explicit backend host ID before querying or mutating them.
+    public static func requiresHostSelection(for profile: ServerProfile?, hostID: String?) -> Bool {
+        guard let profile, profile.kind == .hub else { return false }
+        let trimmed = hostID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty
     }
 
     private var normalizedQuery: String {
@@ -1494,6 +1548,7 @@ public final class NativeOpsConsoleStore: ObservableObject {
         loadingDeliveriesWebhookIDs = []
         ciBuilds = []
         searchQuery = ""
+        requiresHostSelection = false
         isLoading = false
         errorMessage = nil
         partialWarnings = []
@@ -1538,16 +1593,44 @@ public final class NativeOpsConsoleStore: ObservableObject {
             return
         }
 
-        selectedHostID = hostID
+        let trimmedHost = hostID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHostID = (trimmedHost?.isEmpty == false) ? trimmedHost : nil
+        selectedHostID = effectiveHostID
+        let needsHost = Self.requiresHostSelection(for: profile, hostID: effectiveHostID)
+        requiresHostSelection = needsHost
+
         stateGeneration &+= 1
         let capturedGen = stateGeneration
         isLoading = true
         errorMessage = nil
         partialWarnings = []
 
-        async let jobsRes = captureResult { try await self.service.fetchCronJobs(profile: profile, hostID: hostID) }
-        async let hooksRes = captureResult { try await self.service.fetchWebhooks(profile: profile, hostID: hostID) }
-        async let buildsRes = captureResult { try await self.service.fetchCiBuilds(profile: profile, hostID: hostID) }
+        if needsHost {
+            // Never hit Hub-local `/api/cron/jobs` or `/api/webhooks` when no
+            // backend host is selected; still refresh Hub-aggregate CI builds.
+            cronJobs = []
+            runsByJobID = [:]
+            webhooks = []
+            deliveriesByWebhookID = [:]
+            let buildsOutcome = await captureResult {
+                try await self.service.fetchCiBuilds(profile: profile, hostID: nil)
+            }
+            guard stateGeneration == capturedGen, !isLocked else { return }
+            switch buildsOutcome {
+            case .success(let items):
+                ciBuilds = items
+                errorMessage = nil
+            case .failure(let err):
+                ciBuilds = []
+                errorMessage = "CI builds: \(err.localizedDescription)"
+            }
+            isLoading = false
+            return
+        }
+
+        async let jobsRes = captureResult { try await self.service.fetchCronJobs(profile: profile, hostID: effectiveHostID) }
+        async let hooksRes = captureResult { try await self.service.fetchWebhooks(profile: profile, hostID: effectiveHostID) }
+        async let buildsRes = captureResult { try await self.service.fetchCiBuilds(profile: profile, hostID: effectiveHostID) }
 
         let (jobsOutcome, hooksOutcome, buildsOutcome) = await (jobsRes, hooksRes, buildsRes)
         guard stateGeneration == capturedGen, !isLocked else { return }
@@ -1594,7 +1677,8 @@ public final class NativeOpsConsoleStore: ObservableObject {
 
     public func loadRuns(forJobID jobID: String, profile: ServerProfile?) async {
         guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: isLocked),
-              let profile else {
+              let profile,
+              !Self.requiresHostSelection(for: profile, hostID: selectedHostID) else {
             return
         }
         let capturedGen = stateGeneration
@@ -1618,7 +1702,8 @@ public final class NativeOpsConsoleStore: ObservableObject {
 
     public func loadDeliveries(forWebhookID webhookID: String, profile: ServerProfile?) async {
         guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: isLocked),
-              let profile else {
+              let profile,
+              !Self.requiresHostSelection(for: profile, hostID: selectedHostID) else {
             return
         }
         let capturedGen = stateGeneration
@@ -1649,7 +1734,8 @@ public final class NativeOpsConsoleStore: ObservableObject {
         profile: ServerProfile?
     ) async -> Bool {
         guard AppLockPolicy.allowsOpsMutation(isLocked: isLocked),
-              let profile else {
+              let profile,
+              !Self.requiresHostSelection(for: profile, hostID: selectedHostID) else {
             return false
         }
         let capturedGen = stateGeneration
@@ -1686,7 +1772,8 @@ public final class NativeOpsConsoleStore: ObservableObject {
     ) async -> OpsCronRunItem? {
         guard explicitUserConfirmed,
               AppLockPolicy.allowsOpsMutation(isLocked: isLocked),
-              let profile else {
+              let profile,
+              !Self.requiresHostSelection(for: profile, hostID: selectedHostID) else {
             return nil
         }
         let capturedGen = stateGeneration

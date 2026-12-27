@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,6 +51,14 @@ describe('PA-395: Read-only session/workspace file listing & bounded preview end
     );
     fs.writeFileSync(path.join(t.projectDir, '.env'), 'API_KEY=super-secret-value\n', 'utf8');
     fs.writeFileSync(path.join(t.projectDir, '.env.local'), 'LOCAL_SECRET=abc\n', 'utf8');
+    fs.writeFileSync(path.join(t.projectDir, 'prod.env'), 'PROD_SECRET=topsecret\n', 'utf8');
+    fs.writeFileSync(path.join(t.projectDir, 'app.env.prod'), 'APP_PROD_SECRET=topsecret2\n', 'utf8');
+    fs.writeFileSync(path.join(t.projectDir, '.git-credentials'), 'https://user:pass@example.com\n', 'utf8');
+    fs.writeFileSync(path.join(t.projectDir, '.credentials.json'), '{"token":"secret"}\n', 'utf8');
+    fs.writeFileSync(path.join(t.projectDir, 'secrets.json'), '{"key":"secret"}\n', 'utf8');
+    fs.mkdirSync(path.join(t.projectDir, '.docker'), { recursive: true });
+    fs.writeFileSync(path.join(t.projectDir, '.docker', 'config.json'), '{"auths":{}}\n', 'utf8');
+    fs.writeFileSync(path.join(t.projectDir, 'config.env.ts'), 'export const envMode = "dev";\n', 'utf8');
     fs.writeFileSync(path.join(t.projectDir, '.env.example'), 'API_KEY=replace-me\n', 'utf8');
     fs.writeFileSync(path.join(t.projectDir, 'private.pem'), '-----BEGIN PRIVATE KEY-----\n', 'utf8');
     fs.writeFileSync(path.join(t.projectDir, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n', 'utf8');
@@ -85,16 +94,24 @@ describe('PA-395: Read-only session/workspace file listing & bounded preview end
     expect(names).toContain('src');
     expect(names).toContain('README.md');
     expect(names).toContain('.env.example');
+    expect(names).toContain('config.env.ts');
     expect(names).not.toContain('.git');
     expect(names).not.toContain('node_modules');
     expect(names).not.toContain('.env');
     expect(names).not.toContain('.env.local');
+    expect(names).not.toContain('prod.env');
+    expect(names).not.toContain('app.env.prod');
+    expect(names).not.toContain('.git-credentials');
+    expect(names).not.toContain('.credentials.json');
+    expect(names).not.toContain('secrets.json');
     expect(names).not.toContain('private.pem');
     expect(names).not.toContain('escape-file.txt');
     expect(names).not.toContain('escape-dir');
     // Directories sort before files in non-recursive listings.
-    expect(body.entries[0]?.kind).toBe('dir');
-    expect(body.entries[0]?.name).toBe('src');
+    const firstFileIdx = body.entries.findIndex((e) => e.kind === 'file');
+    expect(firstFileIdx).toBeGreaterThan(0);
+    expect(body.entries.slice(0, firstFileIdx).every((e) => e.kind === 'dir')).toBe(true);
+    expect(body.entries.slice(firstFileIdx).every((e) => e.kind === 'file')).toBe(true);
 
     // Recursive listing with explicit limit caps cleanly and sets `truncated: true`.
     const recRes = await t.app.inject({
@@ -202,6 +219,13 @@ describe('PA-395: Read-only session/workspace file listing & bounded preview end
       '.env',
       '.env.local',
       '.env.nonexistent', // Must answer 403 even when missing (no existence oracle).
+      'prod.env',
+      'staging.env', // Nonexistent *.env must also answer 403 (no existence oracle).
+      'app.env.prod',
+      '.git-credentials',
+      '.credentials.json',
+      'secrets.json',
+      '.docker/config.json',
       'private.pem',
       'escape-link.txt',
       'escape-dir/secret-outside.txt',
@@ -239,6 +263,15 @@ describe('PA-395: Read-only session/workspace file listing & bounded preview end
     expect(binRes.headers['cache-control']).toBe('no-store');
     expect(binRes.json().error.code).toBe('binary_file');
 
+    // Normal source file containing `.env.` before `.ts` remains readable (no false positive).
+    const envTsRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/file?path=config.env.ts`,
+      headers: { cookie: t.cookie },
+    });
+    expect(envTsRes.statusCode).toBe(200);
+    expect(envTsRes.json().content).toContain('envMode');
+
     // PNG in `mode=text` is also rejected with 415 `binary_file`
     fs.writeFileSync(path.join(t.projectDir, 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     const pngTextRes = await t.app.inject({
@@ -248,6 +281,37 @@ describe('PA-395: Read-only session/workspace file listing & bounded preview end
     });
     expect(pngTextRes.statusCode).toBe(415);
     expect(pngTextRes.json().error.code).toBe('binary_file');
+  });
+
+  it('rejects non-regular files such as POSIX FIFOs/named pipes immediately without blocking', async () => {
+    if (process.platform === 'win32') return;
+    const fifoPath = path.join(t.projectDir, 'named.pipe');
+    execFileSync('mkfifo', [fifoPath]);
+    const sessionId = await createShellSession(t, t.projectDir);
+
+    // Listing omits the FIFO cleanly.
+    const listRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/files`,
+      headers: { cookie: t.cookie },
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(WorkspaceFileListResponse.parse(listRes.json()).entries.map((e) => e.name)).not.toContain('named.pipe');
+
+    // Direct preview on session & workspace endpoints must reject immediately with 400 (never hang).
+    for (const url of [
+      `/api/sessions/${encodeURIComponent(sessionId)}/file?path=named.pipe&mode=text`,
+      `/api/workspaces/file?cwd=${encodeURIComponent(t.projectDir)}&path=named.pipe`,
+    ]) {
+      const res = await t.app.inject({
+        method: 'GET',
+        url,
+        headers: { cookie: t.cookie },
+      });
+      expect(res.statusCode, url).toBe(400);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.json().error.code).toBe('bad_request');
+    }
   });
 
   it('re-validates resolveWorkspacePath after workspace removal (never trusts persisted session cwd)', async () => {
