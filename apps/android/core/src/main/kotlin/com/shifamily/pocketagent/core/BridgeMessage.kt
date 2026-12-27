@@ -295,6 +295,52 @@ data class BridgeCapabilities(
             liveTextScanner = supportsLiveTextScanner,
             pipStatusMonitor = supportsPiPStatusMonitor,
         )
+
+        /**
+         * Capabilities active in Android Batch 6B (PA-388): adds native Compose Git Diff &
+         * artifact reviewer (`diffViewer = true`) and PTY touch trackpad / custom macro strip
+         * (`terminalControls = true`).
+         */
+        fun forAndroidPhase6B(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+            supportsDocumentScanner: Boolean = true,
+            supportsSpotlight: Boolean = true,
+            supportsQuickLook: Boolean = true,
+            supportsCommandPalette: Boolean = true,
+            supportsNativeDrop: Boolean = true,
+            supportsOfflineNotes: Boolean = true,
+            supportsVoiceMode: Boolean = true,
+            supportsSpokenCues: Boolean = true,
+            supportsAttentionInbox: Boolean = true,
+            supportsLiveTextScanner: Boolean = true,
+            supportsPiPStatusMonitor: Boolean = true,
+            supportsDiffViewer: Boolean = true,
+            supportsTerminalControls: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase5C(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+            supportsNativeChrome = supportsNativeChrome,
+            supportsDocumentScanner = supportsDocumentScanner,
+            supportsSpotlight = supportsSpotlight,
+            supportsQuickLook = supportsQuickLook,
+            supportsCommandPalette = supportsCommandPalette,
+            supportsNativeDrop = supportsNativeDrop,
+            supportsOfflineNotes = supportsOfflineNotes,
+            supportsVoiceMode = supportsVoiceMode,
+            supportsSpokenCues = supportsSpokenCues,
+            supportsAttentionInbox = supportsAttentionInbox,
+            supportsLiveTextScanner = supportsLiveTextScanner,
+            supportsPiPStatusMonitor = supportsPiPStatusMonitor,
+        ).copy(
+            diffViewer = supportsDiffViewer,
+            terminalControls = supportsTerminalControls,
+        )
     }
 }
 
@@ -380,6 +426,8 @@ enum class BridgeMessageKind(val wireType: String) {
     OPEN_LIVE_TEXT_SCANNER("openLiveTextScanner"),
     SET_PIP_MONITOR("setPiPMonitor"),
     SYNC_PIP_STATUS("syncPiPStatus"),
+    OPEN_DIFF_VIEWER("openDiffViewer"),
+    SET_TERMINAL_TRACKPAD_MODE("setTerminalTrackpadMode"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -504,6 +552,14 @@ sealed class BridgeMessage {
 
     data class SyncPiPStatus(val payload: PiPStatusSyncPayload) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_PIP_STATUS
+    }
+
+    data class OpenDiffViewer(val request: DiffViewerOpenRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_DIFF_VIEWER
+    }
+
+    data class SetTerminalTrackpadMode(val request: TerminalTrackpadModeRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_TERMINAL_TRACKPAD_MODE
     }
 }
 
@@ -1068,6 +1124,26 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.SyncPiPStatus(PiPStatusValidator.decodeSync(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.OPEN_DIFF_VIEWER.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.OpenDiffViewer(DiffViewerRequestValidator.decodeOpenRequest(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SET_TERMINAL_TRACKPAD_MODE.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SetTerminalTrackpadMode(TerminalTrackpadModeValidator.decode(obj)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

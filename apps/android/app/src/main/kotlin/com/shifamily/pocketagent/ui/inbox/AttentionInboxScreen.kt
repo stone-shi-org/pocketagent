@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FrontHand
@@ -98,6 +99,8 @@ import com.shifamily.pocketagent.core.AttentionInboxSection
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.AttentionInboxWebEventPayload
+import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerTargetKind
 import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
@@ -131,6 +134,7 @@ fun AttentionInboxScreen(
     isLocked: Boolean,
     windowWidthDp: Int = 800,
     onOpenRoute: (String) -> Unit,
+    onOpenDiff: ((DiffViewerOpenRequest) -> Unit)? = null,
     onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
@@ -680,6 +684,22 @@ fun AttentionInboxScreen(
                                         },
                                         onAllow = { handleApprovalDecision(item, AttentionApprovalDecision.ALLOW) },
                                         onDeny = { handleApprovalDecision(item, AttentionApprovalDecision.DENY) },
+                                        onOpenDiff = if (onOpenDiff != null && item.agentKind == NativeApprovalAgentKind.CODING) {
+                                            {
+                                                if (!isLocked) {
+                                                    onHaptic(NativeHapticStyle.LIGHT)
+                                                    onOpenDiff(
+                                                        DiffViewerOpenRequest(
+                                                            sessionId = item.sessionId,
+                                                            hostId = item.hostId,
+                                                            kind = DiffViewerTargetKind.SESSION,
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
                                         modifier = Modifier.animateItem(),
                                     )
                                 }
@@ -969,6 +989,7 @@ private fun ApprovalTriageCard(
     onOpenSession: () -> Unit,
     onAllow: () -> Unit,
     onDeny: () -> Unit,
+    onOpenDiff: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val canSwipe = item.canSwipeDecide && !isBusy && !isLocked
@@ -1217,6 +1238,63 @@ private fun ApprovalTriageCard(
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color.White,
+                                )
+                            }
+
+                            if (onOpenDiff != null) {
+                                OutlinedButton(
+                                    onClick = onOpenDiff,
+                                    enabled = !isBusy && !isLocked,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.Border),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .testTag("inbox.approval.diff.${item.sessionId}"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Code,
+                                        contentDescription = null,
+                                        tint = PocketColors.Accent,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Diff",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = PocketColors.Accent,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (onOpenDiff != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                onClick = onOpenDiff,
+                                enabled = !isBusy && !isLocked,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.Border),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .testTag("inbox.approval.diff.${item.sessionId}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Code,
+                                    contentDescription = null,
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Review Diff",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PocketColors.Accent,
                                 )
                             }
                         }

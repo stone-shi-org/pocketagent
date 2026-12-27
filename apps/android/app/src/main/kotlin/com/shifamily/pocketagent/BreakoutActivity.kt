@@ -86,6 +86,8 @@ import com.shifamily.pocketagent.core.DesktopChromePolicy
 import com.shifamily.pocketagent.core.DesktopWindowInstanceState
 import com.shifamily.pocketagent.core.DesktopWindowLaunchTarget
 import com.shifamily.pocketagent.core.DesktopWindowRole
+import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
+import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
@@ -120,9 +122,12 @@ import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookResultPayload
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.SessionRouteExtractor
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.SpokenCuePolicy
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
+import com.shifamily.pocketagent.core.TerminalTrackpadEligibilityPolicy
+import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
 import com.shifamily.pocketagent.core.ThemeSurfaceRgb
 import com.shifamily.pocketagent.core.URLRoutingPolicy
@@ -153,6 +158,7 @@ import com.shifamily.pocketagent.ui.chrome.DesktopWindowHeaderBar
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
+import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
@@ -170,6 +176,9 @@ import com.shifamily.pocketagent.ui.screens.ToastPresenter
 import com.shifamily.pocketagent.ui.screens.WebViewPredictiveBackEffect
 import com.shifamily.pocketagent.ui.screens.parseHexColorOrDefault
 import com.shifamily.pocketagent.ui.screens.rememberReducedMotionEnabled
+import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
+import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
+import com.shifamily.pocketagent.ui.terminal.TerminalTouchTrackpadOverlay
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
@@ -413,6 +422,10 @@ private fun BreakoutShellScreen(
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
+    var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
+    var showingMacroEditor by remember { mutableStateOf(false) }
+    var isTrackpadEnabled by remember { mutableStateOf(false) }
+    var trackpadMode by remember { mutableStateOf(TerminalTrackpadScrollMode.ARROWS) }
     var showingShortcutHud by remember { mutableStateOf(false) }
     var showingCommandPalette by remember { mutableStateOf(false) }
     var showingOfflineReader by remember { mutableStateOf(false) }
@@ -800,6 +813,10 @@ private fun BreakoutShellScreen(
                             app.appSearchIndexManager.handleLogout(profile)
                             app.commandPaletteStore.handleLogout(profile)
                             app.attentionInboxStore.setAuthenticated(false)
+                            app.diffViewerStore.handleLogout()
+                            activeDiffViewerRequest = null
+                            showingMacroEditor = false
+                            isTrackpadEnabled = false
                             app.offlineNotesCoordinator.handleLogout(profile)
                             showingCommandPalette = false
                             showingOfflineReader = false
@@ -1006,6 +1023,26 @@ private fun BreakoutShellScreen(
                             showingOfflineReader = false
                             attentionInboxSection = message.request.section
                             showingAttentionInbox = true
+                        }
+                    }
+
+                    is BridgeMessage.OpenDiffViewer -> {
+                        if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = app.appLockManager.isLocked)) {
+                            showingShortcutHud = false
+                            showingCommandPalette = false
+                            showingOfflineReader = false
+                            showingAttentionInbox = false
+                            showingMacroEditor = false
+                            activeDiffViewerRequest = message.request
+                        }
+                    }
+
+                    is BridgeMessage.SetTerminalTrackpadMode -> {
+                        if (!message.request.enabled) {
+                            isTrackpadEnabled = false
+                        } else if (AppLockPolicy.allowsTerminalTrackpad(isLocked = app.appLockManager.isLocked)) {
+                            trackpadMode = message.request.mode
+                            isTrackpadEnabled = true
                         }
                     }
 
@@ -1262,6 +1299,10 @@ private fun BreakoutShellScreen(
             showingOfflineReader = false
             showingAttentionInbox = false
             attentionInboxSection = null
+            activeDiffViewerRequest = null
+            showingMacroEditor = false
+            isTrackpadEnabled = false
+            app.diffViewerStore.setLocked(true)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
@@ -1475,12 +1516,20 @@ private fun BreakoutShellScreen(
                     },
                     onOpenDiff = {
                         if (!app.appLockManager.isLocked) {
-                            val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
-                            val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
-                            val dispatched = webControllerRef?.dispatchNavigateEvent(route = diffHash) == true
-                            if (!dispatched) {
-                                DeepLinkRouter.buildUrl(profile.urlString, diffHash)?.let {
-                                    webControllerRef?.loadSameOriginUrl(it)
+                            val currentHash = (shellState.currentUrl ?: targetUrl).let {
+                                DeepLinkRouter.extractHashRoute(it, allowedOrigin = profile.origin)
+                            }
+                            val sessionDiffReq = SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
+                            if (sessionDiffReq != null) {
+                                activeDiffViewerRequest = sessionDiffReq
+                            } else {
+                                val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
+                                val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
+                                val dispatched = webControllerRef?.dispatchNavigateEvent(route = diffHash) == true
+                                if (!dispatched) {
+                                    DeepLinkRouter.buildUrl(profile.urlString, diffHash)?.let {
+                                        webControllerRef?.loadSameOriginUrl(it)
+                                    }
                                 }
                             }
                         }
@@ -1647,6 +1696,54 @@ private fun BreakoutShellScreen(
                     supportsNativeInk = supportsNativeInk,
                     modifier = Modifier.fillMaxSize(),
                 )
+
+                val breakoutTerminalEligible = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
+                    isLocked = appLockState.isLocked,
+                    hasActiveServer = true,
+                    hasLoadError = shellState.loadError != null,
+                    hasNativeModal = activeInkRequest != null ||
+                        activeQuickLookRequest != null ||
+                        activeLiveTextRequest != null ||
+                        activeDiffViewerRequest != null ||
+                        showingMacroEditor ||
+                        showingShortcutHud ||
+                        showingCommandPalette ||
+                        showingOfflineReader ||
+                        showingAttentionInbox ||
+                        chromeStore.isVoiceModePresented,
+                    isTerminalFocused = shellState.isTerminalFocused,
+                    navRouteKind = chromeStore.dock.nav.routeKind,
+                    currentUrl = shellState.currentUrl ?: targetUrl,
+                    originGuard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString),
+                )
+                LaunchedEffect(breakoutTerminalEligible) {
+                    if (!breakoutTerminalEligible && isTrackpadEnabled) {
+                        isTrackpadEnabled = false
+                    }
+                }
+                if (breakoutTerminalEligible && isTrackpadEnabled) {
+                    TerminalTouchTrackpadOverlay(
+                        mode = trackpadMode,
+                        isLocked = appLockState.isLocked,
+                        onEmitStep = { step -> controller.dispatchNativeKey(step.nativeKeyPayload) },
+                        onToggleMode = {
+                            trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
+                                TerminalTrackpadScrollMode.TMUX_SCROLL
+                            } else {
+                                TerminalTrackpadScrollMode.ARROWS
+                            }
+                        },
+                        onDisable = { isTrackpadEnabled = false },
+                        onHaptic = { style ->
+                            app.hapticsManager.trigger(
+                                style = style,
+                                isLocked = app.appLockManager.isLocked,
+                                view = webControllerRef?.webView,
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
                 DropZoneOverlay(
                     visible = dropOverlayState.isHovering && canAcceptNativeDropNow(),
@@ -1855,6 +1952,55 @@ private fun BreakoutShellScreen(
                     )
                 }
             }
+
+            val breakoutTerminalBarEligible = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
+                isLocked = appLockState.isLocked,
+                hasActiveServer = true,
+                hasLoadError = shellState.loadError != null,
+                hasNativeModal = activeInkRequest != null ||
+                    activeQuickLookRequest != null ||
+                    activeLiveTextRequest != null ||
+                    activeDiffViewerRequest != null ||
+                    showingMacroEditor ||
+                    showingShortcutHud ||
+                    showingCommandPalette ||
+                    showingOfflineReader ||
+                    showingAttentionInbox ||
+                    chromeStore.isVoiceModePresented,
+                isTerminalFocused = shellState.isTerminalFocused,
+                navRouteKind = chromeStore.dock.nav.routeKind,
+                currentUrl = shellState.currentUrl ?: targetUrl,
+                originGuard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString),
+            )
+            if (breakoutTerminalBarEligible) {
+                TerminalMacroBar(
+                    macroStore = app.terminalMacroStore,
+                    isTrackpadEnabled = isTrackpadEnabled,
+                    trackpadMode = trackpadMode,
+                    isLocked = appLockState.isLocked,
+                    onToggleTrackpad = { isTrackpadEnabled = !isTrackpadEnabled },
+                    onToggleTrackpadMode = {
+                        trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
+                            TerminalTrackpadScrollMode.TMUX_SCROLL
+                        } else {
+                            TerminalTrackpadScrollMode.ARROWS
+                        }
+                    },
+                    onTriggerMacro = { macro -> controller.dispatchNativeKey(macro.nativeKeyPayload) },
+                    onOpenEditor = {
+                        if (!app.appLockManager.isLocked) {
+                            showingMacroEditor = true
+                        }
+                    },
+                    onHaptic = { style ->
+                        app.hapticsManager.trigger(
+                            style = style,
+                            isLocked = app.appLockManager.isLocked,
+                            view = webControllerRef?.webView,
+                        )
+                    },
+                )
+            }
         }
 
         val inkRequest = activeInkRequest
@@ -2034,6 +2180,13 @@ private fun BreakoutShellScreen(
                         }
                     }
                 },
+                onOpenDiff = { diffReq ->
+                    if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = app.appLockManager.isLocked)) {
+                        showingAttentionInbox = false
+                        attentionInboxSection = null
+                        activeDiffViewerRequest = diffReq
+                    }
+                },
                 onInboxWebEvent = { payload ->
                     controller.dispatchAttentionInboxAction(payload)
                     if (payload.kind == AttentionInboxWebEventKind.APPROVAL_RESOLVED) {
@@ -2064,6 +2217,57 @@ private fun BreakoutShellScreen(
                 isLocked = appLockState.isLocked,
                 windowWidthDp = layoutProfile.windowWidthDp,
                 onDismiss = { showingShortcutHud = false },
+            )
+        }
+
+        val breakoutDiffReq = activeDiffViewerRequest
+        if (breakoutDiffReq != null && !appLockState.isLocked) {
+            NativeDiffViewerScreen(
+                diffStore = app.diffViewerStore,
+                profile = profile,
+                request = breakoutDiffReq,
+                isLocked = appLockState.isLocked,
+                supportsSplitDiff = layoutProfile.supportsMultiWindow || layoutProfile.windowWidthDp >= 720,
+                quickLookTempStaging = app.quickLookTempStaging,
+                cookieHeaderProvider = { origin ->
+                    app.sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+                onAskAgent = { payload ->
+                    val dispatched = controller.dispatchDiffAskAgent(payload)
+                    if (dispatched) {
+                        DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView
+                    } else {
+                        DiffViewerAskAgentDeliveryOutcome.Unavailable(
+                            "Session composer is not open right now — copy the line or open the session first.",
+                        )
+                    }
+                },
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = {
+                    activeDiffViewerRequest = null
+                    app.diffViewerStore.clearAll()
+                },
+            )
+        }
+
+        if (showingMacroEditor && !appLockState.isLocked) {
+            TerminalMacroEditorSheet(
+                macroStore = app.terminalMacroStore,
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingMacroEditor = false },
             )
         }
 

@@ -165,6 +165,7 @@ object AppLockPolicy {
             is PocketAgentDeepLink.RunQuickAction,
             is PocketAgentDeepLink.PrefillServer,
             is PocketAgentDeepLink.PairServer,
+            is PocketAgentDeepLink.OpenDiffViewer,
             -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
             PocketAgentDeepLink.OpenSwitcher -> AppLockAction.DENY
@@ -198,6 +199,9 @@ object AppLockPolicy {
             is BridgeMessage.SetPiPMonitor ->
                 if (bridgeMessage.active) AppLockAction.DENY else AppLockAction.ALLOW
 
+            is BridgeMessage.SetTerminalTrackpadMode ->
+                if (bridgeMessage.request.enabled) AppLockAction.DENY else AppLockAction.ALLOW
+
             is BridgeMessage.Notify,
             is BridgeMessage.SetAuthenticated,
             is BridgeMessage.SetThemeSurface,
@@ -223,6 +227,7 @@ object AppLockPolicy {
             is BridgeMessage.OpenVoiceMode,
             is BridgeMessage.OpenAttentionInbox,
             is BridgeMessage.OpenLiveTextScanner,
+            is BridgeMessage.OpenDiffViewer,
             is BridgeMessage.SyncOfflineNote,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
@@ -796,6 +801,25 @@ object AppLockPolicy {
      */
     fun allowsMeetingRecordingContinuationWhileLocked(hasActiveSession: Boolean): Boolean =
         hasActiveSession
+
+    /**
+     * Native Compose Git Diff & Artifact Reviewer (`PA-388`) requires modal presentation
+     * and is strictly denied (and cleared immediately from RAM) while App Lock is active.
+     */
+    fun allowsDiffViewerPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Opt-in 1-finger PTY touch trackpad (`PA-388`) is strictly denied while App Lock is active.
+     */
+    fun allowsTerminalTrackpad(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)
+
+    /**
+     * Custom terminal macro dispatch (`PA-388`) is strictly denied while App Lock is active.
+     */
+    fun allowsTerminalMacroDispatch(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)
 
     /**
      * Transcoding, uploading, Notes ingest, and follow-up agent triggers for pending meeting

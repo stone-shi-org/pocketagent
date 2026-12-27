@@ -140,6 +140,8 @@ class MainActivity : AppCompatActivity() {
                     desktopWindowRegistry = app.desktopWindowRegistry,
                     meetingRecorderCoordinator = app.meetingRecorderCoordinator,
                     entityCoordinator = app.entityCoordinator,
+                    terminalMacroStore = app.terminalMacroStore,
+                    diffViewerStore = app.diffViewerStore,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,

@@ -106,6 +106,9 @@ import com.shifamily.pocketagent.core.DesktopWindowLaunchTarget
 import com.shifamily.pocketagent.core.DesktopWindowRegistry
 import com.shifamily.pocketagent.core.DesktopWindowRole
 import com.shifamily.pocketagent.core.DeviceLayoutKind
+import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
+import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
@@ -157,9 +160,14 @@ import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ServerStoreMergeDiff
+import com.shifamily.pocketagent.core.SessionDiffApiClient
+import com.shifamily.pocketagent.core.SessionRouteExtractor
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.SpokenCuePolicy
+import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
+import com.shifamily.pocketagent.core.TerminalTrackpadEligibilityPolicy
+import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
 import com.shifamily.pocketagent.core.ThemeSurfaceRgb
 import com.shifamily.pocketagent.core.URLRoutingPolicy
@@ -217,10 +225,14 @@ import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
+import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.layout.rememberExternalDisplayMetrics
+import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
+import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
+import com.shifamily.pocketagent.ui.terminal.TerminalTouchTrackpadOverlay
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
@@ -306,6 +318,18 @@ fun RootShellScreen(
     desktopWindowRegistry: DesktopWindowRegistry? = null,
     meetingRecorderCoordinator: MeetingRecorderCoordinator? = null,
     entityCoordinator: PocketAgentEntityCoordinator? = null,
+    terminalMacroStore: TerminalMacroStore = remember { TerminalMacroStore() },
+    diffViewerStore: DiffViewerStore = remember(sessionCookieMirror) {
+        DiffViewerStore(
+            service = SessionDiffApiClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
@@ -374,6 +398,10 @@ fun RootShellScreen(
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
+    var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
+    var showingMacroEditor by remember { mutableStateOf(false) }
+    var isTrackpadEnabled by remember { mutableStateOf(false) }
+    var trackpadMode by remember { mutableStateOf(TerminalTrackpadScrollMode.ARROWS) }
     var windowTitleMachine by remember {
         mutableStateOf(WindowTitleStateMachine(isLocked = appLockManager.isLocked))
     }
@@ -472,7 +500,9 @@ fun RootShellScreen(
         inAppSheetUrl != null ||
         activeInkRequest != null ||
         activeQuickLookRequest != null ||
-        activeLiveTextRequest != null
+        activeLiveTextRequest != null ||
+        activeDiffViewerRequest != null ||
+        showingMacroEditor
     val latestHasNativeModal by rememberUpdatedState(hasNativeModalNow)
 
     val notificationPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
@@ -849,6 +879,22 @@ fun RootShellScreen(
                     prefersAdjacentWindow = resolved.prefersAdjacentWindowOnLargeScreen,
                     targetProfile = profile,
                 )
+            }
+
+            is PocketAgentDeepLink.OpenDiffViewer -> {
+                if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = appLockManager.isLocked) &&
+                    latestActiveProfile != null
+                ) {
+                    showingSwitcher = false
+                    showingDiagnostics = false
+                    showingShortcutHud = false
+                    showingCommandPalette = false
+                    showingOfflineReader = false
+                    showingQuickCapture = false
+                    showingAttentionInbox = false
+                    showingMacroEditor = false
+                    activeDiffViewerRequest = link.request
+                }
             }
 
             is PocketAgentDeepLink.OpenRoute,
@@ -1243,6 +1289,10 @@ fun RootShellScreen(
                             attentionInboxStore.setAuthenticated(false)
                             offlineNotesCoordinator.handleLogout(latestActiveProfile)
                             externalAutomationManager.handleLogout()
+                            diffViewerStore.handleLogout()
+                            activeDiffViewerRequest = null
+                            showingMacroEditor = false
+                            isTrackpadEnabled = false
                             showingCommandPalette = false
                             showingOfflineReader = false
                             showingAttentionInbox = false
@@ -1483,6 +1533,31 @@ fun RootShellScreen(
                         openAttentionInboxIfUnlocked(section = message.request.section)
                     }
 
+                    is BridgeMessage.OpenDiffViewer -> {
+                        if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = appLockManager.isLocked) &&
+                            latestActiveProfile != null
+                        ) {
+                            showingSwitcher = false
+                            showingDiagnostics = false
+                            showingShortcutHud = false
+                            showingCommandPalette = false
+                            showingOfflineReader = false
+                            showingQuickCapture = false
+                            showingAttentionInbox = false
+                            showingMacroEditor = false
+                            activeDiffViewerRequest = message.request
+                        }
+                    }
+
+                    is BridgeMessage.SetTerminalTrackpadMode -> {
+                        if (!message.request.enabled) {
+                            isTrackpadEnabled = false
+                        } else if (AppLockPolicy.allowsTerminalTrackpad(isLocked = appLockManager.isLocked)) {
+                            trackpadMode = message.request.mode
+                            isTrackpadEnabled = true
+                        }
+                    }
+
                     is BridgeMessage.SyncLiveActivity -> {
                         liveUpdateNotificationManager.onBridgeSync(
                             request = message.request,
@@ -1659,7 +1734,9 @@ fun RootShellScreen(
                         inAppSheetUrl != null ||
                         activeInkRequest != null ||
                         activeQuickLookRequest != null ||
-                        activeLiveTextRequest != null
+                        activeLiveTextRequest != null ||
+                        activeDiffViewerRequest != null ||
+                        showingMacroEditor
                 },
                 isShowingShortcutHud = { showingShortcutHud },
                 dismissShortcutHud = { showingShortcutHud = false },
@@ -1794,9 +1871,13 @@ fun RootShellScreen(
             quickCaptureAutoScan = false
             showingAttentionInbox = false
             attentionInboxSection = null
+            activeDiffViewerRequest = null
+            showingMacroEditor = false
+            isTrackpadEnabled = false
             inAppSheetUrl = null
             appLockManager.clearExpectedExternalActivityLease()
             attentionInboxStore.handleServerSwitched()
+            diffViewerStore.handleServerSwitched()
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -1912,6 +1993,10 @@ fun RootShellScreen(
             showingAttentionInbox = false
             attentionInboxSection = null
             pendingInboxOpenForProfileId = null
+            activeDiffViewerRequest = null
+            showingMacroEditor = false
+            isTrackpadEnabled = false
+            diffViewerStore.setLocked(true)
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -1961,7 +2046,9 @@ fun RootShellScreen(
         inAppSheetUrl != null ||
         activeInkRequest != null ||
         activeQuickLookRequest != null ||
-        activeLiveTextRequest != null
+        activeLiveTextRequest != null ||
+        activeDiffViewerRequest != null ||
+        showingMacroEditor
     val activeOriginGuard = remember(activeProfile?.urlString) {
         activeProfile?.urlString?.let { OriginGuard.fromUrlString(it) }
     }
@@ -2083,7 +2170,9 @@ fun RootShellScreen(
                     showingAttentionInbox ||
                     activeInkRequest != null ||
                     activeQuickLookRequest != null ||
-                    activeLiveTextRequest != null
+                    activeLiveTextRequest != null ||
+                    activeDiffViewerRequest != null ||
+                    showingMacroEditor
                 ) {
                     false
                 } else {
@@ -2285,13 +2374,21 @@ fun RootShellScreen(
                             },
                             onOpenDiff = {
                                 if (!appLockManager.isLocked) {
-                                    val isHub = chromeStore.dock.nav.isHub || activeProfile.kind == ServerKind.HUB
-                                    val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
-                                    dispatchResolvedRoute(
-                                        hashRoute = diffHash,
-                                        action = null,
-                                        prefersAdjacentWindow = false,
-                                    )
+                                    val currentHash = shellState.currentUrl?.let {
+                                        DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
+                                    }
+                                    val sessionDiffReq = SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
+                                    if (sessionDiffReq != null) {
+                                        activeDiffViewerRequest = sessionDiffReq
+                                    } else {
+                                        val isHub = chromeStore.dock.nav.isHub || activeProfile.kind == ServerKind.HUB
+                                        val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
+                                        dispatchResolvedRoute(
+                                            hashRoute = diffHash,
+                                            action = null,
+                                            prefersAdjacentWindow = false,
+                                        )
+                                    }
                                 }
                             },
                             onReload = {
@@ -2440,6 +2537,41 @@ fun RootShellScreen(
                             supportsNativeInk = supportsNativeInk,
                             modifier = Modifier.fillMaxSize(),
                         )
+
+                        val isTerminalControlsEligibleNow = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
+                            isLocked = appLockState.isLocked,
+                            hasActiveServer = true,
+                            hasLoadError = shellState.loadError != null,
+                            hasNativeModal = hasNativeModal,
+                            isTerminalFocused = shellState.isTerminalFocused,
+                            navRouteKind = chromeStore.dock.nav.routeKind,
+                            currentUrl = shellState.currentUrl,
+                            originGuard = activeOriginGuard,
+                        )
+                        LaunchedEffect(isTerminalControlsEligibleNow) {
+                            if (!isTerminalControlsEligibleNow && isTrackpadEnabled) {
+                                isTrackpadEnabled = false
+                            }
+                        }
+                        if (isTerminalControlsEligibleNow && isTrackpadEnabled && !isTabletopSplitActive) {
+                            TerminalTouchTrackpadOverlay(
+                                mode = trackpadMode,
+                                isLocked = appLockState.isLocked,
+                                onEmitStep = { step ->
+                                    controller.dispatchNativeKey(step.nativeKeyPayload)
+                                },
+                                onToggleMode = {
+                                    trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
+                                        TerminalTrackpadScrollMode.TMUX_SCROLL
+                                    } else {
+                                        TerminalTrackpadScrollMode.ARROWS
+                                    }
+                                },
+                                onDisable = { isTrackpadEnabled = false },
+                                onHaptic = triggerChromeHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
 
                         DropZoneOverlay(
                             visible = dropOverlayState.isHovering && canAcceptNativeDropNow(),
@@ -2639,7 +2771,47 @@ fun RootShellScreen(
                         }
                     }
 
+                    val isTerminalControlsEligibleBar = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
+                        isLocked = appLockState.isLocked,
+                        hasActiveServer = true,
+                        hasLoadError = shellState.loadError != null,
+                        hasNativeModal = hasNativeModal,
+                        isTerminalFocused = shellState.isTerminalFocused,
+                        navRouteKind = chromeStore.dock.nav.routeKind,
+                        currentUrl = shellState.currentUrl,
+                        originGuard = activeOriginGuard,
+                    )
+                    if (isTerminalControlsEligibleBar && !isTabletopSplitActive) {
+                        TerminalMacroBar(
+                            macroStore = terminalMacroStore,
+                            isTrackpadEnabled = isTrackpadEnabled,
+                            trackpadMode = trackpadMode,
+                            isLocked = appLockState.isLocked,
+                            onToggleTrackpad = { isTrackpadEnabled = !isTrackpadEnabled },
+                            onToggleTrackpadMode = {
+                                trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
+                                    TerminalTrackpadScrollMode.TMUX_SCROLL
+                                } else {
+                                    TerminalTrackpadScrollMode.ARROWS
+                                }
+                            },
+                            onTriggerMacro = { macro ->
+                                controller.dispatchNativeKey(macro.nativeKeyPayload)
+                            },
+                            onOpenEditor = {
+                                if (!appLockManager.isLocked) {
+                                    showingMacroEditor = true
+                                }
+                            },
+                            onHaptic = triggerChromeHaptic,
+                        )
+                    }
+
                     if (isTabletopSplitActive) {
+                        val currentHashForTabletop = shellState.currentUrl?.let {
+                            DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
+                        }
+                        val tabletopDiffReq = SessionRouteExtractor.extractDiffRequestFromHash(currentHashForTabletop)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2650,6 +2822,37 @@ fun RootShellScreen(
                                 dockState = chromeStore.dock,
                                 isDarkSurface = isDarkChrome,
                                 isVoiceActive = chromeStore.isVoiceHudVisible,
+                                isLocked = appLockState.isLocked,
+                                isTerminalActive = isTerminalControlsEligibleBar,
+                                canOpenDiff = tabletopDiffReq != null,
+                                macroStore = terminalMacroStore,
+                                trackpadMode = trackpadMode,
+                                onToggleTrackpadMode = {
+                                    trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
+                                        TerminalTrackpadScrollMode.TMUX_SCROLL
+                                    } else {
+                                        TerminalTrackpadScrollMode.ARROWS
+                                    }
+                                },
+                                onEmitTrackpadStep = { step ->
+                                    controller.dispatchNativeKey(step.nativeKeyPayload)
+                                },
+                                onTriggerMacro = { macro ->
+                                    controller.dispatchNativeKey(macro.nativeKeyPayload)
+                                },
+                                onSendQuickKey = { payload ->
+                                    controller.dispatchNativeKey(payload)
+                                },
+                                onOpenMacroEditor = {
+                                    if (!appLockManager.isLocked) {
+                                        showingMacroEditor = true
+                                    }
+                                },
+                                onOpenDiff = {
+                                    if (!appLockManager.isLocked && tabletopDiffReq != null) {
+                                        activeDiffViewerRequest = tabletopDiffReq
+                                    }
+                                },
                                 onSelectTab = handleDockTabTap,
                                 onOpenInbox = handleDockInboxTap,
                                 onTriggerVoice = handleDockVoiceTap,
@@ -3101,6 +3304,10 @@ fun RootShellScreen(
                     appSearchIndexManager.handleServerDeleted(target)
                     commandPaletteStore.handleServerDeleted(target)
                     attentionInboxStore.handleServerDeleted()
+                    diffViewerStore.handleServerDeleted()
+                    activeDiffViewerRequest = null
+                    showingMacroEditor = false
+                    isTrackpadEnabled = false
                     offlineNotesCoordinator.handleServerDeleted(target)
                     store.delete(target.id)
                     appLockManager.clearExpectedExternalActivityLease()
@@ -3440,6 +3647,13 @@ fun RootShellScreen(
                         )
                     }
                 },
+                onOpenDiff = { diffReq ->
+                    if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = appLockManager.isLocked)) {
+                        showingAttentionInbox = false
+                        attentionInboxSection = null
+                        activeDiffViewerRequest = diffReq
+                    }
+                },
                 onInboxWebEvent = { payload ->
                     controller.dispatchAttentionInboxAction(payload)
                     if (payload.kind == AttentionInboxWebEventKind.APPROVAL_RESOLVED) {
@@ -3504,6 +3718,57 @@ fun RootShellScreen(
                     )
                 },
                 onDismiss = { showingOfflineReader = false },
+            )
+        }
+
+        val diffReq = activeDiffViewerRequest
+        if (diffReq != null && activeProfile != null && !appLockState.isLocked) {
+            NativeDiffViewerScreen(
+                diffStore = diffViewerStore,
+                profile = activeProfile,
+                request = diffReq,
+                isLocked = appLockState.isLocked,
+                supportsSplitDiff = layoutProfile.supportsMultiWindow || layoutProfile.windowWidthDp >= 720,
+                quickLookTempStaging = quickLookTempStaging,
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+                onAskAgent = { payload ->
+                    val dispatched = controller.dispatchDiffAskAgent(payload)
+                    if (dispatched) {
+                        DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView
+                    } else {
+                        DiffViewerAskAgentDeliveryOutcome.Unavailable(
+                            "Session composer is not open right now — copy the line or open the session first.",
+                        )
+                    }
+                },
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = {
+                    activeDiffViewerRequest = null
+                    diffViewerStore.clearAll()
+                },
+            )
+        }
+
+        if (showingMacroEditor && !appLockState.isLocked) {
+            TerminalMacroEditorSheet(
+                macroStore = terminalMacroStore,
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { showingMacroEditor = false },
             )
         }
 

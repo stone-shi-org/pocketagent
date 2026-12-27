@@ -6,7 +6,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import java.util.UUID
+import kotlin.math.abs
 
 /**
  * Limits and schema constants for custom terminal command macros.
@@ -66,6 +72,15 @@ data class TerminalMacro(
         } else {
             "$sequence\r"
         }
+
+    /** Builds the `pocketagent:native-key` payload for dispatching this macro. */
+    val nativeKeyPayload: NativeKeyEventPayload
+        get() = NativeKeyEventPayload(
+            key = "Macro",
+            code = "Macro",
+            sequence = effectiveSequence,
+            source = "macro",
+        )
 }
 
 /** Versioned serializable snapshot of non-secret terminal macros. */
@@ -190,6 +205,87 @@ object TerminalMacroValidator {
             throw TerminalMacroValidationError.SecretLikeContent
         }
         return raw
+    }
+
+    /**
+     * Decodes user-friendly escape notation entered in the Edit Macros sheet
+     * (`\x02`, `\x03`, `\x1b`, `\e`, `\r`, `\n`, `\t`, `\\`) into raw bytes.
+     */
+    fun decodeEscapeNotation(input: String): String {
+        val out = StringBuilder(input.length)
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            if (ch == '\\' && i + 1 < input.length) {
+                when (input[i + 1]) {
+                    'r' -> {
+                        out.append('\r')
+                        i += 2
+                        continue
+                    }
+
+                    'n' -> {
+                        out.append('\n')
+                        i += 2
+                        continue
+                    }
+
+                    't' -> {
+                        out.append('\t')
+                        i += 2
+                        continue
+                    }
+
+                    'e' -> {
+                        out.append('\u001b')
+                        i += 2
+                        continue
+                    }
+
+                    '\\' -> {
+                        out.append('\\')
+                        i += 2
+                        continue
+                    }
+
+                    'x' -> {
+                        if (i + 3 < input.length) {
+                            val hex = input.substring(i + 2, i + 4)
+                            val byte = hex.toIntOrNull(16)
+                            if (byte != null && byte in 1..0xFF) {
+                                out.append(byte.toChar())
+                                i += 4
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out.toString()
+    }
+
+    /** Formats raw bytes back into editable escape notation for the Edit Macros sheet. */
+    fun formatEscapeNotation(raw: String): String {
+        val out = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val cp = raw.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            when (cp) {
+                0x09 -> out.append("\\t")
+                0x0A -> out.append("\\n")
+                0x0D -> out.append("\\r")
+                0x1B -> out.append("\\x1b")
+                0x5C -> out.append("\\\\")
+                in 0x01..0x1F, 0x7F -> out.append(String.format(java.util.Locale.US, "\\x%02x", cp))
+                else -> out.appendCodePoint(cp)
+            }
+            i += charCount
+        }
+        return out.toString()
     }
 }
 
@@ -523,4 +619,298 @@ class TerminalMacroStore(
             ),
         )
     }
+}
+
+// ---- Touch Trackpad Mode, Eligibility & Delta Quantizer (PA-388) ----
+
+/** Operating mode for one-finger PTY Touch Trackpad slides. */
+enum class TerminalTrackpadScrollMode(val wireValue: String, val shortLabel: String) {
+    /** One-finger slides send discrete VT100 arrow sequences (`\x1b[A/B/C/D`). */
+    ARROWS("arrows", "Arrows"),
+
+    /** One-finger vertical slides send discrete tmux/pager scroll steps (`\x1b[5~` / `\x1b[6~`). */
+    TMUX_SCROLL("tmux-scroll", "Scroll");
+
+    companion object {
+        fun fromWire(raw: String?): TerminalTrackpadScrollMode? =
+            entries.firstOrNull { it.wireValue == raw }
+    }
+}
+
+/** Validated `setTerminalTrackpadMode` JS -> Kotlin bridge request. */
+data class TerminalTrackpadModeRequest(
+    val enabled: Boolean,
+    val mode: TerminalTrackpadScrollMode = TerminalTrackpadScrollMode.ARROWS,
+)
+
+/** Strict allowlist validator for `setTerminalTrackpadMode` bridge requests. */
+object TerminalTrackpadModeValidator {
+    val ALLOWED_TOP_LEVEL_KEYS: Set<String> = setOf("type", "enabled", "mode")
+
+    @Throws(BridgeMessageError::class)
+    fun decode(obj: JsonObject): TerminalTrackpadModeRequest {
+        for (key in obj.keys.sorted()) {
+            if (key !in ALLOWED_TOP_LEVEL_KEYS) {
+                throw BridgeMessageError.DisallowedField(key)
+            }
+        }
+        val enabledPrimitive = obj["enabled"] as? JsonPrimitive
+            ?: throw BridgeMessageError.InvalidField("enabled")
+        if (enabledPrimitive.isString) {
+            throw BridgeMessageError.InvalidField("enabled")
+        }
+        val enabled = enabledPrimitive.booleanOrNull
+            ?: throw BridgeMessageError.InvalidField("enabled")
+
+        val modeElement = obj["mode"]
+        val mode = if (modeElement == null || modeElement is JsonNull) {
+            TerminalTrackpadScrollMode.ARROWS
+        } else {
+            val modePrimitive = modeElement as? JsonPrimitive
+                ?: throw BridgeMessageError.InvalidField("mode")
+            if (!modePrimitive.isString) {
+                throw BridgeMessageError.InvalidField("mode")
+            }
+            TerminalTrackpadScrollMode.fromWire(modePrimitive.contentOrNull)
+                ?: throw BridgeMessageError.InvalidField("mode")
+        }
+        return TerminalTrackpadModeRequest(enabled = enabled, mode = mode)
+    }
+}
+
+/** Discrete terminal key step emitted by [TerminalTrackpadQuantizer]. */
+enum class TerminalTrackpadStep(
+    val sequence: String,
+    val keyName: String,
+) {
+    UP("\u001b[A", "ArrowUp"),
+    DOWN("\u001b[B", "ArrowDown"),
+    LEFT("\u001b[D", "ArrowLeft"),
+    RIGHT("\u001b[C", "ArrowRight"),
+    SCROLL_UP("\u001b[5~", "PageUp"),
+    SCROLL_DOWN("\u001b[6~", "PageDown");
+
+    val nativeKeyPayload: NativeKeyEventPayload
+        get() = NativeKeyEventPayload(
+            key = keyName,
+            code = keyName,
+            sequence = sequence,
+            source = "trackpad",
+        )
+}
+
+/**
+ * Pure-JVM eligibility policy ensuring 1-finger PTY touch trackpad and macro strip
+ * attach strictly on active PTY terminal routes and are NEVER active on Notes, Ink,
+ * structured/Pocket Agent Chat, `/code/`, modals, off-origin pages, or App Lock.
+ */
+object TerminalTrackpadEligibilityPolicy {
+    fun shouldEnableTerminalControls(
+        isLocked: Boolean,
+        hasActiveServer: Boolean,
+        hasLoadError: Boolean,
+        hasNativeModal: Boolean,
+        isTerminalFocused: Boolean,
+        navRouteKind: NativeNavRouteKind,
+        currentUrl: String?,
+        originGuard: OriginGuard?,
+    ): Boolean {
+        if (!AppLockPolicy.allowsTerminalTrackpad(isLocked = isLocked)) return false
+        return TerminalPinchEligibilityPolicy.shouldEnablePinch(
+            isLocked = isLocked,
+            hasActiveServer = hasActiveServer,
+            hasLoadError = hasLoadError,
+            hasNativeModal = hasNativeModal,
+            isTerminalFocused = isTerminalFocused,
+            navRouteKind = navRouteKind,
+            currentUrl = currentUrl,
+            originGuard = originGuard,
+        )
+    }
+}
+
+/**
+ * Quantizes continuous 1-finger touch-drag deltas (in dp) into discrete VT100 arrow
+ * or tmux scroll steps with bounded per-update emission and sub-step residual tracking.
+ */
+class TerminalTrackpadQuantizer(
+    arrowStepDp: Double = 18.0,
+    scrollStepDp: Double = 30.0,
+    maxStepsPerUpdate: Int = 8,
+) {
+    val arrowStepDp: Double = maxOf(4.0, arrowStepDp)
+    val scrollStepDp: Double = maxOf(6.0, scrollStepDp)
+    val maxStepsPerUpdate: Int = maxOf(1, maxStepsPerUpdate)
+
+    var mode: TerminalTrackpadScrollMode = TerminalTrackpadScrollMode.ARROWS
+        private set
+
+    var isActive: Boolean = false
+        private set
+
+    private var residualX: Double = 0.0
+    private var residualY: Double = 0.0
+
+    fun begin(mode: TerminalTrackpadScrollMode = TerminalTrackpadScrollMode.ARROWS) {
+        this.mode = mode
+        this.isActive = true
+        this.residualX = 0.0
+        this.residualY = 0.0
+    }
+
+    fun setMode(mode: TerminalTrackpadScrollMode) {
+        if (this.mode == mode) return
+        this.mode = mode
+        this.residualX = 0.0
+        this.residualY = 0.0
+    }
+
+    /**
+     * Consumes incremental pan translation (`deltaX`, `deltaY` in dp) and returns
+     * discrete terminal steps. Rejects non-finite deltas safely.
+     */
+    fun update(deltaX: Double, deltaY: Double): List<TerminalTrackpadStep> {
+        if (!isActive || !deltaX.isFinite() || !deltaY.isFinite()) return emptyList()
+
+        val steps = ArrayList<TerminalTrackpadStep>()
+        when (mode) {
+            TerminalTrackpadScrollMode.ARROWS -> {
+                residualX += deltaX
+                residualY += deltaY
+
+                while (steps.size < maxStepsPerUpdate) {
+                    val absX = abs(residualX)
+                    val absY = abs(residualY)
+                    if (absX < arrowStepDp && absY < arrowStepDp) break
+
+                    if (absX >= absY) {
+                        if (residualX >= arrowStepDp) {
+                            residualX -= arrowStepDp
+                            steps.add(TerminalTrackpadStep.RIGHT)
+                        } else if (residualX <= -arrowStepDp) {
+                            residualX += arrowStepDp
+                            steps.add(TerminalTrackpadStep.LEFT)
+                        }
+                    } else {
+                        if (residualY >= arrowStepDp) {
+                            residualY -= arrowStepDp
+                            steps.add(TerminalTrackpadStep.DOWN)
+                        } else if (residualY <= -arrowStepDp) {
+                            residualY += arrowStepDp
+                            steps.add(TerminalTrackpadStep.UP)
+                        }
+                    }
+                }
+
+                val maxResidual = arrowStepDp * maxStepsPerUpdate.toDouble()
+                residualX = residualX.coerceIn(-maxResidual, maxResidual)
+                residualY = residualY.coerceIn(-maxResidual, maxResidual)
+            }
+
+            TerminalTrackpadScrollMode.TMUX_SCROLL -> {
+                residualY += deltaY
+                while (steps.size < maxStepsPerUpdate) {
+                    if (residualY >= scrollStepDp) {
+                        // Dragging down reveals older scrollback (PageUp).
+                        residualY -= scrollStepDp
+                        steps.add(TerminalTrackpadStep.SCROLL_UP)
+                    } else if (residualY <= -scrollStepDp) {
+                        // Dragging up advances toward newer output (PageDown).
+                        residualY += scrollStepDp
+                        steps.add(TerminalTrackpadStep.SCROLL_DOWN)
+                    } else {
+                        break
+                    }
+                }
+                val maxResidual = scrollStepDp * maxStepsPerUpdate.toDouble()
+                residualY = residualY.coerceIn(-maxResidual, maxResidual)
+            }
+        }
+        return steps
+    }
+
+    fun end() {
+        isActive = false
+        residualX = 0.0
+        residualY = 0.0
+    }
+}
+
+/** Quick-key definition for Foldable Tabletop Mode bottom terminal keybar (PA-388). */
+data class TerminalQuickKeySpec(
+    val id: String,
+    val label: String,
+    val accessibilityLabel: String,
+    val payload: NativeKeyEventPayload,
+)
+
+object TerminalQuickKeyCatalog {
+    val defaultKeys: List<TerminalQuickKeySpec> = listOf(
+        TerminalQuickKeySpec(
+            id = "esc",
+            label = "Esc",
+            accessibilityLabel = "Escape",
+            payload = NativeKeyEventPayload(key = "Escape", code = "Escape", sequence = "\u001b", source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "tab",
+            label = "Tab",
+            accessibilityLabel = "Tab",
+            payload = NativeKeyEventPayload(key = "Tab", code = "Tab", sequence = "\t", source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "ctrl-c",
+            label = "^C",
+            accessibilityLabel = "Ctrl+C",
+            payload = NativeKeyEventPayload(key = "c", code = "KeyC", ctrlKey = true, sequence = "\u0003", source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "ctrl-d",
+            label = "^D",
+            accessibilityLabel = "Ctrl+D",
+            payload = NativeKeyEventPayload(key = "d", code = "KeyD", ctrlKey = true, sequence = "\u0004", source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "ctrl-z",
+            label = "^Z",
+            accessibilityLabel = "Ctrl+Z",
+            payload = NativeKeyEventPayload(key = "z", code = "KeyZ", ctrlKey = true, sequence = "\u001a", source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "ctrl-b",
+            label = "^B",
+            accessibilityLabel = "Ctrl+B",
+            payload = NativeKeyEventPayload(key = "b", code = "KeyB", ctrlKey = true, sequence = "\u0002", source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "arrow-left",
+            label = "←",
+            accessibilityLabel = "Left Arrow",
+            payload = TerminalTrackpadStep.LEFT.nativeKeyPayload.copy(source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "arrow-down",
+            label = "↓",
+            accessibilityLabel = "Down Arrow",
+            payload = TerminalTrackpadStep.DOWN.nativeKeyPayload.copy(source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "arrow-up",
+            label = "↑",
+            accessibilityLabel = "Up Arrow",
+            payload = TerminalTrackpadStep.UP.nativeKeyPayload.copy(source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "arrow-right",
+            label = "→",
+            accessibilityLabel = "Right Arrow",
+            payload = TerminalTrackpadStep.RIGHT.nativeKeyPayload.copy(source = "quickbar"),
+        ),
+        TerminalQuickKeySpec(
+            id = "enter",
+            label = "⏎",
+            accessibilityLabel = "Enter",
+            payload = NativeKeyEventPayload(key = "Enter", code = "Enter", sequence = "\r", source = "quickbar"),
+        ),
+    )
 }

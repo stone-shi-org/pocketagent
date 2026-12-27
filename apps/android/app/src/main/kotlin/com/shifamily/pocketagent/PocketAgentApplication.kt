@@ -14,12 +14,14 @@ import com.shifamily.pocketagent.core.AttentionInboxClient
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.ClientIdentityStore
 import com.shifamily.pocketagent.core.DesktopWindowRegistry
+import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.SessionDiffApiClient
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.VoiceMemoLimits
 import com.shifamily.pocketagent.core.VoiceMemoStagingStore
@@ -148,6 +150,9 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var terminalMacroStore: TerminalMacroStore
+        private set
+
+    lateinit var diffViewerStore: DiffViewerStore
         private set
 
     lateinit var profileBackupManager: ProfileBackupManager
@@ -335,6 +340,15 @@ class PocketAgentApplication : Application() {
             ),
             initialLocked = appLockManager.isLocked,
         )
+        diffViewerStore = DiffViewerStore(
+            service = SessionDiffApiClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
         AppShortcutsManager.syncShortcuts(this)
 
         // Sweep stale orphaned voice memo staging files, camera temp files, and Quick Look
@@ -380,6 +394,7 @@ class PocketAgentApplication : Application() {
                     appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
                     commandPaletteStore.setLocked(state.isLocked)
                     attentionInboxStore.setLocked(state.isLocked)
+                    diffViewerStore.setLocked(state.isLocked)
                 }
         }
 
@@ -399,6 +414,7 @@ class PocketAgentApplication : Application() {
             watchBridge = watchDataLayerBridge,
             bubbleManager = bubbleNotificationManager,
             entityCoordinator = entityCoordinator,
+            diffViewerStore = diffViewerStore,
         )
 
         appScope.launch {
@@ -431,6 +447,10 @@ class PocketAgentApplication : Application() {
                     appLockManager.clearExpectedExternalActivityLease()
                     if (switched) {
                         entityCoordinator.onServerSwitched()
+                        diffViewerStore.handleServerSwitched()
+                    }
+                    if (deleted) {
+                        diffViewerStore.handleServerDeleted()
                     }
                 }
                 previousActiveId = snapshot.activeProfileId
@@ -480,10 +500,14 @@ class PocketAgentApplication : Application() {
             watchBridge: WatchDataLayerBridge? = null,
             bubbleManager: BubbleNotificationManager? = null,
             entityCoordinator: PocketAgentEntityCoordinator? = null,
+            diffViewerStore: DiffViewerStore? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
                     liveUpdateManager?.clearAll()
+                    diffViewerStore?.setLocked(true)
+                } else {
+                    diffViewerStore?.setLocked(false)
                 }
                 entityCoordinator?.onAppLockChanged(effectivelyLocked)
                 bubbleManager?.onAppLockChanged(

@@ -46,6 +46,7 @@ sealed class PocketAgentDeepLink {
     data object OpenSwitcher : PocketAgentDeepLink()
     data class OpenRoute(val rawRoute: String, val hostId: String?) : PocketAgentDeepLink()
     data class OpenSpotlightTarget(val target: AppSearchLaunchTarget) : PocketAgentDeepLink()
+    data class OpenDiffViewer(val request: DiffViewerOpenRequest) : PocketAgentDeepLink()
     data class RunQuickAction(
         val action: QuickAction,
         val hostId: String?,
@@ -104,6 +105,10 @@ sealed class PocketAgentDeepLink {
                 "scan-document", "scandocument", "scan" -> RunQuickAction(QuickAction.SCAN_DOCUMENT, hostParam, vaultParam)
                 "meeting-recorder", "meetingrecorder", "record-meeting", "meeting" ->
                     RunQuickAction(QuickAction.MEETING_RECORDER, hostParam, vaultParam)
+                "diff", "diff-viewer" -> {
+                    val req = DiffViewerRequestValidator.fromDeepLinkParams(queryParams) ?: return null
+                    OpenDiffViewer(req)
+                }
                 AppSearchConstants.DEEP_LINK_HOST -> {
                     val target = AppSearchDomain.parseDeepLinkUri(rawUri) ?: return null
                     OpenSpotlightTarget(target)

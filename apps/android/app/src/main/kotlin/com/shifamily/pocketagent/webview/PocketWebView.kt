@@ -69,6 +69,7 @@ import com.shifamily.pocketagent.core.CommandPaletteResyncEventPayload
 import com.shifamily.pocketagent.core.CommandPaletteResyncReason
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.DiffViewerAskAgentPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadRequestValidator
@@ -692,6 +693,34 @@ class PocketWebViewController(
                 window.dispatchEvent(new CustomEvent('pocketagent:navigate', {
                   detail: $detailJson,
                   cancelable: true
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-diff-ask-agent` `CustomEvent`
+     * to pre-fill the active session's `PromptBox` (or insert a bracketed-paste reference
+     * into a PTY terminal). Strictly pre-fill only — NEVER auto-sends. Denied while locked.
+     */
+    fun dispatchDiffAskAgent(payload: DiffViewerAskAgentPayload): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-diff-ask-agent', {
+                  detail: $detailJson
                 }));
               } catch (_) {}
             })();
@@ -1728,7 +1757,7 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase5C(
+            capabilities = BridgeCapabilities.forAndroidPhase6B(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
@@ -1745,6 +1774,8 @@ class PocketWebViewController(
                 supportsAttentionInbox = true,
                 supportsLiveTextScanner = supportsLiveText,
                 supportsPiPStatusMonitor = supportsPiP,
+                supportsDiffViewer = true,
+                supportsTerminalControls = true,
             ),
         )
 
