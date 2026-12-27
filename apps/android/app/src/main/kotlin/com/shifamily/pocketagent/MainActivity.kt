@@ -20,11 +20,13 @@ import com.shifamily.pocketagent.core.DeferredUnlockEvent
 import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.NativePushRoutingPayload
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
+import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.ui.screens.RootShellScreen
 import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
+import com.shifamily.pocketagent.ui.theme.applyWindowTaskTitle
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import kotlinx.coroutines.launch
 
@@ -54,12 +56,20 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
+        applyKeepScreenOn(app.keepAwakeManager.shouldKeepScreenOn)
         handleIncomingIntent(intent)
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                app.appLockManager.uiState.collect { state ->
-                    applyFlagSecure(state.shouldSetFlagSecure)
+                launch {
+                    app.appLockManager.uiState.collect { state ->
+                        applyFlagSecure(state.shouldSetFlagSecure)
+                    }
+                }
+                launch {
+                    app.keepAwakeManager.uiState.collect { state ->
+                        applyKeepScreenOn(state.shouldKeepScreenOn)
+                    }
                 }
             }
         }
@@ -79,6 +89,8 @@ class MainActivity : AppCompatActivity() {
                     webCacheManager = app.webCacheManager,
                     hapticsManager = app.hapticsManager,
                     appSearchIndexManager = app.appSearchIndexManager,
+                    connectivityObserver = app.connectivityObserver,
+                    keepAwakeManager = app.keepAwakeManager,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,
@@ -166,14 +178,16 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         app.appLockManager.refreshAvailability()
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
+        applyKeepScreenOn(app.keepAwakeManager.shouldKeepScreenOn)
         webViewController?.onResume()
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Protect the OS Recents snapshot captured right as the user leaves when App Lock is enabled.
+        // Protect the OS Recents snapshot and task label captured right as the user leaves when App Lock is enabled.
         if (AppLockPolicy.shouldLockOnBackground(app.appLockManager.isEnabled)) {
             applyFlagSecure(true)
+            applyWindowTaskTitle(this, WindowTitlePayload.DEFAULT)
         }
     }
 
@@ -224,6 +238,14 @@ class MainActivity : AppCompatActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun applyKeepScreenOn(keepScreenOn: Boolean) {
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 }

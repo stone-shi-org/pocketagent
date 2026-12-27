@@ -7,9 +7,12 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
@@ -73,6 +76,12 @@ class PocketAgentApplication : Application() {
     lateinit var appSearchIndexManager: AppSearchIndexManager
         private set
 
+    lateinit var keepAwakeManager: KeepAwakeManager
+        private set
+
+    lateinit var connectivityObserver: ConnectivityObserver
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
@@ -80,6 +89,16 @@ class PocketAgentApplication : Application() {
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
         appLockManager = AppLockManager(this)
+        keepAwakeManager = KeepAwakeManager(
+            initialState = KeepAwakeState(isLocked = appLockManager.isLocked),
+        )
+        connectivityObserver = ConnectivityObserver(
+            context = this,
+            scope = appScope,
+            onOnlineStateChanged = { isOnline ->
+                keepAwakeManager.setNetworkConnected(isOnline)
+            },
+        ).also { it.start() }
         appSearchIndexManager = AppSearchIndexManager(this)
         audioFocusManager = AudioFocusManager(this)
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
@@ -109,13 +128,15 @@ class PocketAgentApplication : Application() {
         lastRouteStore = LastRouteStore()
 
         // Immediately abandon AudioFocus, clear Live Updates, redact Glance widgets,
-        // gate local AppSearch indexing, and pause/redact live SSE notifications whenever App Lock engages.
+        // release FLAG_KEEP_SCREEN_ON, gate local AppSearch indexing, and pause/redact live SSE
+        // notifications whenever App Lock engages.
         appScope.launch {
             appLockManager.uiState.collect { state ->
                 if (state.isLocked) {
                     audioFocusManager.releaseAll()
                     liveUpdateNotificationManager.clearAll()
                 }
+                keepAwakeManager.setLocked(state.isLocked)
                 nativePushCoordinator.onAppLockChanged(state.isLocked)
                 widgetCoordinator.onAppLockChanged(state.isLocked)
                 appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
@@ -131,10 +152,12 @@ class PocketAgentApplication : Application() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
                 override fun onStop(owner: LifecycleOwner) {
+                    keepAwakeManager.setBackgrounded(true)
                     appLockManager.lockIfEnabled()
                 }
 
                 override fun onStart(owner: LifecycleOwner) {
+                    keepAwakeManager.setBackgrounded(false)
                     appLockManager.refreshAvailability()
                     captureQueueCoordinator.onAppForeground()
                     if (!appLockManager.isLocked) {

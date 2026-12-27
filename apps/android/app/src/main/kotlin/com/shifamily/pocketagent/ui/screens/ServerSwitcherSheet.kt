@@ -63,6 +63,7 @@ import com.shifamily.pocketagent.core.LiveConnectionStatus
 import com.shifamily.pocketagent.core.LiveConnectionUiState
 import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.display.KeepAwakeUiState
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.delay
@@ -85,9 +86,11 @@ fun ServerSwitcherSheet(
     supportsMultiWindow: Boolean = false,
     layoutPostureLabel: String? = null,
     appSearchEnabled: Boolean = false,
+    keepAwakeState: KeepAwakeUiState = KeepAwakeUiState(),
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
+    onToggleKeepAwake: (Boolean) -> Unit = {},
     onSelectServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onEditServer: (ServerProfile) -> Unit,
@@ -506,6 +509,68 @@ fun ServerSwitcherSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            SectionHeader("Display")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Keep Screen Awake",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Prevents screen timeout while monitoring a live session. Releases automatically when locked, backgrounded, or offline.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = keepAwakeState.isUserToggleEnabled,
+                            onCheckedChange = { requested -> onToggleKeepAwake(requested) },
+                            enabled = !appLockState.isLocked && keepAwakeState.canEnable,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.keepAwakeToggle")
+                                .semantics { contentDescription = "Keep Screen Awake" },
+                        )
+                    }
+                    if (!keepAwakeState.isUserToggleEnabled &&
+                        keepAwakeState.shouldKeepScreenOn &&
+                        keepAwakeState.activeLeaseCount > 0
+                    ) {
+                        Text(
+                            text = "Kept awake by active live session (${keepAwakeState.activeLeaseCount})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.Ok,
+                            modifier = Modifier.testTag("switcher.keepAwakeLeaseNote"),
+                        )
                     }
                 }
             }

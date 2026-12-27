@@ -7,7 +7,6 @@ import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
 import android.view.Menu
 import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -52,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -87,8 +87,11 @@ import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
+import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
 import com.shifamily.pocketagent.core.URLRoutingPolicy
 import com.shifamily.pocketagent.core.WindowLaunchRequest
+import com.shifamily.pocketagent.core.WindowTitlePayload
+import com.shifamily.pocketagent.core.WindowTitleStateMachine
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
@@ -110,12 +113,16 @@ import com.shifamily.pocketagent.ui.screens.LockScreenOverlay
 import com.shifamily.pocketagent.ui.screens.PredictiveBackEdgeIndicator
 import com.shifamily.pocketagent.ui.screens.PredictiveBackProgressState
 import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
+import com.shifamily.pocketagent.ui.screens.ToastOverlay
+import com.shifamily.pocketagent.ui.screens.ToastPresenter
 import com.shifamily.pocketagent.ui.screens.WebViewPredictiveBackEffect
 import com.shifamily.pocketagent.ui.screens.parseHexColorOrDefault
 import com.shifamily.pocketagent.ui.screens.rememberReducedMotionEnabled
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
+import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
+import com.shifamily.pocketagent.ui.theme.applyWindowTaskTitle
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
@@ -161,11 +168,19 @@ class BreakoutActivity : AppCompatActivity() {
         }
 
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
+        applyKeepScreenOn(app.keepAwakeManager.shouldKeepScreenOn)
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                app.appLockManager.uiState.collect { state ->
-                    applyFlagSecure(state.shouldSetFlagSecure)
+                launch {
+                    app.appLockManager.uiState.collect { state ->
+                        applyFlagSecure(state.shouldSetFlagSecure)
+                    }
+                }
+                launch {
+                    app.keepAwakeManager.uiState.collect { state ->
+                        applyKeepScreenOn(state.shouldKeepScreenOn)
+                    }
                 }
             }
         }
@@ -257,6 +272,7 @@ class BreakoutActivity : AppCompatActivity() {
         super.onResume()
         app.appLockManager.refreshAvailability()
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
+        applyKeepScreenOn(app.keepAwakeManager.shouldKeepScreenOn)
         webViewController?.onResume()
     }
 
@@ -264,6 +280,7 @@ class BreakoutActivity : AppCompatActivity() {
         super.onUserLeaveHint()
         if (AppLockPolicy.shouldLockOnBackground(app.appLockManager.isEnabled)) {
             applyFlagSecure(true)
+            applyWindowTaskTitle(this, WindowTitlePayload.DEFAULT)
         }
     }
 
@@ -284,6 +301,14 @@ class BreakoutActivity : AppCompatActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
+
+    private fun applyKeepScreenOn(keepScreenOn: Boolean) {
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 }
 
 @Composable
@@ -298,7 +323,7 @@ private fun BreakoutShellScreen(
     onActivityHooksReady: (ShellActivityHooks?) -> Unit,
     onCloseWindow: () -> Unit,
 ) {
-    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val appLockState by app.appLockManager.uiState.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
     val hasStylusHardware = rememberHasStylusHardware()
@@ -310,6 +335,7 @@ private fun BreakoutShellScreen(
 
     val windowInstanceId = remember { "breakout-${UUID.randomUUID()}" }
     val shellState = remember { WebShellState() }
+    val toastPresenter = remember(coroutineScope) { ToastPresenter(coroutineScope) }
     val downloadManager = remember(activity) {
         AuthenticatedDownloadManager(
             context = activity,
@@ -324,7 +350,11 @@ private fun BreakoutShellScreen(
     var reloadToken by remember { mutableIntStateOf(0) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
+    var windowTitleMachine by remember {
+        mutableStateOf(WindowTitleStateMachine(isLocked = app.appLockManager.isLocked))
+    }
     val appSearchState by app.appSearchIndexManager.uiState.collectAsState()
+    val latestHasNativeModal by rememberUpdatedState(activeInkRequest != null || showingShortcutHud)
 
     val documentScannerLauncher = rememberDocumentScannerLauncher(
         activity = activity,
@@ -467,6 +497,21 @@ private fun BreakoutShellScreen(
             isLockedProvider = { app.appLockManager.isLocked },
             isSpotlightEnabledProvider = { app.appSearchIndexManager.isEnabled },
             webCacheManager = app.webCacheManager,
+            hapticsManager = app.hapticsManager,
+            isTerminalPinchEligibleProvider = {
+                val guard = webControllerRef?.currentOriginGuard
+                    ?: OriginGuard.fromUrlString(profile.urlString)
+                TerminalPinchEligibilityPolicy.shouldEnablePinch(
+                    isLocked = app.appLockManager.isLocked,
+                    hasActiveServer = true,
+                    hasLoadError = shellState.loadError != null,
+                    hasNativeModal = latestHasNativeModal,
+                    isTerminalFocused = shellState.isTerminalFocused,
+                    navRouteKind = chromeStore.dock.nav.routeKind,
+                    currentUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl ?: targetUrl,
+                    originGuard = guard,
+                )
+            },
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { profileId, epochMs ->
                 app.serverStore.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
@@ -475,9 +520,16 @@ private fun BreakoutShellScreen(
                 when (message) {
                     is BridgeMessage.SetAuthenticated -> {
                         chromeStore.setAuthenticated(message.authenticated)
+                        windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
                         if (message.authenticated) {
                             app.appSearchIndexManager.handleLogin(profile, isLocked = app.appLockManager.isLocked)
                         } else {
+                            toastPresenter.dismiss()
+                            webControllerRef?.clearPendingNetworkChange()
+                            app.keepAwakeManager.handleLogout(
+                                ownerId = windowInstanceId,
+                                profileId = profile.id,
+                            )
                             app.appSearchIndexManager.handleLogout(profile)
                         }
                     }
@@ -619,15 +671,19 @@ private fun BreakoutShellScreen(
                     }
 
                     is BridgeMessage.ShowToast -> {
-                        Toast.makeText(context, message.payload.message, Toast.LENGTH_SHORT).show()
+                        toastPresenter.show(message.payload, isLocked = app.appLockManager.isLocked)
+                    }
+
+                    is BridgeMessage.SetWindowTitle -> {
+                        windowTitleMachine = windowTitleMachine.apply(message.payload)
                     }
 
                     is BridgeMessage.SetKeepAwake -> {
-                        if (message.active) {
-                            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        } else {
-                            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        }
+                        app.keepAwakeManager.setWebLease(
+                            active = message.active,
+                            ownerId = windowInstanceId,
+                            profileId = profile.id,
+                        )
                     }
 
                     else -> Unit
@@ -679,11 +735,19 @@ private fun BreakoutShellScreen(
         onDispose {
             onActivityHooksReady(null)
             onControllerReady(null)
+            toastPresenter.dismiss()
+            app.keepAwakeManager.releaseWebOwner(windowInstanceId)
             app.audioFocusManager.unregisterRemoteCommandHandler(windowInstanceId)
             app.audioFocusManager.releaseInstance(windowInstanceId)
             chromeStore.resetStateOnLogoutOrServerSwitch()
             downloadManager.cancelAllAndClear()
             controller.destroy()
+        }
+    }
+
+    LaunchedEffect(app.connectivityObserver, controller) {
+        app.connectivityObserver.networkChangeEvents.collect { payload ->
+            controller.handleNetworkChange(payload)
         }
     }
 
@@ -693,6 +757,9 @@ private fun BreakoutShellScreen(
 
     LaunchedEffect(shellState.loadError) {
         chromeStore.setHasLoadError(shellState.loadError != null)
+        if (shellState.loadError != null) {
+            app.keepAwakeManager.releaseWebOwner(windowInstanceId)
+        }
     }
 
     LaunchedEffect(app.nativePushCoordinator) {
@@ -716,7 +783,9 @@ private fun BreakoutShellScreen(
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
         chromeStore.setLocked(appLockState.isLocked)
+        windowTitleMachine = windowTitleMachine.withLocked(appLockState.isLocked)
         if (appLockState.isLocked) {
+            toastPresenter.dismiss()
             val openInk = activeInkRequest
             activeInkRequest = null
             if (openInk != null) {
@@ -800,6 +869,12 @@ private fun BreakoutShellScreen(
         effectiveSurface = effectiveSurface,
     )
 
+    val effectiveWindowTitle = windowTitleMachine.effective
+    WindowTitleSyncEffect(
+        activity = activity,
+        effectiveTitle = effectiveWindowTitle,
+    )
+
     val targetBackgroundColor = remember(effectiveSurface) {
         parseHexColorOrDefault(effectiveSurface.backgroundHex, PocketColors.Background)
     }
@@ -850,6 +925,12 @@ private fun BreakoutShellScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                val headerTitle = when {
+                    appLockState.isLocked || windowTitleMachine.isLoggedOut -> WindowTitlePayload.DEFAULT.title
+                    effectiveWindowTitle != WindowTitlePayload.DEFAULT -> effectiveWindowTitle.formatTaskLabel()
+                    isBreakout -> "${profile.name} · Breakout"
+                    else -> "${profile.name} · Window"
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -858,12 +939,13 @@ private fun BreakoutShellScreen(
                         .padding(start = 6.dp),
                 ) {
                     Text(
-                        text = if (isBreakout) "${profile.name} · Breakout" else "${profile.name} · Window",
+                        text = headerTitle,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = barFg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("breakout.windowTitle"),
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -964,6 +1046,12 @@ private fun BreakoutShellScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        ToastOverlay(
+                            toast = toastPresenter.currentToast,
+                            isDarkSurface = isDarkChrome,
+                            reducedMotion = reducedMotion,
+                        )
+
                         AnimatedVisibility(
                             visible = chromeStore.currentApprovalBanner != null,
                             enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),

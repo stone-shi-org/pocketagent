@@ -158,30 +158,6 @@ enum class NativeHapticStyle(val wireValue: String) {
     }
 }
 
-enum class NativeToastKind(val wireValue: String) {
-    CLIPBOARD("clipboard"),
-    INFO("info"),
-    SUCCESS("success");
-
-    companion object {
-        fun fromWire(value: String): NativeToastKind? = entries.firstOrNull { it.wireValue == value }
-    }
-}
-
-data class NativeToastPayload(
-    val kind: NativeToastKind,
-    val message: String,
-)
-
-data class WindowTitlePayload(
-    val title: String,
-    val subtitle: String? = null,
-) {
-    companion object {
-        val DEFAULT = WindowTitlePayload(title = "PocketAgent", subtitle = null)
-    }
-}
-
 enum class NativeNotificationKind(val wireValue: String) {
     APPROVAL("approval"),
     TURN_COMPLETE("turn-complete"),
@@ -345,8 +321,6 @@ sealed class BridgeDecodeResult {
  */
 object BridgeMessageDecoder {
     const val MAX_PAYLOAD_BYTES: Int = 64 * 1024
-    private const val MAX_TOAST_LENGTH = 120
-    private const val MAX_WINDOW_TITLE_LENGTH = 80
     private const val MAX_NOTIFY_TEXT_LENGTH = 240
     private const val MAX_URL_LENGTH = 512
 
@@ -675,29 +649,23 @@ object BridgeMessageDecoder {
             }
 
             BridgeMessageKind.SET_WINDOW_TITLE.wireType -> {
-                rejectExtraKeys(obj, setOf("type", "title", "subtitle"))?.let { return BridgeDecodeResult.Failure(it) }
-                val rawTitle = obj.stringField("title")
-                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("title"))
-                val cleanTitle = sanitizeSingleLine(rawTitle, MAX_WINDOW_TITLE_LENGTH)
-                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("title"))
-                val rawSubtitle = obj.optionalStringField("subtitle")
-                val cleanSubtitle = rawSubtitle?.let { sanitizeSingleLine(it, MAX_WINDOW_TITLE_LENGTH) }
-                BridgeDecodeResult.Success(
-                    BridgeMessage.SetWindowTitle(WindowTitlePayload(cleanTitle, cleanSubtitle)),
-                )
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SetWindowTitle(WindowTitleValidator.decode(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
             }
 
             BridgeMessageKind.SHOW_TOAST.wireType -> {
-                rejectExtraKeys(obj, setOf("type", "kind", "message"))?.let { return BridgeDecodeResult.Failure(it) }
-                val kindRaw = obj.stringField("kind")
-                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("kind"))
-                val kind = NativeToastKind.fromWire(kindRaw)
-                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("kind"))
-                val rawMsg = obj.stringField("message")
-                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("message"))
-                val cleanMsg = sanitizeSingleLine(rawMsg, MAX_TOAST_LENGTH)
-                    ?: return BridgeDecodeResult.Failure(BridgeMessageError.InvalidField("message"))
-                BridgeDecodeResult.Success(BridgeMessage.ShowToast(NativeToastPayload(kind, cleanMsg)))
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.ShowToast(NativeToastValidator.decode(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
             }
 
             BridgeMessageKind.OPEN_WINDOW.wireType -> {

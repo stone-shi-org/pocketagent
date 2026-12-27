@@ -11,6 +11,8 @@ import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -63,16 +65,21 @@ import com.shifamily.pocketagent.core.LocalNetworkClassifier
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeChromeActionSource
+import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeKeyEventPayload
+import com.shifamily.pocketagent.core.NetworkChangeEventPayload
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackDecision
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.TerminalPinchQuantizer
+import com.shifamily.pocketagent.core.TerminalZoomEventPayload
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
+import com.shifamily.pocketagent.haptics.HapticsManager
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -116,6 +123,8 @@ class PocketWebViewController(
     private val isLockedProvider: () -> Boolean,
     private val isSpotlightEnabledProvider: () -> Boolean = { false },
     private val webCacheManager: WebCacheManager? = null,
+    private val hapticsManager: HapticsManager? = null,
+    private val isTerminalPinchEligibleProvider: () -> Boolean = { false },
     private val initialUrlOverride: String? = null,
     private val onDidFinishLoad: (profileId: String, epochMs: Long) -> Unit,
     private val onBridgeMessage: (BridgeMessage) -> Unit,
@@ -154,6 +163,11 @@ class PocketWebViewController(
     private var excludeEdgeSystemGestures: Boolean = false
     private var nativeDockInsetVisible: Boolean = false
     private var pendingSpotlightResyncReason: AppSearchResyncReason? = null
+    private var pendingNetworkChange: NetworkChangeEventPayload? = null
+    private val terminalPinchQuantizer = TerminalPinchQuantizer()
+    private var isTerminalPinchInProgress: Boolean = false
+    private var consumedMultiTouchGesture: Boolean = false
+    private lateinit var terminalScaleGestureDetector: ScaleGestureDetector
     private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         applySystemGestureExclusionRects()
     }
@@ -168,12 +182,51 @@ class PocketWebViewController(
 
     val webView: WebView = createConfiguredWebView(context)
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun createConfiguredWebView(context: Context): WebView {
         if (BuildConfig.DEBUG && !webContentsDebuggingEnabled) {
             WebView.setWebContentsDebuggingEnabled(true)
             webContentsDebuggingEnabled = true
         }
+        terminalScaleGestureDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    if (!canTerminalPinchNow()) return false
+                    terminalPinchQuantizer.begin()
+                    isTerminalPinchInProgress = true
+                    consumedMultiTouchGesture = true
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    if (!canTerminalPinchNow()) {
+                        cancelActiveTerminalPinch()
+                        return false
+                    }
+                    val steps = terminalPinchQuantizer.updateIncrementalFactor(detector.scaleFactor.toDouble())
+                    for (delta in steps) {
+                        if (!canTerminalPinchNow()) break
+                        hapticsManager?.trigger(
+                            style = NativeHapticStyle.SELECTION,
+                            isLocked = isLockedProvider(),
+                            view = webView,
+                        )
+                        dispatchTerminalZoom(TerminalZoomEventPayload(delta = delta))
+                    }
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    terminalPinchQuantizer.end()
+                    isTerminalPinchInProgress = false
+                }
+            },
+        ).apply {
+            // Prevent single-finger double-tap-and-drag from zooming a terminal unexpectedly.
+            isQuickScaleEnabled = false
+        }
+
         return WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -213,6 +266,7 @@ class PocketWebViewController(
 
             webViewClient = PocketWebViewClient()
             webChromeClient = PocketWebChromeClient()
+            setOnTouchListener { _, event -> handleWebViewTouch(event) }
             addOnLayoutChangeListener(layoutChangeListener)
         }
     }
@@ -268,6 +322,8 @@ class PocketWebViewController(
             lastPrefetchedSignature = null
             if (profileChanged) {
                 cancelInitialPaintTimers()
+                cancelActiveTerminalPinch()
+                pendingNetworkChange = null
                 shellState.hasLoadedOnce = false
                 shellState.hasFinishedInitialPaint = false
                 shellState.currentUrl = desiredUrl
@@ -620,6 +676,134 @@ class PocketWebViewController(
         pendingSpotlightResyncReason = null
     }
 
+    /**
+     * Handles a debounced online/interface-switch transition from `ConnectivityObserver`.
+     *
+     * Defers strictly in memory while App Lock is active or before initial page load completes,
+     * and dispatches `OriginGuard`-checked `pocketagent:network-change` once eligible so
+     * `ws-client.ts` and SSE hooks immediately reset reconnect backoff.
+     */
+    fun handleNetworkChange(payload: NetworkChangeEventPayload) {
+        if (isDestroyed || !payload.online) return
+        if (isLockedProvider() || !shellState.hasLoadedOnce) {
+            pendingNetworkChange = payload
+            return
+        }
+        dispatchNetworkChangeIfEligible(payload)
+    }
+
+    fun clearPendingNetworkChange() {
+        pendingNetworkChange = null
+    }
+
+    fun flushPendingNetworkChangeIfNeeded(): Boolean {
+        if (isDestroyed || isLockedProvider() || !shellState.hasLoadedOnce) return false
+        val pending = pendingNetworkChange ?: return false
+        pendingNetworkChange = null
+        return dispatchNetworkChangeIfEligible(pending)
+    }
+
+    private fun dispatchNetworkChangeIfEligible(payload: NetworkChangeEventPayload): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:network-change', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:terminal-zoom` `CustomEvent`
+     * with a discrete 1 pt step to the active PTY terminal main frame (PA-377).
+     */
+    fun dispatchTerminalZoom(payload: TerminalZoomEventPayload): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+        if (isCodePath(currentUrl) || PredictiveBackPolicy.isProtectedNotesOrInkUrl(currentUrl)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:terminal-zoom', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    private fun canTerminalPinchNow(): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+        if (isCodePath(currentUrl) || PredictiveBackPolicy.isProtectedNotesOrInkUrl(currentUrl)) {
+            return false
+        }
+        return isTerminalPinchEligibleProvider()
+    }
+
+    private fun cancelActiveTerminalPinch() {
+        terminalPinchQuantizer.end()
+        isTerminalPinchInProgress = false
+        consumedMultiTouchGesture = false
+    }
+
+    private fun handleWebViewTouch(event: MotionEvent): Boolean {
+        if (!canTerminalPinchNow()) {
+            if (isTerminalPinchInProgress || consumedMultiTouchGesture || terminalPinchQuantizer.isGestureActive) {
+                cancelActiveTerminalPinch()
+            }
+            return false
+        }
+
+        val action = event.actionMasked
+        val enteringMultiTouch = !consumedMultiTouchGesture && event.pointerCount >= 2
+        if (enteringMultiTouch) {
+            consumedMultiTouchGesture = true
+            // Cancel any in-progress single-finger touch sequence inside Chromium so xterm
+            // does not leave finger 1 stuck pressed while pinching.
+            val cancelEvent = MotionEvent.obtain(event)
+            try {
+                cancelEvent.action = MotionEvent.ACTION_CANCEL
+                webView.onTouchEvent(cancelEvent)
+            } finally {
+                cancelEvent.recycle()
+            }
+        }
+
+        terminalScaleGestureDetector.onTouchEvent(event)
+
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            val wasMultiTouch = consumedMultiTouchGesture || isTerminalPinchInProgress
+            cancelActiveTerminalPinch()
+            return wasMultiTouch
+        }
+        return consumedMultiTouchGesture || isTerminalPinchInProgress || terminalScaleGestureDetector.isInProgress
+    }
+
     fun flushPendingSpotlightResyncIfNeeded(): Boolean {
         if (isDestroyed) return false
         if (!isSpotlightEnabledProvider()) {
@@ -704,6 +888,7 @@ class PocketWebViewController(
         if (isDestroyed) return
         if (locked) {
             shellState.isTerminalFocused = false
+            cancelActiveTerminalPinch()
             webView.clearFocus()
             webView.isFocusable = false
             webView.isFocusableInTouchMode = false
@@ -711,6 +896,7 @@ class PocketWebViewController(
             webView.isFocusable = true
             webView.isFocusableInTouchMode = true
             flushPendingSpotlightResyncIfNeeded()
+            flushPendingNetworkChangeIfNeeded()
         }
     }
 
@@ -718,8 +904,11 @@ class PocketWebViewController(
         if (isDestroyed) return
         isDestroyed = true
         cancelInitialPaintTimers()
+        cancelActiveTerminalPinch()
+        pendingNetworkChange = null
         flushCookies()
         removeOriginScopedBridge()
+        webView.setOnTouchListener(null)
         webView.removeOnLayoutChangeListener(layoutChangeListener)
         webView.systemGestureExclusionRects = emptyList()
         webView.setDownloadListener(null)
@@ -933,10 +1122,12 @@ class PocketWebViewController(
                         onBridgeMessage(decodedMessage)
                     } else if (action == AppLockAction.DEFER_UNTIL_UNLOCKED &&
                         (decodedMessage is BridgeMessage.ShowApprovalBanner ||
-                            decodedMessage is BridgeMessage.SyncSpotlightItems)
+                            decodedMessage is BridgeMessage.SyncSpotlightItems ||
+                            decodedMessage is BridgeMessage.SetKeepAwake)
                     ) {
-                        // Forward strictly in memory so NativeChromeStore / AppSearchIndexManager
-                        // buffers without showing UI, triggering haptics, or writing to disk while locked.
+                        // Forward strictly in memory so NativeChromeStore / AppSearchIndexManager /
+                        // KeepAwakeManager buffers without showing UI, triggering haptics, setting
+                        // FLAG_KEEP_SCREEN_ON, or writing to disk while locked.
                         onBridgeMessage(decodedMessage)
                     } else if (decodedMessage is BridgeMessage.OpenNativeInkSheet) {
                         // Resolve the caller's pending Promise cleanly without ever opening the sheet under App Lock.
@@ -1053,6 +1244,7 @@ class PocketWebViewController(
 
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
+            cancelActiveTerminalPinch()
             shellState.isLoading = true
             shellState.currentUrl = url
             shellState.canGoBack = view.canGoBack()
@@ -1071,9 +1263,11 @@ class PocketWebViewController(
             val profile = activeProfile
             val guard = activeOriginGuard
             if (url == null || guard == null || !guard.isAllowed(url, isMainFrame = true) || isCodePath(url)) {
+                cancelActiveTerminalPinch()
                 shellState.swipeBackEnabled = false
                 applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
             } else if (PredictiveBackPolicy.isProtectedNotesOrInkUrl(url)) {
+                cancelActiveTerminalPinch()
                 shellState.swipeBackEnabled = false
             }
             if (profile != null && url != null && guard != null && guard.isSameOriginNavigation(url)) {
@@ -1118,6 +1312,7 @@ class PocketWebViewController(
                 onDidFinishLoad(profile.id, System.currentTimeMillis())
                 scheduleAssetPrefetchIfEligible()
                 flushPendingSpotlightResyncIfNeeded()
+                flushPendingNetworkChangeIfNeeded()
             }
             revealAfterFirstPaint()
         }

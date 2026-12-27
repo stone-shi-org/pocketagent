@@ -3952,4 +3952,94 @@ describe('native-bridge (PA-335)', () => {
     });
     expect(disabled.posted).toEqual([]);
   });
+
+  it('supports Android Phase 4A showToast, setWindowTitle, setKeepAwake, network-change, and terminal-zoom via BridgeScript.js (PA-377)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../android/app/src/main/assets/BridgeScript.js'),
+      'utf8',
+    );
+
+    const posted: Array<Record<string, unknown>> = [];
+    const classes = new Set<string>();
+    const fakeDoc = {
+      documentElement: {
+        classList: {
+          add: (...items: string[]) => items.forEach((c) => classes.add(c)),
+          remove: (...items: string[]) => items.forEach((c) => classes.delete(c)),
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: vi.fn(),
+        removeAttribute: vi.fn(),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      location: { origin: 'https://hub.example.com', hash: '' },
+      __pocketAgentAndroidChannel: {
+        postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+      },
+    });
+    const config = {
+      platform: 'android',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-android-4a',
+      posture: 'phone',
+      capabilities: {
+        localNotify: true,
+        multiWindow: false,
+        audioSession: true,
+        liveActivities: true,
+        haptics: true,
+        nativeChrome: true,
+        documentScanner: true,
+        spotlight: true,
+      },
+    };
+    const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, fakeDoc, config);
+
+    (globalThis as unknown as { window: unknown }).window = sandboxWin;
+    expect(classes.has('android-native')).toBe(true);
+
+    nativeBridge.showToast({ kind: 'clipboard', message: '  Copied\nfrom\tterminal  ' });
+    nativeBridge.setWindowTitle({ title: '  Notes\n· Daily  ', subtitle: '  homesrv\t' });
+    nativeBridge.setKeepAwake(true);
+    nativeBridge.setKeepAwake(false);
+
+    expect(posted).toEqual([
+      { type: 'showToast', kind: 'clipboard', message: 'Copied from terminal' },
+      { type: 'setWindowTitle', title: 'Notes · Daily', subtitle: 'homesrv' },
+      { type: 'setKeepAwake', active: true },
+      { type: 'setKeepAwake', active: false },
+    ]);
+
+    const networkEvents: NativeNetworkChangeDetail[] = [];
+    const zoomEvents: NativeTerminalZoomDetail[] = [];
+    const offNet = nativeBridge.onNetworkChange((d) => networkEvents.push(d));
+    const offZoom = nativeBridge.onTerminalZoom((d) => zoomEvents.push(d));
+    try {
+      sandboxWin.dispatchEvent(
+        new CustomEvent(NATIVE_NETWORK_CHANGE_EVENT, {
+          detail: { online: true, interfaceType: 'wifi', generation: 2 },
+        }),
+      );
+      sandboxWin.dispatchEvent(
+        new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 1 } }),
+      );
+      sandboxWin.dispatchEvent(
+        new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: -1 } }),
+      );
+    } finally {
+      offNet();
+      offZoom();
+    }
+
+    expect(networkEvents).toEqual([{ online: true, interfaceType: 'wifi', generation: 2 }]);
+    expect(zoomEvents).toEqual([{ delta: 1 }, { delta: -1 }]);
+  });
 });

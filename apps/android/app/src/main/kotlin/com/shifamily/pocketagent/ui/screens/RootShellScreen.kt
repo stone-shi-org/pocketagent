@@ -1,10 +1,7 @@
 package com.shifamily.pocketagent.ui.screens
 
 import android.Manifest
-import android.app.Activity
 import android.os.Build
-import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -53,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -93,6 +91,8 @@ import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeNotificationKind
+import com.shifamily.pocketagent.core.NativeToastKind
+import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
@@ -101,8 +101,12 @@ import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
+import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
 import com.shifamily.pocketagent.core.URLRoutingPolicy
 import com.shifamily.pocketagent.core.WindowLaunchRequest
+import com.shifamily.pocketagent.core.WindowTitlePayload
+import com.shifamily.pocketagent.core.WindowTitleStateMachine
+import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
@@ -111,6 +115,7 @@ import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
+import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
@@ -126,6 +131,7 @@ import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
+import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
@@ -162,6 +168,8 @@ fun RootShellScreen(
     webCacheManager: WebCacheManager,
     hapticsManager: HapticsManager,
     appSearchIndexManager: AppSearchIndexManager,
+    connectivityObserver: ConnectivityObserver,
+    keepAwakeManager: KeepAwakeManager,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -170,10 +178,12 @@ fun RootShellScreen(
     onActivityHooksReady: (ShellActivityHooks?) -> Unit,
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val reducedMotion = rememberReducedMotionEnabled()
     val storeSnapshot by store.state.collectAsState()
     val appLockState by appLockManager.uiState.collectAsState()
     val appSearchState by appSearchIndexManager.uiState.collectAsState()
+    val keepAwakeState by keepAwakeManager.uiState.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
@@ -185,6 +195,7 @@ fun RootShellScreen(
 
     val windowInstanceId = remember { "main-${UUID.randomUUID()}" }
     val shellState = remember { WebShellState() }
+    val toastPresenter = remember(coroutineScope) { ToastPresenter(coroutineScope) }
     val deferredUnlock = remember { DeferredUnlockBuffer() }
     val downloadManager = remember(activity) {
         AuthenticatedDownloadManager(
@@ -199,6 +210,9 @@ fun RootShellScreen(
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
     var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
+    var windowTitleMachine by remember {
+        mutableStateOf(WindowTitleStateMachine(isLocked = appLockManager.isLocked))
+    }
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var pendingEnableLiveConnection by remember { mutableStateOf(false) }
     var reloadToken by remember { mutableIntStateOf(0) }
@@ -247,6 +261,12 @@ fun RootShellScreen(
     val latestLayoutProfile by rememberUpdatedState(layoutProfile)
     val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
     val latestActiveProfile by rememberUpdatedState(activeProfile)
+    val hasNativeModalNow = onboardingMode != null ||
+        showingSwitcher ||
+        showingShortcutHud ||
+        inAppSheetUrl != null ||
+        activeInkRequest != null
+    val latestHasNativeModal by rememberUpdatedState(hasNativeModalNow)
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -576,6 +596,22 @@ fun RootShellScreen(
             isLockedProvider = { appLockManager.isLocked },
             isSpotlightEnabledProvider = { appSearchIndexManager.isEnabled },
             webCacheManager = webCacheManager,
+            hapticsManager = hapticsManager,
+            isTerminalPinchEligibleProvider = {
+                val profile = latestActiveProfile
+                val guard = webControllerRef?.currentOriginGuard
+                    ?: profile?.let { OriginGuard.fromUrlString(it.urlString) }
+                TerminalPinchEligibilityPolicy.shouldEnablePinch(
+                    isLocked = appLockManager.isLocked,
+                    hasActiveServer = profile != null,
+                    hasLoadError = shellState.loadError != null,
+                    hasNativeModal = latestHasNativeModal,
+                    isTerminalFocused = shellState.isTerminalFocused,
+                    navRouteKind = chromeStore.dock.nav.routeKind,
+                    currentUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl,
+                    originGuard = guard,
+                )
+            },
             onDidFinishLoad = { profileId, epochMs ->
                 store.updateProbeMetadata(id = profileId, connectedAtEpochMs = epochMs)
                 val loadedProfile = store.profile(profileId) ?: latestActiveProfile
@@ -587,6 +623,7 @@ fun RootShellScreen(
                 when (message) {
                     is BridgeMessage.SetAuthenticated -> {
                         chromeStore.setAuthenticated(message.authenticated)
+                        windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
                         nativePushCoordinator.setAuthenticated(
                             authenticated = message.authenticated,
                             profile = latestActiveProfile,
@@ -600,6 +637,12 @@ fun RootShellScreen(
                             profile = latestActiveProfile,
                         )
                         if (!message.authenticated) {
+                            toastPresenter.dismiss()
+                            webControllerRef?.clearPendingNetworkChange()
+                            keepAwakeManager.handleLogout(
+                                ownerId = windowInstanceId,
+                                profileId = latestActiveProfile?.id,
+                            )
                             liveUpdateNotificationManager.clearAll()
                             appSearchIndexManager.handleLogout(latestActiveProfile)
                         } else {
@@ -766,18 +809,19 @@ fun RootShellScreen(
                     }
 
                     is BridgeMessage.ShowToast -> {
-                        Toast.makeText(context, message.payload.message, Toast.LENGTH_SHORT).show()
+                        toastPresenter.show(message.payload, isLocked = appLockManager.isLocked)
+                    }
+
+                    is BridgeMessage.SetWindowTitle -> {
+                        windowTitleMachine = windowTitleMachine.apply(message.payload)
                     }
 
                     is BridgeMessage.SetKeepAwake -> {
-                        val window = (context as? Activity)?.window
-                        if (window != null) {
-                            if (message.active) {
-                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                            } else {
-                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                            }
-                        }
+                        keepAwakeManager.setWebLease(
+                            active = message.active,
+                            ownerId = windowInstanceId,
+                            profileId = latestActiveProfile?.id,
+                        )
                     }
 
                     else -> Unit
@@ -825,11 +869,19 @@ fun RootShellScreen(
         onDispose {
             onActivityHooksReady(null)
             onControllerReady(null)
+            toastPresenter.dismiss()
+            keepAwakeManager.releaseWebOwner(windowInstanceId)
             audioFocusManager.unregisterRemoteCommandHandler(windowInstanceId)
             audioFocusManager.releaseInstance(windowInstanceId)
             chromeStore.resetStateOnLogoutOrServerSwitch()
             downloadManager.cancelAllAndClear()
             controller.destroy()
+        }
+    }
+
+    LaunchedEffect(connectivityObserver, controller) {
+        connectivityObserver.networkChangeEvents.collect { payload ->
+            controller.handleNetworkChange(payload)
         }
     }
 
@@ -843,6 +895,9 @@ fun RootShellScreen(
 
     LaunchedEffect(shellState.loadError) {
         chromeStore.setHasLoadError(shellState.loadError != null)
+        if (shellState.loadError != null) {
+            keepAwakeManager.releaseWebOwner(windowInstanceId)
+        }
     }
 
     // Incoming intent deep links or notification taps
@@ -859,6 +914,10 @@ fun RootShellScreen(
         val prevId = previousActiveProfileId
         if (prevId != null && prevId != activeProfile?.id) {
             appSearchIndexManager.handleServerSwitched(prevId)
+            keepAwakeManager.handleServerSwitched(previousProfileId = prevId)
+            windowTitleMachine = windowTitleMachine.resetForServerSwitch()
+            toastPresenter.dismiss()
+            controller.clearPendingNetworkChange()
         }
         previousActiveProfileId = activeProfile?.id
         if (activeInkRequest != null) {
@@ -894,9 +953,12 @@ fun RootShellScreen(
                 resolved.originSerialized == currentOrigin
             ) {
                 // Live WebSocket updates active session state immediately; dispatch a subtle
-                // confirmation toast only if unlocked and active.
+                // confirmation pill only if unlocked and active.
                 val msg = if (resolved.allow) "Approval allowed" else "Approval denied"
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                toastPresenter.show(
+                    NativeToastPayload(NativeToastKind.SUCCESS, msg),
+                    isLocked = appLockManager.isLocked,
+                )
             }
         }
     }
@@ -905,7 +967,9 @@ fun RootShellScreen(
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
         chromeStore.setLocked(appLockState.isLocked)
+        windowTitleMachine = windowTitleMachine.withLocked(appLockState.isLocked)
         if (appLockState.isLocked) {
+            toastPresenter.dismiss()
             val openInk = activeInkRequest
             activeInkRequest = null
             if (openInk != null) {
@@ -1013,6 +1077,14 @@ fun RootShellScreen(
     SystemBarSurfaceSyncEffect(
         activity = activity,
         effectiveSurface = effectiveSurface,
+    )
+
+    val effectiveWindowTitle = remember(activeProfile, windowTitleMachine) {
+        if (activeProfile == null) WindowTitlePayload.DEFAULT else windowTitleMachine.effective
+    }
+    WindowTitleSyncEffect(
+        activity = activity,
+        effectiveTitle = effectiveWindowTitle,
     )
 
     val targetBackgroundColor = remember(effectiveSurface) {
@@ -1290,6 +1362,12 @@ fun RootShellScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                ToastOverlay(
+                                    toast = toastPresenter.currentToast,
+                                    isDarkSurface = isDarkChrome,
+                                    reducedMotion = reducedMotion,
+                                )
+
                                 AnimatedVisibility(
                                     visible = chromeStore.currentApprovalBanner != null,
                                     enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),
@@ -1425,6 +1503,8 @@ fun RootShellScreen(
                 layoutProfile = layoutProfile,
                 webCacheManager = webCacheManager,
                 hapticsManager = hapticsManager,
+                connectivityObserver = connectivityObserver,
+                keepAwakeManager = keepAwakeManager,
                 supportsNativeInk = supportsNativeInk,
                 isLockedProvider = { appLockManager.isLocked },
                 onDownloadRequest = { url, userAgent, disposition, mime ->
@@ -1467,6 +1547,13 @@ fun RootShellScreen(
                             nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
                             captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
                             appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
+                            keepAwakeManager.handleServerDeleted(
+                                profileId = activeOnboarding.profile.id,
+                                wasActiveProfile = true,
+                                remainingProfilesEmpty = false,
+                            )
+                            windowTitleMachine = windowTitleMachine.resetForServerSwitch()
+                            toastPresenter.dismiss()
                             liveUpdateNotificationManager.clearAll()
                             widgetCoordinator.onServerSwitchedOrCleared()
                             controller.clearSessionCookiesAndState()
@@ -1492,6 +1579,7 @@ fun RootShellScreen(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 layoutPostureLabel = postureLabel,
                 appSearchEnabled = appSearchState.isEnabled,
+                keepAwakeState = keepAwakeState,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
                 onOpenKeyboardShortcuts = {
                     if (!appLockManager.isLocked) {
@@ -1504,6 +1592,9 @@ fun RootShellScreen(
                         profiles = store.profiles,
                         isLocked = appLockManager.isLocked,
                     )
+                },
+                onToggleKeepAwake = { requested ->
+                    keepAwakeManager.setUserToggle(requested)
                 },
                 onSelectServer = { selected ->
                     store.select(selected.id)
@@ -1522,6 +1613,11 @@ fun RootShellScreen(
                     captureQueueCoordinator.onServerDeleted(target)
                     appSearchIndexManager.handleServerDeleted(target)
                     store.delete(target.id)
+                    keepAwakeManager.handleServerDeleted(
+                        profileId = target.id,
+                        wasActiveProfile = wasActive,
+                        remainingProfilesEmpty = store.profiles.isEmpty(),
+                    )
                     lastRouteStore.clear(target.id)
                     webCacheManager.evictCacheForProfile(
                         profile = target,
@@ -1529,6 +1625,8 @@ fun RootShellScreen(
                         clearWebViewCache = { controller.clearWebCachePreservingCookies() },
                     )
                     if (wasActive) {
+                        windowTitleMachine = windowTitleMachine.resetForServerSwitch()
+                        toastPresenter.dismiss()
                         liveUpdateNotificationManager.clearAll()
                         widgetCoordinator.onServerSwitchedOrCleared()
                         localNotificationManager.cancelAll()

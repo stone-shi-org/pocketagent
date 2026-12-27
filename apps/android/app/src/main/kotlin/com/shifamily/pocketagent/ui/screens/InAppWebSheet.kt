@@ -25,10 +25,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,17 +50,24 @@ import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
+import com.shifamily.pocketagent.core.NativeNavRouteKind
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
+import com.shifamily.pocketagent.core.WindowTitlePayload
+import com.shifamily.pocketagent.core.WindowTitleStateMachine
+import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
+import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
+import java.util.UUID
 
 /**
  * Dismissible in-app WebView overlay used on compact phones / closed foldables when
@@ -72,6 +81,8 @@ fun InAppWebSheet(
     layoutProfile: DeviceLayoutProfile,
     webCacheManager: WebCacheManager? = null,
     hapticsManager: HapticsManager? = null,
+    connectivityObserver: ConnectivityObserver? = null,
+    keepAwakeManager: KeepAwakeManager? = null,
     supportsNativeInk: Boolean = false,
     isLockedProvider: () -> Boolean,
     onDownloadRequest: (url: String, userAgent: String, contentDisposition: String, mimeType: String) -> Unit,
@@ -80,14 +91,22 @@ fun InAppWebSheet(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val effectiveHaptics = remember(context, hapticsManager) { hapticsManager ?: HapticsManager(context) }
     val reducedMotion = rememberReducedMotionEnabled()
+    val sheetOwnerId = remember(targetUrl) { "sheet-${UUID.randomUUID()}" }
     val sheetState = remember(targetUrl) { WebShellState() }
+    val toastPresenter = remember(coroutineScope, targetUrl) { ToastPresenter(coroutineScope) }
     val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
     var reloadToken by remember(targetUrl) { mutableIntStateOf(0) }
     var activeInkRequest by remember(targetUrl) { mutableStateOf<NativeInkRequest?>(null) }
     var sheetControllerRef by remember(targetUrl) { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember(targetUrl) { mutableStateOf<PredictiveBackProgressState?>(null) }
+    var navRouteKind by remember(targetUrl) { mutableStateOf(NativeNavRouteKind.OTHER) }
+    var windowTitleMachine by remember(targetUrl) {
+        mutableStateOf(WindowTitleStateMachine(isLocked = isLockedProvider()))
+    }
+    val latestHasNativeModal by rememberUpdatedState(activeInkRequest != null)
     val hostActivity = context as? FragmentActivity
     val documentScannerLauncher = if (hostActivity != null) {
         rememberDocumentScannerLauncher(
@@ -105,6 +124,21 @@ fun InAppWebSheet(
             shellState = sheetState,
             isLockedProvider = isLockedProvider,
             webCacheManager = webCacheManager,
+            hapticsManager = effectiveHaptics,
+            isTerminalPinchEligibleProvider = {
+                val guard = sheetControllerRef?.currentOriginGuard
+                    ?: OriginGuard.fromUrlString(profile.urlString)
+                TerminalPinchEligibilityPolicy.shouldEnablePinch(
+                    isLocked = isLockedProvider(),
+                    hasActiveServer = true,
+                    hasLoadError = sheetState.loadError != null,
+                    hasNativeModal = latestHasNativeModal,
+                    isTerminalFocused = sheetState.isTerminalFocused,
+                    navRouteKind = navRouteKind,
+                    currentUrl = sheetControllerRef?.currentLiveUrl ?: sheetState.currentUrl ?: targetUrl,
+                    originGuard = guard,
+                )
+            },
             initialUrlOverride = targetUrl,
             onDidFinishLoad = { _, _ -> },
             onBridgeMessage = { message ->
@@ -165,6 +199,25 @@ fun InAppWebSheet(
                         isLocked = isLockedProvider(),
                         view = sheetControllerRef?.webView,
                     )
+                } else if (message is BridgeMessage.ShowToast) {
+                    toastPresenter.show(message.payload, isLocked = isLockedProvider())
+                } else if (message is BridgeMessage.SetWindowTitle) {
+                    windowTitleMachine = windowTitleMachine.apply(message.payload)
+                } else if (message is BridgeMessage.SetAuthenticated) {
+                    windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
+                    if (!message.authenticated) {
+                        toastPresenter.dismiss()
+                        sheetControllerRef?.clearPendingNetworkChange()
+                        keepAwakeManager?.handleLogout(ownerId = sheetOwnerId, profileId = profile.id)
+                    }
+                } else if (message is BridgeMessage.SetKeepAwake) {
+                    keepAwakeManager?.setWebLease(
+                        active = message.active,
+                        ownerId = sheetOwnerId,
+                        profileId = profile.id,
+                    )
+                } else if (message is BridgeMessage.SyncNavState) {
+                    navRouteKind = message.payload.routeKind
                 } else {
                     onBridgeMessage(message)
                 }
@@ -179,9 +232,23 @@ fun InAppWebSheet(
     DisposableEffect(sheetController) {
         sheetControllerRef = sheetController
         onDispose {
+            toastPresenter.dismiss()
+            keepAwakeManager?.releaseWebOwner(sheetOwnerId)
             sheetControllerRef = null
             activeInkRequest = null
             sheetController.destroy()
+        }
+    }
+
+    LaunchedEffect(connectivityObserver, sheetController) {
+        connectivityObserver?.networkChangeEvents?.collect { payload ->
+            sheetController.handleNetworkChange(payload)
+        }
+    }
+
+    LaunchedEffect(sheetState.loadError) {
+        if (sheetState.loadError != null) {
+            keepAwakeManager?.releaseWebOwner(sheetOwnerId)
         }
     }
 
@@ -276,8 +343,13 @@ fun InAppWebSheet(
                             modifier = Modifier.size(20.dp),
                         )
                     }
+                    val sheetHeaderTitle = when {
+                        isLockedProvider() || windowTitleMachine.isLoggedOut -> WindowTitlePayload.DEFAULT.title
+                        windowTitleMachine.effective != WindowTitlePayload.DEFAULT -> windowTitleMachine.effective.formatTaskLabel()
+                        else -> profile.name
+                    }
                     Text(
-                        text = profile.name,
+                        text = sheetHeaderTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = PocketColors.Text,
@@ -340,6 +412,17 @@ fun InAppWebSheet(
                                 )
                             }
                         },
+                    )
+                }
+
+                if (!isLockedProvider() && activeInkRequest == null) {
+                    ToastOverlay(
+                        toast = toastPresenter.currentToast,
+                        isDarkSurface = sheetState.themeSurface.prefersLightStatusBarContent,
+                        reducedMotion = reducedMotion,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp),
                     )
                 }
 
