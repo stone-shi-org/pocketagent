@@ -798,11 +798,12 @@ final class NativeNotesAndDocsBatch8DTests: XCTestCase {
         }
     }
 
-    // MARK: - 7. Round 1 Regression: Cross-Vault & Cross-Host Draft Isolation + Offline Cache Guard
+    // MARK: - 7. Round 1 & 2 Regression: Cross-Vault & Cross-Host Draft Isolation, Dirty Draft Preservation & Offline Cache Guard
 
     func testCrossVaultAndCrossHostDraftIsolationAndOfflineCacheGuard() async {
         let profile = sampleProfile
-        // 1. Editor store matches strictly on (vaultID, hostID, path) and clears on vault/host changes.
+        // 1. Editor store matches strictly on (vaultID, hostID, path), clears CLEAN drafts on
+        //    vault/host changes, and PRESERVES dirty drafts & parked 409 conflicts without loss.
         let editorStore = await MainActor.run { NativeNoteEditorStore(service: MockNoteEditorService()) }
         let vaultADoc = NativeNoteDocument(
             vaultID: "vaultA",
@@ -829,8 +830,34 @@ final class NativeNotesAndDocsBatch8DTests: XCTestCase {
             version: "h2_version_12345678"
         )
 
-        let started = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
-        XCTAssertTrue(started)
+        // 1a. Clean (unmodified) draft IS cleared on vault switch and Hub host switch.
+        let startedClean = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        XCTAssertTrue(startedClean)
+        await MainActor.run {
+            XCTAssertFalse(editorStore.hasUnsavedChanges)
+            XCTAssertNil(editorStore.unsavedDraftSummary)
+            editorStore.handleVaultScopeChanged(vaultID: "vaultA", hostID: "host-1")
+            XCTAssertTrue(editorStore.isEditing)
+            editorStore.handleVaultScopeChanged(vaultID: "vaultB", hostID: "host-1")
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertNil(editorStore.vaultID)
+            XCTAssertNil(editorStore.hostID)
+            XCTAssertNil(editorStore.notePath)
+        }
+
+        _ = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        await MainActor.run {
+            editorStore.handleHostChanged("host-1")
+            XCTAssertTrue(editorStore.isEditing)
+            editorStore.handleHostChanged("host-2")
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertNil(editorStore.hostID)
+        }
+
+        // 1b. Dirty draft SURVIVES both vault switch and Hub host switch, never matches Vault B or Host 2,
+        //     and still refuses silent replacement via beginEditing on Vault B.
+        let startedDirty = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        XCTAssertTrue(startedDirty)
         await MainActor.run {
             editorStore.draftText = "# Vault A Secret Draft"
             XCTAssertTrue(editorStore.matches(document: vaultADoc))
@@ -838,30 +865,115 @@ final class NativeNotesAndDocsBatch8DTests: XCTestCase {
             XCTAssertFalse(editorStore.matches(document: host2SameVaultSamePath))
             XCTAssertFalse(editorStore.matches(vaultID: "vaultA", hostID: nil, path: "welcome.md"))
 
-            // Matching vault & host scope change is a no-op (draft preserved).
-            editorStore.handleVaultScopeChanged(vaultID: "vaultA", hostID: "host-1")
-            XCTAssertTrue(editorStore.isEditing)
-            XCTAssertEqual(editorStore.draftText, "# Vault A Secret Draft")
-
-            // Switching to Vault B clears Vault A's draft immediately.
+            // Switching to Vault B preserves the dirty draft for Vault A (no silent data loss!).
             editorStore.handleVaultScopeChanged(vaultID: "vaultB", hostID: "host-1")
-            XCTAssertFalse(editorStore.isEditing)
-            XCTAssertEqual(editorStore.draftText, "")
-            XCTAssertNil(editorStore.vaultID)
-            XCTAssertNil(editorStore.hostID)
-            XCTAssertNil(editorStore.notePath)
+            XCTAssertTrue(editorStore.isEditing)
+            XCTAssertTrue(editorStore.hasUnsavedChanges)
+            XCTAssertEqual(editorStore.vaultID, "vaultA")
+            XCTAssertEqual(editorStore.hostID, "host-1")
+            XCTAssertEqual(editorStore.notePath, "welcome.md")
+            XCTAssertEqual(editorStore.draftText, "# Vault A Secret Draft")
+            XCTAssertFalse(editorStore.matches(document: vaultBDocSamePath))
+            XCTAssertTrue(editorStore.hasUnsavedDraftOutside(vaultID: "vaultB", hostID: "host-1"))
+            XCTAssertTrue(editorStore.hasUnsavedDraftOutside(document: vaultBDocSamePath))
+            XCTAssertEqual(editorStore.unsavedDraftSummary, "welcome (Vault A · host-1)")
+
+            // Switching Hub host also preserves the dirty draft for host-1 / vaultA.
+            editorStore.handleHostChanged("host-2")
+            XCTAssertTrue(editorStore.isEditing)
+            XCTAssertEqual(editorStore.vaultID, "vaultA")
+            XCTAssertEqual(editorStore.hostID, "host-1")
+            XCTAssertEqual(editorStore.draftText, "# Vault A Secret Draft")
+            XCTAssertFalse(editorStore.matches(document: host2SameVaultSamePath))
+
+            // Opening Quick Edit on Vault B's same-named note without explicit discard is still refused.
+            XCTAssertFalse(editorStore.beginEditing(document: vaultBDocSamePath))
+            XCTAssertEqual(editorStore.vaultID, "vaultA")
+            XCTAssertEqual(editorStore.draftText, "# Vault A Secret Draft")
         }
 
-        // Switching Hub host also clears active draft.
-        _ = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        // 1c. Parked 409 conflict ALSO survives vault and Hub host switches (even when draftText == originalContent),
+        //     while App Lock, logout, server switch, and server deletion still wipe unconditionally!
+        let conflictTransport = RecordingHTTPTransport()
+        conflictTransport.enqueue(
+            status: 409,
+            json: """
+            {
+              "error": {
+                "code": "version_conflict",
+                "message": "Changed remotely",
+                "conflict": { "currentVersion": "server_v9_123456", "actorLabel": "Desktop" }
+              }
+            }
+            """
+        )
+        conflictTransport.enqueue(
+            status: 200,
+            json: """
+            {
+              "path": "welcome.md",
+              "name": "welcome.md",
+              "content": "# Server Vault A",
+              "version": "server_v9_123456",
+              "size": 16,
+              "mtimeMs": 5000
+            }
+            """
+        )
+        let conflictEditorStore = await MainActor.run {
+            NativeNoteEditorStore(
+                service: NativeNoteEditorClient(
+                    transport: conflictTransport,
+                    cookieProvider: StaticCookieProvider("pocketagent_sid=ok")
+                )
+            )
+        }
+        _ = await MainActor.run { conflictEditorStore.beginEditing(document: vaultADoc) }
+        await MainActor.run { conflictEditorStore.draftText = "# Conflicting Edit" }
+        _ = await conflictEditorStore.save(profile: profile)
         await MainActor.run {
-            editorStore.draftText = "# Host 1 Draft"
-            editorStore.handleHostChanged("host-1")
-            XCTAssertTrue(editorStore.isEditing)
-            editorStore.handleHostChanged("host-2")
+            // Even if draftText matches originalContent, parkedConflict keeps hasUnsavedChanges == true.
+            conflictEditorStore.draftText = "# Vault A Original"
+            XCTAssertNotNil(conflictEditorStore.parkedConflict)
+            XCTAssertTrue(conflictEditorStore.hasUnsavedChanges)
+
+            conflictEditorStore.handleVaultScopeChanged(vaultID: "vaultB", hostID: "host-1")
+            XCTAssertTrue(conflictEditorStore.isEditing)
+            XCTAssertNotNil(conflictEditorStore.parkedConflict)
+            XCTAssertEqual(conflictEditorStore.vaultID, "vaultA")
+
+            conflictEditorStore.handleHostChanged("host-2")
+            XCTAssertTrue(conflictEditorStore.isEditing)
+            XCTAssertNotNil(conflictEditorStore.parkedConflict)
+            XCTAssertEqual(conflictEditorStore.hostID, "host-1")
+
+            // Unconditional epic wipe triggers MUST still wipe dirty drafts & parked conflicts immediately.
+            conflictEditorStore.handleServerSwitched()
+            XCTAssertFalse(conflictEditorStore.isEditing)
+            XCTAssertNil(conflictEditorStore.parkedConflict)
+            XCTAssertEqual(conflictEditorStore.draftText, "")
+        }
+
+        // Verify logout, server delete, and App Lock all wipe dirty drafts unconditionally too.
+        await MainActor.run {
+            // editorStore still holds Vault A's dirty draft from 1b
+            XCTAssertTrue(editorStore.hasUnsavedChanges)
+            editorStore.setAuthenticated(false)
             XCTAssertFalse(editorStore.isEditing)
             XCTAssertEqual(editorStore.draftText, "")
-            XCTAssertNil(editorStore.hostID)
+
+            editorStore.setAuthenticated(true)
+            _ = editorStore.beginEditing(document: vaultADoc)
+            editorStore.draftText = "# Dirty before delete"
+            editorStore.handleServerDeleted()
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertEqual(editorStore.draftText, "")
+
+            _ = editorStore.beginEditing(document: vaultADoc)
+            editorStore.draftText = "# Dirty before lock"
+            editorStore.setLocked(true)
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertEqual(editorStore.draftText, "")
         }
 
         // 2. NativeNotesBrowserStore.applyQuickEditorSave refuses cross-vault and cross-host writes
@@ -973,6 +1085,116 @@ final class NativeNotesAndDocsBatch8DTests: XCTestCase {
         XCTAssertEqual(afterMatchingSave?.version, "vb_v2_8888888888")
         let cachedAfterMatch = offlineCache.notes(forServerID: profile.id.uuidString)
         XCTAssertEqual(cachedAfterMatch.first?.markdown, "# Vault B Updated")
+    }
+
+    // MARK: - 7b. Round 2 Regression: Dirty Draft Survives Vault/Host Switch; Clean Draft Clears
+
+    func testDirtyDraftSurvivesVaultAndHostSwitchWhileCleanDraftClears() async {
+        let profile = sampleProfile
+        let vaultADoc = NativeNoteDocument(
+            vaultID: "vaultA",
+            vaultName: "Research",
+            hostID: "host-a",
+            path: "notes/plan.md",
+            content: "# Research Plan",
+            version: "va_v1_1234567890"
+        )
+        let vaultBDoc = NativeNoteDocument(
+            vaultID: "vaultB",
+            vaultName: "Work",
+            hostID: "host-b",
+            path: "notes/plan.md",
+            content: "# Work Plan",
+            version: "vb_v1_1234567890"
+        )
+
+        let editorStore = await MainActor.run { NativeNoteEditorStore(service: MockNoteEditorService()) }
+
+        // Clean draft is cleared immediately on vault change and on Hub host change.
+        _ = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        await MainActor.run {
+            XCTAssertFalse(editorStore.hasUnsavedChanges)
+            editorStore.handleVaultScopeChanged(vaultID: "vaultB", hostID: "host-a")
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertNil(editorStore.vaultID)
+        }
+
+        _ = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        await MainActor.run {
+            editorStore.handleHostChanged("host-b")
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertNil(editorStore.hostID)
+        }
+
+        // Dirty draft survives BOTH vault switch and Hub host switch, remains scoped strictly to
+        // (vaultA, host-a, notes/plan.md), and saving it never leaks into Vault B's open document.
+        _ = await MainActor.run { editorStore.beginEditing(document: vaultADoc) }
+        await MainActor.run {
+            editorStore.draftText = "# Research Plan — Unsaved Paragraph"
+            editorStore.handleVaultScopeChanged(vaultID: "vaultB", hostID: "host-a")
+            editorStore.handleHostChanged("host-b")
+
+            XCTAssertTrue(editorStore.isEditing)
+            XCTAssertTrue(editorStore.hasUnsavedChanges)
+            XCTAssertEqual(editorStore.vaultID, "vaultA")
+            XCTAssertEqual(editorStore.hostID, "host-a")
+            XCTAssertEqual(editorStore.notePath, "notes/plan.md")
+            XCTAssertEqual(editorStore.draftText, "# Research Plan — Unsaved Paragraph")
+            XCTAssertFalse(editorStore.matches(document: vaultBDoc))
+            XCTAssertTrue(editorStore.matches(document: vaultADoc))
+            XCTAssertTrue(editorStore.hasUnsavedDraftOutside(vaultID: "vaultB", hostID: "host-b"))
+            XCTAssertEqual(editorStore.unsavedDraftSummary, "plan (Research · host-a)")
+        }
+
+        // Even if the kept Vault A draft is saved while Vault B is open in notesStore,
+        // the returned snapshot targets strictly (vaultA, host-a, notes/plan.md) and
+        // applyQuickEditorSave leaves Vault B untouched.
+        let notesService = StubNativeNotesService(
+            vault: NativeNoteVault(vaultID: "vaultB", name: "Work", hostID: "host-b"),
+            entries: [NativeVaultTreeEntry(path: "notes/plan.md", name: "plan.md", isDir: false, size: 11, mtimeMs: 1000)],
+            document: vaultBDoc
+        )
+        let notesStore = await MainActor.run { NativeNotesBrowserStore(service: notesService) }
+        await notesStore.openVault(
+            profile: profile,
+            vaultID: "vaultB",
+            vaultName: "Work",
+            hostID: "host-b",
+            initialNotePath: "notes/plan.md"
+        )
+
+        let outcome = await editorStore.save(profile: profile)
+        guard case .saved(let snapshot) = outcome else {
+            return XCTFail("Expected .saved snapshot, got \(outcome)")
+        }
+        XCTAssertEqual(snapshot.vaultID, "vaultA")
+        XCTAssertEqual(snapshot.hostID, "host-a")
+        XCTAssertEqual(snapshot.path, "notes/plan.md")
+        XCTAssertEqual(snapshot.content, "# Research Plan — Unsaved Paragraph")
+
+        await MainActor.run {
+            notesStore.applyQuickEditorSave(
+                vaultID: snapshot.vaultID,
+                hostID: snapshot.hostID,
+                path: snapshot.path,
+                content: snapshot.content,
+                version: snapshot.version,
+                size: snapshot.size,
+                mtimeMs: snapshot.mtimeMs,
+                profile: profile
+            )
+            XCTAssertEqual(notesStore.activeDocument?.vaultID, "vaultB")
+            XCTAssertEqual(notesStore.activeDocument?.hostID, "host-b")
+            XCTAssertEqual(notesStore.activeDocument?.content, "# Work Plan")
+        }
+
+        // Now that the Vault A draft was saved (clean again), a subsequent vault switch clears edit mode.
+        await MainActor.run {
+            XCTAssertFalse(editorStore.hasUnsavedChanges)
+            editorStore.handleVaultScopeChanged(vaultID: "vaultB", hostID: "host-b")
+            XCTAssertFalse(editorStore.isEditing)
+            XCTAssertNil(editorStore.vaultID)
+        }
     }
 
     // MARK: - 8. Round 1 Regression: Dirty Draft & Parked Conflict Protection in beginEditing

@@ -1976,6 +1976,15 @@ public struct RootShellView: View {
                             },
                             onOpenImportTriage: { vid, vname, hid in
                                 openImportTriageIfUnlocked(vaultID: vid, vaultName: vname, hostID: hid)
+                            },
+                            onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
+                                nativeNotesStore.bumpOpenNoteRequestNonce()
+                                activeGlobalSearchTarget = .notesVault(
+                                    vaultID: draftVaultID,
+                                    hostID: draftHostID,
+                                    name: draftVaultName,
+                                    initialNotePath: draftNotePath
+                                )
                             }
                         )
                         .toolbar {

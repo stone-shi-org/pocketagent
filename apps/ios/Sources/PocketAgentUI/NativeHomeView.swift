@@ -63,6 +63,7 @@ public struct NativeHomeView: View {
     @State private var sessionPendingStop: FleetSessionItem?
     @State private var expandedProjectIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
+    @State private var showingDiscardNoteDraftAlert = false
 
     public init(
         profileStore: ServerStore,
@@ -221,6 +222,24 @@ public struct NativeHomeView: View {
         } message: {
             Text("The running process will be terminated. Conversation history stays saved.")
         }
+        .alert(
+            "Discard Unsaved Note Draft?",
+            isPresented: Binding(
+                get: { showingDiscardNoteDraftAlert && !appLock.isLocked },
+                set: { if !$0 { showingDiscardNoteDraftAlert = false } }
+            )
+        ) {
+            Button("Discard Draft", role: .destructive) {
+                showingDiscardNoteDraftAlert = false
+                noteEditorStore.exitEditMode()
+            }
+            Button("Cancel", role: .cancel) {
+                showingDiscardNoteDraftAlert = false
+            }
+        } message: {
+            let existing = noteEditorStore.unsavedDraftSummary ?? "your open note"
+            Text("Discard unsaved edits in \"\(existing)\"?")
+        }
         .task(id: profile.id) {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
                 homeStore.clearAll()
@@ -250,6 +269,7 @@ public struct NativeHomeView: View {
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 sessionPendingStop = nil
+                showingDiscardNoteDraftAlert = false
                 expandedApprovalIDs.removeAll()
                 usageStore.clearAll()
                 docWorkspacesStore.clearAll()
@@ -285,6 +305,10 @@ public struct NativeHomeView: View {
 
             if !appLock.isLocked {
                 summaryHeaderSection
+            }
+
+            if !appLock.isLocked && noteEditorStore.hasUnsavedChanges {
+                unsavedNoteDraftBannerSection
             }
 
             if !appLock.isLocked && !homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1917,7 +1941,15 @@ public struct NativeHomeView: View {
                     onStartFlashcardStudy: onStartFlashcardStudy,
                     onOpenImportTriage: onOpenImportTriage,
                     onAskVaultAI: onAskVaultAI,
-                    onShareRouteQR: onShareRouteQR
+                    onShareRouteQR: onShareRouteQR,
+                    onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
+                        resumeUnsavedNoteDraft(
+                            vaultID: draftVaultID,
+                            hostID: draftHostID,
+                            vaultName: draftVaultName,
+                            notePath: draftNotePath
+                        )
+                    }
                 )
                 .id(target.id)
             case .docWorkspace(let workspaceID, let hostID, let name):
@@ -2308,6 +2340,86 @@ public struct NativeHomeView: View {
         return Circle()
             .fill(color)
             .frame(width: 9, height: 9)
+    }
+
+    private var unsavedNoteDraftBannerSection: some View {
+        let draftSummary = noteEditorStore.unsavedDraftSummary ?? "an open note"
+        let hasConflict = noteEditorStore.parkedConflict != nil
+        let draftVaultID = noteEditorStore.vaultID
+        let draftHostID = noteEditorStore.hostID
+        let draftVaultName = noteEditorStore.vaultName ?? draftVaultID ?? "Notes"
+        let draftPath = noteEditorStore.notePath
+
+        return Section {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: hasConflict ? "exclamationmark.triangle.fill" : "pencil.and.ellipsis.rectangle")
+                        .foregroundStyle(PocketTheme.warn)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasConflict ? "Unsaved Note Conflict" : "Unsaved Note Draft")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                        Text(draftSummary)
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 4)
+                }
+
+                HStack(spacing: 8) {
+                    if let draftVaultID, let draftPath {
+                        Button("Resume") {
+                            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                            resumeUnsavedNoteDraft(
+                                vaultID: draftVaultID,
+                                hostID: draftHostID,
+                                vaultName: draftVaultName,
+                                notePath: draftPath
+                            )
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .tint(PocketTheme.accent)
+                        .accessibilityIdentifier("nativeHome.resumeNoteDraftButton")
+                    }
+
+                    Button("Discard", role: .destructive) {
+                        HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                        showingDiscardNoteDraftAlert = true
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("nativeHome.discardNoteDraftButton")
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .accessibilityIdentifier("nativeHome.unsavedNoteDraftBanner")
+    }
+
+    private func resumeUnsavedNoteDraft(
+        vaultID: String,
+        hostID: String?,
+        vaultName: String,
+        notePath: String
+    ) {
+        guard !appLock.isLocked else { return }
+        if profile.kind == .hub, let hostID, hostID != homeStore.selectedHostID {
+            Task {
+                await homeStore.selectHost(hostID, profile: profile)
+            }
+        }
+        notesStore.bumpOpenNoteRequestNonce()
+        router.selectNativeTarget(.notesVault(
+            vaultID: vaultID,
+            hostID: hostID,
+            name: vaultName,
+            initialNotePath: notePath
+        ))
     }
 
     private func gitStatusColor(_ status: String?) -> Color {

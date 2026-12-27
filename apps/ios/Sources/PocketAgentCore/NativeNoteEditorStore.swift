@@ -724,18 +724,53 @@ public final class NativeNoteEditorStore: ObservableObject {
         matches(vaultID: document.vaultID, hostID: document.hostID, path: document.path)
     }
 
-    /// Clears the shared editor store whenever the active vault or Hub host changes.
+    /// True when the editor holds unsaved edits or a parked 409 conflict belonging to a
+    /// different `(vaultID, hostID)` scope than the vault currently being browsed.
+    public func hasUnsavedDraftOutside(vaultID: String, hostID: String?) -> Bool {
+        hasUnsavedChanges && (self.vaultID != vaultID || self.hostID != hostID)
+    }
+
+    /// True when the editor holds unsaved edits or a parked 409 conflict belonging to a
+    /// different note than `document`.
+    public func hasUnsavedDraftOutside(document: NativeNoteDocument) -> Bool {
+        hasUnsavedChanges && !matches(document: document)
+    }
+
+    /// Human-readable summary of the currently held unsaved draft (e.g. `"plan (Vault A)"`
+    /// or `"plan (Vault A · dev01)"`) for Resume/Discard banners and confirmation prompts.
+    public var unsavedDraftSummary: String? {
+        guard hasUnsavedChanges, let path = notePath else { return nil }
+        let title = NativeNotesPathPolicy.displayTitle(for: path)
+        let trimmedVault = vaultName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = hostID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopeParts = [trimmedVault, trimmedHost].compactMap { part -> String? in
+            guard let part, !part.isEmpty else { return nil }
+            return part
+        }
+        guard !scopeParts.isEmpty else { return title }
+        return "\(title) (\(scopeParts.joined(separator: " · ")))"
+    }
+
+    /// Clears a clean (no unsaved edits, no parked conflict) editor session whenever the
+    /// user switches to a different vault or Hub host. Dirty drafts and parked 409
+    /// conflicts are preserved so edits are never silently lost; `(vaultID, hostID, path)`
+    /// matching prevents cross-vault display or writes while letting the user resume or
+    /// explicitly discard them.
     public func handleVaultScopeChanged(vaultID: String, hostID: String?) {
         guard isEditing else { return }
         if self.vaultID != vaultID || self.hostID != hostID {
+            guard !hasUnsavedChanges else { return }
             clearAll()
         }
     }
 
-    /// Clears the shared editor store when the user switches Hub hosts.
+    /// Clears a clean (no unsaved edits, no parked conflict) editor session when the user
+    /// switches Hub hosts, while preserving dirty drafts and parked 409 conflicts in
+    /// memory so unsaved work is never silently discarded.
     public func handleHostChanged(_ newHostID: String?) {
         guard isEditing else { return }
         if self.hostID != newHostID {
+            guard !hasUnsavedChanges else { return }
             clearAll()
         }
     }

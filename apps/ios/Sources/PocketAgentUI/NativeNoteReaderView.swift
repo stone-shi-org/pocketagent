@@ -893,7 +893,9 @@ public struct NativeNoteReaderView: View {
                 pendingQuickEditDocument = nil
             }
         } message: {
-            let existing = editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:)) ?? "another note"
+            let existing = editorStore.unsavedDraftSummary
+                ?? editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:))
+                ?? "another note"
             Text("You have unsaved edits in \"\(existing)\". Discard them to quick-edit this note?")
         }
         .sheet(
