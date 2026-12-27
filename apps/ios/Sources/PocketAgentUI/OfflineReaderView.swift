@@ -20,6 +20,7 @@ public struct OfflineReaderView: View {
     @ObservedObject public var notesStore: OfflineNotesStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
     public let profile: ServerProfile?
     public let onDismiss: () -> Void
 
@@ -29,6 +30,7 @@ public struct OfflineReaderView: View {
     @State private var quickNoteDraft: String = ""
     @State private var quickNoteStatus: String?
     @State private var checkedChecklistLines: [String: Set<Int>] = [:]
+    @State private var showingSummarySheet = false
 
     public init(
         notesStore: OfflineNotesStore = .shared,
@@ -93,8 +95,26 @@ public struct OfflineReaderView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
+                showingSummarySheet = false
+                summaryManager.clearAll()
                 onDismiss()
             }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { showingSummarySheet && !appLock.isLocked },
+                set: { showingSummarySheet = appLock.isLocked ? false : $0 }
+            )
+        ) {
+            OnDeviceSummarySheet(
+                manager: summaryManager,
+                appLock: appLock,
+                onDismiss: {
+                    showingSummarySheet = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .accessibilityIdentifier("offlineReader.container")
     }
@@ -273,6 +293,26 @@ public struct OfflineReaderView: View {
                         Label(trackTitle, systemImage: "map")
                             .font(.caption)
                             .foregroundStyle(PocketTheme.textDim)
+                    }
+                    if summaryManager.shouldShowAction(isLocked: appLock.isLocked),
+                       note.markdown.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
+                        Button {
+                            guard summaryManager.summarize(
+                                rawText: note.markdown,
+                                kind: .voiceNote,
+                                sourceTitle: note.title,
+                                isLocked: appLock.isLocked
+                            ) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            showingSummarySheet = true
+                        } label: {
+                            Label("Summarize Note On Device", systemImage: "sparkles")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(PocketTheme.accent)
+                        .accessibilityIdentifier("offlineReader.summarizeNoteButton")
                     }
                 }
 

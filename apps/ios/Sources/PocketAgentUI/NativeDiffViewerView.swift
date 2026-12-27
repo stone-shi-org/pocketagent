@@ -187,9 +187,11 @@ public struct NativeDiffViewerView: View {
 
     @ObservedObject public var diffStore: NativeDiffViewerStore
     @ObservedObject public var appLock: AppLockManager
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
     public let profile: ServerProfile?
     public let request: DiffViewerOpenRequest
     public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
+    public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onDismiss: () -> Void
 
     @State private var activeTab: DiffViewerTab
@@ -201,6 +203,7 @@ public struct NativeDiffViewerView: View {
     @State private var askAgentFeedback: AskAgentFeedback?
     @State private var activeQuickLookHandle: QuickLookPresentationHandle?
     @State private var presenterViewController: UIViewController?
+    @State private var showingSummarySheet = false
 
     public init(
         diffStore: NativeDiffViewerStore,
@@ -208,6 +211,7 @@ public struct NativeDiffViewerView: View {
         profile: ServerProfile?,
         request: DiffViewerOpenRequest,
         onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.diffStore = diffStore
@@ -215,6 +219,7 @@ public struct NativeDiffViewerView: View {
         self.profile = profile
         self.request = request
         self.onAskAgent = onAskAgent
+        self.onShareRouteQR = onShareRouteQR
         self.onDismiss = onDismiss
         _activeTab = State(initialValue: request.initialTab)
     }
@@ -288,7 +293,27 @@ public struct NativeDiffViewerView: View {
                     .accessibilityIdentifier("diffViewer.refreshButton")
                 }
 
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onShareRouteQR,
+                       let profile,
+                       case .success(let qrPayload) = RouteHandoffQRBuilder.buildForDiff(
+                           profile: profile,
+                           request: request
+                       ) {
+                        Button {
+                            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            let badge = HostColorTagResolver.resolveBadge(for: profile, hostID: request.hostId)
+                            onShareRouteQR(qrPayload, profile.name, badge)
+                        } label: {
+                            Image(systemName: "qrcode")
+                        }
+                        .disabled(!AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked))
+                        .pocketPointerEffect(.highlight, in: Circle())
+                        .accessibilityLabel("Share View as QR")
+                        .accessibilityIdentifier("diffViewer.shareRouteQRButton")
+                    }
+
                     Button("Done") {
                         cleanupAndDismiss()
                     }
@@ -315,12 +340,32 @@ public struct NativeDiffViewerView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
+                showingSummarySheet = false
+                summaryManager.clearAll()
                 cleanupAndDismiss()
             }
         }
         .onDisappear {
+            showingSummarySheet = false
+            summaryManager.clearAll()
             cancelActiveQuickLook()
             diffStore.clearAll()
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { showingSummarySheet && !appLock.isLocked },
+                set: { showingSummarySheet = appLock.isLocked ? false : $0 }
+            )
+        ) {
+            OnDeviceSummarySheet(
+                manager: summaryManager,
+                appLock: appLock,
+                onDismiss: {
+                    showingSummarySheet = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
     }
 
@@ -475,6 +520,31 @@ public struct NativeDiffViewerView: View {
             }
 
             Spacer(minLength: 4)
+
+            if summaryManager.shouldShowAction(isLocked: appLock.isLocked) && !diffStore.document.files.isEmpty {
+                Button {
+                    let formatted = OnDeviceSummaryPolicy.formatGitDiffForSummary(document: diffStore.document)
+                    guard summaryManager.summarize(
+                        rawText: formatted,
+                        kind: .gitDiff,
+                        sourceTitle: "\(diffStore.document.files.count) changed file\(diffStore.document.files.count == 1 ? "" : "s")",
+                        isLocked: appLock.isLocked
+                    ) else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    showingSummarySheet = true
+                } label: {
+                    Label("Summarize", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PocketTheme.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.accent.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Capsule())
+                .accessibilityLabel("Summarize Git diff on device")
+                .accessibilityIdentifier("diffViewer.summarizeDiffButton")
+            }
 
             if canUseSideBySide {
                 Button {

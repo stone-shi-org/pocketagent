@@ -26,6 +26,7 @@ public struct WebShellView: View {
     public let macroKeyCommand: WebNativeKeyDispatchCommand?
     public let diffAskAgentCommand: WebDiffAskAgentCommand?
     public let trackpadSyncToken: Int
+    public let summarizeTerminalToken: Int
     public let isLocked: Bool
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -33,6 +34,7 @@ public struct WebShellView: View {
     public var onOpenCommandPalette: (() -> Void)?
     public var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
     public var onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
+    public var onTerminalTextCaptured: ((String) -> Void)?
     public var onAuthenticatedChanged: ((Bool) -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     public var onRequestNewWindow: (() -> Void)?
@@ -52,6 +54,7 @@ public struct WebShellView: View {
         macroKeyCommand: WebNativeKeyDispatchCommand? = nil,
         diffAskAgentCommand: WebDiffAskAgentCommand? = nil,
         trackpadSyncToken: Int = 0,
+        summarizeTerminalToken: Int = 0,
         isLocked: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
@@ -59,6 +62,7 @@ public struct WebShellView: View {
         onOpenCommandPalette: (() -> Void)? = nil,
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
+        onTerminalTextCaptured: ((String) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
@@ -77,6 +81,7 @@ public struct WebShellView: View {
         self.macroKeyCommand = macroKeyCommand
         self.diffAskAgentCommand = diffAskAgentCommand
         self.trackpadSyncToken = trackpadSyncToken
+        self.summarizeTerminalToken = summarizeTerminalToken
         self.isLocked = isLocked
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
@@ -84,6 +89,7 @@ public struct WebShellView: View {
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onTerminalTextCaptured = onTerminalTextCaptured
         self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
@@ -110,6 +116,7 @@ public struct WebShellView: View {
                 macroKeyCommand: macroKeyCommand,
                 diffAskAgentCommand: diffAskAgentCommand,
                 trackpadSyncToken: trackpadSyncToken,
+                summarizeTerminalToken: summarizeTerminalToken,
                 isLocked: isLocked,
                 isLockedProvider: isLockedProvider,
                 onDidFinishLoad: onDidFinishLoad,
@@ -117,6 +124,7 @@ public struct WebShellView: View {
                 onOpenCommandPalette: onOpenCommandPalette,
                 onOpenAttentionInbox: onOpenAttentionInbox,
                 onOpenDiffViewer: onOpenDiffViewer,
+                onTerminalTextCaptured: onTerminalTextCaptured,
                 onAuthenticatedChanged: onAuthenticatedChanged,
                 onOpenWindow: onOpenWindow,
                 onRequestNewWindow: onRequestNewWindow
@@ -152,6 +160,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let macroKeyCommand: WebNativeKeyDispatchCommand?
     let diffAskAgentCommand: WebDiffAskAgentCommand?
     let trackpadSyncToken: Int
+    let summarizeTerminalToken: Int
     let isLocked: Bool
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -159,6 +168,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let onOpenCommandPalette: (() -> Void)?
     let onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
     let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
+    let onTerminalTextCaptured: ((String) -> Void)?
     let onAuthenticatedChanged: ((Bool) -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
     let onRequestNewWindow: (() -> Void)?
@@ -175,12 +185,20 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         var lastMacroKeyCommandID: UUID?
         var lastDiffAskAgentCommandID: UUID?
         var lastTrackpadSyncToken: Int
+        var lastSummarizeTerminalToken: Int
         var lastIsLocked: Bool
 
-        init(reloadToken: Int, flushCookiesToken: Int, trackpadSyncToken: Int, isLocked: Bool) {
+        init(
+            reloadToken: Int,
+            flushCookiesToken: Int,
+            trackpadSyncToken: Int,
+            summarizeTerminalToken: Int,
+            isLocked: Bool
+        ) {
             self.lastReloadToken = reloadToken
             self.lastFlushCookiesToken = flushCookiesToken
             self.lastTrackpadSyncToken = trackpadSyncToken
+            self.lastSummarizeTerminalToken = summarizeTerminalToken
             self.lastIsLocked = isLocked
         }
     }
@@ -190,6 +208,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             reloadToken: reloadToken,
             flushCookiesToken: flushCookiesToken,
             trackpadSyncToken: trackpadSyncToken,
+            summarizeTerminalToken: summarizeTerminalToken,
             isLocked: isLocked
         )
     }
@@ -326,6 +345,15 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             context.coordinator.lastTrackpadSyncToken = trackpadSyncToken
             Task { @MainActor in
                 uiViewController.syncTerminalTrackpadState()
+            }
+        }
+        if context.coordinator.lastSummarizeTerminalToken != summarizeTerminalToken {
+            context.coordinator.lastSummarizeTerminalToken = summarizeTerminalToken
+            let callback = onTerminalTextCaptured
+            Task { @MainActor in
+                uiViewController.readVisibleTerminalText { text in
+                    callback?(text)
+                }
             }
         }
     }

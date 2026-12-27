@@ -48,8 +48,17 @@ public struct RootShellView: View {
     @State private var macroKeyCommand: WebNativeKeyDispatchCommand?
     @State private var diffAskAgentCommand: WebDiffAskAgentCommand?
     @State private var trackpadSyncToken = 0
+    @State private var summarizeTerminalToken = 0
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
+
+    private struct RouteHandoffQRRequest: Identifiable, Equatable {
+        let id = UUID()
+        let payload: RouteHandoffQRPayload
+        let serverName: String
+        let colorBadge: HostColorBadgeInfo?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -60,6 +69,8 @@ public struct RootShellView: View {
         case meetingRecorder(hostID: String?)
         case macroEditor
         case diffViewer(DiffViewerOpenRequest)
+        case routeHandoffQR(RouteHandoffQRRequest)
+        case onDeviceSummary
     }
 
     @State private var showingSwitcher = false
@@ -75,12 +86,15 @@ public struct RootShellView: View {
     @State private var meetingRecorderHostID: String?
     @State private var showingMacroEditor = false
     @State private var activeDiffViewerRequest: DiffViewerOpenRequest?
+    @State private var activeRouteHandoffQR: RouteHandoffQRRequest?
+    @State private var showingOnDeviceSummary = false
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
     @State private var hasLockWindow = false
     @State private var deferredUnlock = DeferredUnlockBuffer()
     @State private var shellBounds: CGSize = .zero
+    @State private var webContainerBounds: CGSize = .zero
 
     public init(
         store: ServerStore,
@@ -229,6 +243,50 @@ public struct RootShellView: View {
         )
     }
 
+    private var routeHandoffQRBinding: Binding<RouteHandoffQRRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked)
+                    ? activeRouteHandoffQR
+                    : nil
+            },
+            set: { newValue in
+                activeRouteHandoffQR = AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked) ? newValue : nil
+            }
+        )
+    }
+
+    private var onDeviceSummaryBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingOnDeviceSummary && AppLockPolicy.allowsOnDeviceSummary(isLocked: appLock.isLocked)
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsOnDeviceSummary(isLocked: appLock.isLocked) || !newValue {
+                    showingOnDeviceSummary = false
+                    OnDeviceSummaryManager.shared.clearAll()
+                } else {
+                    showingOnDeviceSummary = true
+                }
+            }
+        )
+    }
+
+    private var showReturnToNativeHomeBar: Bool {
+        !isShowingNativeFastPath
+            && !appLock.isLocked
+            && shellState.loadError == nil
+            && fastPathRouter.canReturnToNativeHome
+    }
+
+    private func resolvedWebHostColorBadge(
+        for profile: ServerProfile,
+        hostIDOverride: String? = nil
+    ) -> HostColorBadgeInfo? {
+        let inferredHostID = hostIDOverride ?? lastRouteStore.lastHostID(for: profile.id)
+        return HostColorTagResolver.resolveBadge(for: profile, hostID: inferredHostID)
+    }
+
     public var body: some View {
         ZStack {
             activeSurfaceColor
@@ -237,85 +295,200 @@ public struct RootShellView: View {
 
             if let activeProfile {
                 ZStack(alignment: .top) {
-                    if fastPathRouter.shouldMountWebView {
-                        WebShellView(
-                            profile: activeProfile,
-                            initialURL: initialURL,
-                            shellState: shellState,
-                            chromeStore: chromeStore,
-                            toastPresenter: toastPresenter,
-                            reloadToken: reloadToken,
-                            flushCookiesToken: flushCookiesToken,
-                            navigationCommand: navigationCommand,
-                            hardwareKeyCommand: hardwareKeyCommand,
-                            chromeActionCommand: chromeActionCommand,
-                            inboxEventCommand: inboxEventCommand,
-                            macroKeyCommand: macroKeyCommand,
-                            diffAskAgentCommand: diffAskAgentCommand,
-                            trackpadSyncToken: trackpadSyncToken,
-                            isLocked: appLock.isLocked,
-                            isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
-                            onDidFinishLoad: { profileID, date in
-                                fastPathRouter.markWebViewReady()
-                                store.updateProbeMetadata(id: profileID, connectedAt: date)
-                                if let loaded = store.profile(id: profileID), loaded.id == activeProfile.id {
-                                    RemotePushManager.shared.syncRegistration(for: loaded)
-                                    Task { @MainActor in
-                                        await SharedContainerCoordinator.shared.syncSessionCookie(for: loaded)
-                                        await SharedContainerCoordinator.shared.flushCaptureQueue(for: loaded)
-                                        await SharedContainerCoordinator.shared.refreshCaptureHints(for: loaded)
-                                        await SharedContainerCoordinator.shared.refreshEntityCache(for: loaded)
-                                        await SharedContainerCoordinator.shared.refreshWidgetSummary(
-                                            for: loaded,
+                    // PA-397: Place the `< Native Home` return trigger inside a dedicated
+                    // non-overlapping top header bar above `WebShellView` so `WKWebView`'s
+                    // frame starts strictly below the pill — guaranteeing 0 px collision with
+                    // web topbars, iPad tab strips, detached sidebars, and Notes selection bars.
+                    VStack(spacing: 0) {
+                        if showReturnToNativeHomeBar {
+                            nativeReturnHeaderBar(for: activeProfile)
+                        }
+
+                        ZStack(alignment: .top) {
+                            if fastPathRouter.shouldMountWebView {
+                                WebShellView(
+                                    profile: activeProfile,
+                                    initialURL: initialURL,
+                                    shellState: shellState,
+                                    chromeStore: chromeStore,
+                                    toastPresenter: toastPresenter,
+                                    reloadToken: reloadToken,
+                                    flushCookiesToken: flushCookiesToken,
+                                    navigationCommand: navigationCommand,
+                                    hardwareKeyCommand: hardwareKeyCommand,
+                                    chromeActionCommand: chromeActionCommand,
+                                    inboxEventCommand: inboxEventCommand,
+                                    macroKeyCommand: macroKeyCommand,
+                                    diffAskAgentCommand: diffAskAgentCommand,
+                                    trackpadSyncToken: trackpadSyncToken,
+                                    summarizeTerminalToken: summarizeTerminalToken,
+                                    isLocked: appLock.isLocked,
+                                    isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
+                                    onDidFinishLoad: { profileID, date in
+                                        fastPathRouter.markWebViewReady()
+                                        store.updateProbeMetadata(id: profileID, connectedAt: date)
+                                        if let loaded = store.profile(id: profileID), loaded.id == activeProfile.id {
+                                            RemotePushManager.shared.syncRegistration(for: loaded)
+                                            Task { @MainActor in
+                                                await SharedContainerCoordinator.shared.syncSessionCookie(for: loaded)
+                                                await SharedContainerCoordinator.shared.flushCaptureQueue(for: loaded)
+                                                await SharedContainerCoordinator.shared.refreshCaptureHints(for: loaded)
+                                                await SharedContainerCoordinator.shared.refreshEntityCache(for: loaded)
+                                                await SharedContainerCoordinator.shared.refreshWidgetSummary(
+                                                    for: loaded,
+                                                    isLocked: appLock.isLocked
+                                                )
+                                                await offlineNotesStore.flushStudySyncQueue(for: loaded, isLocked: appLock.isLocked)
+                                                await meetingRecorder.uploadAllPending(for: loaded, isLocked: appLock.isLocked)
+                                            }
+                                        }
+                                    },
+                                    onOpenServerSwitcher: {
+                                        openServerSwitcherIfUnlocked()
+                                    },
+                                    onOpenCommandPalette: {
+                                        toggleCommandPaletteIfUnlocked()
+                                    },
+                                    onOpenAttentionInbox: { section in
+                                        openAttentionInboxIfUnlocked(section: section)
+                                    },
+                                    onOpenDiffViewer: { request in
+                                        openDiffViewerIfUnlocked(request)
+                                    },
+                                    onTerminalTextCaptured: { text in
+                                        guard OnDeviceSummaryManager.shared.summarize(
+                                            rawText: text,
+                                            kind: .terminalErrorLog,
+                                            sourceTitle: "\(activeProfile.name) terminal",
                                             isLocked: appLock.isLocked
-                                        )
-                                        await offlineNotesStore.flushStudySyncQueue(for: loaded, isLocked: appLock.isLocked)
-                                        await meetingRecorder.uploadAllPending(for: loaded, isLocked: appLock.isLocked)
+                                        ) else {
+                                            if let err = OnDeviceSummaryManager.shared.errorMessage {
+                                                toastPresenter.show(
+                                                    NativeToastPayload(kind: .info, message: err),
+                                                    isLocked: appLock.isLocked
+                                                )
+                                            }
+                                            return
+                                        }
+                                        presentNativeSheet(.onDeviceSummary)
+                                    },
+                                    onAuthenticatedChanged: { authenticated in
+                                        attentionInboxStore.setAuthenticated(authenticated)
+                                        nativeHomeStore.setAuthenticated(authenticated)
+                                        nativeChatStore.setAuthenticated(authenticated)
+                                        fastPathRouter.handleAuthenticatedChanged(authenticated)
+                                        if !authenticated {
+                                            OnDeviceSummaryManager.shared.clearAll()
+                                            showingAttentionInbox = false
+                                            showingMeetingRecorder = false
+                                            showingMacroEditor = false
+                                            activeDiffViewerRequest = nil
+                                            activeRouteHandoffQR = nil
+                                            showingOnDeviceSummary = false
+                                            diffViewerStore.clearAll()
+                                        } else if fastPathRouter.shouldShowNativeSurface {
+                                            Task { @MainActor in
+                                                await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
+                                                await nativeHomeStore.refresh(for: activeProfile)
+                                            }
+                                        }
+                                    },
+                                    onOpenWindow: { request in
+                                        guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
+                                        openWindow(id: WindowLaunchRequest.sceneID, value: request)
+                                    },
+                                    onRequestNewWindow: {
+                                        guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
+                                        openNewWindow(for: activeProfile)
                                     }
-                                }
-                            },
-                            onOpenServerSwitcher: {
-                                openServerSwitcherIfUnlocked()
-                            },
-                            onOpenCommandPalette: {
-                                toggleCommandPaletteIfUnlocked()
-                            },
-                            onOpenAttentionInbox: { section in
-                                openAttentionInboxIfUnlocked(section: section)
-                            },
-                            onOpenDiffViewer: { request in
-                                openDiffViewerIfUnlocked(request)
-                            },
-                            onAuthenticatedChanged: { authenticated in
-                                attentionInboxStore.setAuthenticated(authenticated)
-                                nativeHomeStore.setAuthenticated(authenticated)
-                                nativeChatStore.setAuthenticated(authenticated)
-                                fastPathRouter.handleAuthenticatedChanged(authenticated)
-                                if !authenticated {
-                                    showingAttentionInbox = false
-                                    showingMeetingRecorder = false
-                                    showingMacroEditor = false
-                                    activeDiffViewerRequest = nil
-                                    diffViewerStore.clearAll()
-                                } else if fastPathRouter.shouldShowNativeSurface {
-                                    Task { @MainActor in
-                                        await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
-                                        await nativeHomeStore.refresh(for: activeProfile)
-                                    }
-                                }
-                            },
-                            onOpenWindow: { request in
-                                guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
-                                openWindow(id: WindowLaunchRequest.sceneID, value: request)
-                            },
-                            onRequestNewWindow: {
-                                guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
-                                openNewWindow(for: activeProfile)
+                                )
+                                .opacity(isShowingNativeFastPath ? 0 : 1)
+                                .allowsHitTesting(!isShowingNativeFastPath)
+                                .accessibilityHidden(isShowingNativeFastPath)
                             }
+
+                            if !isShowingNativeFastPath {
+                                LoadingProgressBar(
+                                    progress: shellState.estimatedProgress,
+                                    isLoading: shellState.isLoading
+                                )
+
+                                if let loadError = shellState.loadError {
+                                    ConnectionBannerView(
+                                        failure: loadError,
+                                        serverName: activeProfile.name,
+                                        serverURL: shellState.hasLoadedOnce
+                                            ? (shellState.currentURL?.absoluteString ?? activeProfile.urlString)
+                                            : activeProfile.urlString,
+                                        onRetry: {
+                                            guard !appLock.isLocked else { return }
+                                            reloadToken &+= 1
+                                        },
+                                        onSwitchServer: {
+                                            openServerSwitcherIfUnlocked()
+                                        },
+                                        onQuickCapture: {
+                                            openNativeQuickCaptureIfUnlocked(hostID: nil)
+                                        },
+                                        offlineNotesCount: offlineNotesStore.stats.noteCount,
+                                        onOpenOfflineReader: offlineNotesStore.isEnabled
+                                            ? { openOfflineReaderIfUnlocked() }
+                                            : nil
+                                    )
+                                    .transition(.opacity)
+                                    .preferredColorScheme(.light)
+                                } else if !appLock.isLocked {
+                                    nativeChromeOverlays(for: activeProfile)
+
+                                    if chromeStore.isTerminalMacroBarVisible
+                                        && !showingCommandPalette
+                                        && !chromeStore.isVoiceModePresented
+                                        && !hasPresentedModalSheet {
+                                        VStack(spacing: 0) {
+                                            Spacer(minLength: 0)
+                                            TerminalMacroBarView(
+                                                macroStore: terminalMacroStore,
+                                                colorBadge: resolvedWebHostColorBadge(for: activeProfile),
+                                                isTrackpadEnabled: chromeStore.terminalTrackpadEnabled,
+                                                trackpadMode: chromeStore.terminalTrackpadMode,
+                                                isLocked: appLock.isLocked,
+                                                onToggleTrackpad: {
+                                                    chromeStore.setTerminalTrackpad(enabled: !chromeStore.terminalTrackpadEnabled)
+                                                    trackpadSyncToken &+= 1
+                                                },
+                                                onToggleTrackpadMode: {
+                                                    let next: TerminalTrackpadScrollMode =
+                                                        chromeStore.terminalTrackpadMode == .arrows ? .tmuxScroll : .arrows
+                                                    chromeStore.setTerminalTrackpad(enabled: chromeStore.terminalTrackpadEnabled, mode: next)
+                                                    trackpadSyncToken &+= 1
+                                                },
+                                                onTriggerMacro: { macro in
+                                                    guard AppLockPolicy.allowsTerminalMacroDispatch(isLocked: appLock.isLocked) else { return }
+                                                    macroKeyCommand = WebNativeKeyDispatchCommand(payload: macro.nativeKeyPayload)
+                                                },
+                                                onOpenEditor: {
+                                                    openMacroEditorIfUnlocked()
+                                                },
+                                                onSummarizeTerminalLog: {
+                                                    summarizeTerminalToken &+= 1
+                                                }
+                                            )
+                                            .padding(.bottom, 57)
+                                        }
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                                        .transition(.opacity)
+                                    }
+                                }
+                            }
+                        }
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onAppear { webContainerBounds = proxy.size }
+                                    .onChange(of: proxy.size) { _, newSize in webContainerBounds = newSize }
+                            }
+                            .ignoresSafeArea(.keyboard)
                         )
-                        .opacity(isShowingNativeFastPath ? 0 : 1)
-                        .allowsHitTesting(!isShowingNativeFastPath)
-                        .accessibilityHidden(isShowingNativeFastPath)
                     }
 
                     if isShowingNativeFastPath {
@@ -354,6 +527,13 @@ public struct RootShellView: View {
                             },
                             onOpenVoiceMode: {
                                 openVoiceModeOverlay(for: activeProfile, triggerWebStart: !chromeStore.voice.voice.active)
+                            },
+                            onShareRouteQR: { payload, serverName, badge in
+                                openRouteHandoffQRIfUnlocked(
+                                    payload: payload,
+                                    serverName: serverName,
+                                    colorBadge: badge
+                                )
                             }
                         )
                         .transition(.opacity)
@@ -379,99 +559,6 @@ public struct RootShellView: View {
                             .padding(.top, 8)
                             .transition(.move(edge: .top).combined(with: .opacity))
                             .zIndex(30)
-                        }
-                    } else {
-                        LoadingProgressBar(
-                            progress: shellState.estimatedProgress,
-                            isLoading: shellState.isLoading
-                        )
-
-                        if let loadError = shellState.loadError {
-                            ConnectionBannerView(
-                                failure: loadError,
-                                serverName: activeProfile.name,
-                                serverURL: shellState.hasLoadedOnce
-                                    ? (shellState.currentURL?.absoluteString ?? activeProfile.urlString)
-                                    : activeProfile.urlString,
-                                onRetry: {
-                                    guard !appLock.isLocked else { return }
-                                    reloadToken &+= 1
-                                },
-                                onSwitchServer: {
-                                    openServerSwitcherIfUnlocked()
-                                },
-                                onQuickCapture: {
-                                    openNativeQuickCaptureIfUnlocked(hostID: nil)
-                                },
-                                offlineNotesCount: offlineNotesStore.stats.noteCount,
-                                onOpenOfflineReader: offlineNotesStore.isEnabled
-                                    ? { openOfflineReaderIfUnlocked() }
-                                    : nil
-                            )
-                            .transition(.opacity)
-                            .preferredColorScheme(.light)
-                        } else if !appLock.isLocked {
-                            nativeChromeOverlays(for: activeProfile)
-
-                            if fastPathRouter.canReturnToNativeHome
-                                && !showingCommandPalette
-                                && !chromeStore.isVoiceModePresented
-                                && !hasPresentedModalSheet {
-                                HStack {
-                                    Button {
-                                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                                        fastPathRouter.returnToNativeHome()
-                                    } label: {
-                                        Label("Native Home", systemImage: "chevron.left")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(isDarkSurfaceActive ? .white : PocketTheme.accent)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 6)
-                                            .pocketGlassSurface(in: Capsule(), interactive: true, isDarkSurface: isDarkSurfaceActive)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("shell.returnToNativeHomePill")
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.top, 6)
-                                .zIndex(25)
-                            }
-
-                            if chromeStore.isTerminalMacroBarVisible
-                                && !showingCommandPalette
-                                && !chromeStore.isVoiceModePresented
-                                && !hasPresentedModalSheet {
-                                VStack(spacing: 0) {
-                                    Spacer(minLength: 0)
-                                    TerminalMacroBarView(
-                                        macroStore: terminalMacroStore,
-                                        isTrackpadEnabled: chromeStore.terminalTrackpadEnabled,
-                                        trackpadMode: chromeStore.terminalTrackpadMode,
-                                        isLocked: appLock.isLocked,
-                                        onToggleTrackpad: {
-                                            chromeStore.setTerminalTrackpad(enabled: !chromeStore.terminalTrackpadEnabled)
-                                            trackpadSyncToken &+= 1
-                                        },
-                                        onToggleTrackpadMode: {
-                                            let next: TerminalTrackpadScrollMode =
-                                                chromeStore.terminalTrackpadMode == .arrows ? .tmuxScroll : .arrows
-                                            chromeStore.setTerminalTrackpad(enabled: chromeStore.terminalTrackpadEnabled, mode: next)
-                                            trackpadSyncToken &+= 1
-                                        },
-                                        onTriggerMacro: { macro in
-                                            guard AppLockPolicy.allowsTerminalMacroDispatch(isLocked: appLock.isLocked) else { return }
-                                            macroKeyCommand = WebNativeKeyDispatchCommand(payload: macro.nativeKeyPayload)
-                                        },
-                                        onOpenEditor: {
-                                            openMacroEditorIfUnlocked()
-                                        }
-                                    )
-                                    .padding(.bottom, 57)
-                                }
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                                .transition(.opacity)
-                            }
                         }
                     }
 
@@ -635,6 +722,13 @@ public struct RootShellView: View {
                 onOpenMeetingRecorder: {
                     openMeetingRecorderIfUnlocked(hostID: nil)
                 },
+                onShareRouteQR: { payload, serverName, badge in
+                    openRouteHandoffQRIfUnlocked(
+                        payload: payload,
+                        serverName: serverName,
+                        colorBadge: badge
+                    )
+                },
                 fastPathRouter: fastPathRouter
             )
             .presentationDetents([.medium, .large])
@@ -643,6 +737,7 @@ public struct RootShellView: View {
             .preferredColorScheme(.light)
             .onAppear {
                 appLock.refreshAvailability()
+                OnDeviceSummaryManager.shared.refreshAvailability()
                 offlineNotesStore.refresh(for: activeProfile)
                 SharedContainerCoordinator.shared.refreshPendingCounts(forActiveProfileID: activeProfile?.id)
             }
@@ -803,12 +898,48 @@ public struct RootShellView: View {
                 onAskAgent: { payload in
                     handleDiffAskAgent(payload)
                 },
+                onShareRouteQR: { payload, serverName, badge in
+                    openRouteHandoffQRIfUnlocked(
+                        payload: payload,
+                        serverName: serverName,
+                        colorBadge: badge
+                    )
+                },
                 onDismiss: {
                     activeDiffViewerRequest = nil
                     diffViewerStore.clearAll()
                 }
             )
             .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: routeHandoffQRBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) { qrRequest in
+            RouteHandoffQRView(
+                appLock: appLock,
+                payload: qrRequest.payload,
+                serverName: qrRequest.serverName,
+                colorBadge: qrRequest.colorBadge,
+                onDismiss: {
+                    activeRouteHandoffQR = nil
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: onDeviceSummaryBinding, onDismiss: {
+            OnDeviceSummaryManager.shared.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) {
+            OnDeviceSummarySheet(
+                manager: OnDeviceSummaryManager.shared,
+                appLock: appLock,
+                onDismiss: {
+                    showingOnDeviceSummary = false
+                }
+            )
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
         .onOpenURL { url in
@@ -846,6 +977,7 @@ public struct RootShellView: View {
             fastPathRouter.setLocked(newLocked)
             nativeHomeStore.setLocked(newLocked)
             nativeChatStore.setLocked(newLocked)
+            OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
@@ -916,6 +1048,7 @@ public struct RootShellView: View {
                 fastPathRouter.handleServerSwitched()
                 nativeHomeStore.handleServerSwitched()
                 nativeChatStore.handleServerSwitched()
+                OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
@@ -956,6 +1089,7 @@ public struct RootShellView: View {
                 fastPathRouter.handleServerDeleted(remainingEmpty: true)
                 nativeHomeStore.handleServerDeleted()
                 nativeChatStore.handleServerDeleted()
+                OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
                 pipMonitor.resetOnServerSwitchOrDelete()
@@ -1096,10 +1230,81 @@ public struct RootShellView: View {
     }
 
     @ViewBuilder
+    private func nativeReturnHeaderBar(for profile: ServerProfile) -> some View {
+        let badge = resolvedWebHostColorBadge(for: profile)
+        HStack(spacing: 8) {
+            Button {
+                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                fastPathRouter.returnToNativeHome()
+            } label: {
+                Label("Native Home", systemImage: "chevron.left")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isDarkSurfaceActive ? .white : PocketTheme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        isDarkSurfaceActive
+                            ? Color.white.opacity(0.12)
+                            : PocketTheme.accent.opacity(0.10),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+            .pocketPointerEffect(.highlight, in: Capsule())
+            .accessibilityIdentifier("shell.returnToNativeHomePill")
+
+            if let badge {
+                HostColorBadgePill(
+                    badge: badge,
+                    isDarkSurface: isDarkSurfaceActive,
+                    compact: true
+                )
+                .accessibilityIdentifier("shell.returnBarColorBadge")
+            }
+
+            Spacer(minLength: 4)
+
+            if case .success(let qrPayload) = RouteHandoffQRBuilder.build(
+                fromCurrentURL: shellState.currentURL,
+                profile: profile
+            ) {
+                Button {
+                    openRouteHandoffQRIfUnlocked(
+                        payload: qrPayload,
+                        serverName: profile.name,
+                        colorBadge: badge
+                    )
+                } label: {
+                    Image(systemName: "qrcode")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isDarkSurfaceActive ? Color.white.opacity(0.85) : PocketTheme.textDim)
+                        .frame(width: 32, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Circle())
+                .accessibilityLabel("Share View as QR")
+                .accessibilityIdentifier("shell.returnBarShareQRButton")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(activeSurfaceColor)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(isDarkSurfaceActive ? Color.white.opacity(0.12) : PocketTheme.border)
+                .frame(height: 0.5)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("shell.returnToNativeHomeBar")
+    }
+
+    @ViewBuilder
     private func nativeChromeOverlays(for profile: ServerProfile) -> some View {
         let springAnim: Animation? = reduceMotion
             ? nil
             : .spring(response: 0.34, dampingFraction: 0.84)
+        let overlayBounds = webContainerBounds.width > 0 ? webContainerBounds : shellBounds
 
         ZStack {
             // Top overlays: Approval Banner and Voice HUD pill.
@@ -1108,9 +1313,10 @@ public struct RootShellView: View {
                     ApprovalBannerView(
                         banner: banner,
                         additionalQueuedCount: chromeStore.additionalApprovalCount,
+                        colorBadge: resolvedWebHostColorBadge(for: profile, hostIDOverride: banner.hostId),
                         isLocked: appLock.isLocked,
                         isDarkSurface: isDarkSurfaceActive,
-                        containerSize: shellBounds,
+                        containerSize: overlayBounds,
                         onOpen: { dispatchApprovalDecision(.open) },
                         onAllow: { dispatchApprovalDecision(.allow) },
                         onDeny: { dispatchApprovalDecision(.deny) },
@@ -1219,7 +1425,7 @@ public struct RootShellView: View {
             if chromeStore.livePill.isVisible {
                 LiveStatusPillView(
                     state: chromeStore.livePill,
-                    containerSize: shellBounds,
+                    containerSize: overlayBounds,
                     isDarkSurface: isDarkSurfaceActive,
                     isPiPSupported: PiPStatusMonitor.isSupportedOnCurrentDevice,
                     isPiPActive: pipMonitor.isActive,
@@ -1248,7 +1454,7 @@ public struct RootShellView: View {
             // Fallback edge `...` Server Switcher shown only while the bottom dock is collapsed.
             if chromeStore.dock.shouldShowFloatingEdgeSwitcher {
                 FloatingShellMenuButton(
-                    containerSize: shellBounds,
+                    containerSize: overlayBounds,
                     isDarkSurface: isDarkSurfaceActive
                 ) {
                     openServerSwitcherIfUnlocked()
@@ -1326,6 +1532,8 @@ public struct RootShellView: View {
             || showingMeetingRecorder
             || showingMacroEditor
             || activeDiffViewerRequest != nil
+            || activeRouteHandoffQR != nil
+            || showingOnDeviceSummary
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -1348,6 +1556,8 @@ public struct RootShellView: View {
         meetingRecorderHostID = nil
         showingMacroEditor = false
         activeDiffViewerRequest = nil
+        activeRouteHandoffQR = nil
+        showingOnDeviceSummary = false
         diffViewerStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
@@ -1389,6 +1599,10 @@ public struct RootShellView: View {
         case .macroEditor where showingMacroEditor:
             return
         case .diffViewer(let request) where activeDiffViewerRequest == request:
+            return
+        case .routeHandoffQR(let req) where activeRouteHandoffQR?.payload == req.payload:
+            return
+        case .onDeviceSummary where showingOnDeviceSummary:
             return
         default:
             break
@@ -1455,7 +1669,28 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             activeDiffViewerRequest = request
+        case .routeHandoffQR(let req):
+            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeRouteHandoffQR = req
+        case .onDeviceSummary:
+            guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appLock.isLocked) else { return }
+            showingOnDeviceSummary = true
         }
+    }
+
+    private func openRouteHandoffQRIfUnlocked(
+        payload: RouteHandoffQRPayload,
+        serverName: String,
+        colorBadge: HostColorBadgeInfo?
+    ) {
+        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.routeHandoffQR(RouteHandoffQRRequest(
+            payload: payload,
+            serverName: serverName,
+            colorBadge: colorBadge
+        )))
     }
 
     private func openServerSwitcherIfUnlocked() {
@@ -1911,6 +2146,29 @@ public struct RootShellView: View {
             // Never auto-connect to a QR URL: open onboarding with `/health` probe
             // and require explicit user confirmation before saving & starting PA-224 auth.
             presentNativeSheet(.onboarding(.pair(payload)))
+
+        case .handoffRoute(let payload):
+            // Cross-device zero-secret route handoff QR (PA-397):
+            // If the server origin is already saved, switch to it and open the opaque route.
+            // Never auto-connect to unknown servers — prefill onboarding for explicit confirmation.
+            if let existing = store.profiles.first(where: { $0.origin == payload.origin }) {
+                if existing.id != activeProfile?.id {
+                    store.select(id: existing.id)
+                    pinnedProfileID = nil
+                    initialURL = nil
+                }
+                let context = deepLinkContext(for: existing)
+                if let resolved = DeepLinkRouter.resolve(rawRoute: payload.hashRoute, context: context) {
+                    dispatchResolvedRoute(
+                        resolved,
+                        profile: existing,
+                        actionOverride: nil,
+                        notificationTag: nil
+                    )
+                }
+            } else {
+                presentNativeSheet(.onboarding(.add(prefillURL: payload.normalizedOriginString, prefillName: nil)))
+            }
 
         case .openDiffViewer(let request):
             openDiffViewerIfUnlocked(request)

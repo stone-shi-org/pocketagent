@@ -311,9 +311,13 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
     public var lastVersion: String?
     public var lastConnectedAt: Date?
     public let createdAt: Date
-    /// Epoch milliseconds of the last user-initiated metadata edit (name/URL/kind),
-    /// used for deterministic last-write-wins iCloud KVS merge in `PaidRelease` (PA-365).
+    /// Epoch milliseconds of the last user-initiated metadata edit (name/URL/kind/colorTag),
+    /// used for deterministic last-write-wins iCloud KVS merge in `PaidRelease` (PA-365 / PA-397).
     public var updatedAtEpochMs: Int64
+    /// Optional non-secret safety color badge for this server (PA-397).
+    public var colorTag: HostColorTag?
+    /// Optional per-Hub-host safety color badges keyed by opaque Hub host ID (PA-397).
+    public var hostColorTags: [String: HostColorTag]
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -324,6 +328,8 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
         case lastConnectedAt
         case createdAt
         case updatedAtEpochMs
+        case colorTag
+        case hostColorTags
     }
 
     public init(
@@ -334,7 +340,9 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
         lastVersion: String? = nil,
         lastConnectedAt: Date? = nil,
         createdAt: Date = Date(),
-        updatedAtEpochMs: Int64? = nil
+        updatedAtEpochMs: Int64? = nil,
+        colorTag: HostColorTag? = nil,
+        hostColorTags: [String: HostColorTag] = [:]
     ) throws {
         let normalized = try ServerURLNormalizer.normalize(urlString)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -346,6 +354,8 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
         self.lastConnectedAt = lastConnectedAt
         self.createdAt = createdAt
         self.updatedAtEpochMs = updatedAtEpochMs ?? Int64(createdAt.timeIntervalSince1970 * 1000)
+        self.colorTag = colorTag
+        self.hostColorTags = HostColorTagValidator.sanitizeHostColorTags(hostColorTags)
     }
 
     public init(from decoder: Decoder) throws {
@@ -359,6 +369,8 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
         let createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         let updatedAtEpochMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtEpochMs)
             ?? Int64(createdAt.timeIntervalSince1970 * 1000)
+        let colorTag = try container.decodeIfPresent(HostColorTag.self, forKey: .colorTag)
+        let rawHostTags = try container.decodeIfPresent([String: HostColorTag].self, forKey: .hostColorTags) ?? [:]
         self.id = id
         self.name = name
         self.urlString = urlString
@@ -367,6 +379,8 @@ public struct ServerProfile: Identifiable, Codable, Equatable, Hashable, Sendabl
         self.lastConnectedAt = lastConnectedAt
         self.createdAt = createdAt
         self.updatedAtEpochMs = updatedAtEpochMs
+        self.colorTag = colorTag
+        self.hostColorTags = HostColorTagValidator.sanitizeHostColorTags(rawHostTags)
     }
 
     public var url: URL? {

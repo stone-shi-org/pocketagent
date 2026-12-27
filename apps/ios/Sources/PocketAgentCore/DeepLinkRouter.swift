@@ -227,7 +227,7 @@ public enum DeepLinkRouter {
             return resolve(rawRoute: rawRoute, context: context, hostID: hostID)
         case .quickAction(let action, let hostID):
             return resolve(action: action, context: context, hostID: hostID)
-        case .openSwitcher, .prefillServer, .pairServer, .openDiffViewer:
+        case .openSwitcher, .prefillServer, .pairServer, .handoffRoute, .openDiffViewer:
             return nil
         }
     }

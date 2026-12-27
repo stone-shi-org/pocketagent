@@ -404,10 +404,13 @@ final class ICloudProfileSyncTests: XCTestCase {
         // 1. Assert exact top-level key allowlist.
         XCTAssertEqual(Set(jsonObject.keys), ICloudSyncSchemaGuard.allowedRootKeys)
 
-        // 2. Assert exact profile key allowlist (no cookies, tokens, lastConnectedAt, mTLS, etc.).
+        // 2. Assert every serialized profile key is strictly within the non-secret allowlist
+        //    (no cookies, tokens, lastConnectedAt, mTLS, etc.); optional color tags omit when nil.
         let profiles = try XCTUnwrap(jsonObject["profiles"] as? [[String: Any]])
         XCTAssertEqual(profiles.count, 1)
-        XCTAssertEqual(Set(profiles[0].keys), ICloudSyncSchemaGuard.allowedProfileKeys)
+        let requiredProfileKeys: Set<String> = ["id", "name", "urlString", "kind", "updatedAtEpochMs"]
+        XCTAssertEqual(Set(profiles[0].keys), requiredProfileKeys)
+        XCTAssertTrue(Set(profiles[0].keys).isSubset(of: ICloudSyncSchemaGuard.allowedProfileKeys))
 
         // 3. Assert exact macro key allowlist.
         let macros = try XCTUnwrap(jsonObject["macros"] as? [[String: Any]])

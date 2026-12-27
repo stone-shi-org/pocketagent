@@ -29,6 +29,7 @@ public struct NativeHomeView: View {
     public let onOpenAttentionInbox: () -> Void
     public let onOpenCommandPalette: () -> Void
     public let onOpenVoiceMode: () -> Void
+    public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var sessionPendingStop: FleetSessionItem?
@@ -50,7 +51,8 @@ public struct NativeHomeView: View {
         onOpenQuickCapture: @escaping (String?) -> Void,
         onOpenAttentionInbox: @escaping () -> Void,
         onOpenCommandPalette: @escaping () -> Void,
-        onOpenVoiceMode: @escaping () -> Void
+        onOpenVoiceMode: @escaping () -> Void,
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
     ) {
         self.profileStore = profileStore
         self.appLock = appLock
@@ -67,6 +69,7 @@ public struct NativeHomeView: View {
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenVoiceMode = onOpenVoiceMode
+        self.onShareRouteQR = onShareRouteQR
     }
 
     private var selectionBinding: Binding<FastPathTargetSelection?> {
@@ -130,6 +133,28 @@ public struct NativeHomeView: View {
 
     private var sidebarList: some View {
         List(selection: selectionBinding) {
+            if let headerBadge = HostColorTagResolver.resolveBadge(
+                for: profile,
+                hostID: homeStore.selectedHostID,
+                hostLabel: homeStore.selectedHostLabel
+            ) {
+                Section {
+                    HStack(spacing: 8) {
+                        HostColorBadgePill(badge: headerBadge, compact: true)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .accessibilityIdentifier("nativeHome.headerColorBadge")
+                        Spacer(minLength: 4)
+                        Text(profile.origin?.host ?? profile.urlString)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(PocketTheme.textDim)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 2))
+                    .listRowBackground(Color.clear)
+                }
+            }
+
             if let error = homeStore.errorMessage, !homeStore.requiresWebLogin {
                 Section {
                     HStack(spacing: 10) {
@@ -297,7 +322,13 @@ public struct NativeHomeView: View {
                             Text(item.subtitle)
                                 .font(.caption)
                                 .foregroundStyle(PocketTheme.textDim)
-                            if let host = item.hostLabel {
+                            if let badge = HostColorTagResolver.resolveBadge(
+                                for: profile,
+                                hostID: item.hostID,
+                                hostLabel: item.hostLabel
+                            ) {
+                                HostColorBadgePill(badge: badge, compact: true)
+                            } else if let host = item.hostLabel {
                                 Text("· \(host)")
                                     .font(.caption)
                                     .foregroundStyle(PocketTheme.textDim)
@@ -529,6 +560,13 @@ public struct NativeHomeView: View {
                                 Text(host.label)
                                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
                                     .foregroundStyle(host.enabled ? PocketTheme.text : PocketTheme.textDim)
+                                if let hostTag = profile.hostColorTags[host.id] {
+                                    HostColorBadgePill(
+                                        tag: hostTag,
+                                        label: hostTag.displayName,
+                                        compact: true
+                                    )
+                                }
                                 if host.isDefault {
                                     Text("Default")
                                         .font(.caption2.weight(.semibold))
@@ -573,6 +611,30 @@ public struct NativeHomeView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!host.enabled)
+                .contextMenu {
+                    Menu {
+                        Button {
+                            profileStore.setHostColorTag(nil, forHostID: host.id, onServerID: profile.id)
+                        } label: {
+                            Label(
+                                "None",
+                                systemImage: profile.hostColorTags[host.id] == nil ? "checkmark" : "nosign"
+                            )
+                        }
+                        ForEach(HostColorTag.allCases) { tag in
+                            Button {
+                                profileStore.setHostColorTag(tag, forHostID: host.id, onServerID: profile.id)
+                            } label: {
+                                Label(
+                                    tag.displayName,
+                                    systemImage: profile.hostColorTags[host.id] == tag ? "checkmark.circle.fill" : "circle.fill"
+                                )
+                            }
+                        }
+                    } label: {
+                        Label("Safety Color Tag", systemImage: "tag")
+                    }
+                }
                 .accessibilityIdentifier("nativeHome.host.\(host.id)")
             }
         } header: {
@@ -1114,7 +1176,8 @@ public struct NativeHomeView: View {
                 onOpenDiffViewer: { diffReq in
                     onOpenDiffViewer(diffReq)
                 },
-                onOpenVoiceMode: onOpenVoiceMode
+                onOpenVoiceMode: onOpenVoiceMode,
+                onShareRouteQR: onShareRouteQR
             )
             .id(target.id)
         } else {

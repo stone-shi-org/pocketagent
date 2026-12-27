@@ -644,8 +644,10 @@ public struct NativeQuickCaptureView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showingCameraPicker = false
     @State private var showingDocumentScanner = false
+    @State private var showingSummarySheet = false
     @State private var didAttemptAutoScan = false
     @FocusState private var isBodyFocused: Bool
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
 
     public let autoLaunchDocumentScanner: Bool
     public let onCancel: () -> Void
@@ -715,6 +717,28 @@ public struct NativeQuickCaptureView: View {
                     }
                     composerCard
                     dictationCard
+                    if summaryManager.shouldShowAction(isLocked: appLock.isLocked),
+                       viewModel.noteText.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
+                        Button {
+                            guard summaryManager.summarize(
+                                rawText: viewModel.noteText,
+                                kind: .voiceNote,
+                                sourceTitle: viewModel.titleText.isEmpty ? "Captured Voice Note" : viewModel.titleText,
+                                isLocked: appLock.isLocked
+                            ) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            showingSummarySheet = true
+                        } label: {
+                            Label("Summarize Note On Device", systemImage: "sparkles")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(PocketTheme.accent)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("quickCapture.summarizeNoteButton")
+                    }
                     voiceMemoCard
                     attachmentToolbar
                     if !viewModel.attachments.isEmpty {
@@ -789,6 +813,8 @@ public struct NativeQuickCaptureView: View {
             if locked {
                 showingCameraPicker = false
                 showingDocumentScanner = false
+                showingSummarySheet = false
+                summaryManager.clearAll()
                 speechRecognizer.handleAppLock()
                 voiceRecorder.discardRecording()
                 viewModel.discardAllStagedContent()
@@ -822,6 +848,22 @@ public struct NativeQuickCaptureView: View {
             )
             .ignoresSafeArea()
         }
+        .sheet(
+            isPresented: Binding(
+                get: { showingSummarySheet && !appLock.isLocked },
+                set: { showingSummarySheet = appLock.isLocked ? false : $0 }
+            )
+        ) {
+            OnDeviceSummarySheet(
+                manager: summaryManager,
+                appLock: appLock,
+                onDismiss: {
+                    showingSummarySheet = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         #if canImport(VisionKit)
         .fullScreenCover(isPresented: $showingDocumentScanner) {
             DocumentScannerView(
@@ -851,6 +893,12 @@ public struct NativeQuickCaptureView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PocketTheme.text)
                     .lineLimit(1)
+                if let badge = HostColorTagResolver.resolveBadge(
+                    for: profile,
+                    hostID: viewModel.selectedHostID
+                ) {
+                    HostColorBadgePill(badge: badge, compact: true)
+                }
                 Spacer()
                 if viewModel.isOfflineHint {
                     Label("Offline Queue", systemImage: "icloud.slash")

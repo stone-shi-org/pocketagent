@@ -322,7 +322,13 @@ public struct AttentionInboxView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(PocketTheme.text)
                             .lineLimit(1)
-                        if let hostLabel = item.hostLabel, !hostLabel.isEmpty {
+                        if let badge = HostColorTagResolver.resolveBadge(
+                            for: profile,
+                            hostID: item.hostID,
+                            hostLabel: item.hostLabel
+                        ) {
+                            HostColorBadgePill(badge: badge, compact: true)
+                        } else if let hostLabel = item.hostLabel, !hostLabel.isEmpty {
                             Text(hostLabel)
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)

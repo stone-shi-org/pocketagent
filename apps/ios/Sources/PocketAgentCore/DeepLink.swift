@@ -39,6 +39,7 @@ public enum DeepLinkAction: String, Codable, Equatable, Hashable, Sendable {
 public enum PocketAgentDeepLink: Equatable, Sendable {
     case prefillServer(urlString: String, name: String?)
     case pairServer(QRPairingPayload)
+    case handoffRoute(RouteHandoffQRPayload)
     case openSwitcher
     case openRoute(rawRoute: String, hostID: String?)
     case quickAction(QuickAction, hostID: String?)
@@ -84,6 +85,11 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
                 return nil
             }
             return .pairServer(payload)
+        case "handoff":
+            guard case .success(let payload) = RouteHandoffQRParser.parse(url) else {
+                return nil
+            }
+            return .handoffRoute(payload)
         case "connect", "add":
             return parsePrefill(queryItems: queryItems)
         case "open":

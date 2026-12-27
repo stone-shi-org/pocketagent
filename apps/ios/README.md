@@ -64,7 +64,8 @@ apps/ios/
 │   │                             #   GitDiffParser, DiffViewerModels, TerminalMacroStore,
 │   │                             #   FastPathRouter, NativeFleetClient, NativeHomeStore,
 │   │                             #   NativeChatClient, NativeChatStore, MTLSChallengeHandler,
-│   │                             #   ClientIdentityStore, ICloudProfileSync
+│   │                             #   ClientIdentityStore, ICloudProfileSync, HostColorTag,
+│   │                             #   RouteHandoffQR, NativePromptQueueStore, OnDeviceSummaryPolicy
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -80,6 +81,7 @@ apps/ios/
 │   │   │                         #   DropTargetController, OfflineNotesStore, OfflineReaderView,
 │   │   │                         #   TerminalMacroBarView, NativeDiffViewerView,
 │   │   │                         #   NativeHomeView, NativeChatView, ICloudProfileSyncManager,
+│   │   │                         #   HostColorBadgeView, RouteHandoffQRView, OnDeviceSummaryService,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
@@ -101,10 +103,19 @@ apps/ios/
                                   #   MacCompanionTests, MeetingRecorderStoreTests,
                                   #   PocketAgentEntitiesTests, GitDiffParserTests,
                                   #   TerminalMacroStoreTests, NativeFastPathTests,
-                                  #   MTLSChallengePolicyTests, ICloudProfileSyncTests, ...)
+                                  #   MTLSChallengePolicyTests, ICloudProfileSyncTests,
+                                  #   HostColorTagTests, RouteHandoffQRTests,
+                                  #   NativePromptQueueStoreTests, OnDeviceSummaryPolicyTests, ...)
 ```
 
 ### Key shell behaviors
+
+- **Dogfooding UI overlap polish, native Prompt Queue & draft recovery, per-host safety color badges, zero-secret route QR handoff & opt-in iOS 26+ Apple Intelligence summaries (PA-397, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Overlap-free `< Native Home` bar & automated `x86sim-qa.mjs check-overlaps`:** Dedicated 38 pt `nativeReturnHeaderBar` above `WebShellView` eliminates iPad/iPhone collisions with web `.tab-bar`, `.topbar`, and detached `.floating-sidebar-panel`; `x86sim-qa.mjs` adds `webChromeBounds` and AABB `check-overlaps` (`--self-test` + live `ax_inspect` & JSON inputs).
+  - **Native Prompt Queue & in-memory draft recovery (`NativePromptQueueStore.swift`, `NativeChatView.swift`):** Shows queued follow-up prompts above the composer with edit/reorder/force/cancel backed by existing Pocket Agent & `PromptQueueService` endpoints, and recovers unsent per-session drafts strictly in RAM while unlocked (immediately wiped on App Lock, logout, server switch, or deletion).
+  - **Per-host safety color badges (`HostColorTag.swift`, `HostColorBadgeView.swift`):** Optional 6-color non-secret tag (`Blue`, `Green`, `Amber`, `Red`, `Purple`, `Slate`) per server and Hub host (preserved in `ICloudProfileSync`), rendered across headers, return bar, approval cards, and `TerminalMacroBarView`.
+  - **Zero-secret route QR handoff (`RouteHandoffQR.swift`, `RouteHandoffQRView.swift`):** **Share View as QR** in `ServerSwitcherView`, `NativeChatView`, `NativeDiffViewerView`, and the return bar generates strictly `pocketagent://handoff?url=<origin>&route=<#/...>` QRs (zero tokens, cookies, prompts, or secrets; denied while locked).
+  - **Opt-in on-device Apple Intelligence summaries (`OnDeviceSummaryPolicy.swift`, `OnDeviceSummaryService.swift`):** Default-OFF toggle in `ServerSwitcherView` guarded by `#if canImport(FoundationModels)` + `@available(iOS 26, macOS 26, *)` + `SystemLanguageModel.default.isAvailable` for 1-tap memory-only summaries of terminal error logs, Git diffs, and offline/voice notes (denied while locked, never auto-sending or executing actions).
 
 - **Automated `x86sim` visual/UI regression suite, mTLS client-certificate auth & `PaidRelease` iCloud non-secret profile/macro sync (PA-365):**
   - **Automated `x86sim` QA harness (`scripts/x86sim-qa.mjs`, `FreeDev`):** Dependency-free Node ESM script (no `package.json` under `apps/ios/`) that starts an isolated throwaway scratch server (`POCKETAGENT_DATA_DIR` outside workspace roots, deterministic `fake-claude` structured session + live PTY shell session), exposes deterministic `web_eval` DOM/color/contrast/dock probes (`AgentPage` `#ffffff` surface & WCAG AA contrast >= 4.5 on inline `<code>`, pinned prompt bar, and `PromptBox`; `.terminal-page--pty` `#0b0e13` dark surface; `NativeBottomDockView` clearance & hiding in Chat/Terminal and when soft keyboard opens), inspects captured PNGs with zero-dependency `node:zlib`, scans Diagnostics summaries for zero leaked secrets/cookies, and writes screenshots + JSON pass/fail report under gitignored `apps/ios/build/qa-report/`.

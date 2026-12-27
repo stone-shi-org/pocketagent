@@ -103,7 +103,7 @@ public enum HomeQuickAction: String, Codable, Equatable, Hashable, Sendable, Cas
         switch parsed {
         case .quickAction, .openRoute, .openDiffViewer:
             return parsed
-        case .openSwitcher, .prefillServer, .pairServer:
+        case .openSwitcher, .prefillServer, .pairServer, .handoffRoute:
             return nil
         }
     }

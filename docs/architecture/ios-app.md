@@ -731,8 +731,45 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     available for Export Audio / explicit user Discard), and the opt-in
     **Sync Server List & Macros via iCloud** toggle in `ServerSwitcherView` (strictly OFF by default, disabled while
     App Lock is active) are compiled strictly under `#if PAID_RELEASE`. Syncs ONLY normalized `ServerProfile` URLs +
-    display labels/kinds and validated `TerminalMacroStore` snippets — cookies, session IDs, tokens, APNs tokens,
-    mTLS identities, Spotlight indexes, notes, transcripts, and offline captures can never be serialized into KVS.
+    display labels/kinds/optional safety color tags and validated `TerminalMacroStore` snippets — cookies, session IDs,
+    tokens, APNs tokens, mTLS identities, Spotlight indexes, notes, transcripts, and offline captures can never be
+    serialized into KVS.
+- **Dogfooding UI overlap polish, native Prompt Queue & draft recovery, per-host safety color badges, zero-secret route QR handoff & opt-in iOS 26+ Apple Intelligence summaries (PA-397, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Non-overlapping `< Native Home` return header & automated overlap regression checks (`RootShellView.swift`, `scripts/x86sim-qa.mjs`):**
+    Relocated `shell.returnToNativeHomePill` out of the `WKWebView` `ZStack` overlay into a dedicated 38 pt
+    `nativeReturnHeaderBar` (`VStack(spacing: 0)` strictly above `WebShellView` and `nativeChromeOverlays`, with
+    `webContainerBounds` measured inside the inner `ZStack`), eliminating collisions with iPad web `.tab-bar`,
+    `.topbar`, and detached `.floating-sidebar-panel`. Extended `apps/ios/scripts/x86sim-qa.mjs` with the
+    `webChromeBounds` DOM probe and `check-overlaps` AABB bounding-box verifier (supporting both JSON snapshots and
+    raw `x86sim ax_inspect` text records + `web_eval` envelopes, plus `--self-test`).
+  - **Native Prompt Queue Manager & in-memory draft recovery (`NativePromptQueueStore.swift`, `NativeChatClient.swift`, `NativeChatStore.swift`, `NativeChatView.swift`):**
+    Displays queued follow-up prompts above the composer when an agent is mid-turn with edit, reorder (preserving order
+    via cancel + re-queue on text-only Pocket Agent items while protecting media-bearing items), force-send, and cancel
+    controls backed by existing Pocket Agent (`/api/planner/chats/:id`, `POST /queue`, `DELETE /queue/:promptId`) and
+    coding-session (`PromptQueueService` WS `prompt` / `prompt_queued` / `queued_prompt` + `DELETE /api/sessions/:id/queued-prompts/:promptId`)
+    endpoints. Retains unsent per-session drafts strictly in RAM while unlocked (recovered on accidental navigation or
+    sheet dismiss with a subtle **Recovered unsent draft** banner and Clear button; wiped immediately along with queued
+    items and monotonic generation bump on App Lock, logout, server switch, or server delete).
+  - **Per-host safety color badges (`HostColorTag.swift`, `HostColorBadgeView.swift`, `ServerProfile.swift`, `ICloudProfileSync.swift`):**
+    Closed 6-color `HostColorTag` (`blue`, `green`, `amber`, `red`, `purple`, `slate`) stored as optional non-secret
+    metadata on `ServerProfile` (`colorTag` and per-Hub-host `hostColorTags`, synced optionally in `PaidRelease` iCloud
+    KVS with strict `ICloudSyncSchemaGuard` validation), selectable in `ServerOnboardingView` and Hub host context menus,
+    and rendered as subtle light/dark-aware `HostColorBadgePill`s across navigation headers, return bar, inline & top
+    approval cards, `AttentionInboxView`, `NativeQuickCaptureView`, and `TerminalMacroBarView`.
+  - **Cross-device zero-secret route QR handoff (`RouteHandoffQR.swift`, `RouteHandoffQRView.swift`, `DeepLink.swift`):**
+    **Share View as QR** in `ServerSwitcherView`, `NativeChatView`, `NativeDiffViewerView`, and `nativeReturnHeaderBar`
+    generates a strictly zero-secret `pocketagent://handoff?url=<origin>&route=<#/...>` QR code validated by
+    `RouteHandoffQRBuilder` / `RouteHandoffQRParser` (rejecting tokens, cookies, credentials, prompts, `/code/`, path
+    traversal, outer fragments, and unknown route query params; denied and dismissed on App Lock). Opening a scanned
+    handoff link switches to a matching saved server origin and routes via `DeepLinkRouter`, or pre-fills onboarding for
+    explicit confirmation for unknown servers (never auto-connecting).
+  - **Opt-in on-device Apple Intelligence summaries (`OnDeviceSummaryPolicy.swift`, `OnDeviceSummaryService.swift`, `ServerSwitcherView.swift`):**
+    Default-OFF **On-Device Summaries (Apple Intelligence)** toggle compiled under `#if canImport(FoundationModels)` and
+    runtime-gated by `@available(iOS 26, macOS 26, *)` + `SystemLanguageModel.default.isAvailable` (hidden / strict
+    no-op on older OSes and simulators). Provides 1-tap, zero-tool, read-only on-device summarization of long terminal
+    error logs (ANSI-stripped, tail-preserving), multi-file Git diffs, and offline/voice notes — strictly memory-only,
+    gated by `AppLockPolicy.allowsOnDeviceSummary`, wiped on lock/logout/switch, and never auto-sending or executing
+    actions.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.

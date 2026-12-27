@@ -15,6 +15,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var spokenCues = SpokenCueService.shared
     @ObservedObject private var handoffManager = HandoffManager.shared
     @ObservedObject private var meetingRecorder = LongFormAudioRecorder.shared
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
     #if PAID_RELEASE
     @ObservedObject private var iCloudSync = ICloudProfileSyncManager.shared
     #endif
@@ -28,6 +29,7 @@ public struct ServerSwitcherView: View {
     public let onOpenOfflineReader: (() -> Void)?
     public let onOpenDiagnostics: (() -> Void)?
     public let onOpenMeetingRecorder: (() -> Void)?
+    public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let fastPathRouter: FastPathRouter?
 
     @State private var copiedURL = false
@@ -50,6 +52,7 @@ public struct ServerSwitcherView: View {
         onOpenOfflineReader: (() -> Void)? = nil,
         onOpenDiagnostics: (() -> Void)? = nil,
         onOpenMeetingRecorder: (() -> Void)? = nil,
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         fastPathRouter: FastPathRouter? = nil
     ) {
         self.store = store
@@ -64,6 +67,7 @@ public struct ServerSwitcherView: View {
         self.onOpenOfflineReader = onOpenOfflineReader
         self.onOpenDiagnostics = onOpenDiagnostics
         self.onOpenMeetingRecorder = onOpenMeetingRecorder
+        self.onShareRouteQR = onShareRouteQR
         self.fastPathRouter = fastPathRouter
     }
 
@@ -124,6 +128,30 @@ public struct ServerSwitcherView: View {
                         }
                         .disabled(urlToCopy == nil)
                         .accessibilityIdentifier("switcher.copyURLButton")
+
+                        if let onShareRouteQR,
+                           let active = scopedProfile,
+                           case .success(let qrPayload) = RouteHandoffQRBuilder.build(
+                               fromCurrentURL: currentURL,
+                               profile: active
+                           ) {
+                            Button {
+                                guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked) else { return }
+                                let badge = HostColorTagResolver.resolveBadge(for: active)
+                                onShareRouteQR(qrPayload, active.name, badge)
+                            } label: {
+                                HStack {
+                                    Label("Share View as QR", systemImage: "qrcode")
+                                        .foregroundStyle(PocketTheme.text)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.shareRouteQRButton")
+                        }
 
                         Button {
                             clearWebCache()
@@ -547,6 +575,27 @@ public struct ServerSwitcherView: View {
                     Text("On-device only (never synced to iCloud). Indexes only saved server names, recent note titles, and project/workspace names — never note bodies, transcripts, prompts, or secrets. Turning this off wipes all indexed items immediately.")
                 }
 
+                if summaryManager.shouldShowSettingsToggle {
+                    Section {
+                        Toggle(isOn: Binding(
+                            get: { summaryManager.isEnabled },
+                            set: { newValue in
+                                summaryManager.setEnabled(newValue, isLocked: appLock.isLocked)
+                            }
+                        )) {
+                            Label("On-Device Summaries (Apple Intelligence)", systemImage: "sparkles")
+                                .foregroundStyle(PocketTheme.text)
+                        }
+                        .tint(PocketTheme.accent)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("switcher.onDeviceSummariesToggle")
+                    } header: {
+                        Text("Apple Intelligence")
+                    } footer: {
+                        Text("Off by default. Runs strictly on-device on iOS 26 / macOS 26 to summarize long terminal error logs, multi-file Git diffs, and offline captured voice notes in memory only. Zero cloud transfer, denied while App Lock is active, and never auto-sends or runs actions.")
+                    }
+                }
+
                 #if PAID_RELEASE
                 Section {
                     Toggle(isOn: Binding(
@@ -717,6 +766,14 @@ public struct ServerSwitcherView: View {
                                 .font(.body.weight(isActive ? .semibold : .regular))
                                 .foregroundStyle(PocketTheme.text)
                                 .lineLimit(1)
+
+                            if let colorTag = profile.colorTag {
+                                HostColorBadgePill(
+                                    tag: colorTag,
+                                    label: colorTag.displayName,
+                                    compact: true
+                                )
+                            }
 
                             if profile.kind != .unknown {
                                 Text(profile.kind == .hub ? "Hub" : "Server")

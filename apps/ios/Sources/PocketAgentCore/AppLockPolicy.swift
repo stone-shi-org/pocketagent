@@ -135,7 +135,7 @@ public enum AppLockPolicy {
     ) -> AppLockAction {
         guard isLocked else { return .allow }
         switch deepLink {
-        case .openRoute, .quickAction, .prefillServer, .pairServer, .openDiffViewer:
+        case .openRoute, .quickAction, .prefillServer, .pairServer, .handoffRoute, .openDiffViewer:
             return .deferUntilUnlocked
         case .openSwitcher:
             return .deny
@@ -231,6 +231,24 @@ public enum AppLockPolicy {
     /// confirmation and are strictly denied while App Lock is active (PA-361).
     public static func allowsFastPathApprovalDecision(isLocked: Bool) -> Bool {
         allows(chromeAction: .approvalAllow, isLocked: isLocked)
+    }
+
+    /// Native prompt queue edits, reorders, cancellations, and in-memory draft saves
+    /// are strictly denied while App Lock is active (PA-397).
+    public static func allowsPromptQueueMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Cross-device zero-secret route QR handoff presentation is strictly denied while
+    /// App Lock is active (PA-397).
+    public static func allowsRouteHandoffQR(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Opt-in on-device Apple Intelligence summarization (`#if canImport(FoundationModels)`)
+    /// is strictly denied while App Lock is active (PA-397).
+    public static func allowsOnDeviceSummary(isLocked: Bool) -> Bool {
+        !isLocked
     }
 
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
@@ -475,7 +493,7 @@ public enum AppLockPolicy {
     ) -> Bool {
         guard !isLocked else { return false }
         switch deepLink {
-        case .openRoute, .quickAction, .openDiffViewer:
+        case .openRoute, .quickAction, .openDiffViewer, .handoffRoute:
             return true
         case .openSwitcher, .prefillServer, .pairServer:
             return false

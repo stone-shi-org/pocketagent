@@ -424,15 +424,26 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var reconnectAttempt: Int = 0
     @Published public private(set) var sessionIsLive: Bool = true
     @Published public private(set) var queuedPromptCount: Int = 0
+    @Published public private(set) var queuedPrompts: [NativeQueuedPromptItem] = []
+    @Published public private(set) var isMutatingQueue: Bool = false
+    @Published public private(set) var draftRecoveredBanner: Bool = false
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var requiresWebLogin: Bool = false
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var inFlightApprovalIDs: Set<String> = []
-    @Published public var draftText: String = ""
+    @Published public var draftText: String = "" {
+        didSet {
+            guard !suppressDraftPersistence else { return }
+            persistActiveDraftInMemory()
+        }
+    }
     @Published public private(set) var stagedAttachments: [NativeChatComposerAttachment] = []
 
     /// Monotonic revision counter bumped whenever tokens stream so scroll-to-bottom stays silky at 120 Hz.
     @Published public private(set) var streamTick: UInt64 = 0
+
+    /// Strictly memory-only per-session draft & prompt queue store (PA-397).
+    public let promptQueueStore: NativePromptQueueStore
 
     public var onUnauthorized: (@MainActor () -> Void)?
     public var onRequiresFullView: (@MainActor (String) -> Void)?
@@ -441,6 +452,8 @@ public final class NativeChatStore: ObservableObject {
     private let service: NativeChatService
     private let reconnectBackoff: NativeChatReconnectBackoffPolicy
     private var activeProfile: ServerProfile?
+    private var suppressDraftPersistence: Bool = false
+    private var lastSubmittedCodingPromptText: String?
     private var stateGeneration: UInt64 = 0
     private var activeConnectionID: UInt64 = 0
     private var seenEventKeys: Set<String> = []
@@ -463,15 +476,46 @@ public final class NativeChatStore: ObservableObject {
 
     public init(
         service: NativeChatService,
+        promptQueueStore: NativePromptQueueStore = NativePromptQueueStore(),
         reconnectBackoff: NativeChatReconnectBackoffPolicy = .default,
         networkOnlineProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.service = service
+        self.promptQueueStore = promptQueueStore
         self.reconnectBackoff = reconnectBackoff
         self.networkOnlineProvider = networkOnlineProvider
         if let networkOnlineProvider {
             self.isNetworkOnline = networkOnlineProvider()
         }
+    }
+
+    public var activeSessionKey: NativePromptSessionKey? {
+        guard let profile = activeProfile, let target else { return nil }
+        return NativePromptSessionKey(profileID: profile.id, targetID: target.id)
+    }
+
+    private func setDraftTextWithoutPersisting(_ value: String) {
+        suppressDraftPersistence = true
+        draftText = value
+        suppressDraftPersistence = false
+    }
+
+    private func persistActiveDraftInMemory() {
+        guard !isLocked, let key = activeSessionKey else { return }
+        promptQueueStore.saveDraft(draftText, for: key)
+    }
+
+    private func syncPublishedQueueFromStore() {
+        guard !isLocked, let key = activeSessionKey else {
+            queuedPrompts = []
+            queuedPromptCount = 0
+            isMutatingQueue = false
+            return
+        }
+        let items = promptQueueStore.queuedPrompts(for: key)
+        queuedPrompts = items
+        queuedPromptCount = items.count
+        isMutatingQueue = promptQueueStore.isMutatingQueue
     }
 
     /// Injects a live OS reachability closure (e.g., `{ NetworkPathObserver.shared.isOnline }`)
@@ -514,6 +558,7 @@ public final class NativeChatStore: ObservableObject {
         stateGeneration &+= 1
         activeConnectionID &+= 1
         teardownActiveStreams()
+        promptQueueStore.clearAll()
         activeProfile = nil
         target = nil
         timeline = []
@@ -528,11 +573,15 @@ public final class NativeChatStore: ObservableObject {
         reconnectAttempt = 0
         sessionIsLive = true
         queuedPromptCount = 0
+        queuedPrompts = []
+        isMutatingQueue = false
+        draftRecoveredBanner = false
         errorMessage = nil
         requiresWebLogin = false
         inFlightApprovalIDs = []
-        draftText = ""
+        setDraftTextWithoutPersisting("")
         stagedAttachments = []
+        lastSubmittedCodingPromptText = nil
         lastStructuredSeq = 0
         lastStructuredEpoch = nil
         hasAttachedStructuredOnce = false
@@ -543,12 +592,14 @@ public final class NativeChatStore: ObservableObject {
 
     public func setLocked(_ locked: Bool) {
         isLocked = locked
+        promptQueueStore.setLocked(locked)
         if locked {
             clearAll()
         }
     }
 
     public func setAuthenticated(_ authenticated: Bool) {
+        promptQueueStore.setAuthenticated(authenticated)
         if !authenticated {
             clearAll()
             requiresWebLogin = true
@@ -558,17 +609,23 @@ public final class NativeChatStore: ObservableObject {
     }
 
     public func handleServerSwitched() {
+        promptQueueStore.handleServerSwitched()
         clearAll()
     }
 
     public func handleServerDeleted() {
+        promptQueueStore.handleServerDeleted()
         clearAll()
     }
 
     /// Cancels live SSE/WS streams and any scheduled reconnect when `NativeChatView`
-    /// disappears for `targetID` so dismissed chats never leak background tasks.
+    /// disappears for `targetID` so dismissed chats never leak background tasks,
+    /// while retaining any unsent draft strictly in memory if unlocked (PA-397).
     public func disconnectStreamsForDisappear(targetID: String) {
         guard target?.id == targetID else { return }
+        if !isLocked {
+            persistActiveDraftInMemory()
+        }
         activeConnectionID &+= 1
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -681,6 +738,14 @@ public final class NativeChatStore: ObservableObject {
             return
         }
 
+        // Retain the previous session's unsent draft strictly in memory before
+        // switching to `newTarget` (if unlocked and on the same server profile).
+        if !isLocked, let prevProfile = activeProfile, prevProfile.id == profile.id {
+            persistActiveDraftInMemory()
+        } else if let prevProfile = activeProfile, prevProfile.id != profile.id {
+            promptQueueStore.handleServerSwitched()
+        }
+
         teardownActiveStreams()
         stateGeneration &+= 1
         activeConnectionID &+= 1
@@ -688,6 +753,12 @@ public final class NativeChatStore: ObservableObject {
 
         activeProfile = profile
         target = newTarget
+        let sessionKey = NativePromptSessionKey(profileID: profile.id, targetID: newTarget.id)
+        let restoredDraft = promptQueueStore.draft(for: sessionKey)
+        setDraftTextWithoutPersisting(restoredDraft)
+        draftRecoveredBanner = !restoredDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        stagedAttachments = []
+        lastSubmittedCodingPromptText = nil
         timeline = []
         pendingApprovals = []
         seenEventKeys = []
@@ -698,7 +769,6 @@ public final class NativeChatStore: ObservableObject {
         isConnectedStream = false
         isReconnecting = false
         reconnectAttempt = 0
-        queuedPromptCount = 0
         errorMessage = nil
         requiresWebLogin = false
         inFlightApprovalIDs = []
@@ -707,6 +777,7 @@ public final class NativeChatStore: ObservableObject {
         hasAttachedStructuredOnce = false
         didEnterBackground = false
         isStreamClosedForSessionEnd = false
+        syncPublishedQueueFromStore()
         switch newTarget {
         case .plannerChat:
             sessionIsLive = true
@@ -721,6 +792,16 @@ public final class NativeChatStore: ObservableObject {
             guard !isLocked, stateGeneration == capturedGen else { return }
             for event in history {
                 applyEvent(event, source: .history)
+            }
+            if case .plannerChat(let chatID, let hostID, _, _, _) = newTarget,
+               let initialQueued = try? await service.fetchPlannerQueuedPrompts(
+                   profile: profile,
+                   chatID: chatID,
+                   hostID: hostID
+               ) {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                promptQueueStore.applyPlannerQueueSnapshot(initialQueued, for: sessionKey)
+                syncPublishedQueueFromStore()
             }
             isLoadingHistory = false
             Task { [service] in
@@ -841,8 +922,12 @@ public final class NativeChatStore: ObservableObject {
             }
         }
 
-        // Clear composer immediately once attachments are ready to send.
-        draftText = ""
+        // Clear composer & saved in-memory draft immediately once attachments are ready to send.
+        if let sessionKey = activeSessionKey {
+            promptQueueStore.clearDraft(for: sessionKey)
+        }
+        setDraftTextWithoutPersisting("")
+        draftRecoveredBanner = false
         stagedAttachments = []
 
         switch target {
@@ -850,7 +935,7 @@ public final class NativeChatStore: ObservableObject {
             if isStreaming || !pendingApprovals.isEmpty {
                 // Steering / queueing on a busy or approval-parked Pocket Agent chat (PA-122).
                 do {
-                    let count = try await service.queuePlannerMessage(
+                    let snapshot = try await service.queuePlannerMessageWithSnapshot(
                         profile: profile,
                         chatID: chatID,
                         hostID: hostID,
@@ -858,7 +943,12 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     )
                     guard !isLocked, stateGeneration == capturedGen else { return }
-                    queuedPromptCount = count
+                    if let sessionKey = activeSessionKey {
+                        promptQueueStore.applyPlannerQueueSnapshot(snapshot, for: sessionKey)
+                        syncPublishedQueueFromStore()
+                    } else {
+                        queuedPromptCount = max(1, snapshot.count)
+                    }
                     isSending = false
                 } catch let err as NativeChatError where err == .unauthorized {
                     guard !isLocked, stateGeneration == capturedGen else { return }
@@ -923,14 +1013,19 @@ public final class NativeChatStore: ObservableObject {
                 } catch let err as NativeChatError where Self.isBusyError(err) {
                     // Race: another surface started a turn right before our POST. Fall back to `/queue`.
                     guard !self.isLocked, self.stateGeneration == capturedGen else { return }
-                    if let count = try? await self.service.queuePlannerMessage(
+                    if let snapshot = try? await self.service.queuePlannerMessageWithSnapshot(
                         profile: profile,
                         chatID: chatID,
                         hostID: hostID,
                         content: text,
                         attachmentIDs: uploadedIDs
                     ) {
-                        self.queuedPromptCount = count
+                        if let sessionKey = self.activeSessionKey {
+                            self.promptQueueStore.applyPlannerQueueSnapshot(snapshot, for: sessionKey)
+                            self.syncPublishedQueueFromStore()
+                        } else {
+                            self.queuedPromptCount = max(1, snapshot.count)
+                        }
                     } else {
                         self.errorMessage = err.errorDescription
                     }
@@ -948,7 +1043,22 @@ public final class NativeChatStore: ObservableObject {
                 errorMessage = "Session stream is not connected. Open Full View to continue."
                 return
             }
+            // When the coding session is actively mid-turn and the draft is text-only,
+            // queue it as an editable/reorderable follow-up that delivers via WS `prompt` ->
+            // `PromptQueueService` when the current turn finishes.
+            if isStreaming && uploadedIDs.isEmpty,
+               let sessionKey = activeSessionKey {
+                do {
+                    _ = try promptQueueStore.enqueueSessionLocalFollowUp(text, for: sessionKey)
+                    syncPublishedQueueFromStore()
+                    isSending = false
+                    return
+                } catch {
+                    // Fall through to direct WS submit if local follow-up cap reached.
+                }
+            }
             do {
+                lastSubmittedCodingPromptText = text
                 try await socket.sendPrompt(text: text, attachmentIDs: uploadedIDs)
                 guard !isLocked, stateGeneration == capturedGen else { return }
                 isStreaming = true
@@ -962,6 +1072,267 @@ public final class NativeChatStore: ObservableObject {
         case .conversation:
             isSending = false
             errorMessage = "Finished transcript — tap Full View to resume."
+        }
+    }
+
+    // MARK: - Prompt Queue Management Actions (PA-397)
+
+    public func dismissRecoveredDraftBanner() {
+        draftRecoveredBanner = false
+    }
+
+    public func discardCurrentDraft() {
+        if let key = activeSessionKey {
+            promptQueueStore.clearDraft(for: key)
+        }
+        setDraftTextWithoutPersisting("")
+        draftRecoveredBanner = false
+    }
+
+    public func canMoveQueuedPrompt(
+        itemID: String,
+        direction: NativePromptQueueMoveDirection
+    ) -> Bool {
+        guard !isLocked, let key = activeSessionKey else { return false }
+        return promptQueueStore.canMove(itemID: itemID, direction: direction, for: key)
+    }
+
+    public func editQueuedPrompt(
+        itemID: String,
+        newText: String,
+        profile: ServerProfile?
+    ) async {
+        guard !isLocked,
+              AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked),
+              let profile,
+              let target,
+              let key = activeSessionKey else {
+            return
+        }
+        errorMessage = nil
+        isMutatingQueue = true
+        defer { syncPublishedQueueFromStore() }
+
+        do {
+            switch target {
+            case .plannerChat(let chatID, let hostID, _, _, _):
+                try await promptQueueStore.editQueuedPrompt(
+                    itemID: itemID,
+                    newText: newText,
+                    for: key,
+                    cancelServerPrompt: { [service] promptID in
+                        try await service.cancelPlannerQueuedPrompt(
+                            profile: profile,
+                            chatID: chatID,
+                            hostID: hostID,
+                            promptID: promptID
+                        )
+                    },
+                    enqueueServerPrompt: { [service] text in
+                        try await service.queuePlannerMessageWithSnapshot(
+                            profile: profile,
+                            chatID: chatID,
+                            hostID: hostID,
+                            content: text,
+                            attachmentIDs: []
+                        )
+                    }
+                )
+            case .codingSession(let sessionID, let hostID, _, _, _, _, _):
+                try await promptQueueStore.editQueuedPrompt(
+                    itemID: itemID,
+                    newText: newText,
+                    for: key,
+                    cancelServerPrompt: { [service, weak self] promptID in
+                        if let socket = self?.structuredSocket {
+                            try await socket.sendQueuedPromptAction(promptID: promptID, action: "cancel")
+                        } else {
+                            try await service.cancelSessionQueuedPrompt(
+                                profile: profile,
+                                sessionID: sessionID,
+                                hostID: hostID,
+                                promptID: promptID
+                            )
+                        }
+                    },
+                    enqueueServerPrompt: { [weak self] text in
+                        guard let socket = self?.structuredSocket else {
+                            throw NativeChatError.networkError("Session stream is not connected.")
+                        }
+                        self?.lastSubmittedCodingPromptText = text
+                        try await socket.sendPrompt(text: text, attachmentIDs: [])
+                        return []
+                    }
+                )
+            case .conversation:
+                break
+            }
+        } catch let err as NativeChatError where err == .unauthorized {
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func moveQueuedPrompt(
+        itemID: String,
+        direction: NativePromptQueueMoveDirection,
+        profile: ServerProfile?
+    ) async {
+        guard !isLocked,
+              AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked),
+              let profile,
+              let target,
+              let key = activeSessionKey else {
+            return
+        }
+        errorMessage = nil
+        isMutatingQueue = true
+        defer { syncPublishedQueueFromStore() }
+
+        do {
+            switch target {
+            case .plannerChat(let chatID, let hostID, _, _, _):
+                try await promptQueueStore.moveQueuedPrompt(
+                    itemID: itemID,
+                    direction: direction,
+                    for: key,
+                    cancelServerPrompt: { [service] promptID in
+                        try await service.cancelPlannerQueuedPrompt(
+                            profile: profile,
+                            chatID: chatID,
+                            hostID: hostID,
+                            promptID: promptID
+                        )
+                    },
+                    enqueueServerPrompt: { [service] text in
+                        try await service.queuePlannerMessageWithSnapshot(
+                            profile: profile,
+                            chatID: chatID,
+                            hostID: hostID,
+                            content: text,
+                            attachmentIDs: []
+                        )
+                    }
+                )
+            case .codingSession:
+                try await promptQueueStore.moveQueuedPrompt(
+                    itemID: itemID,
+                    direction: direction,
+                    for: key
+                )
+            case .conversation:
+                break
+            }
+        } catch let err as NativeChatError where err == .unauthorized {
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func cancelQueuedPrompt(
+        itemID: String,
+        profile: ServerProfile?
+    ) async {
+        guard !isLocked,
+              AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked),
+              let profile,
+              let target,
+              let key = activeSessionKey else {
+            return
+        }
+        errorMessage = nil
+        isMutatingQueue = true
+        defer { syncPublishedQueueFromStore() }
+
+        do {
+            switch target {
+            case .plannerChat(let chatID, let hostID, _, _, _):
+                try await promptQueueStore.cancelQueuedPrompt(
+                    itemID: itemID,
+                    for: key,
+                    cancelServerPrompt: { [service] promptID in
+                        try await service.cancelPlannerQueuedPrompt(
+                            profile: profile,
+                            chatID: chatID,
+                            hostID: hostID,
+                            promptID: promptID
+                        )
+                    }
+                )
+            case .codingSession(let sessionID, let hostID, _, _, _, _, _):
+                try await promptQueueStore.cancelQueuedPrompt(
+                    itemID: itemID,
+                    for: key,
+                    cancelServerPrompt: { [service, weak self] promptID in
+                        if let socket = self?.structuredSocket {
+                            try await socket.sendQueuedPromptAction(promptID: promptID, action: "cancel")
+                        } else {
+                            try await service.cancelSessionQueuedPrompt(
+                                profile: profile,
+                                sessionID: sessionID,
+                                hostID: hostID,
+                                promptID: promptID
+                            )
+                        }
+                    }
+                )
+            case .conversation:
+                break
+            }
+        } catch let err as NativeChatError where err == .unauthorized {
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func forceQueuedPrompt(itemID: String) async {
+        guard !isLocked,
+              AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked),
+              let socket = structuredSocket,
+              let key = activeSessionKey else {
+            return
+        }
+        let items = promptQueueStore.queuedPrompts(for: key)
+        guard let item = items.first(where: { $0.id == itemID }), item.canForceSend else { return }
+        do {
+            try await socket.sendQueuedPromptAction(promptID: itemID, action: "force")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func flushNextLocalFollowUpIfReady() {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              pendingApprovals.isEmpty,
+              sessionIsLive,
+              let socket = structuredSocket,
+              let key = activeSessionKey,
+              case .codingSession = target else {
+            return
+        }
+        guard let next = promptQueueStore.takeNextLocalFollowUp(for: key) else { return }
+        syncPublishedQueueFromStore()
+        let capturedGen = stateGeneration
+        isStreaming = true
+        lastSubmittedCodingPromptText = next.text
+        Task { @MainActor [weak self] in
+            do {
+                try await socket.sendPrompt(text: next.text, attachmentIDs: [])
+            } catch {
+                guard let self, !self.isLocked, self.stateGeneration == capturedGen else { return }
+                self.isStreaming = false
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -1296,6 +1667,9 @@ public final class NativeChatStore: ObservableObject {
             }
             if source != .history {
                 onApprovalHaptic?(isError ? .error : .success)
+                if !isError {
+                    flushNextLocalFollowUpIfReady()
+                }
             }
             streamTick &+= 1
 
@@ -1327,8 +1701,13 @@ public final class NativeChatStore: ObservableObject {
         case .browserHelpResolved:
             break
 
-        case .promptQueue(let count):
-            queuedPromptCount = max(0, count)
+        case .promptQueue(let prompts):
+            if let key = activeSessionKey {
+                promptQueueStore.applyPlannerQueueSnapshot(prompts, for: key)
+                syncPublishedQueueFromStore()
+            } else {
+                queuedPromptCount = prompts.count
+            }
 
         case .unknown:
             break
@@ -1416,11 +1795,31 @@ public final class NativeChatStore: ObservableObject {
                 errorMessage = message
             }
 
-        case .promptQueued(_, let position):
-            queuedPromptCount = max(queuedPromptCount, position)
+        case .promptQueued(let promptID, let position, let treeRoot, let waitingForResume, let failedReason, let text):
+            if let key = activeSessionKey {
+                let resolvedText = text ?? lastSubmittedCodingPromptText
+                lastSubmittedCodingPromptText = nil
+                promptQueueStore.applySessionPromptQueued(
+                    promptID: promptID,
+                    position: position,
+                    treeRoot: treeRoot,
+                    text: resolvedText,
+                    waitingForResume: waitingForResume,
+                    failedReason: failedReason,
+                    for: key
+                )
+                syncPublishedQueueFromStore()
+            } else {
+                queuedPromptCount = max(queuedPromptCount, position)
+            }
 
-        case .promptReleased:
-            queuedPromptCount = max(0, queuedPromptCount - 1)
+        case .promptReleased(let promptID, _):
+            if let key = activeSessionKey {
+                promptQueueStore.applySessionPromptReleased(promptID: promptID, for: key)
+                syncPublishedQueueFromStore()
+            } else {
+                queuedPromptCount = max(0, queuedPromptCount - 1)
+            }
 
         case .pong, .unknown:
             break

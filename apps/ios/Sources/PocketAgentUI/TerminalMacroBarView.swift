@@ -9,6 +9,8 @@ import SwiftUI
 /// via origin-scoped `pocketagent:native-key` and obeys `AppLockPolicy`.
 public struct TerminalMacroBarView: View {
     @ObservedObject public var macroStore: TerminalMacroStore
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
+    public let colorBadge: HostColorBadgeInfo?
     public let isTrackpadEnabled: Bool
     public let trackpadMode: TerminalTrackpadScrollMode
     public let isLocked: Bool
@@ -16,18 +18,22 @@ public struct TerminalMacroBarView: View {
     public let onToggleTrackpadMode: () -> Void
     public let onTriggerMacro: (TerminalMacro) -> Void
     public let onOpenEditor: () -> Void
+    public let onSummarizeTerminalLog: (() -> Void)?
 
     public init(
         macroStore: TerminalMacroStore,
+        colorBadge: HostColorBadgeInfo? = nil,
         isTrackpadEnabled: Bool,
         trackpadMode: TerminalTrackpadScrollMode,
         isLocked: Bool,
         onToggleTrackpad: @escaping () -> Void,
         onToggleTrackpadMode: @escaping () -> Void,
         onTriggerMacro: @escaping (TerminalMacro) -> Void,
-        onOpenEditor: @escaping () -> Void
+        onOpenEditor: @escaping () -> Void,
+        onSummarizeTerminalLog: (() -> Void)? = nil
     ) {
         self.macroStore = macroStore
+        self.colorBadge = colorBadge
         self.isTrackpadEnabled = isTrackpadEnabled
         self.trackpadMode = trackpadMode
         self.isLocked = isLocked
@@ -35,11 +41,21 @@ public struct TerminalMacroBarView: View {
         self.onToggleTrackpadMode = onToggleTrackpadMode
         self.onTriggerMacro = onTriggerMacro
         self.onOpenEditor = onOpenEditor
+        self.onSummarizeTerminalLog = onSummarizeTerminalLog
     }
 
     public var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                if let colorBadge {
+                    HostColorBadgePill(
+                        badge: colorBadge,
+                        isDarkSurface: true,
+                        compact: true
+                    )
+                    .accessibilityIdentifier("terminalMacroBar.hostColorBadge")
+                }
+
                 Button {
                     guard AppLockPolicy.allowsTerminalTrackpad(isLocked: isLocked) else { return }
                     HapticsManager.shared.trigger(.selection, isLocked: isLocked)
@@ -128,6 +144,34 @@ public struct TerminalMacroBarView: View {
                     .pocketPointerEffect(.highlight, in: Capsule())
                     .accessibilityLabel("Run macro \(macro.label)")
                     .accessibilityIdentifier("terminalMacroBar.macro.\(macro.id)")
+                }
+
+                if let onSummarizeTerminalLog,
+                   summaryManager.shouldShowAction(isLocked: isLocked) {
+                    Button {
+                        guard AppLockPolicy.allowsOnDeviceSummary(isLocked: isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: isLocked)
+                        onSummarizeTerminalLog()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Summarize")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.accent.opacity(0.28), in: Capsule())
+                        .overlay(
+                            Capsule().stroke(PocketTheme.accent.opacity(0.6), lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLocked)
+                    .pocketPointerEffect(.highlight, in: Capsule())
+                    .accessibilityLabel("Summarize terminal error log on device")
+                    .accessibilityIdentifier("terminalMacroBar.summarizeLogButton")
                 }
 
                 Button {
