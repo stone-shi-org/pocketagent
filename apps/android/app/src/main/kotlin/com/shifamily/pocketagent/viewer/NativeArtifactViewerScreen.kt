@@ -944,6 +944,9 @@ private fun readBoundedTextPreview(file: File): String = try {
 
 private fun shareStagedArtifact(context: Context, file: File, mimeType: String) {
     try {
+        (context.applicationContext as? com.shifamily.pocketagent.PocketAgentApplication)
+            ?.appLockManager
+            ?.markOneShotExternalActivityLaunched()
         val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = mimeType
@@ -960,6 +963,9 @@ private fun shareStagedArtifact(context: Context, file: File, mimeType: String) 
 
 private fun openStagedArtifactWith(context: Context, file: File, mimeType: String) {
     try {
+        (context.applicationContext as? com.shifamily.pocketagent.PocketAgentApplication)
+            ?.appLockManager
+            ?.markOneShotExternalActivityLaunched()
         val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType)

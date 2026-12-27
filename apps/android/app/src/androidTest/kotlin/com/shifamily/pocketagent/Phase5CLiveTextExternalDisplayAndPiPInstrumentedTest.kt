@@ -1,5 +1,6 @@
 package com.shifamily.pocketagent
 
+import android.Manifest
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -17,9 +18,11 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -53,6 +56,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
@@ -160,6 +164,14 @@ class Phase5CLiveTextExternalDisplayAndPiPInstrumentedTest {
 
     @Test
     fun liveTextScannerRealCameraXScreenOpensCleanlyAndCancelsWithoutCrash() {
+        // Explicitly grant CAMERA so this test stays deterministic even when another suite
+        // revoked CAMERA beforehand (avoiding an occluding OS permission dialog).
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName,
+            Manifest.permission.CAMERA,
+        )
+
         val resultRef = AtomicReference<LiveTextScanResultPayload?>(null)
         composeRule.setContent {
             PocketAgentTheme {
@@ -187,6 +199,63 @@ class Phase5CLiveTextExternalDisplayAndPiPInstrumentedTest {
                 LiveTextScanCancelReason.UNAVAILABLE,
             ),
         )
+    }
+
+    @Test
+    fun liveTextScannerUngrantedPermissionShowsGracefulDeniedUiWithoutSystemDialog() {
+        val resultRef = AtomicReference<LiveTextScanResultPayload?>(null)
+        val permissionRequested = AtomicBoolean(false)
+        var req by mutableStateOf(LiveTextScanRequest(requestId = "lt_ungranted_1", mode = LiveTextScanMode.ALL))
+        var simulateLaunchBlocked by mutableStateOf(false)
+
+        composeRule.setContent {
+            PocketAgentTheme {
+                LiveTextScannerScreen(
+                    request = req,
+                    isLocked = false,
+                    onComplete = { resultRef.set(it) },
+                    skipCameraBindingForTest = false,
+                    cameraPermissionGrantedOverride = false,
+                    requestCameraPermissionOverride = { onResult ->
+                        permissionRequested.set(true)
+                        if (simulateLaunchBlocked) {
+                            false
+                        } else {
+                            onResult(false)
+                            true
+                        }
+                    },
+                )
+            }
+        }
+
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            permissionRequested.get() &&
+                composeRule.onAllNodesWithTag("liveTextScanner.fallback").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Camera access needed").assertIsDisplayed()
+        composeRule.onNodeWithTag("liveTextScanner.settingsButton").assertIsDisplayed()
+        composeRule.onNodeWithTag("liveTextScanner.cancelButton").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) { resultRef.get() != null }
+        assertEquals("cancelled", resultRef.get()?.status)
+        assertEquals(LiveTextScanCancelReason.DENIED, resultRef.get()?.reason)
+
+        // Also verify blocked/failed launcher launch degrades gracefully to PERMISSION_DENIED without hanging.
+        resultRef.set(null)
+        permissionRequested.set(false)
+        composeRule.runOnUiThread {
+            simulateLaunchBlocked = true
+            req = LiveTextScanRequest(requestId = "lt_ungranted_blocked_2", mode = LiveTextScanMode.TEXT)
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            permissionRequested.get() &&
+                composeRule.onAllNodesWithTag("liveTextScanner.settingsButton").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Camera access needed").assertIsDisplayed()
+        composeRule.onNodeWithTag("liveTextScanner.cancelButton").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) { resultRef.get() != null }
+        assertEquals("cancelled", resultRef.get()?.status)
+        assertEquals(LiveTextScanCancelReason.DENIED, resultRef.get()?.reason)
     }
 
     @Test

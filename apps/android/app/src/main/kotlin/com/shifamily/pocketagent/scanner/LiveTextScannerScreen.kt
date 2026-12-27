@@ -92,6 +92,7 @@ import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.LiveTextCameraAuthStatus
 import com.shifamily.pocketagent.core.LiveTextDetectedBlock
@@ -164,19 +165,27 @@ fun LiveTextScannerScreen(
     onHaptic: (NativeHapticStyle) -> Unit = {},
     initialDetectedBlocks: List<LiveTextDetectedBlock> = emptyList(),
     skipCameraBindingForTest: Boolean = false,
+    cameraPermissionGrantedOverride: Boolean? = null,
+    requestCameraPermissionOverride: (((Boolean) -> Unit) -> Boolean)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val hasCameraFeature = remember(context) { LiveTextScannerCapabilityHelper.hasCameraHardware(context) }
 
-    var cameraState by remember(request.requestId, hasCameraFeature, skipCameraBindingForTest) {
+    var cameraState by remember(
+        request.requestId,
+        hasCameraFeature,
+        skipCameraBindingForTest,
+        cameraPermissionGrantedOverride,
+    ) {
+        val permissionGranted = cameraPermissionGrantedOverride
+            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED)
         mutableStateOf(
             when {
                 skipCameraBindingForTest -> LiveTextCameraState.READY
                 !hasCameraFeature -> LiveTextCameraState.UNAVAILABLE
-                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                    PackageManager.PERMISSION_GRANTED -> LiveTextCameraState.READY
-
+                permissionGranted -> LiveTextCameraState.READY
                 else -> LiveTextCameraState.CHECKING_PERMISSION
             },
         )
@@ -195,10 +204,7 @@ fun LiveTextScannerScreen(
         onComplete(payload)
     }
 
-    val cameraPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
-        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
+    fun handleCameraPermissionResult(granted: Boolean) {
         when (
             val decision = LiveTextScannerPolicy.evaluatePostAuthorization(
                 isTornDown = deliveredOnce.get(),
@@ -234,6 +240,13 @@ fun LiveTextScannerScreen(
         }
     }
 
+    val cameraPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        handleCameraPermissionResult(granted)
+    }
+
     LaunchedEffect(isLocked) {
         if (isLocked) {
             deliverOnce(
@@ -245,9 +258,16 @@ fun LiveTextScannerScreen(
         }
     }
 
-    LaunchedEffect(cameraState, isLocked) {
+    LaunchedEffect(cameraState, isLocked, requestCameraPermissionOverride) {
         if (!isLocked && !skipCameraBindingForTest && cameraState == LiveTextCameraState.CHECKING_PERMISSION) {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            val launched = if (requestCameraPermissionOverride != null) {
+                requestCameraPermissionOverride(::handleCameraPermissionResult)
+            } else {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+            if (!launched && !isLocked) {
+                cameraState = LiveTextCameraState.PERMISSION_DENIED
+            }
         }
     }
 
@@ -633,6 +653,9 @@ fun LiveTextScannerScreen(
                         showSettingsButton = true,
                         onOpenSettings = {
                             try {
+                                (context.applicationContext as? PocketAgentApplication)
+                                    ?.appLockManager
+                                    ?.markOneShotExternalActivityLaunched()
                                 val intent = Intent(
                                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                     Uri.fromParts("package", context.packageName, null),

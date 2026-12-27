@@ -1,13 +1,20 @@
 package com.shifamily.pocketagent
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.PiPStatusRenderMode
 import com.shifamily.pocketagent.core.PiPStatusSyncPayload
 import com.shifamily.pocketagent.core.ServerKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -274,6 +281,176 @@ class Phase5CPiPActivityInstrumentedTest {
                 app.serverStore.select(originalActiveId)
             }
             server.close()
+        }
+    }
+
+    @Test
+    fun appInitiatedExternalActivityDoesNotEnterPiPWhileGenuineHomePressDoes() {
+        val app = ApplicationProvider.getApplicationContext<PocketAgentApplication>()
+        val originalProfiles = app.serverStore.profiles
+        val originalActiveId = app.serverStore.activeProfileId
+
+        val html = """
+            <!doctype html>
+            <html><body>
+            <h1>PA-385 External Activity vs Home PiP Harness</h1>
+            <script>
+              function pushStatus() {
+                if (window.__pocketAgentNative) {
+                  window.__pocketAgentNative.setAuthenticated(true);
+                  window.__pocketAgentNative.syncPiPStatus({
+                    activeKind: 'agent',
+                    agentKind: 'coding',
+                    phase: 'running',
+                    pendingApprovals: 1,
+                    runningAgents: 2,
+                    startedAtEpochSec: Math.floor(Date.now() / 1000) - 15
+                  });
+                }
+              }
+              pushStatus();
+              window.addEventListener('load', pushStatus);
+              setTimeout(pushStatus, 350);
+            </script>
+            </body></html>
+        """.trimIndent()
+
+        val server = SinglePageHttpServer(html)
+        val testProfileId = "pa385-pip-external-vs-home"
+        var leaseToken: String? = null
+
+        try {
+            app.serverStore.delete(testProfileId)
+            app.serverStore.add(
+                name = "PA-385 External Harness",
+                urlString = server.baseUrl,
+                id = testProfileId,
+                kind = ServerKind.STANDALONE,
+                select = true,
+            )
+            app.pipStatusCoordinator.setAppLockState(isEnabled = false, isLocked = false)
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val activeDeadline = System.currentTimeMillis() + 12_000L
+                while (System.currentTimeMillis() < activeDeadline && !app.pipStatusCoordinator.state.value.canAutoEnterOnUserLeave) {
+                    Thread.sleep(150L)
+                }
+                assertTrue(
+                    "Expected active run with App Lock off to enable auto-PiP; state=${app.pipStatusCoordinator.state.value}",
+                    app.pipStatusCoordinator.state.value.canAutoEnterOnUserLeave,
+                )
+
+                // 1. App-initiated external activity (e.g., SAF / Document Scanner / Settings / Custom Tabs):
+                //    acquiring ExpectedExternalActivity lease MUST disable autoEnterEnabled synchronously
+                //    and launching an external Activity MUST NOT drop MainActivity into PiP.
+                scenario.onActivity { activity ->
+                    leaseToken = app.appLockManager.beginExpectedExternalActivity(
+                        ExpectedExternalActivityKind.SAF_SAVE_AS,
+                    )
+                    assertNotNull("Unlocked AppLockManager must issue a suppression token", leaseToken)
+                    assertFalse(
+                        "Expected auto-PiP to be suppressed synchronously while external-activity lease is active",
+                        app.pipStatusCoordinator.state.value.canAutoEnterOnUserLeave,
+                    )
+                    val settingsIntent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", activity.packageName, null),
+                    )
+                    activity.startActivity(settingsIntent)
+                }
+
+                // Wait while external Settings activity is in foreground; MainActivity must NEVER enter PiP.
+                val externalWatchEnd = System.currentTimeMillis() + 2_200L
+                while (System.currentTimeMillis() < externalWatchEnd) {
+                    assertFalse(
+                        "App-initiated external activity must NOT drop MainActivity into PiP; state=${app.pipStatusCoordinator.state.value}",
+                        app.pipStatusCoordinator.state.value.isInPictureInPictureMode,
+                    )
+                    Thread.sleep(150L)
+                }
+
+                // 2. Return from external activity and consume the lease -> auto-PiP must re-enable.
+                app.appLockManager.consumeExpectedExternalActivity(leaseToken)
+                leaseToken = null
+                runShellCommand("input keyevent KEYCODE_BACK")
+
+                val resumeDeadline = System.currentTimeMillis() + 8_000L
+                var resumedAndReady = false
+                while (System.currentTimeMillis() < resumeDeadline) {
+                    if (app.pipStatusCoordinator.state.value.canAutoEnterOnUserLeave &&
+                        !app.pipStatusCoordinator.state.value.isInPictureInPictureMode
+                    ) {
+                        var isResumed = false
+                        scenario.onActivity { activity ->
+                            isResumed = activity.lifecycle.currentState.isAtLeast(
+                                androidx.lifecycle.Lifecycle.State.RESUMED,
+                            ) && !activity.isInPictureInPictureMode
+                        }
+                        if (isResumed) {
+                            resumedAndReady = true
+                            break
+                        }
+                    }
+                    Thread.sleep(150L)
+                }
+                assertTrue(
+                    "Expected MainActivity to resume cleanly with auto-PiP re-enabled; state=${app.pipStatusCoordinator.state.value}",
+                    resumedAndReady,
+                )
+
+                // 3. Genuine user Home press with an active run and NO external-activity lease MUST
+                //    enter real Android PiP via API 31+ PictureInPictureParams.setAutoEnterEnabled(true).
+                runShellCommand("input keyevent KEYCODE_HOME")
+                val pipDeadline = System.currentTimeMillis() + 8_000L
+                var enteredPiP = false
+                while (System.currentTimeMillis() < pipDeadline) {
+                    if (app.pipStatusCoordinator.state.value.isActivelyPresentingCounts) {
+                        enteredPiP = true
+                        break
+                    }
+                    Thread.sleep(150L)
+                }
+                assertTrue(
+                    "Expected genuine Home press with active run to enter Android PiP via setAutoEnterEnabled(true); state=${app.pipStatusCoordinator.state.value}",
+                    enteredPiP,
+                )
+
+                // Cleanly exit PiP on idle before tearing down.
+                app.pipStatusCoordinator.applyStatus(PiPStatusSyncPayload.IDLE)
+                val exitDeadline = System.currentTimeMillis() + 6_000L
+                while (System.currentTimeMillis() < exitDeadline &&
+                    app.pipStatusCoordinator.state.value.isInPictureInPictureMode
+                ) {
+                    Thread.sleep(150L)
+                }
+                assertFalse(
+                    "Expected PiP to exit cleanly on idle teardown",
+                    app.pipStatusCoordinator.state.value.isInPictureInPictureMode,
+                )
+            }
+        } finally {
+            app.appLockManager.consumeExpectedExternalActivity(leaseToken)
+            app.pipStatusCoordinator.setAppLockState(
+                isEnabled = app.appLockManager.isEnabled,
+                isLocked = app.appLockManager.isLocked,
+            )
+            app.pipStatusCoordinator.resetOnServerSwitchOrDelete()
+            app.serverStore.delete(testProfileId)
+            if (originalActiveId != null && originalProfiles.any { it.id == originalActiveId }) {
+                app.serverStore.select(originalActiveId)
+            }
+            server.close()
+        }
+    }
+
+    private fun runShellCommand(command: String) {
+        val pfd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
+        pfd.use { descriptor ->
+            BufferedReader(InputStreamReader(android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor))).use { reader ->
+                while (reader.readLine() != null) {
+                    // Drain command output cleanly.
+                }
+            }
         }
     }
 

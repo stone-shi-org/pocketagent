@@ -187,6 +187,55 @@ class PiPStatusPolicyTest {
     }
 
     @Test
+    fun disablesAutoEnterPiPDuringExternalActivityLeaseWhenLockedWhenAppLockEnabledOrWhenIdle() {
+        var sm = PiPStatusStateMachine(
+            status = PiPStatusSyncPayload(
+                activeKind = PiPStatusSourceKind.AGENT,
+                phase = PiPStatusPhase.RUNNING,
+                runningAgents = 2,
+                pendingApprovals = 1,
+            ),
+            isSupported = true,
+            isAuthenticated = true,
+            isLocked = false,
+            isAppLockEnabled = false,
+            hasExternalActivityLease = false,
+        )
+        assertTrue(sm.canEnterPiP)
+        assertTrue(sm.canAutoEnterOnUserLeave)
+
+        // App-initiated external activity (Document Scanner, SAF Save As, File Chooser,
+        // Custom Tabs, permission prompt, camera) suppresses auto-enter without wiping counts.
+        sm = sm.withExternalActivityLease(true)
+        assertTrue(sm.hasExternalActivityLease)
+        assertFalse(sm.canAutoEnterOnUserLeave)
+        assertEquals(2, sm.status.runningAgents)
+        assertEquals(1, sm.status.pendingApprovals)
+
+        // Releasing the lease restores auto-enter while active run continues.
+        sm = sm.withExternalActivityLease(false)
+        assertFalse(sm.hasExternalActivityLease)
+        assertTrue(sm.canAutoEnterOnUserLeave)
+
+        // App Lock enabled disables auto-enter even with no external-activity lease.
+        assertFalse(sm.withAppLockEnabled(true).canAutoEnterOnUserLeave)
+
+        // App Locked disables both auto-enter and explicit PiP, clearing RemoteActions.
+        val locked = sm.withLocked(true)
+        assertFalse(locked.canAutoEnterOnUserLeave)
+        assertFalse(locked.canEnterPiP)
+        assertTrue(locked.remoteActions().isEmpty())
+        assertEquals(PiPStatusRenderMode.REDACTED_LOCKED, locked.renderMode)
+
+        // Idle disables both auto-enter and explicit PiP, clearing RemoteActions.
+        val idle = sm.applyStatus(PiPStatusSyncPayload.IDLE)
+        assertFalse(idle.canAutoEnterOnUserLeave)
+        assertFalse(idle.canEnterPiP)
+        assertTrue(idle.remoteActions().isEmpty())
+        assertEquals(PiPStatusRenderMode.REDACTED_IDLE, idle.renderMode)
+    }
+
+    @Test
     fun remoteActionsContainOnlyOpenAgentsAndToggleVoiceNeverAllowOrDeny() {
         assertEquals(
             setOf(PiPRemoteActionKind.OPEN_AGENTS, PiPRemoteActionKind.TOGGLE_VOICE),

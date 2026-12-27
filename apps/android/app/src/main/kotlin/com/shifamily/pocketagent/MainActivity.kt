@@ -3,6 +3,7 @@ package com.shifamily.pocketagent
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
 import android.view.Menu
@@ -51,6 +52,13 @@ class MainActivity : AppCompatActivity() {
     private var webViewController: PocketWebViewController? = null
     private var shellHooks: ShellActivityHooks? = null
     private val hardwareKeyRouter = HardwareKeyRouter()
+    private val pipParamsSyncHost: (com.shifamily.pocketagent.core.PiPStatusStateMachine) -> Unit = { pipState ->
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            syncPictureInPictureParams(pipState)
+        } else {
+            runOnUiThread { syncPictureInPictureParams(pipState) }
+        }
+    }
 
     private val app: PocketAgentApplication
         get() = application as PocketAgentApplication
@@ -93,7 +101,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     app.pipStatusCoordinator.enterPiPRequests.collect {
-                        enterPictureInPictureIfAllowed(requireAutoEnterAllowed = false)
+                        enterPictureInPictureIfAllowed()
                     }
                 }
             }
@@ -250,6 +258,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        app.pipStatusCoordinator.setParamsSyncHost(pipParamsSyncHost)
+        syncPictureInPictureParams(app.pipStatusCoordinator.state.value)
+    }
+
     override fun onResume() {
         super.onResume()
         app.appLockManager.onActivityResumed()
@@ -263,12 +277,17 @@ class MainActivity : AppCompatActivity() {
         super.onUserLeaveHint()
         // Protect the OS Recents snapshot and task label captured right as the user leaves when App Lock is enabled.
         // Never bypass App Lock's FLAG_SECURE / background locking by auto-entering PiP while App Lock is enabled.
+        // Do NOT call enterPictureInPictureMode() here because onUserLeaveHint() also fires for
+        // app-initiated startActivity() flows (Document Scanner, SAF Save As, file chooser,
+        // Custom Tabs, permission prompts, camera). Rely exclusively on API 31+
+        // PictureInPictureParams.Builder.setAutoEnterEnabled(...) (minSdk 31), which Android
+        // applies only for genuine user-initiated leave gestures (Home / Recents) and which we
+        // set to false whenever App Lock is enabled/locked, idle, or an external-activity lease
+        // is in flight.
         if (AppLockPolicy.shouldLockOnBackground(app.appLockManager.isEnabled)) {
             applyFlagSecure(true)
             applyWindowTaskTitle(this, WindowTitlePayload.DEFAULT)
-            return
         }
-        enterPictureInPictureIfAllowed(requireAutoEnterAllowed = true)
     }
 
     override fun onPause() {
@@ -285,10 +304,15 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        app.pipStatusCoordinator.clearParamsSyncHost(pipParamsSyncHost)
+        super.onDestroy()
+    }
+
     private fun syncPictureInPictureParams(
         pipState: com.shifamily.pocketagent.core.PiPStatusStateMachine,
     ) {
-        if (!app.pipStatusCoordinator.isPiPSupportedOnDevice) return
+        if (!app.pipStatusCoordinator.isPiPSupportedOnDevice || isDestroyed) return
         try {
             setPictureInPictureParams(
                 app.pipStatusCoordinator.buildPictureInPictureParams(this, pipState),
@@ -297,15 +321,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun enterPictureInPictureIfAllowed(requireAutoEnterAllowed: Boolean) {
+    private fun enterPictureInPictureIfAllowed() {
         if (!app.pipStatusCoordinator.isPiPSupportedOnDevice || isInPictureInPictureMode) return
         val pipState = app.pipStatusCoordinator.state.value
-        val allowed = if (requireAutoEnterAllowed) {
-            pipState.canAutoEnterOnUserLeave
-        } else {
-            pipState.canEnterPiP
-        }
-        if (!allowed) return
+        if (!pipState.canEnterPiP || pipState.hasExternalActivityLease) return
         try {
             enterPictureInPictureMode(
                 app.pipStatusCoordinator.buildPictureInPictureParams(this, pipState),

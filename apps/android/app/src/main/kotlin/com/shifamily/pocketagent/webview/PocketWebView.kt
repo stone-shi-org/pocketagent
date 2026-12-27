@@ -47,6 +47,7 @@ import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.shifamily.pocketagent.BuildConfig
+import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockGatedEvent
@@ -1208,6 +1209,7 @@ class PocketWebViewController(
             .setShowTitle(true)
             .build()
         customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        (appContext as? PocketAgentApplication)?.appLockManager?.markOneShotExternalActivityLaunched()
         try {
             customTabsIntent.launchUrl(appContext, uri)
         } catch (_: ActivityNotFoundException) {
@@ -1227,6 +1229,7 @@ class PocketWebViewController(
         val uri = Uri.parse(urlString)
         val scheme = uri.scheme?.lowercase()
         if (scheme != "mailto" && scheme != "tel") return
+        (appContext as? PocketAgentApplication)?.appLockManager?.markOneShotExternalActivityLaunched()
         try {
             val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             appContext.startActivity(intent)

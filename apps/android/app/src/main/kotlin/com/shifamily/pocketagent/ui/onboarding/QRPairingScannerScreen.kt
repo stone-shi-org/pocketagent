@@ -378,6 +378,9 @@ fun QRPairingScannerScreen(
                     onSubmit = { handleCandidatePayload(manualPairUri) },
                     onOpenSettings = {
                         try {
+                            (context.applicationContext as? com.shifamily.pocketagent.PocketAgentApplication)
+                                ?.appLockManager
+                                ?.markOneShotExternalActivityLaunched()
                             val intent = Intent(
                                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                 Uri.fromParts("package", context.packageName, null),

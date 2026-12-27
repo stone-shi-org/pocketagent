@@ -150,7 +150,12 @@ class PocketAgentApplication : Application() {
             context = this,
             initialLocked = appLockManager.isLocked,
             initialAppLockEnabled = appLockManager.isEnabled,
-        )
+        ).also { coordinator ->
+            coordinator.setExternalActivityLeaseActive(appLockManager.hasExternalActivityLease.value)
+            appLockManager.onExternalActivityLeaseChanged = { active ->
+                coordinator.setExternalActivityLeaseActive(active)
+            }
+        }
         keepAwakeManager = KeepAwakeManager(
             initialState = KeepAwakeState(isLocked = appLockManager.isLocked),
         )

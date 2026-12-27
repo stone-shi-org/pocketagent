@@ -2618,6 +2618,7 @@ fun RootShellScreen(
                 onOpenLiveUpdateSettings = {
                     liveUpdateNotificationManager.buildPromotionSettingsIntent()?.let { intent ->
                         try {
+                            appLockManager.markOneShotExternalActivityLaunched()
                             context.startActivity(intent)
                         } catch (_: Exception) {
                         }

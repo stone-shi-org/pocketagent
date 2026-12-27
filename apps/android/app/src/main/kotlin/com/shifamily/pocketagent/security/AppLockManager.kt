@@ -52,6 +52,20 @@ class AppLockManager(
     private val promptGeneration = AtomicLong(0L)
     private val leaseLock = Any()
     private var expectedExternalActivity: ExpectedExternalActivityState = ExpectedExternalActivityState.NONE
+    private val activeExternalActivityTokens = LinkedHashSet<String>()
+    private var oneShotExternalActivityInFlight: Boolean = false
+    private var externalActivityBackgrounded: Boolean = false
+
+    private val _hasExternalActivityLease = MutableStateFlow(false)
+    val hasExternalActivityLease: StateFlow<Boolean> = _hasExternalActivityLease.asStateFlow()
+
+    /**
+     * Optional synchronous hook invoked whenever [hasExternalActivityLease] changes so
+     * `MainActivity` can update `PictureInPictureParams.setAutoEnterEnabled(false)` BEFORE
+     * an app-initiated `startActivity` / `startActivityForResult` dispatches.
+     */
+    @Volatile
+    var onExternalActivityLeaseChanged: ((Boolean) -> Unit)? = null
 
     private val _uiState: MutableStateFlow<AppLockUiState>
     val uiState: StateFlow<AppLockUiState>
@@ -92,38 +106,99 @@ class AppLockManager(
         }
     }
 
+    private fun computeExternalActivityLeaseActiveLocked(): Boolean =
+        expectedExternalActivity.activeLease != null ||
+            activeExternalActivityTokens.isNotEmpty() ||
+            oneShotExternalActivityInFlight
+
+    private fun publishExternalActivityLease(active: Boolean) {
+        val changed = _hasExternalActivityLease.value != active
+        _hasExternalActivityLease.value = active
+        if (changed) {
+            onExternalActivityLeaseChanged?.invoke(active)
+        }
+    }
+
     /**
      * Begins a single-use, time-limited expected-external-activity lease strictly for an
-     * app-initiated `startActivityForResult` flow while unlocked. Returns the single-use
-     * token (or `null` if locked or App Lock is disabled).
+     * app-initiated `startActivityForResult` flow while unlocked.
+     *
+     * - When App Lock is enabled, also issues the strict [AppLockPolicy] single-use App Lock
+     *   grace lease.
+     * - Even when App Lock is disabled, tracks the in-flight external activity token so
+     *   Picture-in-Picture `setAutoEnterEnabled` is suppressed synchronously before the
+     *   external activity launches.
+     * - Returns `null` when locked so locked flows remain strictly fail-closed.
      */
     fun beginExpectedExternalActivity(
         kind: ExpectedExternalActivityKind,
         ttlMs: Long = AppLockPolicy.DEFAULT_EXPECTED_ACTIVITY_TTL_MS,
-    ): String? = synchronized(leaseLock) {
-        val current = _uiState.value
-        val token = UUID.randomUUID().toString()
-        val next = AppLockPolicy.beginExpectedExternalActivity(
-            isEnabled = current.isEnabled,
-            isLocked = current.isLocked,
-            kind = kind,
-            token = token,
-            nowMs = elapsedRealtimeClockMs(),
-            ttlMs = ttlMs,
-        )
-        expectedExternalActivity = next
-        next.activeLease?.token
+    ): String? {
+        var leaseActive = false
+        val token: String? = synchronized(leaseLock) {
+            val current = _uiState.value
+            if (current.isLocked) {
+                leaseActive = computeExternalActivityLeaseActiveLocked()
+                return@synchronized null
+            }
+            val issuedToken = UUID.randomUUID().toString()
+            val next = AppLockPolicy.beginExpectedExternalActivity(
+                isEnabled = current.isEnabled,
+                isLocked = current.isLocked,
+                kind = kind,
+                token = issuedToken,
+                nowMs = elapsedRealtimeClockMs(),
+                ttlMs = ttlMs,
+            )
+            expectedExternalActivity = next
+            activeExternalActivityTokens.add(issuedToken)
+            externalActivityBackgrounded = false
+            leaseActive = computeExternalActivityLeaseActiveLocked()
+            issuedToken
+        }
+        publishExternalActivityLease(leaseActive)
+        return token
     }
 
     /**
      * Consumes the single-use lease once the matching `ActivityResultCallback` fires (or
      * if launching the external activity throws).
      */
-    fun consumeExpectedExternalActivity(token: String?) = synchronized(leaseLock) {
-        expectedExternalActivity = AppLockPolicy.consumeExpectedExternalActivity(
-            expectedActivity = expectedExternalActivity,
-            token = token,
-        )
+    fun consumeExpectedExternalActivity(token: String?) {
+        val leaseActive = synchronized(leaseLock) {
+            expectedExternalActivity = AppLockPolicy.consumeExpectedExternalActivity(
+                expectedActivity = expectedExternalActivity,
+                token = token,
+            )
+            if (token != null) {
+                activeExternalActivityTokens.remove(token)
+            }
+            if (activeExternalActivityTokens.isEmpty() && !oneShotExternalActivityInFlight) {
+                externalActivityBackgrounded = false
+            }
+            computeExternalActivityLeaseActiveLocked()
+        }
+        publishExternalActivityLease(leaseActive)
+    }
+
+    /**
+     * Marks a one-shot app-initiated external `startActivity` launch (Custom Tabs, external
+     * `mailto:`/`tel:`, Android Settings, Share/Open-With chooser, adjacent multi-window)
+     * that does not return an `ActivityResultCallback`. Suppresses PiP auto-enter synchronously
+     * until [onActivityResumed] runs on return, without weakening App Lock.
+     */
+    fun markOneShotExternalActivityLaunched(): Boolean {
+        val (marked, leaseActive) = synchronized(leaseLock) {
+            if (_uiState.value.isLocked) {
+                false to computeExternalActivityLeaseActiveLocked()
+            } else {
+                oneShotExternalActivityInFlight = true
+                externalActivityBackgrounded = false
+                true to computeExternalActivityLeaseActiveLocked()
+            }
+        }
+        publishExternalActivityLease(leaseActive)
+        return marked
     }
 
     /**
@@ -132,7 +207,7 @@ class AppLockManager(
      * is marked consumed on background so it can never be reused).
      */
     fun onAppBackgrounded() {
-        val shouldLock = synchronized(leaseLock) {
+        val (shouldLock, leaseActive) = synchronized(leaseLock) {
             val current = _uiState.value
             val decision = AppLockPolicy.evaluateBackgroundLock(
                 isEnabled = current.isEnabled,
@@ -141,8 +216,16 @@ class AppLockManager(
                 nowMs = elapsedRealtimeClockMs(),
             )
             expectedExternalActivity = decision.nextState
-            decision.shouldLock
+            if (decision.shouldLock) {
+                activeExternalActivityTokens.clear()
+                oneShotExternalActivityInFlight = false
+                externalActivityBackgrounded = false
+            } else if (activeExternalActivityTokens.isNotEmpty() || oneShotExternalActivityInFlight) {
+                externalActivityBackgrounded = true
+            }
+            decision.shouldLock to computeExternalActivityLeaseActiveLocked()
         }
+        publishExternalActivityLease(leaseActive)
         if (shouldLock) {
             engageLockInternal()
         }
@@ -154,7 +237,7 @@ class AppLockManager(
      * returned scan/file/camera result can be processed.
      */
     fun onAppForegrounded() {
-        val shouldLock = synchronized(leaseLock) {
+        val (shouldLock, leaseActive) = synchronized(leaseLock) {
             val current = _uiState.value
             val decision = AppLockPolicy.evaluateForegroundReturn(
                 isEnabled = current.isEnabled,
@@ -163,8 +246,14 @@ class AppLockManager(
                 nowMs = elapsedRealtimeClockMs(),
             )
             expectedExternalActivity = decision.nextState
-            decision.shouldLock
+            if (decision.shouldLock) {
+                activeExternalActivityTokens.clear()
+                oneShotExternalActivityInFlight = false
+                externalActivityBackgrounded = false
+            }
+            decision.shouldLock to computeExternalActivityLeaseActiveLocked()
         }
+        publishExternalActivityLease(leaseActive)
         if (shouldLock) {
             engageLockInternal()
         }
@@ -174,10 +263,11 @@ class AppLockManager(
     /**
      * Called from `Activity.onResume()` (strictly AFTER Android delivers pending
      * `ActivityResult`s). If a background-consumed lease was NOT consumed by an expected
-     * `ActivityResultCallback`, locks immediately.
+     * `ActivityResultCallback`, locks immediately. Also clears one-shot and abandoned
+     * external-activity PiP suppression leases on return.
      */
     fun onActivityResumed() {
-        val shouldLock = synchronized(leaseLock) {
+        val (shouldLock, leaseActive) = synchronized(leaseLock) {
             val current = _uiState.value
             val decision = AppLockPolicy.evaluateResumeWithoutExpectedResult(
                 isEnabled = current.isEnabled,
@@ -186,8 +276,14 @@ class AppLockManager(
                 nowMs = elapsedRealtimeClockMs(),
             )
             expectedExternalActivity = decision.nextState
-            decision.shouldLock
+            oneShotExternalActivityInFlight = false
+            if (decision.shouldLock || externalActivityBackgrounded) {
+                activeExternalActivityTokens.clear()
+                externalActivityBackgrounded = false
+            }
+            decision.shouldLock to computeExternalActivityLeaseActiveLocked()
         }
+        publishExternalActivityLease(leaseActive)
         if (shouldLock) {
             engageLockInternal()
         }
@@ -200,7 +296,7 @@ class AppLockManager(
      * expected-activity lease.
      */
     fun onUnexpectedExternalIntent() {
-        val shouldLock = synchronized(leaseLock) {
+        val (shouldLock, leaseActive) = synchronized(leaseLock) {
             val current = _uiState.value
             val decision = AppLockPolicy.evaluateUnexpectedExternalIntent(
                 isEnabled = current.isEnabled,
@@ -208,8 +304,12 @@ class AppLockManager(
                 expectedActivity = expectedExternalActivity,
             )
             expectedExternalActivity = decision.nextState
-            decision.shouldLock
+            activeExternalActivityTokens.clear()
+            oneShotExternalActivityInFlight = false
+            externalActivityBackgrounded = false
+            decision.shouldLock to computeExternalActivityLeaseActiveLocked()
         }
+        publishExternalActivityLease(leaseActive)
         if (shouldLock) {
             engageLockInternal()
         }
@@ -223,9 +323,14 @@ class AppLockManager(
     fun lockIfEnabled() {
         val current = _uiState.value
         if (!AppLockPolicy.shouldLockOnBackground(current.isEnabled)) return
-        synchronized(leaseLock) {
+        val leaseActive = synchronized(leaseLock) {
             expectedExternalActivity = ExpectedExternalActivityState.NONE
+            activeExternalActivityTokens.clear()
+            oneShotExternalActivityInFlight = false
+            externalActivityBackgrounded = false
+            computeExternalActivityLeaseActiveLocked()
         }
+        publishExternalActivityLease(leaseActive)
         engageLockInternal()
     }
 
@@ -266,9 +371,14 @@ class AppLockManager(
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     if (promptGeneration.get() != generation) return
-                    synchronized(leaseLock) {
+                    val leaseActive = synchronized(leaseLock) {
                         expectedExternalActivity = ExpectedExternalActivityState.NONE
+                        activeExternalActivityTokens.clear()
+                        oneShotExternalActivityInFlight = false
+                        externalActivityBackgrounded = false
+                        computeExternalActivityLeaseActiveLocked()
                     }
+                    publishExternalActivityLease(leaseActive)
                     _uiState.update {
                         it.copy(
                             isLocked = false,
@@ -359,9 +469,14 @@ class AppLockManager(
                     if (stillValid && next.isEnabled != after.isEnabled) {
                         prefs.edit().putBoolean(KEY_ENABLED, next.isEnabled).apply()
                     }
-                    synchronized(leaseLock) {
+                    val leaseActive = synchronized(leaseLock) {
                         expectedExternalActivity = ExpectedExternalActivityState.NONE
+                        activeExternalActivityTokens.clear()
+                        oneShotExternalActivityInFlight = false
+                        externalActivityBackgrounded = false
+                        computeExternalActivityLeaseActiveLocked()
                     }
+                    publishExternalActivityLease(leaseActive)
                     _uiState.update {
                         it.copy(
                             isEnabled = next.isEnabled,

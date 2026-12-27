@@ -425,6 +425,7 @@ data class PiPStatusStateMachine(
     val isAuthenticated: Boolean = false,
     val isLocked: Boolean = false,
     val isAppLockEnabled: Boolean = false,
+    val hasExternalActivityLease: Boolean = false,
     val isInPictureInPictureMode: Boolean = false,
     val isExplicitlyOptedIn: Boolean = false,
     val isVoiceActive: Boolean = false,
@@ -440,15 +441,20 @@ data class PiPStatusStateMachine(
             status.hasMonitorableActivity
 
     /**
-     * True when Android may auto-enter PiP on leaving the Activity (`setAutoEnterEnabled` /
-     * `onUserLeaveHint`).
+     * True when Android may auto-enter PiP on genuine user-initiated leave gestures
+     * (`PictureInPictureParams.Builder.setAutoEnterEnabled(true)` on API 31+).
      *
-     * CRITICAL security invariant: Disabled whenever App Lock is enabled so leaving the app
-     * always engages `FLAG_SECURE` + Recents redaction + App Lock instead of keeping the
-     * Activity started in PiP and bypassing background locking.
+     * CRITICAL invariants:
+     * - Disabled whenever App Lock is enabled (or locked) so leaving the app always engages
+     *   `FLAG_SECURE` + Recents redaction + App Lock instead of keeping the Activity started
+     *   in PiP and bypassing background locking.
+     * - Disabled whenever an app-initiated external activity lease (`ExpectedExternalActivity`)
+     *   is in flight (Document Scanner, SAF Save As, WebView file chooser, Custom Tabs,
+     *   permission prompts, camera/photo picker) so opening our own screens never drops the
+     *   app into PiP.
      */
     val canAutoEnterOnUserLeave: Boolean
-        get() = canEnterPiP && !isAppLockEnabled
+        get() = canEnterPiP && !isAppLockEnabled && !hasExternalActivityLease
 
     /**
      * True when the Activity is currently in PiP mode and MUST immediately exit PiP
@@ -573,6 +579,13 @@ data class PiPStatusStateMachine(
 
     fun withAppLockEnabled(enabled: Boolean): PiPStatusStateMachine =
         copy(isAppLockEnabled = enabled)
+
+    /**
+     * Tracks whether an app-initiated external activity lease (`ExpectedExternalActivity`) is
+     * currently in flight, suppressing `setAutoEnterEnabled` until the activity finishes.
+     */
+    fun withExternalActivityLease(active: Boolean): PiPStatusStateMachine =
+        copy(hasExternalActivityLease = active)
 
     /** Logging out clears all active status counts, voice indicators, and exits PiP. */
     fun withAuthenticated(authenticated: Boolean): PiPStatusStateMachine =

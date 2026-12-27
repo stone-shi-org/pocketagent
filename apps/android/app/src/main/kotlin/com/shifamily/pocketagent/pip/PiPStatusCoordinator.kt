@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 
 /**
  * Process-scoped coordinator managing first-class Android `PictureInPictureParams` state,
@@ -54,6 +55,9 @@ class PiPStatusCoordinator(
     @Volatile
     private var hasAuthoritativeWebStatus: Boolean = false
 
+    @Volatile
+    private var paramsSyncHost: ((PiPStatusStateMachine) -> Unit)? = null
+
     private val _state = MutableStateFlow(
         PiPStatusStateMachine(
             isSupported = isPiPSupportedOnDevice,
@@ -69,12 +73,35 @@ class PiPStatusCoordinator(
     private val _enterPiPRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val enterPiPRequests: SharedFlow<Unit> = _enterPiPRequests.asSharedFlow()
 
+    /**
+     * Registers a synchronous callback from the active `MainActivity` so
+     * `setPictureInPictureParams(setAutoEnterEnabled(false))` is applied immediately BEFORE
+     * an app-initiated `startActivity` / `startActivityForResult` dispatches.
+     */
+    fun setParamsSyncHost(host: ((PiPStatusStateMachine) -> Unit)?) {
+        paramsSyncHost = host
+    }
+
+    fun clearParamsSyncHost(host: ((PiPStatusStateMachine) -> Unit)) {
+        if (paramsSyncHost === host) {
+            paramsSyncHost = null
+        }
+    }
+
     fun setAppLockState(isEnabled: Boolean, isLocked: Boolean) {
-        _state.update { current ->
+        val updated = _state.updateAndGet { current ->
             current
                 .withAppLockEnabled(isEnabled)
                 .withLocked(isLocked)
         }
+        paramsSyncHost?.invoke(updated)
+    }
+
+    fun setExternalActivityLeaseActive(active: Boolean) {
+        val updated = _state.updateAndGet { current ->
+            current.withExternalActivityLease(active)
+        }
+        paramsSyncHost?.invoke(updated)
     }
 
     fun setAuthenticated(authenticated: Boolean) {

@@ -41,6 +41,9 @@ object MultiWindowLauncher {
             putExtra(EXTRA_IS_BREAKOUT, request.isBreakout)
         }
         return try {
+            (activity.applicationContext as? com.shifamily.pocketagent.PocketAgentApplication)
+                ?.appLockManager
+                ?.markOneShotExternalActivityLaunched()
             activity.startActivity(intent)
             true
         } catch (_: Exception) {
