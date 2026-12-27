@@ -10,6 +10,8 @@ export interface ScreencastFrame {
   timestamp: number;
 }
 
+export type PointerInputKind = 'touch' | 'mouse';
+
 export interface InteractiveBrowserSession {
   readonly viewportWidth: number;
   readonly viewportHeight: number;
@@ -19,9 +21,10 @@ export interface InteractiveBrowserSession {
   reload(): Promise<void>;
   goBack(): Promise<void>;
   tap(x: number, y: number): Promise<void>;
-  pointerDown?(x: number, y: number): Promise<void>;
-  pointerMove?(x: number, y: number): Promise<void>;
-  pointerUp?(x: number, y: number): Promise<void>;
+  pointerDown?(x: number, y: number, kind?: PointerInputKind): Promise<void>;
+  pointerMove?(x: number, y: number, kind?: PointerInputKind): Promise<void>;
+  pointerUp?(x: number, y: number, kind?: PointerInputKind): Promise<void>;
+  pointerCancel?(x: number, y: number, kind?: PointerInputKind): Promise<void>;
   scroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void>;
   typeText(text: string): Promise<void>;
   pressKey(key: string): Promise<void>;
@@ -44,11 +47,11 @@ export interface ManagedBrowserInstance extends InteractiveBrowserSession {
 
 export type BrowserLauncher = (profileDir: string) => Promise<ManagedBrowserInstance>;
 
-const DEFAULT_VIEWPORT = { width: 412, height: 820 };
+const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
 const FRAME_MIN_INTERVAL_MS = 50;
 const CLOSE_GRACE_MS = 5000;
 const CHROME_USER_AGENT =
-  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36';
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 
 const ALLOWED_SPECIAL_KEYS: Record<string, { key: string; code: string; keyCode: number }> = {
   Enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
@@ -89,7 +92,7 @@ function buildChromiumLaunchArgs(sandbox: boolean): string[] {
   ];
 }
 
-class PlaywrightManagedBrowser implements ManagedBrowserInstance {
+export class PlaywrightManagedBrowser implements ManagedBrowserInstance {
   readonly viewportWidth = DEFAULT_VIEWPORT.width;
   readonly viewportHeight = DEFAULT_VIEWPORT.height;
   private closed = false;
@@ -98,6 +101,11 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
   private screencastActive = false;
   private lastFrameAt = 0;
   private lastPageScaleFactor = 1;
+  private lastDeviceWidth = DEFAULT_VIEWPORT.width;
+  private lastDeviceHeight = DEFAULT_VIEWPORT.height;
+  private nextTouchId = 1;
+  private activeTouchId: number | null = null;
+  private lastTouchCoords: { x: number; y: number } | null = null;
   private pendingFrame: ScreencastFrame | null = null;
   private flushTimer: NodeJS.Timeout | null = null;
 
@@ -152,8 +160,9 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
       throw new Error('Browser session is closed.');
     }
     if (!this.cdp) {
-      this.cdp = await this.context.newCDPSession(this.page);
-      this.cdp.on('Page.screencastFrame', (evt) => {
+      const cdp = await this.context.newCDPSession(this.page);
+      this.cdp = cdp;
+      cdp.on('Page.screencastFrame', (evt) => {
         const sessionId = evt.sessionId;
         // Ack immediately so Chromium keeps emitting fresh frames on interaction.
         void this.cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined);
@@ -162,10 +171,18 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
         if (typeof scale === 'number' && Number.isFinite(scale) && scale > 0) {
           this.lastPageScaleFactor = scale;
         }
+        const devW = evt.metadata?.deviceWidth;
+        if (typeof devW === 'number' && Number.isFinite(devW) && devW > 0) {
+          this.lastDeviceWidth = devW;
+        }
+        const devH = evt.metadata?.deviceHeight;
+        if (typeof devH === 'number' && Number.isFinite(devH) && devH > 0) {
+          this.lastDeviceHeight = devH;
+        }
         const frame: ScreencastFrame = {
           data: evt.data,
-          width: evt.metadata?.deviceWidth ?? this.viewportWidth,
-          height: evt.metadata?.deviceHeight ?? this.viewportHeight,
+          width: this.lastDeviceWidth,
+          height: this.lastDeviceHeight,
           timestamp: now,
         };
         // Latest-wins trailing-edge throttle: never drop the final post-edit frame.
@@ -201,55 +218,54 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
     if (!isAllowedZhihuInteractiveUrl(url)) {
       throw new Error('Navigation is restricted to https://*.zhihu.com URLs.');
     }
+    this.activeTouchId = null;
+    this.lastTouchCoords = null;
+    this.lastPageScaleFactor = 1;
     await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     return this.page.url();
   }
 
   async reload(): Promise<void> {
+    this.activeTouchId = null;
+    this.lastTouchCoords = null;
+    this.lastPageScaleFactor = 1;
     await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 });
   }
 
   async goBack(): Promise<void> {
+    this.activeTouchId = null;
+    this.lastTouchCoords = null;
+    this.lastPageScaleFactor = 1;
     await this.page.goBack({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => undefined);
   }
 
   private clampCoords(x: number, y: number): { clampedX: number; clampedY: number } {
     const scale = this.lastPageScaleFactor > 0 ? this.lastPageScaleFactor : 1;
+    const screenW = this.lastDeviceWidth > 0 ? this.lastDeviceWidth : this.viewportWidth;
+    const screenH = this.lastDeviceHeight > 0 ? this.lastDeviceHeight : this.viewportHeight;
+    // Clamp in screen DIP space BEFORE dividing by pageScaleFactor so pages
+    // zoomed below 1.0 (e.g. desktop layout scaled into 412px) remain reachable
+    // across their full width/height rather than clamping at 412.
+    const clampedScreenX = Math.max(0, Math.min(screenW, x));
+    const clampedScreenY = Math.max(0, Math.min(screenH, y));
     return {
-      clampedX: Math.max(0, Math.min(this.viewportWidth, Math.round(x / scale))),
-      clampedY: Math.max(0, Math.min(this.viewportHeight, Math.round(y / scale))),
+      clampedX: Math.round(clampedScreenX / scale),
+      clampedY: Math.round(clampedScreenY / scale),
     };
   }
 
-  async tap(x: number, y: number): Promise<void> {
-    const cdp = await this.ensureCdp();
-    const scale = this.lastPageScaleFactor > 0 ? this.lastPageScaleFactor : 1;
-    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x / scale)));
-    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y / scale)));
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: clampedX,
-      y: clampedY,
-      button: 'none',
-      clickCount: 0,
-    });
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mousePressed',
-      x: clampedX,
-      y: clampedY,
-      button: 'left',
-      clickCount: 1,
-    });
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x: clampedX,
-      y: clampedY,
-      button: 'left',
-      clickCount: 1,
-    });
+  private makeTouchPoint(x: number, y: number, id: number): {
+    x: number;
+    y: number;
+    id: number;
+    radiusX: number;
+    radiusY: number;
+    force: number;
+  } {
+    return { x, y, id, radiusX: 10, radiusY: 10, force: 1 };
   }
 
-  async pointerDown(x: number, y: number): Promise<void> {
+  async tap(x: number, y: number): Promise<void> {
     const cdp = await this.ensureCdp();
     const { clampedX, clampedY } = this.clampCoords(x, y);
     await cdp.send('Input.dispatchMouseEvent', {
@@ -268,11 +284,67 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
       buttons: 1,
       clickCount: 1,
     });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
   }
 
-  async pointerMove(x: number, y: number): Promise<void> {
+  async pointerDown(x: number, y: number, kind: PointerInputKind = 'mouse'): Promise<void> {
     const cdp = await this.ensureCdp();
     const { clampedX, clampedY } = this.clampCoords(x, y);
+    if (kind === 'touch') {
+      if (this.activeTouchId !== null) {
+        this.activeTouchId = null;
+        this.lastTouchCoords = null;
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchCancel',
+          touchPoints: [],
+        });
+      }
+      const id = this.nextTouchId++;
+      this.activeTouchId = id;
+      this.lastTouchCoords = { x: clampedX, y: clampedY };
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [this.makeTouchPoint(clampedX, clampedY, id)],
+      });
+      return;
+    }
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: clampedX,
+      y: clampedY,
+      button: 'none',
+      buttons: 0,
+      clickCount: 0,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+  }
+
+  async pointerMove(x: number, y: number, kind: PointerInputKind = 'mouse'): Promise<void> {
+    const cdp = await this.ensureCdp();
+    const { clampedX, clampedY } = this.clampCoords(x, y);
+    if (kind === 'touch') {
+      if (this.activeTouchId === null) return;
+      this.lastTouchCoords = { x: clampedX, y: clampedY };
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [this.makeTouchPoint(clampedX, clampedY, this.activeTouchId)],
+      });
+      return;
+    }
     await cdp.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: clampedX,
@@ -283,9 +355,52 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
     });
   }
 
-  async pointerUp(x: number, y: number): Promise<void> {
+  async pointerUp(x: number, y: number, kind: PointerInputKind = 'mouse'): Promise<void> {
     const cdp = await this.ensureCdp();
     const { clampedX, clampedY } = this.clampCoords(x, y);
+    if (kind === 'touch') {
+      if (this.activeTouchId === null) return;
+      const id = this.activeTouchId;
+      if (
+        this.lastTouchCoords &&
+        (this.lastTouchCoords.x !== clampedX || this.lastTouchCoords.y !== clampedY)
+      ) {
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [this.makeTouchPoint(clampedX, clampedY, id)],
+        });
+      }
+      this.activeTouchId = null;
+      this.lastTouchCoords = null;
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchEnd',
+        touchPoints: [],
+      });
+      return;
+    }
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+  }
+
+  async pointerCancel(x: number, y: number, kind: PointerInputKind = 'mouse'): Promise<void> {
+    const cdp = await this.ensureCdp();
+    const { clampedX, clampedY } = this.clampCoords(x, y);
+    if (kind === 'touch') {
+      if (this.activeTouchId === null) return;
+      this.activeTouchId = null;
+      this.lastTouchCoords = null;
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchCancel',
+        touchPoints: [],
+      });
+      return;
+    }
     await cdp.send('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
       x: clampedX,
@@ -323,9 +438,7 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
 
   async scroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
     const cdp = await this.ensureCdp();
-    const scale = this.lastPageScaleFactor > 0 ? this.lastPageScaleFactor : 1;
-    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x / scale)));
-    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y / scale)));
+    const { clampedX, clampedY } = this.clampCoords(x, y);
     await cdp.send('Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x: clampedX,
@@ -369,9 +482,9 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
       this.screencastActive = true;
       await cdp.send('Page.startScreencast', {
         format: 'jpeg',
-        quality: 65,
-        maxWidth: this.viewportWidth * 2,
-        maxHeight: this.viewportHeight * 2,
+        quality: 75,
+        maxWidth: this.viewportWidth,
+        maxHeight: this.viewportHeight,
         everyNthFrame: 1,
       });
     }
@@ -393,8 +506,8 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
     });
     return {
       data: res.data,
-      width: this.viewportWidth,
-      height: this.viewportHeight,
+      width: this.lastDeviceWidth,
+      height: this.lastDeviceHeight,
       timestamp: Date.now(),
     };
   }
@@ -443,7 +556,7 @@ export async function launchPlaywrightBrowser(profileDir: string): Promise<Manag
       headless: true,
       viewport: DEFAULT_VIEWPORT,
       userAgent: CHROME_USER_AGENT,
-      deviceScaleFactor: 2,
+      deviceScaleFactor: 1,
       locale: 'zh-CN',
       ignoreDefaultArgs: ['--enable-automation'],
       args: buildChromiumLaunchArgs(sandbox),

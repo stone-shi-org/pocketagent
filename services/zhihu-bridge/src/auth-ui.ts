@@ -1,5 +1,5 @@
 /**
- * Mobile-friendly authenticated `/auth` admin & Zhihu interactive sign-in UI.
+ * Responsive desktop & mobile authenticated `/auth` admin and Zhihu interactive sign-in UI.
  *
  * Unauthenticated responses render ONLY a bare token form with zero private data.
  * Authenticated responses render the screencast login controls, collection picker,
@@ -79,7 +79,7 @@ export function renderAdminAppHtml(): string {
   :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }
   * { box-sizing: border-box; }
   body { margin: 0; background: #f4f6f9; color: #172030; padding: 12px; padding-bottom: 40px; }
-  .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .wrap { max-width: 1320px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
   .card { background: #fff; border: 1px solid #d9e0ea; border-radius: 14px; padding: 14px; }
   header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   h1 { margin: 0; font-size: 1.15rem; }
@@ -94,9 +94,9 @@ export function renderAdminAppHtml(): string {
   button.danger { background: #fff; color: #b42318; border-color: #fecdca; }
   button:disabled { opacity: .55; }
   .meta { font-size: .85rem; color: #526075; margin-top: 6px; }
-  .stage { position: relative; width: 100%; max-width: 412px; margin: 10px auto 0; background: #101828; border-radius: 12px; overflow: hidden; border: 1px solid #cfd7e3; touch-action: none; min-height: 220px; display: flex; align-items: center; justify-content: center; outline: none; }
+  .stage { position: relative; width: 100%; max-width: 1280px; margin: 10px auto 0; background: #101828; border-radius: 12px; overflow: hidden; border: 1px solid #cfd7e3; touch-action: none; overscroll-behavior: contain; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: pointer; min-height: 360px; display: flex; align-items: center; justify-content: center; outline: none; }
   .stage:focus { border-color: #0f62fe; box-shadow: 0 0 0 3px rgba(15, 98, 254, 0.22); }
-  .stage img { width: 100%; height: auto; display: block; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; -webkit-touch-callout: none; touch-action: none; cursor: pointer; }
+  .stage img { width: 100%; height: auto; display: block; pointer-events: none; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; -webkit-touch-callout: none; }
   .stage .tap-dot { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; border: 2px solid #0f62fe; background: rgba(15, 98, 254, 0.25); pointer-events: none; opacity: 0; transition: opacity .25s ease-out; }
   .stage .tap-dot.show { opacity: 1; }
   .stage .placeholder { color: #98a2b3; font-size: .9rem; padding: 24px; text-align: center; }
@@ -154,7 +154,7 @@ export function renderAdminAppHtml(): string {
         <button class="primary" id="sendTextBtn" type="button">Send</button>
       </div>
       <div class="row" style="margin-top: 8px;">
-        <button id="dragModeBtn" class="primary" type="button" aria-pressed="true">Mode: Drag</button>
+        <button id="dragModeBtn" class="primary" type="button" aria-pressed="true" data-mode="mouse">Mode: Mouse</button>
         <button id="keyEnterBtn" type="button">Enter</button>
         <button id="keyBackspaceBtn" type="button">Backspace</button>
         <button id="scrollUpBtn" type="button">Scroll Up</button>
@@ -189,23 +189,35 @@ export function renderAdminAppHtml(): string {
     const typeInput = document.getElementById('typeInput');
     const dragModeBtn = document.getElementById('dragModeBtn');
 
+    const INPUT_MODES = ['mouse', 'touch', 'scroll'];
     let ws = null;
     let pendingNavUrl = null;
     let lastTapWasTouch = false;
     let tapDotTimer = null;
-    let dragMode = true;
+    let inputMode = 'mouse';
     let activePointer = null;
-    let viewportW = 412;
-    let viewportH = 820;
+    let viewportW = 1280;
+    let viewportH = 800;
+
+    function updateModeButton() {
+      const label = inputMode === 'mouse' ? 'Mode: Mouse' : (inputMode === 'touch' ? 'Mode: Touch' : 'Mode: Scroll');
+      dragModeBtn.textContent = label;
+      dragModeBtn.classList.toggle('primary', inputMode !== 'scroll');
+      dragModeBtn.setAttribute('aria-pressed', String(inputMode !== 'scroll'));
+      dragModeBtn.dataset.mode = inputMode;
+    }
 
     dragModeBtn.addEventListener('click', () => {
-      dragMode = !dragMode;
-      dragModeBtn.textContent = dragMode ? 'Mode: Drag' : 'Mode: Scroll';
-      dragModeBtn.classList.toggle('primary', dragMode);
-      dragModeBtn.setAttribute('aria-pressed', String(dragMode));
-      setToast(dragMode
-        ? 'Drag mode: tap or drag directly on the screen.'
-        : 'Scroll mode: swipe to scroll, tap to click.');
+      const idx = INPUT_MODES.indexOf(inputMode);
+      inputMode = INPUT_MODES[(idx + 1) % INPUT_MODES.length];
+      updateModeButton();
+      setToast(
+        inputMode === 'mouse'
+          ? 'Mouse mode: click or drag with desktop mouse events.'
+          : (inputMode === 'touch'
+            ? 'Touch mode: tap or drag with touch events.'
+            : 'Scroll mode: drag to scroll, click to tap.'),
+      );
     });
 
     function setToast(msg) {
@@ -297,8 +309,8 @@ export function renderAdminAppHtml(): string {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'frame') {
-            viewportW = msg.width || 412;
-            viewportH = msg.height || 820;
+            viewportW = msg.width || 1280;
+            viewportH = msg.height || 800;
             screenImg.src = 'data:image/jpeg;base64,' + msg.data;
             screenImg.style.display = 'block';
             stagePlaceholder.style.display = 'none';
@@ -323,7 +335,11 @@ export function renderAdminAppHtml(): string {
       };
       ws.onclose = () => {
         ws = null;
+        if (activePointer && activePointer.moveTimer) {
+          clearTimeout(activePointer.moveTimer);
+        }
         activePointer = null;
+        tapDot.classList.remove('show');
         browserUrl.textContent = 'Live view disconnected (browser closes automatically when idle)';
       };
     }
@@ -336,17 +352,36 @@ export function renderAdminAppHtml(): string {
       ws.send(JSON.stringify(payload));
     }
 
-    function showTapDot(clientX, clientY) {
+    function positionTapDot(clientX, clientY) {
       const stageRect = stage.getBoundingClientRect();
-      tapDot.style.left = (clientX - stageRect.left) + 'px';
-      tapDot.style.top = (clientY - stageRect.top) + 'px';
+      const imgRect = screenImg.getBoundingClientRect();
+      const cx = imgRect.width ? Math.max(imgRect.left, Math.min(imgRect.right, clientX)) : clientX;
+      const cy = imgRect.height ? Math.max(imgRect.top, Math.min(imgRect.bottom, clientY)) : clientY;
+      tapDot.style.left = (cx - stageRect.left) + 'px';
+      tapDot.style.top = (cy - stageRect.top) + 'px';
       tapDot.classList.add('show');
-      if (tapDotTimer) clearTimeout(tapDotTimer);
-      tapDotTimer = setTimeout(() => tapDot.classList.remove('show'), 350);
+      if (tapDotTimer) {
+        clearTimeout(tapDotTimer);
+        tapDotTimer = null;
+      }
     }
 
-    const MOVE_THROTTLE_MS = 35;
+    function fadeTapDot(delayMs) {
+      if (tapDotTimer) clearTimeout(tapDotTimer);
+      tapDotTimer = setTimeout(() => {
+        tapDotTimer = null;
+        tapDot.classList.remove('show');
+      }, delayMs);
+    }
+
+    const MOVE_THROTTLE_MS = 20;
+    function isScreenReady() {
+      if (screenImg.style.display === 'none') return false;
+      const rect = screenImg.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }
     function toViewportCoords(clientX, clientY) {
+      if (screenImg.style.display === 'none') return null;
       const rect = screenImg.getBoundingClientRect();
       if (!rect.width || !rect.height) return null;
       return {
@@ -354,33 +389,53 @@ export function renderAdminAppHtml(): string {
         y: Math.max(0, Math.min(viewportH, ((clientY - rect.top) / rect.height) * viewportH)),
       };
     }
-    screenImg.addEventListener('dragstart', (ev) => ev.preventDefault());
-    screenImg.addEventListener('contextmenu', (ev) => ev.preventDefault());
-    screenImg.addEventListener('touchmove', (ev) => {
-      if (dragMode) ev.preventDefault();
+    stage.addEventListener('dragstart', (ev) => ev.preventDefault());
+    stage.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    stage.addEventListener('touchstart', (ev) => {
+      if (isScreenReady()) ev.preventDefault();
     }, { passive: false });
-    screenImg.addEventListener('wheel', (ev) => {
+    stage.addEventListener('touchmove', (ev) => {
+      if (isScreenReady()) ev.preventDefault();
+    }, { passive: false });
+    stage.addEventListener('wheel', (ev) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const pt = toViewportCoords(ev.clientX, ev.clientY);
       if (!pt) return;
       ev.preventDefault();
       sendWs({ type: 'scroll', x: pt.x, y: pt.y, deltaX: ev.deltaX, deltaY: ev.deltaY });
     }, { passive: false });
+
+    function flushPendingMove(state) {
+      if (!state || !state.pendingPt) return;
+      const pt = state.pendingPt;
+      state.pendingPt = null;
+      state.lastSentAt = performance.now();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        sendWs({ type: 'pointerMove', x: pt.x, y: pt.y });
+      }
+    }
+
     function finishPointer(ev, cancelled) {
-      if (!activePointer || ev.pointerId !== activePointer.id) return;
+      if (!activePointer) return;
+      if (ev && ev.pointerId !== undefined && ev.pointerId !== activePointer.id) return;
       const state = activePointer;
       activePointer = null;
-      try { screenImg.releasePointerCapture(ev.pointerId); } catch {}
-      const pt = toViewportCoords(ev.clientX, ev.clientY) || { x: state.lastX, y: state.lastY };
-      const dx = ev.clientX - state.startX;
-      const dy = ev.clientY - state.startY;
-      if (state.mode === 'drag') {
+      if (state.moveTimer) {
+        clearTimeout(state.moveTimer);
+        state.moveTimer = null;
+      }
+      state.pendingPt = null;
+      try { stage.releasePointerCapture(state.id); } catch {}
+      const pt = (ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number'
+        ? toViewportCoords(ev.clientX, ev.clientY)
+        : null) || { x: state.lastX, y: state.lastY };
+      const dx = ev && typeof ev.clientX === 'number' ? ev.clientX - state.startX : 0;
+      const dy = ev && typeof ev.clientY === 'number' ? ev.clientY - state.startY : 0;
+      if (state.mode !== 'scroll') {
         lastTapWasTouch = state.type === 'touch';
-        if (!cancelled && Math.hypot(dx, dy) <= 12) {
-          showTapDot(ev.clientX, ev.clientY);
-        }
+        fadeTapDot(250);
         if (ws && ws.readyState === WebSocket.OPEN) {
-          sendWs({ type: 'pointerUp', x: pt.x, y: pt.y });
+          sendWs({ type: cancelled ? 'pointerCancel' : 'pointerUp', x: pt.x, y: pt.y });
         }
         return;
       }
@@ -390,24 +445,28 @@ export function renderAdminAppHtml(): string {
         return;
       }
       lastTapWasTouch = state.type === 'touch';
-      showTapDot(ev.clientX, ev.clientY);
+      if (ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+        positionTapDot(ev.clientX, ev.clientY);
+        fadeTapDot(350);
+      }
       sendWs({ type: 'tap', x: pt.x, y: pt.y });
     }
-    screenImg.addEventListener('pointerdown', (ev) => {
+
+    stage.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0 && ev.pointerType === 'mouse') return;
       if (activePointer) return;
       const pt = toViewportCoords(ev.clientX, ev.clientY);
       if (!pt) return;
-      if (dragMode) ev.preventDefault();
+      ev.preventDefault();
       if (ev.pointerType !== 'touch') {
         stage.focus({ preventScroll: true });
       }
-      if (dragMode) {
+      if (inputMode !== 'scroll') {
         if (!ws || ws.readyState !== WebSocket.OPEN) {
           setToast('Start the live browser first.');
           return;
         }
-        try { screenImg.setPointerCapture(ev.pointerId); } catch {}
+        try { stage.setPointerCapture(ev.pointerId); } catch {}
         activePointer = {
           id: ev.pointerId,
           startX: ev.clientX,
@@ -415,13 +474,17 @@ export function renderAdminAppHtml(): string {
           lastX: pt.x,
           lastY: pt.y,
           lastSentAt: performance.now(),
+          moveTimer: null,
+          pendingPt: null,
           type: ev.pointerType,
-          mode: 'drag',
+          mode: inputMode,
         };
         lastTapWasTouch = ev.pointerType === 'touch';
-        sendWs({ type: 'pointerDown', x: pt.x, y: pt.y });
+        positionTapDot(ev.clientX, ev.clientY);
+        sendWs({ type: 'pointerDown', x: pt.x, y: pt.y, pointerType: inputMode });
         return;
       }
+      try { stage.setPointerCapture(ev.pointerId); } catch {}
       activePointer = {
         id: ev.pointerId,
         startX: ev.clientX,
@@ -429,26 +492,47 @@ export function renderAdminAppHtml(): string {
         lastX: pt.x,
         lastY: pt.y,
         lastSentAt: 0,
+        moveTimer: null,
+        pendingPt: null,
         type: ev.pointerType,
         mode: 'scroll',
       };
     });
-    screenImg.addEventListener('pointermove', (ev) => {
+    window.addEventListener('pointermove', (ev) => {
       if (!activePointer || ev.pointerId !== activePointer.id) return;
-      if (activePointer.mode !== 'drag') return;
+      if (activePointer.mode === 'scroll') return;
       const pt = toViewportCoords(ev.clientX, ev.clientY);
       if (!pt) return;
       activePointer.lastX = pt.x;
       activePointer.lastY = pt.y;
+      positionTapDot(ev.clientX, ev.clientY);
       const now = performance.now();
-      if (now - activePointer.lastSentAt < MOVE_THROTTLE_MS) return;
-      activePointer.lastSentAt = now;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        sendWs({ type: 'pointerMove', x: pt.x, y: pt.y });
+      const elapsed = now - activePointer.lastSentAt;
+      if (elapsed >= MOVE_THROTTLE_MS && !activePointer.moveTimer) {
+        activePointer.pendingPt = null;
+        activePointer.lastSentAt = now;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          sendWs({ type: 'pointerMove', x: pt.x, y: pt.y });
+        }
+        return;
+      }
+      activePointer.pendingPt = pt;
+      if (!activePointer.moveTimer) {
+        const state = activePointer;
+        const delay = Math.max(5, MOVE_THROTTLE_MS - elapsed);
+        state.moveTimer = setTimeout(() => {
+          state.moveTimer = null;
+          if (activePointer === state) {
+            flushPendingMove(state);
+          }
+        }, delay);
       }
     });
-    screenImg.addEventListener('pointerup', (ev) => finishPointer(ev, false));
-    screenImg.addEventListener('pointercancel', (ev) => finishPointer(ev, true));
+    window.addEventListener('pointerup', (ev) => finishPointer(ev, false));
+    window.addEventListener('pointercancel', (ev) => finishPointer(ev, true));
+    window.addEventListener('blur', () => {
+      if (activePointer) finishPointer(null, true);
+    });
 
     const SPECIAL_KEYS = new Set([
       'Enter', 'Backspace', 'Tab', 'Escape',
@@ -508,8 +592,8 @@ export function renderAdminAppHtml(): string {
     });
     document.getElementById('keyEnterBtn').addEventListener('click', () => sendWs({ type: 'key', key: 'Enter' }));
     document.getElementById('keyBackspaceBtn').addEventListener('click', () => sendWs({ type: 'key', key: 'Backspace' }));
-    document.getElementById('scrollUpBtn').addEventListener('click', () => sendWs({ type: 'scroll', x: 200, y: 400, deltaX: 0, deltaY: -360 }));
-    document.getElementById('scrollDownBtn').addEventListener('click', () => sendWs({ type: 'scroll', x: 200, y: 400, deltaX: 0, deltaY: 360 }));
+    document.getElementById('scrollUpBtn').addEventListener('click', () => sendWs({ type: 'scroll', x: Math.round(viewportW / 2), y: Math.round(viewportH / 2), deltaX: 0, deltaY: -360 }));
+    document.getElementById('scrollDownBtn').addEventListener('click', () => sendWs({ type: 'scroll', x: Math.round(viewportW / 2), y: Math.round(viewportH / 2), deltaX: 0, deltaY: 360 }));
 
     document.getElementById('resumeBtn').addEventListener('click', async () => {
       setToast('Resuming sync…');

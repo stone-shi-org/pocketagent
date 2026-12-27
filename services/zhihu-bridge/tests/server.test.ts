@@ -52,7 +52,7 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
   let wsBaseUrl: string;
   let navigatedUrls: string[];
   let typedTexts: string[];
-  let pointerEvents: Array<[string, number, number]>;
+  let pointerEvents: Array<[string, number, number, string]>;
   let screenshotCount: number;
   let mediaImgKey: string;
   let mediaGifKey: string;
@@ -148,8 +148,8 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     });
 
     const fakeBrowser: ManagedBrowserInstance = {
-      viewportWidth: 412,
-      viewportHeight: 820,
+      viewportWidth: 1280,
+      viewportHeight: 800,
       getPage: () => {
         throw new Error('unused');
       },
@@ -164,14 +164,17 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
       reload: async () => undefined,
       goBack: async () => undefined,
       tap: async () => undefined,
-      pointerDown: async (x, y) => {
-        pointerEvents.push(['down', x, y]);
+      pointerDown: async (x, y, kind = 'mouse') => {
+        pointerEvents.push(['down', x, y, kind]);
       },
-      pointerMove: async (x, y) => {
-        pointerEvents.push(['move', x, y]);
+      pointerMove: async (x, y, kind = 'mouse') => {
+        pointerEvents.push(['move', x, y, kind]);
       },
-      pointerUp: async (x, y) => {
-        pointerEvents.push(['up', x, y]);
+      pointerUp: async (x, y, kind = 'mouse') => {
+        pointerEvents.push(['up', x, y, kind]);
+      },
+      pointerCancel: async (x, y, kind = 'mouse') => {
+        pointerEvents.push(['cancel', x, y, kind]);
       },
       isFocusedEditable: async () => true,
       scroll: async () => undefined,
@@ -184,8 +187,8 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
         screenshotCount += 1;
         return {
           data: Buffer.from('jpeg-bytes').toString('base64'),
-          width: 412,
-          height: 820,
+          width: 1280,
+          height: 800,
           timestamp: Date.now(),
         };
       },
@@ -524,17 +527,21 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     expect(loginRes.status).toBe(200);
     const cookiePair = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]!;
 
-    // Authenticated /auth HTML exposes drag mode toggle with valid inline script.
+    // Authenticated /auth HTML exposes desktop viewport and mouse/touch/scroll mode toggle.
     const authRes = await fetch(`${baseUrl}/auth`, { headers: { Cookie: cookiePair } });
     expect(authRes.status).toBe(200);
     const html = await authRes.text();
     expect(html).toContain('id="dragModeBtn"');
+    expect(html).toContain('Mode: Mouse');
+    expect(html).toContain('max-width: 1280px');
+    expect(html).toContain('pointer-events: none');
     const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1] ?? '');
     expect(scripts).toHaveLength(1);
     expect(() => new Function(scripts[0]!)).not.toThrow();
 
-    // Drag sequence: ignores stray move/up, flushes final move on pointerUp, skips editable,
-    // and only captures one fresh screenshot (plus the initial frame).
+    // Drag sequence: ignores stray move/up, defaults to mouse kind, supports touch kind,
+    // handles pointerCancel, flushes final move on pointerUp, skips editable after drag,
+    // and only captures fresh screenshots on completion/cancel (plus the initial frame).
     const editableEvents: boolean[] = [];
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(`${wsBaseUrl}/auth/ws`, {
@@ -553,10 +560,20 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
             ws.send(JSON.stringify({ type: 'pointerMove', x: 80, y: 102 }));
             ws.send(JSON.stringify({ type: 'pointerUp', x: 140, y: 102 }));
           } else if (frames === 2) {
-            // Short press/release counts as a tap and reports editable state.
-            ws.send(JSON.stringify({ type: 'pointerDown', x: 200, y: 200 }));
-            ws.send(JSON.stringify({ type: 'pointerUp', x: 202, y: 201 }));
+            // Explicit touch drag locks kind='touch' across move & up.
+            ws.send(JSON.stringify({ type: 'pointerDown', x: 40, y: 120, pointerType: 'touch' }));
+            ws.send(JSON.stringify({ type: 'pointerMove', x: 100, y: 120 }));
+            ws.send(JSON.stringify({ type: 'pointerUp', x: 160, y: 120 }));
           } else if (frames === 3) {
+            // Short press/release counts as a click and reports editable state.
+            ws.send(JSON.stringify({ type: 'pointerDown', x: 200, y: 200, pointerType: 'mouse' }));
+            ws.send(JSON.stringify({ type: 'pointerUp', x: 202, y: 201 }));
+          } else if (frames === 4) {
+            // Cancelled drag dispatches pointerCancel and skips editable.
+            ws.send(JSON.stringify({ type: 'pointerDown', x: 50, y: 150, pointerType: 'mouse' }));
+            ws.send(JSON.stringify({ type: 'pointerMove', x: 90, y: 150 }));
+            ws.send(JSON.stringify({ type: 'pointerCancel', x: 90, y: 150 }));
+          } else if (frames === 5) {
             ws.close();
           }
         }
@@ -566,18 +583,25 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     });
 
     expect(pointerEvents).toEqual([
-      ['down', 20, 100],
-      ['move', 80, 102],
-      ['move', 140, 102],
-      ['up', 140, 102],
-      ['down', 200, 200],
-      ['move', 202, 201],
-      ['up', 202, 201],
+      ['down', 20, 100, 'mouse'],
+      ['move', 80, 102, 'mouse'],
+      ['move', 140, 102, 'mouse'],
+      ['up', 140, 102, 'mouse'],
+      ['down', 40, 120, 'touch'],
+      ['move', 100, 120, 'touch'],
+      ['move', 160, 120, 'touch'],
+      ['up', 160, 120, 'touch'],
+      ['down', 200, 200, 'mouse'],
+      ['move', 202, 201, 'mouse'],
+      ['up', 202, 201, 'mouse'],
+      ['down', 50, 150, 'mouse'],
+      ['move', 90, 150, 'mouse'],
+      ['cancel', 90, 150, 'mouse'],
     ]);
-    expect(screenshotCount).toBe(3);
+    expect(screenshotCount).toBe(5);
     expect(editableEvents).toEqual([true]);
 
-    // Disconnect mid-drag releases the held pointer at its last known position.
+    // Disconnect mid-drag cancels the held pointer at its last known position and kind.
     pointerEvents = [];
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(`${wsBaseUrl}/auth/ws`, {
@@ -586,7 +610,7 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
         if (msg.type === 'frame') {
-          ws.send(JSON.stringify({ type: 'pointerDown', x: 30, y: 50 }));
+          ws.send(JSON.stringify({ type: 'pointerDown', x: 30, y: 50, pointerType: 'touch' }));
           ws.send(JSON.stringify({ type: 'pointerMove', x: 75, y: 55 }));
           setTimeout(() => ws.close(), 25);
         }
@@ -595,9 +619,9 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
       ws.once('error', reject);
     });
     expect(pointerEvents).toEqual([
-      ['down', 30, 50],
-      ['move', 75, 55],
-      ['up', 75, 55],
+      ['down', 30, 50, 'touch'],
+      ['move', 75, 55, 'touch'],
+      ['cancel', 75, 55, 'touch'],
     ]);
   });
 
