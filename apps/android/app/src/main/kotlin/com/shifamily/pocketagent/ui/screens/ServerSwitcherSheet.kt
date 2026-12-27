@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.os.Build
+import com.shifamily.pocketagent.audio.SpokenCueUiState
 import com.shifamily.pocketagent.core.LiveConnectionStatus
 import com.shifamily.pocketagent.core.LiveConnectionUiState
 import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
@@ -92,12 +93,15 @@ fun ServerSwitcherSheet(
     layoutPostureLabel: String? = null,
     appSearchEnabled: Boolean = false,
     keepAwakeState: KeepAwakeUiState = KeepAwakeUiState(),
+    spokenCueState: SpokenCueUiState = SpokenCueUiState(),
     offlineNotesState: OfflineNotesUiState = OfflineNotesUiState(),
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenCommandPalette: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
     onToggleKeepAwake: (Boolean) -> Unit = {},
+    onToggleSpokenCues: (Boolean) -> Unit = {},
+    onToggleSpokenCuesWhileLocked: (Boolean) -> Unit = {},
     onToggleOfflineNotes: (Boolean) -> Unit = {},
     onOpenOfflineReader: (() -> Unit)? = null,
     onClearOfflineNotes: () -> Unit = {},
@@ -534,6 +538,107 @@ fun ServerSwitcherSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            SectionHeader("Voice & Headphones")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Announce Status on Headphones",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Speaks strictly generic cues (\"Agent finished\", \"Approval needed\", \"Build failed\", \"Build passed\") with optional host label only on connected wired or Bluetooth headphones when no voice session is active. Never reads prompts, commands, diffs, file paths, or secrets.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = spokenCueState.isEnabled,
+                            onCheckedChange = { requested -> onToggleSpokenCues(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.spokenCuesToggle")
+                                .semantics { contentDescription = "Announce Status on Headphones" },
+                        )
+                    }
+
+                    if (spokenCueState.isEnabled) {
+                        HorizontalDivider(color = PocketColors.Border)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Allow Cues While App Locked",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = PocketColors.Text,
+                                )
+                                Text(
+                                    text = "Off by default. When enabled, generic headphone cues still play while PocketAgent App Lock is engaged.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PocketColors.TextDim,
+                                )
+                            }
+                            Switch(
+                                checked = spokenCueState.allowWhileLocked,
+                                onCheckedChange = { requested -> onToggleSpokenCuesWhileLocked(requested) },
+                                enabled = !appLockState.isLocked,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = PocketColors.OnAccent,
+                                    checkedTrackColor = PocketColors.Accent,
+                                ),
+                                modifier = Modifier
+                                    .testTag("switcher.spokenCuesLockedToggle")
+                                    .semantics { contentDescription = "Allow Cues While App Locked" },
+                            )
+                        }
+                        Text(
+                            text = if (spokenCueState.hasHeadphoneRoute) {
+                                "Headphones connected · Ready to duck & announce"
+                            } else {
+                                "Waiting for wired or Bluetooth headphones (never speaks over built-in speaker)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (spokenCueState.hasHeadphoneRoute) PocketColors.Ok else PocketColors.TextDim,
+                            modifier = Modifier.testTag("switcher.spokenCuesRouteStatus"),
+                        )
                     }
                 }
             }

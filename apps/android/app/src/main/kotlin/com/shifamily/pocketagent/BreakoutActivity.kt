@@ -79,12 +79,16 @@ import com.shifamily.pocketagent.core.DropEligibilityPolicy
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.NativeApprovalBannerDecision
+import com.shifamily.pocketagent.core.NativeChromeActionKind
+import com.shifamily.pocketagent.core.NativeChromeActionPayload
+import com.shifamily.pocketagent.core.NativeChromeActionSource
 import com.shifamily.pocketagent.core.NativeDockStateMachine
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
+import com.shifamily.pocketagent.core.NativeThemeSurfaceKind
 import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
@@ -96,7 +100,10 @@ import com.shifamily.pocketagent.core.QuickLookResultPayload
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
+import com.shifamily.pocketagent.core.SpokenCuePolicy
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
+import com.shifamily.pocketagent.core.ThemeSurfacePayload
+import com.shifamily.pocketagent.core.ThemeSurfaceRgb
 import com.shifamily.pocketagent.core.URLRoutingPolicy
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.core.WindowTitlePayload
@@ -137,6 +144,7 @@ import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
 import com.shifamily.pocketagent.ui.theme.applyWindowTaskTitle
+import com.shifamily.pocketagent.ui.voice.VoiceModeScreen
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
@@ -375,13 +383,6 @@ private fun BreakoutShellScreen(
     val appSearchState by app.appSearchIndexManager.uiState.collectAsState()
     val offlineNotesState by app.offlineNotesCoordinator.uiState.collectAsState()
     val storeSnapshot by app.serverStore.state.collectAsState()
-    val latestHasNativeModal by rememberUpdatedState(
-        activeInkRequest != null ||
-            activeQuickLookRequest != null ||
-            showingShortcutHud ||
-            showingCommandPalette ||
-            showingOfflineReader,
-    )
 
     val documentScannerLauncher = rememberDocumentScannerLauncher(
         activity = activity,
@@ -397,6 +398,7 @@ private fun BreakoutShellScreen(
             initialLargeScreen = layoutProfile.supportsMultiWindow,
             isPresentedAsSheet = true,
             initialLocked = app.appLockManager.isLocked,
+            keepAwakeManager = app.keepAwakeManager,
             onVoiceNowPlayingChanged = { snapshot ->
                 app.audioFocusManager.updateNowPlaying(windowInstanceId, snapshot)
             },
@@ -407,8 +409,24 @@ private fun BreakoutShellScreen(
                     view = webControllerRef?.webView,
                 )
             },
+            onVoiceModeHaptic = { style ->
+                app.hapticsManager.trigger(
+                    style = style,
+                    isLocked = app.appLockManager.isLocked,
+                    view = webControllerRef?.webView,
+                )
+            },
         )
     }
+
+    val latestHasNativeModal by rememberUpdatedState(
+        activeInkRequest != null ||
+            activeQuickLookRequest != null ||
+            showingShortcutHud ||
+            showingCommandPalette ||
+            showingOfflineReader ||
+            chromeStore.isVoiceModePresented,
+    )
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -624,6 +642,7 @@ private fun BreakoutShellScreen(
                 when (message) {
                     is BridgeMessage.SetAuthenticated -> {
                         chromeStore.setAuthenticated(message.authenticated)
+                        app.spokenCueService.setAuthenticated(message.authenticated)
                         windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
                         if (message.authenticated) {
                             app.appSearchIndexManager.handleLogin(profile, isLocked = app.appLockManager.isLocked)
@@ -765,6 +784,23 @@ private fun BreakoutShellScreen(
 
                     is BridgeMessage.SyncVoiceState -> {
                         chromeStore.applyVoiceState(message.payload)
+                    }
+
+                    is BridgeMessage.OpenVoiceMode -> {
+                        if (!app.appLockManager.isLocked) {
+                            showingShortcutHud = false
+                            showingCommandPalette = false
+                            showingOfflineReader = false
+                            chromeStore.openVoiceMode(
+                                mode = message.request.mode,
+                                hostLabel = message.request.hostLabel
+                                    ?: SpokenCuePolicy.validateHostLabel(profile.name),
+                            )
+                        }
+                    }
+
+                    is BridgeMessage.AnnounceStatusCue -> {
+                        app.spokenCueService.announce(message.request)
                     }
 
                     is BridgeMessage.SetAudioActive -> {
@@ -912,7 +948,8 @@ private fun BreakoutShellScreen(
                         activeQuickLookRequest != null ||
                         showingShortcutHud ||
                         showingCommandPalette ||
-                        showingOfflineReader
+                        showingOfflineReader ||
+                        chromeStore.isVoiceModePresented
                 },
                 isShowingShortcutHud = { showingShortcutHud },
                 dismissShortcutHud = { showingShortcutHud = false },
@@ -922,6 +959,7 @@ private fun BreakoutShellScreen(
             onActivityHooksReady(null)
             onControllerReady(null)
             toastPresenter.dismiss()
+            chromeStore.releaseVoiceModeKeepAwakeLease()
             app.keepAwakeManager.releaseWebOwner(windowInstanceId)
             app.audioFocusManager.unregisterRemoteCommandHandler(windowInstanceId)
             app.audioFocusManager.releaseInstance(windowInstanceId)
@@ -1028,6 +1066,7 @@ private fun BreakoutShellScreen(
         showingShortcutHud,
         showingCommandPalette,
         showingOfflineReader,
+        chromeStore.isVoiceModePresented,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         breakoutOriginGuard,
@@ -1040,7 +1079,8 @@ private fun BreakoutShellScreen(
                 activeQuickLookRequest != null ||
                 showingShortcutHud ||
                 showingCommandPalette ||
-                showingOfflineReader,
+                showingOfflineReader ||
+                chromeStore.isVoiceModePresented,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -1054,6 +1094,7 @@ private fun BreakoutShellScreen(
         showingShortcutHud,
         showingCommandPalette,
         showingOfflineReader,
+        chromeStore.isVoiceModePresented,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         breakoutOriginGuard,
@@ -1066,7 +1107,8 @@ private fun BreakoutShellScreen(
                 activeQuickLookRequest != null ||
                 showingShortcutHud ||
                 showingCommandPalette ||
-                showingOfflineReader,
+                showingOfflineReader ||
+                chromeStore.isVoiceModePresented,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
             originGuard = breakoutOriginGuard,
@@ -1083,13 +1125,26 @@ private fun BreakoutShellScreen(
     )
 
     val reducedMotion = rememberReducedMotionEnabled()
-    val effectiveSurface = remember(appLockState.isLocked, shellState.loadError, shellState.themeSurface) {
-        ShellSurfacePolicy.effectiveThemeSurface(
-            hasActiveProfile = true,
-            isLocked = appLockState.isLocked,
-            hasLoadError = shellState.loadError != null,
-            requested = shellState.themeSurface,
-        )
+    val effectiveSurface = remember(
+        appLockState.isLocked,
+        shellState.loadError,
+        shellState.themeSurface,
+        chromeStore.isVoiceModePresented,
+    ) {
+        if (chromeStore.isVoiceModePresented && !appLockState.isLocked) {
+            ThemeSurfacePayload(
+                surface = NativeThemeSurfaceKind.DARK,
+                backgroundHex = "#0a0f1c",
+                rgb = ThemeSurfaceRgb(10, 15, 28),
+            )
+        } else {
+            ShellSurfacePolicy.effectiveThemeSurface(
+                hasActiveProfile = true,
+                isLocked = appLockState.isLocked,
+                hasLoadError = shellState.loadError != null,
+                requested = shellState.themeSurface,
+            )
+        }
     }
 
     SystemBarSurfaceSyncEffect(
@@ -1121,7 +1176,8 @@ private fun BreakoutShellScreen(
                     activeQuickLookRequest != null ||
                     showingShortcutHud ||
                     showingCommandPalette ||
-                    showingOfflineReader
+                    showingOfflineReader ||
+                    chromeStore.isVoiceModePresented
                 ) {
                     false
                 } else {
@@ -1389,7 +1445,12 @@ private fun BreakoutShellScreen(
                                         ?.let { controller.dispatchNativeChromeAction(it) }
                                 },
                                 onToggleExpanded = {
-                                    chromeStore.setVoiceExpanded(!chromeStore.isVoiceExpanded)
+                                    if (!app.appLockManager.isLocked) {
+                                        chromeStore.openVoiceMode(
+                                            mode = chromeStore.voice.voice.mode,
+                                            hostLabel = SpokenCuePolicy.validateHostLabel(profile.name),
+                                        )
+                                    }
                                 },
                                 onHaptic = triggerChromeHaptic,
                             )
@@ -1509,6 +1570,7 @@ private fun BreakoutShellScreen(
                 hasOfflineNotes = offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0,
                 isLocked = appLockState.isLocked,
                 isDarkSurface = effectiveSurface.prefersLightStatusBarContent,
+                audioFocusManager = app.audioFocusManager,
                 onSelectItem = { item, openInNewWindow ->
                     handleCommandPaletteSelection(item, openInNewWindow)
                 },
@@ -1537,6 +1599,56 @@ private fun BreakoutShellScreen(
                     )
                 },
                 onDismiss = { showingOfflineReader = false },
+            )
+        }
+
+        if (chromeStore.isVoiceModePresented && !appLockState.isLocked) {
+            VoiceModeScreen(
+                state = chromeStore.voiceMode,
+                windowWidthDp = layoutProfile.windowWidthDp,
+                reducedMotion = reducedMotion,
+                onPrimaryTap = {
+                    chromeStore.voiceMode.actionForPrimaryTap(isLocked = app.appLockManager.isLocked)
+                        ?.let { controller.dispatchNativeChromeAction(it) }
+                },
+                onToggleMute = {
+                    chromeStore.voiceMode.actionForToggleMute(isLocked = app.appLockManager.isLocked)
+                        ?.let { controller.dispatchNativeChromeAction(it) }
+                },
+                onEnd = {
+                    val stopAction = chromeStore.endVoiceModeSession()
+                    if (stopAction != null) {
+                        controller.dispatchNativeChromeAction(stopAction)
+                    } else {
+                        controller.dispatchNativeChromeAction(
+                            NativeChromeActionPayload(
+                                action = NativeChromeActionKind.VOICE_MODE_CLOSE,
+                                source = NativeChromeActionSource.VOICE_MODE,
+                            ),
+                        )
+                    }
+                },
+                onMinimize = {
+                    chromeStore.dismissVoiceMode()
+                    controller.dispatchNativeChromeAction(
+                        NativeChromeActionPayload(
+                            action = NativeChromeActionKind.VOICE_MODE_CLOSE,
+                            source = NativeChromeActionSource.VOICE_MODE,
+                        ),
+                    )
+                },
+                onOpenApprovals = {
+                    chromeStore.dismissVoiceMode()
+                    val hash = if (profile.kind == ServerKind.HUB) "#/hub/agents" else "#/agents"
+                    webControllerRef?.dispatchNavigateEvent(route = hash)
+                },
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
             )
         }
 

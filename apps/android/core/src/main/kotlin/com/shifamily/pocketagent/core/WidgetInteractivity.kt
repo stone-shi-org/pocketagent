@@ -98,6 +98,8 @@ object WidgetDeepLinks {
 
     fun voiceUri(hostId: String? = null): String = buildUri("voice", hostId)
 
+    fun voiceModeUri(hostId: String? = null): String = buildUri("voice-mode", hostId)
+
     fun agentsUri(hostId: String? = null): String = buildUri("agents", hostId)
 
     fun dailyNoteUri(hostId: String? = null): String = buildUri("daily-note", hostId)

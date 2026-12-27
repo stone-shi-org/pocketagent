@@ -129,6 +129,12 @@
     'clear-captions',
   ]);
   const VOICE_CAPTION_ROLES = new Set(['user', 'assistant']);
+  const SPOKEN_CUE_KINDS = new Set([
+    'agent-finished',
+    'approval-needed',
+    'build-failed',
+    'build-passed',
+  ]);
   const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
   const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
   const SPOTLIGHT_MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -774,6 +780,41 @@
             }
           }
           payload.caption = captionObj;
+        }
+      }
+      post(payload);
+    },
+    openVoiceMode: function openVoiceMode(options) {
+      if (!capabilities.voiceMode) return;
+      if (!isOnAllowedMainFrame()) return;
+      const opts = options && typeof options === 'object' ? options : {};
+      const payload = { type: 'openVoiceMode' };
+      if (typeof opts.mode === 'string' && VOICE_MODES.has(opts.mode)) {
+        payload.mode = opts.mode;
+      }
+      if (typeof opts.hostLabel === 'string') {
+        const cleanHost = truncateSafeUnicode(
+          opts.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          40
+        ).trim();
+        if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
+          payload.hostLabel = cleanHost;
+        }
+      }
+      post(payload);
+    },
+    announceStatusCue: function announceStatusCue(input) {
+      if (!capabilities.spokenCues || !input || typeof input !== 'object') return;
+      if (typeof input.kind !== 'string' || !SPOKEN_CUE_KINDS.has(input.kind)) return;
+      if (!isOnAllowedMainFrame()) return;
+      const payload = { type: 'announceStatusCue', kind: input.kind };
+      if (typeof input.hostLabel === 'string') {
+        const cleanHost = truncateSafeUnicode(
+          input.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          40
+        ).trim();
+        if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
+          payload.hostLabel = cleanHost;
         }
       }
       post(payload);

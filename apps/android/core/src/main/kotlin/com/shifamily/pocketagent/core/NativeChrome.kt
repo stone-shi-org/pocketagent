@@ -122,13 +122,16 @@ enum class NativeVoiceMode(
 }
 
 /** Closed enum of voice session phases optionally reported in `syncVoiceState`. */
-enum class NativeVoicePhase(val wireValue: String) {
-    IDLE("idle"),
-    CONNECTING("connecting"),
-    LISTENING("listening"),
-    THINKING("thinking"),
-    SPEAKING("speaking"),
-    RECONNECTING("reconnecting");
+enum class NativeVoicePhase(
+    val wireValue: String,
+    val displayLabel: String,
+) {
+    IDLE("idle", "Ready"),
+    CONNECTING("connecting", "Connecting…"),
+    LISTENING("listening", "Listening"),
+    THINKING("thinking", "Thinking…"),
+    SPEAKING("speaking", "Speaking"),
+    RECONNECTING("reconnecting", "Reconnecting…");
 
     companion object {
         fun fromWire(value: String?): NativeVoicePhase? =
@@ -150,9 +153,12 @@ enum class NativeVoiceTurnEvent(val wireValue: String) {
 }
 
 /** Closed enum of speaker roles for optional in-memory voice caption updates. */
-enum class NativeVoiceCaptionRole(val wireValue: String) {
-    USER("user"),
-    ASSISTANT("assistant");
+enum class NativeVoiceCaptionRole(
+    val wireValue: String,
+    val displayLabel: String,
+) {
+    USER("user", "You"),
+    ASSISTANT("assistant", "Assistant");
 
     companion object {
         fun fromWire(value: String?): NativeVoiceCaptionRole? =

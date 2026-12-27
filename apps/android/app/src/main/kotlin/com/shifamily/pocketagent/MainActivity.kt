@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
                     store = app.serverStore,
                     appLockManager = app.appLockManager,
                     audioFocusManager = app.audioFocusManager,
+                    spokenCueService = app.spokenCueService,
                     localNotificationManager = app.localNotificationManager,
                     liveUpdateNotificationManager = app.liveUpdateNotificationManager,
                     nativePushCoordinator = app.nativePushCoordinator,

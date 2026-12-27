@@ -552,6 +552,26 @@ class PocketWebViewController(
             return true
         }
         if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+        if (isCodePath(currentUrl) && route == null && action == "voice-mode") {
+            val baseProfile = activeProfile
+            if (baseProfile != null) {
+                pendingNavigateRequest = PendingNavigateRequest(
+                    expectedProfileId = expectedProfileId ?: baseProfile.id,
+                    route = null,
+                    action = action,
+                    notificationTag = notificationTag,
+                )
+                val targetUrl = com.shifamily.pocketagent.core.DeepLinkRouter.buildUrl(
+                    baseProfile.urlString,
+                    "#/",
+                )
+                if (targetUrl != null) {
+                    loadSameOriginUrl(targetUrl)
+                    return true
+                }
+            }
+            return false
+        }
         pendingNavigateRequest = null
         return evaluateNavigateEventJs(
             guard = guard,
@@ -1287,7 +1307,7 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase4C(
+            capabilities = BridgeCapabilities.forAndroidPhase5A(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
@@ -1299,6 +1319,8 @@ class PocketWebViewController(
                 supportsCommandPalette = true,
                 supportsNativeDrop = true,
                 supportsOfflineNotes = true,
+                supportsVoiceMode = true,
+                supportsSpokenCues = true,
             ),
         )
 

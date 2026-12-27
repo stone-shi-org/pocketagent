@@ -181,6 +181,41 @@ data class BridgeCapabilities(
             nativeDrop = supportsNativeDrop,
             offlineNotes = supportsOfflineNotes,
         )
+
+        /**
+         * Capabilities active in Android Phase 5A (PA-383): adds full-screen native Voice Mode
+         * (`voiceMode = true`) and opt-in headphone spoken status cues (`spokenCues = true`).
+         */
+        fun forAndroidPhase5A(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+            supportsDocumentScanner: Boolean = true,
+            supportsSpotlight: Boolean = true,
+            supportsQuickLook: Boolean = true,
+            supportsCommandPalette: Boolean = true,
+            supportsNativeDrop: Boolean = true,
+            supportsOfflineNotes: Boolean = true,
+            supportsVoiceMode: Boolean = true,
+            supportsSpokenCues: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase4C(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+            supportsNativeChrome = supportsNativeChrome,
+            supportsDocumentScanner = supportsDocumentScanner,
+            supportsSpotlight = supportsSpotlight,
+            supportsQuickLook = supportsQuickLook,
+            supportsCommandPalette = supportsCommandPalette,
+            supportsNativeDrop = supportsNativeDrop,
+            supportsOfflineNotes = supportsOfflineNotes,
+        ).copy(
+            voiceMode = supportsVoiceMode,
+            spokenCues = supportsSpokenCues,
+        )
     }
 }
 
@@ -260,6 +295,8 @@ enum class BridgeMessageKind(val wireType: String) {
     OPEN_QUICK_LOOK("openQuickLook"),
     SYNC_COMMAND_PALETTE_INDEX("syncCommandPaletteIndex"),
     SYNC_OFFLINE_NOTE("syncOfflineNote"),
+    OPEN_VOICE_MODE("openVoiceMode"),
+    ANNOUNCE_STATUS_CUE("announceStatusCue"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -360,6 +397,14 @@ sealed class BridgeMessage {
 
     data class SyncOfflineNote(val request: OfflineNoteSyncRequest) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_OFFLINE_NOTE
+    }
+
+    data class OpenVoiceMode(val request: VoiceModeOpenRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_VOICE_MODE
+    }
+
+    data class AnnounceStatusCue(val request: SpokenCueRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.ANNOUNCE_STATUS_CUE
     }
 }
 
@@ -864,6 +909,26 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.SyncOfflineNote(OfflineNoteRequestValidator.decode(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.OPEN_VOICE_MODE.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.OpenVoiceMode(VoiceModeValidator.decodeOpenVoiceMode(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.ANNOUNCE_STATUS_CUE.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.AnnounceStatusCue(SpokenCueRequestValidator.decode(obj)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

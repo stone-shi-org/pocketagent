@@ -16,6 +16,16 @@
     <!-- Optional camera hardware for Native Quick Capture; app remains installable on devices without cameras. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!-- PA-383: Package visibility for Android 13+ on-device SpeechRecognizer and TextToSpeech engines. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:name=".PocketAgentApplication"
         android:allowBackup="false"
@@ -145,7 +155,7 @@
             </intent-filter>
         </service>
 
-        <!-- PA-380: Quick Settings Tile opening Voice Assist (`pocketagent://voice`, deferred under App Lock). -->
+        <!-- PA-380 / PA-383: Quick Settings Tile opening full-screen Voice Mode (`pocketagent://voice-mode`, deferred under App Lock). -->
         <service
             android:name=".tiles.VoiceAssistTileService"
             android:exported="true"

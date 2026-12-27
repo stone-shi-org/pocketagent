@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.audio.SpokenCueService
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.capture.NativeQuickCaptureSheet
@@ -88,6 +89,9 @@ import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.NativeApprovalBannerDecision
+import com.shifamily.pocketagent.core.NativeChromeActionKind
+import com.shifamily.pocketagent.core.NativeChromeActionPayload
+import com.shifamily.pocketagent.core.NativeChromeActionSource
 import com.shifamily.pocketagent.core.NativeDockStateMachine
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkCancelReason
@@ -95,8 +99,10 @@ import com.shifamily.pocketagent.core.NativeInkDeviceSupportPolicy
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeNotificationKind
+import com.shifamily.pocketagent.core.NativeThemeSurfaceKind
 import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
+import com.shifamily.pocketagent.core.NativeVoiceMode
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
@@ -110,9 +116,13 @@ import com.shifamily.pocketagent.core.QuickLookResultPayload
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
+import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
+import com.shifamily.pocketagent.core.SpokenCuePolicy
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
+import com.shifamily.pocketagent.core.ThemeSurfacePayload
+import com.shifamily.pocketagent.core.ThemeSurfaceRgb
 import com.shifamily.pocketagent.core.URLRoutingPolicy
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.core.WindowTitlePayload
@@ -151,6 +161,7 @@ import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
+import com.shifamily.pocketagent.ui.voice.VoiceModeScreen
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.webview.PocketWebViewController
@@ -182,6 +193,9 @@ fun RootShellScreen(
     store: ServerStore,
     appLockManager: AppLockManager,
     audioFocusManager: AudioFocusManager,
+    spokenCueService: SpokenCueService = remember(activity, audioFocusManager) {
+        SpokenCueService(activity, audioFocusManager)
+    },
     localNotificationManager: LocalNotificationManager,
     liveUpdateNotificationManager: LiveUpdateNotificationManager,
     nativePushCoordinator: NativePushCoordinator,
@@ -215,6 +229,7 @@ fun RootShellScreen(
     val appLockState by appLockManager.uiState.collectAsState()
     val appSearchState by appSearchIndexManager.uiState.collectAsState()
     val keepAwakeState by keepAwakeManager.uiState.collectAsState()
+    val spokenCueState by spokenCueService.uiState.collectAsState()
     val offlineNotesState by offlineNotesCoordinator.uiState.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
@@ -268,12 +283,13 @@ fun RootShellScreen(
         },
     )
 
-    val chromeStore = remember(windowInstanceId) {
+    val chromeStore = remember(windowInstanceId, keepAwakeManager) {
         NativeChromeStore(
             initialLayoutMode = NativeDockStateMachine.resolveLayoutMode(layoutProfile),
             initialLargeScreen = layoutProfile.supportsMultiWindow,
             isPresentedAsSheet = false,
             initialLocked = appLockManager.isLocked,
+            keepAwakeManager = keepAwakeManager,
             onDockInsetVisibilityChanged = { visible ->
                 webControllerRef?.syncNativeDockVisibilityAttribute(visible)
             },
@@ -283,6 +299,13 @@ fun RootShellScreen(
             onWarningHaptic = {
                 hapticsManager.trigger(
                     style = NativeHapticStyle.WARNING,
+                    isLocked = appLockManager.isLocked,
+                    view = webControllerRef?.webView,
+                )
+            },
+            onVoiceModeHaptic = { style ->
+                hapticsManager.trigger(
+                    style = style,
                     isLocked = appLockManager.isLocked,
                     view = webControllerRef?.webView,
                 )
@@ -306,6 +329,7 @@ fun RootShellScreen(
         showingCommandPalette ||
         showingOfflineReader ||
         showingQuickCapture ||
+        chromeStore.isVoiceModePresented ||
         inAppSheetUrl != null ||
         activeInkRequest != null ||
         activeQuickLookRequest != null
@@ -459,6 +483,40 @@ fun RootShellScreen(
         }
     }
 
+    fun openVoiceModeOverlay(
+        profile: ServerProfile?,
+        mode: NativeVoiceMode? = null,
+        hostLabel: String? = null,
+        hostId: String? = null,
+        triggerWebStart: Boolean,
+    ) {
+        if (!AppLockPolicy.allowsVoiceModePresentation(isLocked = appLockManager.isLocked)) return
+        val active = profile ?: return
+        showingSwitcher = false
+        showingShortcutHud = false
+        showingCommandPalette = false
+        showingOfflineReader = false
+        showingQuickCapture = false
+        onboardingMode = null
+        inAppSheetUrl = null
+        val effectiveHost = hostLabel ?: SpokenCuePolicy.validateHostLabel(active.name)
+        val opened = chromeStore.openVoiceMode(
+            mode = mode ?: chromeStore.voice.voice.mode,
+            hostLabel = effectiveHost,
+        )
+        if (!opened || !triggerWebStart) return
+        val resolved = DeepLinkRouter.resolve(
+            action = QuickAction.VOICE_MODE,
+            context = lastRouteStore.contextFor(active),
+            hostId = hostId,
+        )
+        dispatchResolvedRoute(
+            hashRoute = resolved.hashRoute,
+            action = DeepLinkAction.VOICE_MODE,
+            prefersAdjacentWindow = false,
+        )
+    }
+
     fun handleDeepLinkNow(link: PocketAgentDeepLink) {
         when (link) {
             PocketAgentDeepLink.OpenSwitcher -> {
@@ -510,6 +568,14 @@ fun RootShellScreen(
                         quickCaptureInitialHostId = link.hostId
                         showingQuickCapture = true
                     }
+                    return
+                }
+                if (link is PocketAgentDeepLink.RunQuickAction && link.action == QuickAction.VOICE_MODE) {
+                    openVoiceModeOverlay(
+                        profile = latestActiveProfile,
+                        hostId = link.hostId,
+                        triggerWebStart = true,
+                    )
                     return
                 }
                 val profile = latestActiveProfile ?: return
@@ -770,6 +836,7 @@ fun RootShellScreen(
                 when (message) {
                     is BridgeMessage.SetAuthenticated -> {
                         chromeStore.setAuthenticated(message.authenticated)
+                        spokenCueService.setAuthenticated(message.authenticated)
                         windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
                         nativePushCoordinator.setAuthenticated(
                             authenticated = message.authenticated,
@@ -946,6 +1013,19 @@ fun RootShellScreen(
                         chromeStore.applyVoiceState(message.payload)
                     }
 
+                    is BridgeMessage.OpenVoiceMode -> {
+                        openVoiceModeOverlay(
+                            profile = latestActiveProfile,
+                            mode = message.request.mode,
+                            hostLabel = message.request.hostLabel,
+                            triggerWebStart = false,
+                        )
+                    }
+
+                    is BridgeMessage.AnnounceStatusCue -> {
+                        spokenCueService.announce(message.request)
+                    }
+
                     is BridgeMessage.SyncLiveActivity -> {
                         liveUpdateNotificationManager.onBridgeSync(
                             request = message.request,
@@ -1097,6 +1177,7 @@ fun RootShellScreen(
                         showingCommandPalette ||
                         showingOfflineReader ||
                         showingQuickCapture ||
+                        chromeStore.isVoiceModePresented ||
                         inAppSheetUrl != null ||
                         activeInkRequest != null ||
                         activeQuickLookRequest != null
@@ -1109,6 +1190,7 @@ fun RootShellScreen(
             onActivityHooksReady(null)
             onControllerReady(null)
             toastPresenter.dismiss()
+            chromeStore.releaseVoiceModeKeepAwakeLease()
             keepAwakeManager.releaseWebOwner(windowInstanceId)
             audioFocusManager.unregisterRemoteCommandHandler(windowInstanceId)
             audioFocusManager.releaseInstance(windowInstanceId)
@@ -1186,6 +1268,7 @@ fun RootShellScreen(
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
+            spokenCueService.handleServerSwitched()
             liveUpdateNotificationManager.clearAll()
             widgetCoordinator.onServerSwitchedOrCleared()
             watchDataLayerBridge?.handleServerSwitched(
@@ -1306,6 +1389,7 @@ fun RootShellScreen(
         showingCommandPalette ||
         showingOfflineReader ||
         showingQuickCapture ||
+        chromeStore.isVoiceModePresented ||
         inAppSheetUrl != null ||
         activeInkRequest != null ||
         activeQuickLookRequest != null
@@ -1365,13 +1449,22 @@ fun RootShellScreen(
         appLockState.isLocked,
         shellState.loadError,
         shellState.themeSurface,
+        chromeStore.isVoiceModePresented,
     ) {
-        ShellSurfacePolicy.effectiveThemeSurface(
-            hasActiveProfile = activeProfile != null,
-            isLocked = appLockState.isLocked,
-            hasLoadError = shellState.loadError != null,
-            requested = shellState.themeSurface,
-        )
+        if (chromeStore.isVoiceModePresented && !appLockState.isLocked) {
+            ThemeSurfacePayload(
+                surface = NativeThemeSurfaceKind.DARK,
+                backgroundHex = "#0a0f1c",
+                rgb = ThemeSurfaceRgb(10, 15, 28),
+            )
+        } else {
+            ShellSurfacePolicy.effectiveThemeSurface(
+                hasActiveProfile = activeProfile != null,
+                isLocked = appLockState.isLocked,
+                hasLoadError = shellState.loadError != null,
+                requested = shellState.themeSurface,
+            )
+        }
     }
 
     SystemBarSurfaceSyncEffect(
@@ -1455,13 +1548,10 @@ fun RootShellScreen(
                 }
             }
             val handleDockVoiceTap: () -> Unit = {
-                if (chromeStore.isVoiceHudVisible) {
-                    chromeStore.setVoiceExpanded(!chromeStore.isVoiceExpanded)
-                } else {
-                    chromeStore.dock.actionForVoiceTap()?.let { action ->
-                        controller.dispatchNativeChromeAction(action)
-                    }
-                }
+                openVoiceModeOverlay(
+                    profile = activeProfile,
+                    triggerWebStart = !chromeStore.voice.voice.active,
+                )
             }
             val handleDockQuickCaptureTap: () -> Unit = {
                 if (!appLockManager.isLocked) {
@@ -1786,7 +1876,10 @@ fun RootShellScreen(
                                                 ?.let { controller.dispatchNativeChromeAction(it) }
                                         },
                                         onToggleExpanded = {
-                                            chromeStore.setVoiceExpanded(!chromeStore.isVoiceExpanded)
+                                            openVoiceModeOverlay(
+                                                profile = activeProfile,
+                                                triggerWebStart = false,
+                                            )
                                         },
                                         onHaptic = triggerChromeHaptic,
                                     )
@@ -1882,6 +1975,18 @@ fun RootShellScreen(
                         audioFocusManager.setWebVoiceActive("sheet-$windowInstanceId", message.active)
                     }
                 },
+                onOpenVoiceMode = { req ->
+                    inAppSheetUrl = null
+                    openVoiceModeOverlay(
+                        profile = activeProfile,
+                        mode = req.mode,
+                        hostLabel = req.hostLabel,
+                        triggerWebStart = false,
+                    )
+                },
+                onAnnounceStatusCue = { req ->
+                    spokenCueService.announce(req)
+                },
                 onDeepLink = { link ->
                     inAppSheetUrl = null
                     routeIncomingEvent(DeferredUnlockEvent.DeepLink(link))
@@ -1953,6 +2058,7 @@ fun RootShellScreen(
                 layoutPostureLabel = postureLabel,
                 appSearchEnabled = appSearchState.isEnabled,
                 keepAwakeState = keepAwakeState,
+                spokenCueState = spokenCueState,
                 offlineNotesState = offlineNotesState,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
                 onOpenCommandPalette = {
@@ -1974,6 +2080,12 @@ fun RootShellScreen(
                 },
                 onToggleKeepAwake = { requested ->
                     keepAwakeManager.setUserToggle(requested)
+                },
+                onToggleSpokenCues = { requested ->
+                    spokenCueService.setEnabled(requested)
+                },
+                onToggleSpokenCuesWhileLocked = { requested ->
+                    spokenCueService.setAllowWhileLocked(requested)
                 },
                 onToggleOfflineNotes = { requested ->
                     offlineNotesCoordinator.setEnabled(
@@ -2030,6 +2142,8 @@ fun RootShellScreen(
                     if (wasActive) {
                         windowTitleMachine = windowTitleMachine.resetForServerSwitch()
                         toastPresenter.dismiss()
+                        chromeStore.resetStateOnLogoutOrServerSwitch()
+                        spokenCueService.handleServerSwitched()
                         liveUpdateNotificationManager.clearAll()
                         widgetCoordinator.onServerSwitchedOrCleared()
                         localNotificationManager.cancelAll()
@@ -2159,6 +2273,7 @@ fun RootShellScreen(
                 hasOfflineNotes = offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0,
                 isLocked = appLockState.isLocked,
                 isDarkSurface = effectiveSurface.prefersLightStatusBarContent,
+                audioFocusManager = audioFocusManager,
                 onSelectItem = { item, openInNewWindow ->
                     handleCommandPaletteSelection(item, openInNewWindow)
                 },
@@ -2187,6 +2302,60 @@ fun RootShellScreen(
                     )
                 },
                 onDismiss = { showingOfflineReader = false },
+            )
+        }
+
+        if (chromeStore.isVoiceModePresented && activeProfile != null && !appLockState.isLocked) {
+            VoiceModeScreen(
+                state = chromeStore.voiceMode,
+                windowWidthDp = layoutProfile.windowWidthDp,
+                reducedMotion = reducedMotion,
+                onPrimaryTap = {
+                    chromeStore.voiceMode.actionForPrimaryTap(isLocked = appLockManager.isLocked)
+                        ?.let { controller.dispatchNativeChromeAction(it) }
+                },
+                onToggleMute = {
+                    chromeStore.voiceMode.actionForToggleMute(isLocked = appLockManager.isLocked)
+                        ?.let { controller.dispatchNativeChromeAction(it) }
+                },
+                onEnd = {
+                    val stopAction = chromeStore.endVoiceModeSession()
+                    if (stopAction != null) {
+                        controller.dispatchNativeChromeAction(stopAction)
+                    } else {
+                        controller.dispatchNativeChromeAction(
+                            NativeChromeActionPayload(
+                                action = NativeChromeActionKind.VOICE_MODE_CLOSE,
+                                source = NativeChromeActionSource.VOICE_MODE,
+                            ),
+                        )
+                    }
+                },
+                onMinimize = {
+                    chromeStore.dismissVoiceMode()
+                    controller.dispatchNativeChromeAction(
+                        NativeChromeActionPayload(
+                            action = NativeChromeActionKind.VOICE_MODE_CLOSE,
+                            source = NativeChromeActionSource.VOICE_MODE,
+                        ),
+                    )
+                },
+                onOpenApprovals = {
+                    chromeStore.dismissVoiceMode()
+                    val targetHash = if (activeProfile.kind == ServerKind.HUB) "#/hub/agents" else "#/agents"
+                    dispatchResolvedRoute(
+                        hashRoute = targetHash,
+                        action = DeepLinkAction.APPROVAL_OPEN,
+                        prefersAdjacentWindow = false,
+                    )
+                },
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
             )
         }
 

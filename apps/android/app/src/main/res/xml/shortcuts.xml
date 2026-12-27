@@ -14,6 +14,19 @@
     </shortcut>
 
     <shortcut
+        android:shortcutId="voice_mode"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_voice_mode_short"
+        android:shortcutLongLabel="@string/shortcut_voice_mode_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.shifamily.pocketagent"
+            android:targetClass="com.shifamily.pocketagent.MainActivity"
+            android:data="pocketagent://voice-mode" />
+    </shortcut>
+
+    <shortcut
         android:shortcutId="open_agents"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher"

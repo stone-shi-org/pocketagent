@@ -14,19 +14,24 @@ import com.shifamily.pocketagent.core.NativeApprovalBannerQueue
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeDockLayoutMode
 import com.shifamily.pocketagent.core.NativeDockStateMachine
+import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeLiveStatusPillStateMachine
 import com.shifamily.pocketagent.core.NativeNavRouteKind
 import com.shifamily.pocketagent.core.NativeVoiceHUDStateMachine
+import com.shifamily.pocketagent.core.NativeVoiceMode
+import com.shifamily.pocketagent.core.VoiceModeState
 import com.shifamily.pocketagent.core.VoiceNowPlayingSnapshot
 import com.shifamily.pocketagent.core.VoiceStateSyncPayload
+import com.shifamily.pocketagent.display.KeepAwakeManager
+import java.util.UUID
 
 /**
- * Window-scoped observable state driving PA-375's native Material 3 adaptive chrome:
- * [NativeBottomDock] / [NativeNavigationRail], [ApprovalBanner], [VoiceHUD], and
- * [LiveStatusPill].
+ * Window-scoped observable state driving PA-375 / PA-383 native Material 3 adaptive chrome:
+ * [NativeBottomDock] / [NativeNavigationRail], [ApprovalBanner], [VoiceHUD], [LiveStatusPill],
+ * and full-screen native [VoiceModeScreen].
  *
- * Delegates every visibility, queue, IME/lock collapse, and MediaSession rule directly to
- * the pure Kotlin state machines in `:core/NativeChrome.kt`.
+ * Delegates every visibility, queue, IME/lock collapse, caption-clearing, turn-boundary haptic,
+ * KeepAwake lease, and MediaSession rule directly to pure Kotlin state machines in `:core`.
  */
 @Stable
 class NativeChromeStore(
@@ -34,10 +39,14 @@ class NativeChromeStore(
     initialLargeScreen: Boolean = false,
     isPresentedAsSheet: Boolean = false,
     initialLocked: Boolean = false,
+    private val keepAwakeManager: KeepAwakeManager? = null,
     private val onDockInsetVisibilityChanged: (Boolean) -> Unit = {},
     private val onVoiceNowPlayingChanged: (VoiceNowPlayingSnapshot?) -> Unit = {},
     private val onWarningHaptic: () -> Unit = {},
+    private val onVoiceModeHaptic: (NativeHapticStyle) -> Unit = {},
 ) {
+    private val voiceModeKeepAwakeOwnerId: String = "voice-mode-${UUID.randomUUID()}"
+
     var dock: NativeDockStateMachine by mutableStateOf(
         NativeDockStateMachine(
             isLocked = initialLocked,
@@ -51,6 +60,11 @@ class NativeChromeStore(
         private set
 
     var voice: NativeVoiceHUDStateMachine by mutableStateOf(NativeVoiceHUDStateMachine())
+        private set
+
+    var voiceMode: VoiceModeState by mutableStateOf(
+        VoiceModeState(isLocked = initialLocked),
+    )
         private set
 
     var livePill: NativeLiveStatusPillStateMachine by mutableStateOf(
@@ -76,7 +90,50 @@ class NativeChromeStore(
         get() = approvals.additionalQueuedCount(isLocked = isLocked)
 
     val isVoiceHudVisible: Boolean
-        get() = voice.isHudVisible(isLocked = isLocked)
+        get() = voice.isHudVisible(isLocked = isLocked) && !voiceMode.isPresented
+
+    val isVoiceModePresented: Boolean
+        get() = voiceMode.isPresented && !isLocked
+
+    fun openVoiceMode(
+        mode: NativeVoiceMode? = null,
+        hostLabel: String? = null,
+    ): Boolean {
+        val (next, opened) = voiceMode.open(
+            mode = mode ?: voice.voice.mode,
+            hostLabel = hostLabel,
+            isLocked = isLocked,
+        )
+        voiceMode = next
+        if (opened) {
+            voiceExpandedState.value = false
+        }
+        syncVoiceModeKeepAwakeLease()
+        return opened
+    }
+
+    fun dismissVoiceMode() {
+        voiceMode = voiceMode.dismiss()
+        syncVoiceModeKeepAwakeLease()
+    }
+
+    fun endVoiceModeSession(): NativeChromeActionPayload? {
+        val (next, action) = voiceMode.actionForEndSession(isLocked = isLocked)
+        voiceMode = next
+        syncVoiceModeKeepAwakeLease()
+        return action
+    }
+
+    fun releaseVoiceModeKeepAwakeLease() {
+        keepAwakeManager?.setNativeLease(active = false, ownerId = voiceModeKeepAwakeOwnerId)
+    }
+
+    private fun syncVoiceModeKeepAwakeLease() {
+        keepAwakeManager?.setNativeLease(
+            active = voiceMode.shouldHoldKeepAwakeLease,
+            ownerId = voiceModeKeepAwakeOwnerId,
+        )
+    }
 
     fun setLocked(locked: Boolean) {
         if (isLocked == locked) return
@@ -86,6 +143,8 @@ class NativeChromeStore(
         lockedState.value = locked
         dock = dock.copy(isLocked = locked)
         livePill = livePill.copy(isLocked = locked)
+        voiceMode = voiceMode.withLocked(locked)
+        syncVoiceModeKeepAwakeLease()
         if (locked) {
             voiceExpandedState.value = false
         }
@@ -149,14 +208,19 @@ class NativeChromeStore(
             payload.runningAgents > 0
         dock = dock.copy(nav = payload, isAuthenticated = inferredAuth)
         livePill = livePill.copy(nav = payload, isAuthenticated = inferredAuth)
+        voiceMode = voiceMode.withPendingApprovalsCount(payload.pendingApprovals, isLocked = isLocked)
         notifyDockInsetIfChanged(previous = prevInset)
     }
 
     fun applyShowApprovalBanner(payload: ApprovalBannerPayload) {
         val (nextQueue, result) = approvals.enqueue(payload, isLocked = isLocked)
         approvals = nextQueue
+        val (nextVoiceMode, voiceHaptic) = voiceMode.notePendingApprovalArrived(isLocked = isLocked)
+        voiceMode = nextVoiceMode
         if (result == ApprovalBannerEnqueueResult.PRESENTED && !isLocked) {
             onWarningHaptic()
+        } else if (voiceHaptic != null && !isLocked) {
+            onVoiceModeHaptic(voiceHaptic.hapticStyle)
         }
     }
 
@@ -171,9 +235,15 @@ class NativeChromeStore(
 
     fun applyVoiceState(payload: VoiceStateSyncPayload) {
         voice = voice.withVoiceSync(payload)
+        val (nextVoiceMode, hapticEvent) = voiceMode.applyVoiceState(payload, isLocked = isLocked)
+        voiceMode = nextVoiceMode
         if (!payload.active) {
             voiceExpandedState.value = false
         }
+        if (hapticEvent != null && !isLocked) {
+            onVoiceModeHaptic(hapticEvent.hapticStyle)
+        }
+        syncVoiceModeKeepAwakeLease()
         onVoiceNowPlayingChanged(voice.nowPlayingSnapshot)
     }
 
@@ -181,12 +251,14 @@ class NativeChromeStore(
         voice = voice.withAudioLease(active)
         if (!active) {
             voiceExpandedState.value = false
+            voiceMode = voiceMode.applyVoiceState(VoiceStateSyncPayload.INACTIVE, isLocked = isLocked).first
+            syncVoiceModeKeepAwakeLease()
         }
         onVoiceNowPlayingChanged(voice.nowPlayingSnapshot)
     }
 
     fun setVoiceExpanded(expanded: Boolean) {
-        voiceExpandedState.value = expanded && !isLocked && voice.isHudVisible(isLocked = false)
+        voiceExpandedState.value = expanded && !isLocked && voice.isHudVisible(isLocked = false) && !voiceMode.isPresented
     }
 
     fun setLivePillCollapsed(collapsed: Boolean) {
@@ -209,8 +281,10 @@ class NativeChromeStore(
         dock = dock.clearedOnLogoutOrServerSwitch()
         approvals = approvals.cleared()
         voice = voice.cleared()
+        voiceMode = voiceMode.onLogout()
         voiceExpandedState.value = false
         livePill = livePill.clearedOnLogoutOrServerSwitch()
+        syncVoiceModeKeepAwakeLease()
         onVoiceNowPlayingChanged(null)
         notifyDockInsetIfChanged(previous = prevInset)
     }

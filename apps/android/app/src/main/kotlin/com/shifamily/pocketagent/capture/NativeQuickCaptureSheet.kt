@@ -90,7 +90,9 @@ import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.BuildConfig
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
 import com.shifamily.pocketagent.core.CaptureAttachmentPayload
+import com.shifamily.pocketagent.core.OnDeviceSpeechPolicy
 import com.shifamily.pocketagent.core.CaptureDestination
 import com.shifamily.pocketagent.core.CaptureDestinationPolicy
 import com.shifamily.pocketagent.core.CaptureHostOption
@@ -177,6 +179,14 @@ fun NativeQuickCaptureSheet(
         )
     }
 
+    val speechRecognizer = remember(context, audioFocusManager) {
+        OnDeviceSpeechRecognizer(
+            context = context,
+            audioFocusManager = audioFocusManager,
+        )
+    }
+    var dictationBaseNoteText by remember { mutableStateOf("") }
+
     // Synchronous zero-load hydration from cached non-secret targets before frame 1.
     val initialCached = remember(profile?.id) {
         profile?.let { captureQueueCoordinator.metadataCache.get(it.id) }
@@ -241,11 +251,13 @@ fun NativeQuickCaptureSheet(
 
     fun discardAndClose() {
         wipePendingCameraTemp()
+        speechRecognizer.cancel()
         voiceRecorder.discardRecording()
         attachments = emptyList()
         urlText = ""
         titleText = ""
         noteText = ""
+        dictationBaseNoteText = ""
         errorMessage = null
         onDismiss()
     }
@@ -253,13 +265,23 @@ fun NativeQuickCaptureSheet(
     // Immediate cleanup on App Lock or sheet disposal.
     LaunchedEffect(isLocked) {
         if (isLocked) {
+            speechRecognizer.handleAppLock()
             discardAndClose()
         }
     }
 
-    DisposableEffect(voiceRecorder) {
+    DisposableEffect(voiceRecorder, speechRecognizer) {
+        speechRecognizer.onTranscriptChanged = { recognized, _ ->
+            if (!isLocked) {
+                noteText = OnDeviceSpeechPolicy.mergeDictatedText(
+                    base = dictationBaseNoteText,
+                    dictated = recognized,
+                )
+            }
+        }
         onDispose {
             wipePendingCameraTemp()
+            speechRecognizer.dispose()
             voiceRecorder.discardRecording()
         }
     }
@@ -351,6 +373,17 @@ fun NativeQuickCaptureSheet(
             voiceRecorder.startRecording(isLocked = false)
         } else {
             voiceRecorder.setPermissionDeniedError()
+        }
+    }
+
+    val dictationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted && !isLocked) {
+            dictationBaseNoteText = noteText
+            speechRecognizer.start(isLocked = false, allowCloudFallback = false)
+        } else {
+            speechRecognizer.setPermissionDeniedError()
         }
     }
 
@@ -559,6 +592,9 @@ fun NativeQuickCaptureSheet(
 
     fun submitCapture() {
         if (isLocked || isSubmitting) return
+        if (speechRecognizer.isListening) {
+            speechRecognizer.stop()
+        }
         val activeProfile = profile ?: run {
             errorMessage = CaptureSubmissionBlocker.NoServerConfigured.userMessage
             return
@@ -1024,6 +1060,135 @@ fun NativeQuickCaptureSheet(
                             .testTag("quickCapture.bodyField"),
                     )
 
+                    // Live on-device offline dictation banner or explicit cloud fallback disclosure
+                    if (speechRecognizer.isListening) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = PocketColors.Elevated,
+                            border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("quickCapture.dictationBanner"),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(9.dp)
+                                            .background(PocketColors.Danger, CircleShape),
+                                    )
+                                    Text(
+                                        text = if (speechRecognizer.isOnDeviceActive) {
+                                            "Dictating on device…"
+                                        } else {
+                                            "Dictating via cloud speech…"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = PocketColors.Text,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            speechRecognizer.cancel()
+                                            noteText = dictationBaseNoteText
+                                        },
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .testTag("quickCapture.dictationCancelButton"),
+                                    ) {
+                                        Text("Cancel", style = MaterialTheme.typography.labelSmall, color = PocketColors.TextDim)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onHaptic(NativeHapticStyle.MEDIUM)
+                                            speechRecognizer.stop()
+                                        },
+                                        shape = CircleShape,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = PocketColors.Danger,
+                                            contentColor = Color.White,
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .testTag("quickCapture.dictationStopButton"),
+                                    ) {
+                                        Text("Stop", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                speechRecognizer.activeDisclosureBanner?.let { disclosure ->
+                                    Text(
+                                        text = disclosure,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PocketColors.Warn,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (speechRecognizer.cloudDisclosureMessage != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = PocketColors.Warn.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, PocketColors.Warn.copy(alpha = 0.40f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("quickCapture.cloudDisclosureBanner"),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = speechRecognizer.cloudDisclosureMessage.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PocketColors.Text,
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { speechRecognizer.dismissCloudDisclosure() },
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("quickCapture.cloudCancelButton"),
+                                    ) {
+                                        Text("Cancel", style = MaterialTheme.typography.labelMedium, color = PocketColors.Text)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            dictationBaseNoteText = noteText
+                                            speechRecognizer.start(isLocked = isLocked, allowCloudFallback = true)
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = PocketColors.Accent,
+                                            contentColor = PocketColors.OnAccent,
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("quickCapture.cloudConfirmButton"),
+                                    ) {
+                                        Text("Use Cloud Speech", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Live Voice Memo recording bar OR staged voice memo chip
                     if (voiceRecorder.isRecording) {
                         Surface(
@@ -1167,7 +1332,7 @@ fun NativeQuickCaptureSheet(
                         }
                     }
 
-                    // Attachment action toolbar: Voice | Photo | Camera | Scan
+                    // Attachment & dictation action toolbar: Dictate | Voice | Photo | Camera | Scan
                     val mediaEnabled = CaptureDestinationPolicy.supportsAttachments(destination) &&
                         !isSubmitting &&
                         !isLocked
@@ -1177,6 +1342,43 @@ fun NativeQuickCaptureSheet(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        OutlinedButton(
+                            onClick = {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                if (speechRecognizer.isListening) {
+                                    speechRecognizer.stop()
+                                } else {
+                                    if (speechRecognizer.hasRecordAudioPermission()) {
+                                        dictationBaseNoteText = noteText
+                                        speechRecognizer.start(isLocked = isLocked, allowCloudFallback = false)
+                                    } else {
+                                        dictationPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            },
+                            enabled = !isSubmitting && !isLocked && !voiceRecorder.isRecording,
+                            shape = CircleShape,
+                            border = BorderStroke(
+                                1.dp,
+                                if (speechRecognizer.isListening) PocketColors.Danger else PocketColors.Accent.copy(alpha = 0.55f),
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("quickCapture.dictateButton"),
+                        ) {
+                            Icon(
+                                imageVector = if (speechRecognizer.isListening) Icons.Rounded.Stop else Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = if (speechRecognizer.isListening) PocketColors.Danger else PocketColors.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (speechRecognizer.isListening) "Stop" else "Dictate",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (speechRecognizer.isListening) PocketColors.Danger else PocketColors.Accent,
+                            )
+                        }
+
                         OutlinedButton(
                             onClick = {
                                 onHaptic(NativeHapticStyle.MEDIUM)
@@ -1194,7 +1396,7 @@ fun NativeQuickCaptureSheet(
                                     }
                                 }
                             },
-                            enabled = mediaEnabled && (voiceRecorder.isRecording || voiceRecorder.recordedMemo != null || remainingSlots > 0),
+                            enabled = mediaEnabled && !speechRecognizer.isListening && (voiceRecorder.isRecording || voiceRecorder.recordedMemo != null || remainingSlots > 0),
                             shape = CircleShape,
                             border = BorderStroke(
                                 1.dp,
@@ -1366,7 +1568,7 @@ fun NativeQuickCaptureSheet(
                     }
 
                     // Error banner
-                    val visibleError = errorMessage ?: voiceRecorder.errorMessage
+                    val visibleError = errorMessage ?: speechRecognizer.errorMessage ?: voiceRecorder.errorMessage
                     if (visibleError != null) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),

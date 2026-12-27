@@ -9,6 +9,8 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.core.AudioMicLeaseAcquireResult
+import com.shifamily.pocketagent.core.AudioMicOwnerKind
 import com.shifamily.pocketagent.core.CaptureAttachmentPayload
 import com.shifamily.pocketagent.core.PreparedVoiceMemoTarget
 import com.shifamily.pocketagent.core.StagedVoiceMemo
@@ -98,7 +100,14 @@ class VoiceMemoRecorder(
             return
         }
 
-        acquireAudioLease()
+        val leaseResult = acquireAudioLease()
+        if (!leaseResult.isAcquired) {
+            stagingStore.cleanup(target.file)
+            val ownerName = (leaseResult as? AudioMicLeaseAcquireResult.Busy)?.currentOwner?.displayName
+                ?: "another audio session"
+            errorMessage = "Microphone is busy with $ownerName. Stop it before recording a voice memo."
+            return
+        }
         var recorder: MediaRecorder? = null
         try {
             recorder = MediaRecorder(appContext).apply {
@@ -287,17 +296,19 @@ class VoiceMemoRecorder(
         }
     }
 
-    private fun acquireAudioLease() {
-        if (!hasAudioLease) {
+    private fun acquireAudioLease(): AudioMicLeaseAcquireResult {
+        if (hasAudioLease) return AudioMicLeaseAcquireResult.AlreadyOwned
+        val result = audioFocusManager.acquireMicLease(leaseId, AudioMicOwnerKind.VOICE_MEMO)
+        if (result.isAcquired) {
             hasAudioLease = true
-            audioFocusManager.acquire(leaseId)
         }
+        return result
     }
 
     private fun releaseAudioLease() {
         if (hasAudioLease) {
             hasAudioLease = false
-            audioFocusManager.release(leaseId)
+            audioFocusManager.releaseMicLease(leaseId)
         }
     }
 

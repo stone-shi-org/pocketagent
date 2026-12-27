@@ -5,6 +5,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.audio.SpokenCueService
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.KeepAwakeState
@@ -56,6 +57,9 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var audioFocusManager: AudioFocusManager
+        private set
+
+    lateinit var spokenCueService: SpokenCueService
         private set
 
     lateinit var localNotificationManager: LocalNotificationManager
@@ -146,6 +150,10 @@ class PocketAgentApplication : Application() {
         ).also { it.setLocked(appLockManager.isLocked, serverStore.activeProfile) }
         appSearchIndexManager = AppSearchIndexManager(this)
         audioFocusManager = AudioFocusManager(this)
+        spokenCueService = SpokenCueService(
+            context = this,
+            audioFocusManager = audioFocusManager,
+        )
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
         liveUpdateNotificationManager = LiveUpdateNotificationManager(
             context = this,
@@ -171,6 +179,7 @@ class PocketAgentApplication : Application() {
             liveUpdateNotificationManager = liveUpdateNotificationManager,
             persistence = EncryptedPushStatePersistence(this),
             onLiveActivitySignal = { widgetCoordinator.onLiveActivitySignal() },
+            onSpokenCue = { request -> spokenCueService.announce(request) },
         )
         watchDataLayerBridge = WatchDataLayerBridge(
             context = this,
@@ -212,6 +221,7 @@ class PocketAgentApplication : Application() {
                     }
                 }
                 keepAwakeManager.setLocked(state.isLocked)
+                spokenCueService.setLocked(state.isLocked)
                 nativePushCoordinator.onAppLockChanged(state.isLocked)
                 widgetCoordinator.onAppLockChanged(state.isLocked)
                 appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)

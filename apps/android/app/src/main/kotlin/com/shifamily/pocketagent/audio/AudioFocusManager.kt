@@ -16,23 +16,34 @@ import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.shifamily.pocketagent.core.AudioFocusLeaseTracker
 import com.shifamily.pocketagent.core.AudioFocusTransition
+import com.shifamily.pocketagent.core.AudioMicLeaseAcquireResult
+import com.shifamily.pocketagent.core.AudioMicOwnerKind
+import com.shifamily.pocketagent.core.AudioMicOwnershipState
+import com.shifamily.pocketagent.core.AudioSessionLeasePolicy
+import com.shifamily.pocketagent.core.AudioSessionLeaseSnapshot
 import com.shifamily.pocketagent.core.NativeRemoteMediaCommand
+import com.shifamily.pocketagent.core.SpokenCueAudioRouteKind
 import com.shifamily.pocketagent.core.VoiceNowPlayingSnapshot
+import java.util.UUID
 
 /**
- * Process-scoped Android `AudioFocusRequest`, communication-device routing, and
- * `MediaSession` Bluetooth earbud controls coordinator (PA-369 / PA-375).
+ * Process-scoped Android `AudioFocusRequest`, single-mic arbitration, communication-device
+ * routing, and `MediaSession` Bluetooth earbud controls coordinator (PA-369 / PA-375 / PA-383).
  *
  * - Ref-counts active `audioSession` leases across `MainActivity`, `BreakoutActivity`, and
- *   native voice subsystems via [AudioFocusLeaseTracker].
+ *   native capture subsystems (`VoiceMemoRecorder`, `OnDeviceSpeechRecognizer`) via
+ *   [AudioFocusLeaseTracker] and [AudioMicOwnershipState].
  * - Requests transient voice-communication focus (`USAGE_VOICE_COMMUNICATION` /
  *   `CONTENT_TYPE_SPEECH`) and routes communication audio to Bluetooth LE Audio, Bluetooth SCO,
- *   USB/wired headset, or built-in speaker via API 31+ `setCommunicationDevice`.
+ *   USB/wired headset, or built-in speaker strictly for web voice leases
+ *   ([AudioSessionLeasePolicy.shouldManageCommunicationRouting]).
  * - Creates and activates a platform [MediaSession] exposing `COMMAND_PLAY_PAUSE`
  *   (`ACTION_PLAY_PAUSE | ACTION_PLAY | ACTION_PAUSE`) and `COMMAND_STOP` (`ACTION_STOP`)
  *   strictly while a web voice lease is held, publishing only fixed generic metadata
  *   (never transcripts, prompts, or secrets) and clearing/releasing the [MediaSession]
  *   immediately on lease release, window teardown, or App Lock activation.
+ * - Notifies registered observers (`SpokenCueService`) whenever any voice/mic lease starts
+ *   so headphone spoken cues stop immediately without talking over active voice or dictation.
  */
 class AudioFocusManager(context: Context) {
     private val appContext = context.applicationContext
@@ -43,17 +54,34 @@ class AudioFocusManager(context: Context) {
 
     private var activeFocusRequest: AudioFocusRequest? = null
     private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+    private var isWebHardwareSessionActive: Boolean = false
 
     private val leaseOrder = mutableListOf<String>()
     private val remoteCommandHandlers = LinkedHashMap<String, (NativeRemoteMediaCommand) -> Unit>()
     private val nowPlayingByInstance = LinkedHashMap<String, VoiceNowPlayingSnapshot>()
+    private val voiceLeaseStartedObservers = LinkedHashMap<String, () -> Unit>()
     private var mediaSession: MediaSession? = null
 
     val isAudioActive: Boolean
         get() = tracker.isActive
 
+    val hasWebVoiceLease: Boolean
+        get() = tracker.hasWebVoiceLease
+
     val activeLeaseCount: Int
         get() = tracker.activeLeaseCount
+
+    val isMicBusy: Boolean
+        get() = tracker.isMicBusy
+
+    val activeMicOwner: AudioMicOwnerKind?
+        get() = tracker.activeMicOwner
+
+    val currentMicOwnershipState: AudioMicOwnershipState
+        get() = tracker.currentMicOwnershipState
+
+    val leaseSnapshot: AudioSessionLeaseSnapshot
+        get() = tracker.leaseSnapshot
 
     val isMediaSessionActive: Boolean
         get() = synchronized(sessionLock) { mediaSession?.isActive == true }
@@ -82,6 +110,51 @@ class AudioFocusManager(context: Context) {
             }
         }
 
+    /**
+     * Classifies connected Android audio output devices (`AudioManager.GET_DEVICES_OUTPUTS`)
+     * into pure-JVM [SpokenCueAudioRouteKind] entries for strict headphone-only spoken cue gating.
+     */
+    fun currentOutputRouteKinds(): List<SpokenCueAudioRouteKind> {
+        val am = audioManager ?: return emptyList()
+        return try {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { device ->
+                classifyOutputDeviceType(device.type)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Registers a callback invoked whenever any voice, voice-memo, or on-device dictation
+     * lease starts so `SpokenCueService` silences in-flight announcements immediately.
+     */
+    fun registerVoiceLeaseStartedObserver(callback: () -> Unit): String {
+        val token = UUID.randomUUID().toString()
+        synchronized(sessionLock) {
+            voiceLeaseStartedObservers[token] = callback
+        }
+        return token
+    }
+
+    fun unregisterVoiceLeaseStartedObserver(token: String) {
+        synchronized(sessionLock) {
+            voiceLeaseStartedObservers.remove(token)
+        }
+    }
+
+    private fun notifyVoiceLeaseStarted() {
+        val callbacks = synchronized(sessionLock) {
+            voiceLeaseStartedObservers.values.toList()
+        }
+        for (cb in callbacks) {
+            try {
+                cb()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
@@ -90,7 +163,7 @@ class AudioFocusManager(context: Context) {
             }
 
             AudioManager.AUDIOFOCUS_GAIN -> {
-                if (tracker.isActive) {
+                if (AudioSessionLeasePolicy.shouldManageCommunicationRouting(tracker.leaseSnapshot)) {
                     selectPreferredCommunicationDevice()
                 }
             }
@@ -115,9 +188,35 @@ class AudioFocusManager(context: Context) {
         }
     }
 
+    /**
+     * Acquires exclusive single-mic ownership for a native capture subsystem
+     * ([AudioMicOwnerKind.VOICE_MEMO] or [AudioMicOwnerKind.ON_DEVICE_DICTATION]).
+     *
+     * Does NOT switch `AudioManager.mode` to `MODE_IN_COMMUNICATION` or activate `MediaSession`,
+     * preventing conflicts with `SpeechRecognizer` and `MediaRecorder`.
+     */
+    fun acquireMicLease(
+        ownerId: String,
+        kind: AudioMicOwnerKind,
+    ): AudioMicLeaseAcquireResult {
+        val wasAnyActive = tracker.isActive
+        val (result, _) = tracker.acquireMicLease(ownerId = ownerId, kind = kind)
+        if (result.isAcquired && !wasAnyActive) {
+            notifyVoiceLeaseStarted()
+        }
+        return result
+    }
+
+    /** Releases exclusive single-mic ownership held by [ownerId]. */
+    fun releaseMicLease(ownerId: String): Boolean {
+        val (released, _) = tracker.releaseMicLease(ownerId)
+        return released
+    }
+
     /** Idempotently activates or releases a WebView window's voice audio lease and MediaSession. */
     fun setWebVoiceActive(instanceId: String, active: Boolean) {
-        val hadWebLease = tracker.activeWebVoiceInstances.isNotEmpty()
+        val wasAnyActive = tracker.isActive
+        val hadWebLease = tracker.hasWebVoiceLease
         synchronized(sessionLock) {
             leaseOrder.remove(instanceId)
             if (active) {
@@ -126,12 +225,19 @@ class AudioFocusManager(context: Context) {
                 nowPlayingByInstance.remove(instanceId)
             }
         }
-        applyTransition(tracker.setWebVoiceActive(instanceId = instanceId, active = active))
-        val hasWebLeaseNow = tracker.activeWebVoiceInstances.isNotEmpty()
+        tracker.setWebVoiceActive(instanceId = instanceId, active = active)
+        val nowAnyActive = tracker.isActive
+        val hasWebLeaseNow = tracker.hasWebVoiceLease
+
+        if (!wasAnyActive && nowAnyActive) {
+            notifyVoiceLeaseStarted()
+        }
         if (!hadWebLease && hasWebLeaseNow) {
+            activateHardwareSession()
             activateMediaSessionIfNeeded()
         } else if (hadWebLease && !hasWebLeaseNow) {
             deactivateMediaSession()
+            deactivateHardwareSession()
         } else if (hasWebLeaseNow) {
             refreshMediaSessionMetadata()
         }
@@ -150,7 +256,7 @@ class AudioFocusManager(context: Context) {
                 nowPlayingByInstance[instanceId] = snapshot
             }
         }
-        if (tracker.activeWebVoiceInstances.isEmpty()) {
+        if (!AudioSessionLeasePolicy.shouldManageMediaSession(tracker.leaseSnapshot)) {
             deactivateMediaSession()
         } else {
             refreshMediaSessionMetadata()
@@ -159,31 +265,40 @@ class AudioFocusManager(context: Context) {
 
     /** Acquires a ref-counted lease for `leaseId`. */
     fun acquire(leaseId: String) {
-        applyTransition(tracker.acquireLease(leaseId))
+        val wasAnyActive = tracker.isActive
+        val transition = tracker.acquireLease(leaseId)
+        if (!wasAnyActive && tracker.isActive) {
+            notifyVoiceLeaseStarted()
+        }
+        applyLegacyTransition(transition)
     }
 
     /** Releases a ref-counted lease for `leaseId`. */
     fun release(leaseId: String) {
-        applyTransition(tracker.releaseLease(leaseId))
+        applyLegacyTransition(tracker.releaseLease(leaseId))
     }
 
     /** Releases all audio leases owned by a torn-down Activity / WebView window. */
     fun releaseInstance(instanceId: String) {
+        val hadWebLease = tracker.hasWebVoiceLease
         synchronized(sessionLock) {
             leaseOrder.remove(instanceId)
             remoteCommandHandlers.remove(instanceId)
             nowPlayingByInstance.remove(instanceId)
         }
-        applyTransition(tracker.releaseInstance(instanceId))
-        if (tracker.activeWebVoiceInstances.isEmpty()) {
+        val transition = tracker.releaseInstance(instanceId)
+        if (hadWebLease && !tracker.hasWebVoiceLease) {
             deactivateMediaSession()
-        } else {
+            deactivateHardwareSession()
+        } else if (tracker.hasWebVoiceLease) {
             refreshMediaSessionMetadata()
+        } else if (transition == AudioFocusTransition.DEACTIVATE) {
+            deactivateHardwareSession()
         }
     }
 
     /**
-     * Immediately releases every active audio lease, abandons AudioFocus, and tears down
+     * Immediately releases every active audio & mic lease, abandons AudioFocus, and tears down
      * `MediaSession` (called on App Lock or process teardown).
      */
     fun releaseAll() {
@@ -192,7 +307,8 @@ class AudioFocusManager(context: Context) {
             nowPlayingByInstance.clear()
         }
         deactivateMediaSession()
-        applyTransition(tracker.releaseAll())
+        tracker.releaseAll()
+        deactivateHardwareSession()
     }
 
     private fun activeOwnerInstanceId(): String? {
@@ -204,9 +320,9 @@ class AudioFocusManager(context: Context) {
     }
 
     private fun activateMediaSessionIfNeeded() {
-        if (tracker.activeWebVoiceInstances.isEmpty()) return
+        if (!AudioSessionLeasePolicy.shouldManageMediaSession(tracker.leaseSnapshot)) return
         mainHandler.post {
-            if (tracker.activeWebVoiceInstances.isEmpty()) return@post
+            if (!AudioSessionLeasePolicy.shouldManageMediaSession(tracker.leaseSnapshot)) return@post
             synchronized(sessionLock) {
                 if (mediaSession == null) {
                     try {
@@ -225,8 +341,7 @@ class AudioFocusManager(context: Context) {
 
     private fun refreshMediaSessionMetadata() {
         mainHandler.post {
-            val activeWeb = tracker.activeWebVoiceInstances
-            if (activeWeb.isEmpty()) {
+            if (!AudioSessionLeasePolicy.shouldManageMediaSession(tracker.leaseSnapshot)) {
                 deactivateMediaSessionNow()
                 return@post
             }
@@ -334,12 +449,13 @@ class AudioFocusManager(context: Context) {
     }
 
     private fun dispatchRemoteCommand(command: NativeRemoteMediaCommand) {
+        if (!AudioSessionLeasePolicy.shouldManageMediaSession(tracker.leaseSnapshot)) return
         val ownerId = activeOwnerInstanceId() ?: return
         val handler = synchronized(sessionLock) { remoteCommandHandlers[ownerId] } ?: return
         handler(command)
     }
 
-    private fun applyTransition(transition: AudioFocusTransition) {
+    private fun applyLegacyTransition(transition: AudioFocusTransition) {
         when (transition) {
             AudioFocusTransition.ACTIVATE -> activateHardwareSession()
             AudioFocusTransition.DEACTIVATE -> deactivateHardwareSession()
@@ -349,6 +465,7 @@ class AudioFocusManager(context: Context) {
 
     private fun activateHardwareSession() {
         val am = audioManager ?: return
+        if (isWebHardwareSessionActive) return
         try {
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -363,6 +480,7 @@ class AudioFocusManager(context: Context) {
             activeFocusRequest = request
             am.requestAudioFocus(request)
             am.mode = AudioManager.MODE_IN_COMMUNICATION
+            isWebHardwareSessionActive = true
             registerCommunicationDeviceListener(am)
             selectPreferredCommunicationDevice()
         } catch (_: Exception) {
@@ -372,6 +490,7 @@ class AudioFocusManager(context: Context) {
 
     private fun deactivateHardwareSession() {
         val am = audioManager ?: return
+        isWebHardwareSessionActive = false
         try {
             unregisterCommunicationDeviceListener(am)
             am.clearCommunicationDevice()
@@ -388,7 +507,7 @@ class AudioFocusManager(context: Context) {
     private fun registerCommunicationDeviceListener(am: AudioManager) {
         if (commDeviceListener != null) return
         val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
-            if (tracker.isActive && device == null) {
+            if (AudioSessionLeasePolicy.shouldManageCommunicationRouting(tracker.leaseSnapshot) && device == null) {
                 selectPreferredCommunicationDevice()
             }
         }
@@ -444,5 +563,33 @@ class AudioFocusManager(context: Context) {
                 PlaybackState.ACTION_PLAY or
                 PlaybackState.ACTION_PAUSE or
                 PlaybackState.ACTION_STOP
+
+        fun classifyOutputDeviceType(deviceType: Int): SpokenCueAudioRouteKind = when (deviceType) {
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> SpokenCueAudioRouteKind.WIRED_HEADSET
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> SpokenCueAudioRouteKind.WIRED_HEADPHONES
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> SpokenCueAudioRouteKind.BLUETOOTH_A2DP
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> SpokenCueAudioRouteKind.BLUETOOTH_SCO
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> SpokenCueAudioRouteKind.BLE_HEADSET
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE,
+            -> SpokenCueAudioRouteKind.BUILTIN_SPEAKER
+
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> SpokenCueAudioRouteKind.BUILTIN_EARPIECE
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_USB_ACCESSORY,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            -> SpokenCueAudioRouteKind.USB_DEVICE
+
+            AudioDeviceInfo.TYPE_LINE_ANALOG,
+            AudioDeviceInfo.TYPE_LINE_DIGITAL,
+            -> SpokenCueAudioRouteKind.LINE_OUT
+
+            AudioDeviceInfo.TYPE_HDMI,
+            AudioDeviceInfo.TYPE_HDMI_ARC,
+            AudioDeviceInfo.TYPE_HDMI_EARC,
+            -> SpokenCueAudioRouteKind.HDMI
+
+            else -> SpokenCueAudioRouteKind.OTHER
+        }
     }
 }

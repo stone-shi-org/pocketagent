@@ -63,7 +63,9 @@ import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookResultPayload
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.SpokenCueRequest
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
+import com.shifamily.pocketagent.core.VoiceModeOpenRequest
 import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.core.WindowTitleStateMachine
 import com.shifamily.pocketagent.display.KeepAwakeManager
@@ -98,6 +100,8 @@ fun InAppWebSheet(
     isLockedProvider: () -> Boolean,
     onDownloadRequest: (url: String, userAgent: String, contentDisposition: String, mimeType: String) -> Unit,
     onBridgeMessage: (BridgeMessage) -> Unit,
+    onOpenVoiceMode: (VoiceModeOpenRequest) -> Unit = {},
+    onAnnounceStatusCue: (SpokenCueRequest) -> Unit = {},
     onDeepLink: (PocketAgentDeepLink) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -253,6 +257,12 @@ fun InAppWebSheet(
                     )
                 } else if (message is BridgeMessage.SyncNavState) {
                     navRouteKind = message.payload.routeKind
+                } else if (message is BridgeMessage.OpenVoiceMode) {
+                    if (!isLockedProvider()) {
+                        onOpenVoiceMode(message.request)
+                    }
+                } else if (message is BridgeMessage.AnnounceStatusCue) {
+                    onAnnounceStatusCue(message.request)
                 } else {
                     onBridgeMessage(message)
                 }

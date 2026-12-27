@@ -36,6 +36,8 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.ServerURLNormalizer
 import com.shifamily.pocketagent.core.ServerURLValidationError
+import com.shifamily.pocketagent.core.SpokenCuePolicy
+import com.shifamily.pocketagent.core.SpokenCueRequest
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.security.AppLockManager
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +83,7 @@ class NativePushCoordinator(
     private val liveUpdateNotificationManager: LiveUpdateNotificationManager? = null,
     private val persistence: NativePushStatePersistence,
     private val onLiveActivitySignal: () -> Unit = {},
+    private val onSpokenCue: (SpokenCueRequest) -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -355,6 +358,12 @@ class NativePushCoordinator(
             refreshLiveCounts()
         }
         localNotificationManager.postPushNotification(sanitized)
+        SpokenCuePolicy.cueRequestForPushAlert(
+            kind = sanitized.routing.kind,
+            hostLabel = (activeProfile ?: serverStore.activeProfile)?.name,
+        )?.let { cueRequest ->
+            onSpokenCue(cueRequest)
+        }
     }
 
     internal fun handleIncomingLiveActivity(update: LiveActivityStreamEvent) {
@@ -371,6 +380,9 @@ class NativePushCoordinator(
             event = update,
             serverOrigin = (activeProfile ?: serverStore.activeProfile)?.origin,
         )
+        SpokenCuePolicy.cueRequestForLiveActivity(update)?.let { cueRequest ->
+            onSpokenCue(cueRequest)
+        }
         refreshLiveCounts()
         onLiveActivitySignal()
     }

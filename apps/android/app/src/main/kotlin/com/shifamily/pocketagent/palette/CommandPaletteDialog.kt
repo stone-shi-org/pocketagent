@@ -1,7 +1,10 @@
 package com.shifamily.pocketagent.palette
 
+import android.Manifest
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -40,16 +43,22 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -66,6 +75,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -78,6 +88,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.CommandPaletteItemKind
@@ -107,12 +119,21 @@ fun CommandPaletteDialog(
     hasOfflineNotes: Boolean,
     isLocked: Boolean,
     isDarkSurface: Boolean = false,
+    audioFocusManager: AudioFocusManager? = null,
     onSelectItem: (item: CommandPaletteItem, openInNewWindow: Boolean) -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val speechRecognizer = remember(context, audioFocusManager) {
+        audioFocusManager?.let { OnDeviceSpeechRecognizer(context, it) }
+    }
+
     if (isLocked) {
-        LaunchedEffect(Unit) { onDismiss() }
+        LaunchedEffect(Unit) {
+            speechRecognizer?.handleAppLock()
+            onDismiss()
+        }
         return
     }
 
@@ -121,6 +142,33 @@ fun CommandPaletteDialog(
     var selectedIndex by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val rec = speechRecognizer ?: return@rememberLauncherForActivityResult
+        if (granted && !isLocked) {
+            rec.start(isLocked = false, allowCloudFallback = false)
+        } else {
+            rec.setPermissionDeniedError()
+        }
+    }
+
+    DisposableEffect(speechRecognizer) {
+        speechRecognizer?.onTranscriptChanged = { recognized, _ ->
+            if (!isLocked) {
+                query = recognized
+            }
+        }
+        onDispose {
+            speechRecognizer?.dispose()
+        }
+    }
+
+    fun dismissPalette() {
+        speechRecognizer?.cancel()
+        onDismiss()
+    }
 
     val results = remember(
         storeRevision,
@@ -154,12 +202,13 @@ fun CommandPaletteDialog(
     fun activateSelected(openInNewWindow: Boolean) {
         if (isLocked) return
         val item = selectedItem ?: return
+        speechRecognizer?.cancel()
         onHaptic(NativeHapticStyle.LIGHT)
         val shouldOpenAdjacent = openInNewWindow && isMultiWindowSupported && item.supportsOpenInNewWindow
         onSelectItem(item, shouldOpenAdjacent)
     }
 
-    BackHandler(onBack = onDismiss)
+    BackHandler(onBack = ::dismissPalette)
 
     LaunchedEffect(Unit) {
         paletteStore.requestResyncIfEmpty(activeProfile, isLocked = isLocked)
@@ -196,7 +245,7 @@ fun CommandPaletteDialog(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onDismiss,
+                onClick = ::dismissPalette,
             )
             .statusBarsPadding()
             .navigationBarsPadding()
@@ -217,13 +266,13 @@ fun CommandPaletteDialog(
                     }
 
                     AndroidKeyEvent.KEYCODE_ESCAPE -> {
-                        onDismiss()
+                        dismissPalette()
                         true
                     }
 
                     AndroidKeyEvent.KEYCODE_K -> {
                         if (native.isCtrlPressed || native.isMetaPressed) {
-                            onDismiss()
+                            dismissPalette()
                             true
                         } else {
                             false
@@ -325,12 +374,47 @@ fun CommandPaletteDialog(
                         }
                     }
 
+                    if (speechRecognizer != null) {
+                        IconButton(
+                            onClick = {
+                                if (!isLocked) {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    if (speechRecognizer.isListening) {
+                                        speechRecognizer.stop()
+                                    } else if (speechRecognizer.hasRecordAudioPermission()) {
+                                        speechRecognizer.start(isLocked = false, allowCloudFallback = false)
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            },
+                            enabled = !isLocked,
+                            modifier = Modifier
+                                .size(30.dp)
+                                .testTag("commandPalette.voiceSearchButton")
+                                .semantics {
+                                    contentDescription = if (speechRecognizer.isListening) {
+                                        "Stop voice search"
+                                    } else {
+                                        "On-device voice search"
+                                    }
+                                },
+                        ) {
+                            Icon(
+                                imageVector = if (speechRecognizer.isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                                contentDescription = null,
+                                tint = if (speechRecognizer.isListening) PocketColors.Danger else PocketColors.Accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = elevatedBg,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable(role = Role.Button, onClick = onDismiss)
+                            .clickable(role = Role.Button, onClick = ::dismissPalette)
                             .testTag("commandPalette.closeButton")
                             .semantics { contentDescription = "Close command palette" },
                     ) {
@@ -342,6 +426,101 @@ fun CommandPaletteDialog(
                             color = secondaryFg,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
+                    }
+                }
+
+                // Voice search active status / explicit cloud fallback disclosure / error
+                if (speechRecognizer != null) {
+                    if (speechRecognizer.isListening) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PocketColors.Accent.copy(alpha = if (isDarkSurface) 0.16f else 0.08f))
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .testTag("commandPalette.voiceSearchBanner"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .background(PocketColors.Danger, CircleShape),
+                            )
+                            Text(
+                                text = speechRecognizer.activeDisclosureBanner
+                                    ?: "Listening on device…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = primaryFg,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Stop",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Danger,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { speechRecognizer.stop() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("commandPalette.voiceSearchStopButton"),
+                            )
+                        }
+                    } else if (speechRecognizer.cloudDisclosureMessage != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PocketColors.Warn.copy(alpha = if (isDarkSurface) 0.18f else 0.10f))
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .testTag("commandPalette.cloudDisclosureBanner"),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = speechRecognizer.cloudDisclosureMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = primaryFg,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { speechRecognizer.dismissCloudDisclosure() },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    modifier = Modifier.testTag("commandPalette.cloudCancelButton"),
+                                ) {
+                                    Text("Cancel", style = MaterialTheme.typography.labelSmall, color = primaryFg)
+                                }
+                                Button(
+                                    onClick = {
+                                        speechRecognizer.start(isLocked = false, allowCloudFallback = true)
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = PocketColors.Accent,
+                                        contentColor = PocketColors.OnAccent,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    modifier = Modifier.testTag("commandPalette.cloudConfirmButton"),
+                                ) {
+                                    Text("Use Cloud Speech", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    } else if (speechRecognizer.errorMessage != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PocketColors.Danger.copy(alpha = 0.08f))
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .testTag("commandPalette.voiceSearchError"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = speechRecognizer.errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.Danger,
+                            )
+                        }
                     }
                 }
 

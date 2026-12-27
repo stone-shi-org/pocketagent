@@ -5,14 +5,14 @@ import android.service.quicksettings.TileService
 import com.shifamily.pocketagent.core.WidgetDeepLinks
 
 /**
- * Android Quick Settings Tile opening PocketAgent Voice Assist (`pocketagent://voice`)
- * from the notification shade (PA-380).
+ * Android Quick Settings Tile opening full-screen PocketAgent Voice Mode
+ * (`pocketagent://voice-mode`) from the notification shade (PA-380 / PA-383).
  *
  * Security & privacy invariants:
  * - NEVER accesses the microphone, `AudioFocusManager`, or `MediaRecorder` from the tile.
  * - Routes strictly through `MainActivity`'s `DeepLinkRouter` + `DeferredUnlockBuffer`,
- *   deferring `pocketagent://voice` behind BiometricPrompt unlock when App Lock is active
- *   so the microphone NEVER starts under App Lock.
+ *   deferring `pocketagent://voice-mode` behind BiometricPrompt unlock when App Lock is
+ *   active so neither Voice Mode nor the microphone EVER starts under App Lock.
  */
 class VoiceAssistTileService : TileService() {
 
@@ -20,12 +20,12 @@ class VoiceAssistTileService : TileService() {
         super.onStartListening()
         val locked = QuickSettingsTileHelper.isAppLockedFailClosed(applicationContext)
         qsTile?.apply {
-            label = "Voice Assist"
+            label = "Voice Mode"
             subtitle = if (locked) "Locked" else "PocketAgent"
             contentDescription = if (locked) {
-                "Voice Assist, PocketAgent locked"
+                "Voice Mode, PocketAgent locked"
             } else {
-                "Open PocketAgent Voice Assist"
+                "Open PocketAgent Voice Mode"
             }
             state = Tile.STATE_INACTIVE
             updateTile()
@@ -36,7 +36,7 @@ class VoiceAssistTileService : TileService() {
         super.onClick()
         QuickSettingsTileHelper.launchDeepLinkAndCollapse(
             service = this,
-            deepLinkUri = WidgetDeepLinks.voiceUri(),
+            deepLinkUri = WidgetDeepLinks.voiceModeUri(),
             requestCode = REQUEST_CODE_TILE_VOICE_ASSIST,
         )
     }

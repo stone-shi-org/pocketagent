@@ -153,6 +153,7 @@ object AppLockPolicy {
             is BridgeMessage.SyncNavState,
             is BridgeMessage.DismissApprovalBanner,
             is BridgeMessage.SyncVoiceState,
+            is BridgeMessage.AnnounceStatusCue,
             -> AppLockAction.ALLOW
 
             is BridgeMessage.ShowApprovalBanner,
@@ -165,6 +166,7 @@ object AppLockPolicy {
             is BridgeMessage.OpenNativeInkSheet,
             is BridgeMessage.OpenDocumentScanner,
             is BridgeMessage.OpenQuickLook,
+            is BridgeMessage.OpenVoiceMode,
             is BridgeMessage.SyncOfflineNote,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
@@ -335,4 +337,19 @@ object AppLockPolicy {
         isAppLockEnabled: Boolean,
         isAppLocked: Boolean,
     ): Boolean = allowsHeadlessExecution(isAppLockEnabled, isAppLocked)
+
+    /**
+     * Full-screen native Voice Mode requires both modal presentation and media capture
+     * permissions and is strictly denied whenever App Lock is active (PA-383).
+     */
+    fun allowsVoiceModePresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked) &&
+            allows(AppLockGatedEvent.MEDIA_CAPTURE, isLocked = isLocked)
+
+    /**
+     * Opt-in Bluetooth / wired headphone spoken status cues are silenced while App Lock
+     * is active unless the user explicitly enables [allowWhileLocked] (default OFF) (PA-383).
+     */
+    fun allowsSpokenCue(isLocked: Boolean, allowWhileLocked: Boolean): Boolean =
+        !isLocked || allowWhileLocked
 }

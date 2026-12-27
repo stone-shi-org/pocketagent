@@ -7,10 +7,12 @@
     <string name="widget_medium_description">Live counts, host status, interactive Refresh, Quick Capture, and an optional pinned shortcut.</string>
     <string name="widget_config_label">Configure PocketAgent Widget</string>
     <string name="tile_quick_capture_label">Quick Capture</string>
-    <string name="tile_voice_assist_label">Voice Assist</string>
+    <string name="tile_voice_assist_label">Voice Mode</string>
     <string name="tile_agents_status_label">PocketAgent</string>
     <string name="shortcut_quick_capture_short">Quick Capture</string>
     <string name="shortcut_quick_capture_long">Quick Capture &amp; Voice Memo</string>
+    <string name="shortcut_voice_mode_short">Voice Mode</string>
+    <string name="shortcut_voice_mode_long">Full-Screen Voice Mode</string>
     <string name="shortcut_agents_short">Agents</string>
     <string name="shortcut_agents_long">Open PocketAgent Agents</string>
     <string name="shortcut_notes_short">Notes</string>
