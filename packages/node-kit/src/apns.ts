@@ -1530,9 +1530,15 @@ export class NativePushService {
   }
 
   private resolveAndroidSenderFor(device: NativePushDeviceRecord): AndroidPushSender | null {
+    // PA-371 review fix: UnifiedPush / per-device relay registrations carry
+    // `device.relayUrl` and MUST route via the relay sender even when direct FCM
+    // is configured, so UnifiedPush tokens are never sent to FCM and pruned.
+    if (device.relayUrl) {
+      return this.androidRelaySender;
+    }
     if (this.customAndroidSender) return this.customAndroidSender;
     if (this.androidFcmSender) return this.androidFcmSender;
-    if (this.androidPushConfig?.relayUrl || device.relayUrl) {
+    if (this.androidPushConfig?.relayUrl) {
       return this.androidRelaySender;
     }
     return null;

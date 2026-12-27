@@ -70,6 +70,7 @@ import com.shifamily.pocketagent.audio.SpokenCueUiState
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.LiveConnectionStatus
 import com.shifamily.pocketagent.core.LiveConnectionUiState
+import com.shifamily.pocketagent.core.RemotePushUiState
 import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.display.KeepAwakeUiState
@@ -93,6 +94,7 @@ fun ServerSwitcherSheet(
     currentUrl: String?,
     appLockState: AppLockUiState,
     liveConnectionState: LiveConnectionUiState = LiveConnectionUiState(),
+    remotePushState: RemotePushUiState = RemotePushUiState(),
     captureQueueCounts: ScopedCaptureQueueCounts = ScopedCaptureQueueCounts.ZERO,
     canPostPromotedLiveUpdates: Boolean = false,
     supportsMultiWindow: Boolean = false,
@@ -127,6 +129,8 @@ fun ServerSwitcherSheet(
     onDiscardDetachedCaptures: () -> Unit = {},
     onOpenLiveUpdateSettings: () -> Unit = {},
     onToggleLiveConnection: (Boolean) -> Unit = {},
+    onToggleUnifiedPush: (Boolean) -> Unit = {},
+    onToggleFcm: (Boolean) -> Unit = {},
     onToggleAppLock: (Boolean) -> Unit,
     onLockNow: () -> Unit,
     onDismiss: () -> Unit,
@@ -486,6 +490,103 @@ fun ServerSwitcherSheet(
                         },
                         modifier = Modifier.testTag("switcher.liveConnectionStatus"),
                     )
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "UnifiedPush",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = if (remotePushState.availableDistributors.isEmpty()) {
+                                    "Install a UnifiedPush distributor (e.g. ntfy or NextPush) for wake-from-doze push without Google."
+                                } else {
+                                    val names = remotePushState.availableDistributors.joinToString(", ") { it.second }
+                                    "Receive generic wake-up alerts via UnifiedPush ($names)."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = remotePushState.unifiedPushEnabled,
+                            enabled = remotePushState.unifiedPushEnabled || remotePushState.availableDistributors.isNotEmpty(),
+                            onCheckedChange = { requested -> onToggleUnifiedPush(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.unifiedPushToggle")
+                                .semantics { contentDescription = "UnifiedPush" },
+                        )
+                    }
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Firebase Cloud Messaging (FCM)",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = if (remotePushState.fcmBuildConfigured) {
+                                    "Deliver generic wake-up alerts through your configured Firebase project."
+                                } else {
+                                    "Disabled in credential-free builds (no google-services.json bundled). Use Background Live Connection or UnifiedPush, or build with your own POCKETAGENT_FCM_* config."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = remotePushState.fcmEnabled && remotePushState.fcmBuildConfigured,
+                            enabled = remotePushState.fcmBuildConfigured,
+                            onCheckedChange = { requested -> onToggleFcm(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.fcmToggle")
+                                .semantics { contentDescription = "Firebase Cloud Messaging" },
+                        )
+                    }
+                    if (remotePushState.unifiedPushEnabled || remotePushState.fcmEnabled || remotePushState.lastError != null) {
+                        Text(
+                            text = "Remote push: ${remotePushState.statusSummary()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (remotePushState.isRegisteredOnActiveServer) {
+                                PocketColors.Ok
+                            } else if (remotePushState.lastError != null) {
+                                PocketColors.Danger
+                            } else {
+                                PocketColors.TextDim
+                            },
+                            modifier = Modifier.testTag("switcher.remotePushStatus"),
+                        )
+                    }
                     if (Build.VERSION.SDK_INT >= 36) {
                         HorizontalDivider(color = PocketColors.Border)
                         Row(

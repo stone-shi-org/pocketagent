@@ -563,5 +563,175 @@ class NativePushTest {
         state = state.withUnregisterCompleted("https://hub-a.example.com", token, pruneServerIdIfUnused = true)
         assertTrue(state.pendingUnregisters.isEmpty())
         assertNull(state.serverIdFor("https://hub-a.example.com"))
+
+        // Register & unregister HTTP request bodies ALWAYS include `"platform":"android"`
+        // and include `relayUrl` strictly when provided (UnifiedPush vs FCM).
+        val upReq = NativePushRequestBuilder.registerRequest(
+            baseUrlString = "https://hub-a.example.com",
+            deviceToken = token,
+            environment = NativePushEnvironment.PRODUCTION,
+            relayUrl = "https://ntfy.example.com/up-1",
+            cookieHeader = "pocketagent_hub_sid=abc",
+        )!!
+        val upBody = upReq.body!!.toString(Charsets.UTF_8)
+        assertTrue(upBody.contains("\"platform\":\"android\""))
+        assertTrue(upBody.contains("\"relayUrl\":\"https://ntfy.example.com/up-1\""))
+
+        val fcmReq = NativePushRequestBuilder.registerRequest(
+            baseUrlString = "https://hub-a.example.com",
+            deviceToken = token,
+            environment = NativePushEnvironment.PRODUCTION,
+            relayUrl = null,
+            cookieHeader = "pocketagent_hub_sid=abc",
+        )!!
+        val fcmBody = fcmReq.body!!.toString(Charsets.UTF_8)
+        assertTrue(fcmBody.contains("\"platform\":\"android\""))
+        assertFalse(fcmBody.contains("relayUrl"))
+
+        val unregReq = NativePushRequestBuilder.unregisterRequest(
+            baseUrlString = "https://hub-a.example.com",
+            deviceToken = token,
+            cookieHeader = "pocketagent_hub_sid=abc",
+        )!!
+        assertTrue(unregReq.body!!.toString(Charsets.UTF_8).contains("\"platform\":\"android\""))
+    }
+
+    @Test
+    fun sseReadTimeoutPolicyUses45sWatchdogAndBoundedExponentialBackoff() {
+        assertEquals(15_000L, PushSseConnectionPolicy.SERVER_HEARTBEAT_INTERVAL_MS)
+        assertEquals(45_000L, PushSseConnectionPolicy.DEFAULT_READ_TIMEOUT_MS)
+        assertEquals(45_000L, PushSseConnectionPolicy.effectiveReadTimeoutMs())
+        assertTrue(PushSseConnectionPolicy.DEFAULT_READ_TIMEOUT_MS > 0L)
+        assertTrue(PushSseConnectionPolicy.DEFAULT_READ_TIMEOUT_MS >= 3L * PushSseConnectionPolicy.SERVER_HEARTBEAT_INTERVAL_MS)
+        // Clamps zero / negative overrides so readTimeout can never regress to infinite (0).
+        assertEquals(PushSseConnectionPolicy.MIN_READ_TIMEOUT_MS, PushSseConnectionPolicy.effectiveReadTimeoutMs(0L))
+        assertEquals(PushSseConnectionPolicy.MIN_READ_TIMEOUT_MS, PushSseConnectionPolicy.effectiveReadTimeoutMs(-500L))
+        assertEquals(1_500L, PushSseConnectionPolicy.effectiveReadTimeoutMs(1_500L))
+        assertEquals(4_000L, PushSseConnectionPolicy.nextBackoffMs(2_000L))
+        assertEquals(30_000L, PushSseConnectionPolicy.nextBackoffMs(20_000L))
+    }
+
+    @Test
+    fun unifiedPushTokenFactoryAndPayloadDecodersEnforceGenericOnlyPrivacyAndServerMatching() {
+        val validEndpoint = "https://ntfy.example.com/up-pocketagent-1?up=1"
+        val token1 = UnifiedPushTokenFactory.deriveDeviceToken(validEndpoint)
+        val token2 = UnifiedPushTokenFactory.deriveDeviceToken(validEndpoint)
+        assertNotNull(token1)
+        assertEquals(token1, token2)
+        assertTrue(token1!!.startsWith("up_"))
+        assertTrue(NativePushRegistrationState.isValidAndroidDeviceToken(token1))
+
+        // Rejects insecure / local / credentialed UnifiedPush endpoint URLs.
+        assertNull(UnifiedPushTokenFactory.deriveDeviceToken("http://ntfy.example.com/up-1"))
+        assertNull(UnifiedPushTokenFactory.deriveDeviceToken("https://localhost/up-1"))
+        assertNull(UnifiedPushTokenFactory.deriveDeviceToken("https://user:pass@ntfy.example.com/up-1"))
+        assertNull(UnifiedPushTokenFactory.deriveDeviceToken("not-a-url"))
+
+        // Decode UnifiedPush NativePushAndroidRelayEnvelope JSON -> generic notification only.
+        val upEnvelopeJson = """
+            {
+              "platform": "android",
+              "deviceToken": "$token1",
+              "environment": "production",
+              "bundleId": "com.shifamily.pocketagent",
+              "collapseKey": "mac01-approval-sess-up",
+              "serverId": "srv_aaaa111122223333",
+              "priority": "high",
+              "payload": {
+                "title": "Approval needed: SECRET_CMD_DROP_DB",
+                "body": "Run SECRET_CMD_DROP_DB on /etc/shadow",
+                "url": "/#/h/mac01/s/sess-up",
+                "kind": "approval",
+                "channelId": "pocketagent_approvals",
+                "serverId": "srv_aaaa111122223333",
+                "hostId": "mac01",
+                "sessionId": "sess-up",
+                "approvalId": "perm-up-7"
+              }
+            }
+        """.trimIndent()
+        val upEvent = NativePushPayloadDecoder.decodeUnifiedPushMessage(upEnvelopeJson.toByteArray(Charsets.UTF_8))
+        assertNotNull(upEvent)
+        val matchedUpServer = RemotePushReceiverPolicy.resolveServer(
+            event = upEvent!!,
+            profiles = listOf(serverA, serverB),
+            activeProfile = serverB,
+            registeredServerUrl = serverA.urlString,
+            serverIdsByUrl = serverIds,
+        )
+        assertEquals(serverA, matchedUpServer)
+        val sanitizedUp = NativePushSanitizer.buildNotification(
+            event = upEvent,
+            serverOrigin = matchedUpServer!!.origin!!,
+            serverId = serverIds[matchedUpServer.urlString],
+        )
+        assertEquals("Approval needed", sanitizedUp.title)
+        assertEquals("Open PocketAgent to allow or deny.", sanitizedUp.body)
+        assertFalse(sanitizedUp.title.contains("SECRET_CMD_DROP_DB"))
+        assertFalse(sanitizedUp.body.contains("SECRET_CMD_DROP_DB"))
+        assertEquals(3, sanitizedUp.actions.size)
+        assertTrue(sanitizedUp.actions.first { it.id == NotificationActionId.ALLOW }.authenticationRequired)
+        assertTrue(sanitizedUp.actions.first { it.id == NotificationActionId.DENY }.authenticationRequired)
+
+        // Oversized (> 16 KiB) or malformed UnifiedPush bytes are rejected cleanly.
+        assertNull(NativePushPayloadDecoder.decodeUnifiedPushMessage(ByteArray(NativePushPayloadDecoder.MAX_REMOTE_PAYLOAD_BYTES + 1)))
+        assertNull(NativePushPayloadDecoder.decodeUnifiedPushMessage("not json".toByteArray()))
+
+        // Decode FCM HTTP v1 data-only map -> generic notification only, never leaking secrets.
+        val fcmData = mapOf(
+            "title" to "Approval needed: SECRET_FCM_TOKEN",
+            "body" to "sudo rm -rf /prod",
+            "url" to "/#/s/sess-fcm",
+            "kind" to "approval",
+            "serverId" to "srv_bbbb444455556666",
+            "sessionId" to "sess-fcm",
+            "approvalId" to "perm-fcm-3",
+        )
+        val fcmEvent = NativePushPayloadDecoder.decodeFcmDataMap(fcmData)
+        assertNotNull(fcmEvent)
+        val matchedFcmServer = RemotePushReceiverPolicy.resolveServer(
+            event = fcmEvent!!,
+            profiles = listOf(serverA, serverB),
+            activeProfile = serverA,
+            registeredServerUrl = serverB.urlString,
+            serverIdsByUrl = serverIds,
+        )
+        assertEquals(serverB, matchedFcmServer)
+        val sanitizedFcm = NativePushSanitizer.buildNotification(
+            event = fcmEvent,
+            serverOrigin = matchedFcmServer!!.origin!!,
+            serverId = serverIds[matchedFcmServer.urlString],
+        )
+        assertEquals("Approval needed", sanitizedFcm.title)
+        assertEquals("Open PocketAgent to allow or deny.", sanitizedFcm.body)
+        assertEquals("perm-fcm-3", sanitizedFcm.routing.approvalId)
+        assertTrue(sanitizedFcm.actions.first { it.id == NotificationActionId.ALLOW }.authenticationRequired)
+        assertTrue(sanitizedFcm.actions.first { it.id == NotificationActionId.DENY }.authenticationRequired)
+
+        // Unknown or detaching serverId is dropped cleanly (never misattributed to active server).
+        assertNull(
+            RemotePushReceiverPolicy.resolveServer(
+                event = fcmEvent.copy(serverId = "srv_deleted_9999"),
+                profiles = listOf(serverA, serverB),
+                activeProfile = serverA,
+                registeredServerUrl = serverB.urlString,
+                serverIdsByUrl = serverIds,
+            ),
+        )
+        assertNull(
+            RemotePushReceiverPolicy.resolveServer(
+                event = fcmEvent,
+                profiles = listOf(serverA, serverB),
+                activeProfile = serverA,
+                registeredServerUrl = serverB.urlString,
+                serverIdsByUrl = serverIds,
+                detachingServerUrls = setOf(serverB.urlString),
+            ),
+        )
+
+        // FcmClientConfig stays null in credential-free builds and parses only complete 4-field configs.
+        assertNull(FcmClientConfig.fromBuildFields("", "", "", ""))
+        assertNull(FcmClientConfig.fromBuildFields("1:123:android:abc", "key", "proj", ""))
+        assertNotNull(FcmClientConfig.fromBuildFields("1:123:android:abc", "key", "proj", "123"))
     }
 }

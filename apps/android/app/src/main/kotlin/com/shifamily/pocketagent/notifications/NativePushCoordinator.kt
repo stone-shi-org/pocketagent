@@ -20,6 +20,7 @@ import com.shifamily.pocketagent.core.LiveConnectionStatus
 import com.shifamily.pocketagent.core.LiveConnectionUiState
 import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.NativePushEnvironment
+import com.shifamily.pocketagent.core.NativePushPayloadDecoder
 import com.shifamily.pocketagent.core.NativePushRegistrationState
 import com.shifamily.pocketagent.core.NativePushRequestBuilder
 import com.shifamily.pocketagent.core.NativePushRoutingPayload
@@ -32,6 +33,9 @@ import com.shifamily.pocketagent.core.PendingNativePushUnregister
 import com.shifamily.pocketagent.core.PushCookieFilter
 import com.shifamily.pocketagent.core.RawPushEvent
 import com.shifamily.pocketagent.core.RedirectDecision
+import com.shifamily.pocketagent.core.RemotePushProvider
+import com.shifamily.pocketagent.core.RemotePushReceiverPolicy
+import com.shifamily.pocketagent.core.RemotePushUiState
 import com.shifamily.pocketagent.core.SameOriginRedirectException
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
 import com.shifamily.pocketagent.core.ServerProfile
@@ -40,6 +44,7 @@ import com.shifamily.pocketagent.core.ServerURLNormalizer
 import com.shifamily.pocketagent.core.ServerURLValidationError
 import com.shifamily.pocketagent.core.SpokenCuePolicy
 import com.shifamily.pocketagent.core.SpokenCueRequest
+import com.shifamily.pocketagent.core.UnifiedPushTokenFactory
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.security.AppLockManager
 import kotlinx.coroutines.CoroutineScope
@@ -86,6 +91,10 @@ class NativePushCoordinator(
     private val persistence: NativePushStatePersistence,
     private val onLiveActivitySignal: () -> Unit = {},
     private val onSpokenCue: (SpokenCueRequest) -> Unit = {},
+    private val unifiedPushManager: UnifiedPushManager = UnifiedPushManager(context.applicationContext),
+    private val fcmPushBridge: FcmPushBridge = FcmPushManager,
+    customTransport: HttpTransport? = null,
+    private val cookieHeaderOverride: ((Origin) -> String?)? = null,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -103,7 +112,7 @@ class NativePushCoordinator(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private val transport: HttpTransport = OkHttpSameOriginTransport(httpClient)
+    private val transport: HttpTransport = customTransport ?: OkHttpSameOriginTransport(httpClient)
     private val approvalExecutor = ApprovalActionExecutor(transport)
     private val liveTracker = LiveActivityStatusTracker()
 
@@ -127,6 +136,12 @@ class NativePushCoordinator(
         ),
     )
     val liveConnectionState: StateFlow<LiveConnectionUiState> = _liveConnectionState.asStateFlow()
+
+    @Volatile
+    private var lastRemotePushError: String? = null
+
+    private val _remotePushState = MutableStateFlow(buildRemotePushUiState())
+    val remotePushState: StateFlow<RemotePushUiState> = _remotePushState.asStateFlow()
 
     private val _approvalResolvedEvents = MutableSharedFlow<ApprovalResolvedEvent>(extraBufferCapacity = 8)
     val approvalResolvedEvents: SharedFlow<ApprovalResolvedEvent> = _approvalResolvedEvents.asSharedFlow()
@@ -197,12 +212,239 @@ class NativePushCoordinator(
     }
 
     fun sessionCookieHeaderFor(origin: Origin): String? {
+        cookieHeaderOverride?.let { return PushCookieFilter.extractSessionCookieHeader(it(origin)) }
         val raw = try {
             CookieManager.getInstance().getCookie(origin.serialized)
         } catch (_: Exception) {
             null
         }
         return PushCookieFilter.extractSessionCookieHeader(raw)
+    }
+
+    /** Refreshes the list of installed UnifiedPush distributors and remote push status for UI. */
+    fun refreshRemotePushStatus() {
+        _remotePushState.value = buildRemotePushUiState()
+    }
+
+    /**
+     * Opt-in toggle for UnifiedPush (PA-371).
+     *
+     * Registers with an installed UnifiedPush distributor (e.g. `ntfy`, `NextPush`, `Sunup`)
+     * without requiring Firebase or Google Play Services, or unregisters cleanly when turned off.
+     */
+    fun setUnifiedPushEnabled(enabled: Boolean, preferredDistributor: String? = null) {
+        if (!enabled) {
+            val activeUrl = (activeProfile ?: serverStore.activeProfile)?.urlString
+            synchronized(stateLock) {
+                if (state.registeredServerUrl != null &&
+                    state.registeredDeviceToken != null &&
+                    state.activeRemoteProvider == RemotePushProvider.UNIFIED_PUSH
+                ) {
+                    state = state.withEnqueuedUnregister(
+                        state.registeredServerUrl!!,
+                        state.registeredDeviceToken!!,
+                    )
+                } else if (activeUrl != null && state.registeredDeviceToken != null && state.registeredRelayUrl != null) {
+                    state = state.withEnqueuedUnregister(normalizeUrl(activeUrl), state.registeredDeviceToken!!)
+                }
+                state = state.withUnifiedPushPreference(enabled = false, distributor = null)
+                persistStateLocked()
+            }
+            lastRemotePushError = null
+            unifiedPushManager.unregister()
+            refreshRemotePushStatus()
+            scope.launch { flushPendingUnregisters() }
+            return
+        }
+
+        // Turning on UnifiedPush disables FCM if it was active so both don't collide.
+        val prevWasFcm = synchronized(stateLock) { state.fcmEnabled }
+        if (prevWasFcm) {
+            disableFcmInternal(enqueueUnregister = true)
+        }
+
+        val chosen = unifiedPushManager.register(preferredDistributor)
+        if (chosen == null) {
+            lastRemotePushError = "No distributor installed"
+            synchronized(stateLock) {
+                state = state.withUnifiedPushPreference(enabled = false, distributor = null)
+                persistStateLocked()
+            }
+            refreshRemotePushStatus()
+            return
+        }
+
+        lastRemotePushError = null
+        synchronized(stateLock) {
+            state = state.withUnifiedPushPreference(enabled = true, distributor = chosen)
+            persistStateLocked()
+        }
+        refreshRemotePushStatus()
+    }
+
+    /**
+     * Opt-in toggle for optional Firebase Cloud Messaging (PA-371).
+     *
+     * Only active in builds supplied with build-time Firebase project parameters; credential-free
+     * debug/FOSS builds stay strictly dormant with zero Google credentials or network calls.
+     */
+    fun setFcmEnabled(enabled: Boolean) {
+        if (!enabled) {
+            disableFcmInternal(enqueueUnregister = true)
+            refreshRemotePushStatus()
+            scope.launch { flushPendingUnregisters() }
+            return
+        }
+
+        if (!fcmPushBridge.isConfigured) {
+            lastRemotePushError = "Unavailable in credential-free build"
+            refreshRemotePushStatus()
+            return
+        }
+
+        val prevWasUp = synchronized(stateLock) { state.unifiedPushEnabled }
+        if (prevWasUp) {
+            setUnifiedPushEnabled(false)
+        }
+
+        lastRemotePushError = null
+        synchronized(stateLock) {
+            state = state.withFcmPreference(enabled = true)
+            persistStateLocked()
+        }
+        refreshRemotePushStatus()
+
+        fcmPushBridge.fetchToken(
+            context = appContext,
+            onToken = { token -> onFcmTokenReceived(token) },
+            onFailure = { reason ->
+                lastRemotePushError = reason
+                refreshRemotePushStatus()
+            },
+        )
+    }
+
+    /** Called by [PocketAgentUnifiedPushService.onNewEndpoint] when the distributor assigns an endpoint. */
+    fun onUnifiedPushEndpointReceived(endpointUrl: String) {
+        val validUrl = UnifiedPushTokenFactory.validateEndpointUrl(endpointUrl)
+        val deviceToken = UnifiedPushTokenFactory.deriveDeviceToken(endpointUrl)
+        if (validUrl == null || deviceToken == null) {
+            lastRemotePushError = "Invalid distributor endpoint"
+            refreshRemotePushStatus()
+            return
+        }
+        val shouldAccept = synchronized(stateLock) { state.unifiedPushEnabled }
+        if (!shouldAccept) return
+        lastRemotePushError = null
+        syncPluggablePushToken(
+            deviceToken = deviceToken,
+            relayUrl = validUrl,
+            provider = RemotePushProvider.UNIFIED_PUSH,
+        )
+    }
+
+    fun onUnifiedPushRegistrationFailed(reason: String) {
+        lastRemotePushError = reason.lowercase().replace('_', ' ')
+        refreshRemotePushStatus()
+    }
+
+    fun onUnifiedPushUnregistered() {
+        synchronized(stateLock) {
+            if (state.registeredServerUrl != null &&
+                state.registeredDeviceToken != null &&
+                (state.activeRemoteProvider == RemotePushProvider.UNIFIED_PUSH || state.registeredRelayUrl != null)
+            ) {
+                state = state.withEnqueuedUnregister(
+                    state.registeredServerUrl!!,
+                    state.registeredDeviceToken!!,
+                )
+            }
+            state = state.withUnifiedPushPreference(enabled = false, distributor = null)
+            persistStateLocked()
+        }
+        refreshRemotePushStatus()
+        scope.launch { flushPendingUnregisters() }
+    }
+
+    /** Called by [PocketAgentFirebaseMessagingService.onNewToken] or [FcmPushBridge.fetchToken]. */
+    fun onFcmTokenReceived(token: String) {
+        if (!fcmPushBridge.isConfigured) return
+        val shouldAccept = synchronized(stateLock) { state.fcmEnabled }
+        if (!shouldAccept) return
+        if (!NativePushRegistrationState.isValidAndroidDeviceToken(token)) return
+        lastRemotePushError = null
+        syncPluggablePushToken(
+            deviceToken = token,
+            relayUrl = null,
+            provider = RemotePushProvider.FCM,
+        )
+    }
+
+    /**
+     * Handles an incoming UnifiedPush distributor payload byte array (PA-371).
+     * Routes strictly through [NativePushPayloadDecoder] + [handleIncomingRemotePush].
+     */
+    fun handleIncomingUnifiedPushBytes(rawBytes: ByteArray): Boolean {
+        val event = NativePushPayloadDecoder.decodeUnifiedPushMessage(rawBytes) ?: return false
+        return handleIncomingRemotePush(event, provider = RemotePushProvider.UNIFIED_PUSH)
+    }
+
+    /**
+     * Handles an incoming FCM HTTP v1 `data`-only message map (PA-371).
+     * Routes strictly through [NativePushPayloadDecoder] + [handleIncomingRemotePush].
+     */
+    fun handleIncomingFcmData(data: Map<String, String>): Boolean {
+        val event = NativePushPayloadDecoder.decodeFcmDataMap(data) ?: return false
+        return handleIncomingRemotePush(event, provider = RemotePushProvider.FCM)
+    }
+
+    /**
+     * Common generic-only receiver path for BOTH UnifiedPush and FCM remote pushes.
+     *
+     * Verifies originating server identity against saved non-detaching servers, enforces
+     * strictly generic copy via [NativePushSanitizer], preserves `setAuthenticationRequired(true)`
+     * on Allow/Deny actions, and NEVER auto-approves anything.
+     */
+    internal fun handleIncomingRemotePush(
+        event: RawPushEvent,
+        provider: RemotePushProvider,
+    ): Boolean {
+        val snapshot = synchronized(stateLock) { state }
+        val detaching = snapshotDetachingServerUrls()
+        val matchedProfile = RemotePushReceiverPolicy.resolveServer(
+            event = event,
+            profiles = serverStore.profiles,
+            activeProfile = activeProfile ?: serverStore.activeProfile,
+            registeredServerUrl = snapshot.registeredServerUrl,
+            serverIdsByUrl = snapshot.serverIdsByUrl,
+            detachingServerUrls = detaching,
+        ) ?: return false
+
+        val origin = matchedProfile.origin ?: return false
+        val effectiveServerId = event.serverId ?: serverIdFor(matchedProfile.urlString)
+        val sanitized = NativePushSanitizer.buildNotification(
+            event = event,
+            serverOrigin = origin,
+            serverId = effectiveServerId,
+        )
+        if (sanitized.routing.kind == com.shifamily.pocketagent.core.NativePushKind.APPROVAL) {
+            synchronized(liveTracker) {
+                liveTracker.recordApprovalNotification(
+                    hostId = sanitized.routing.hostId,
+                    sessionId = sanitized.routing.sessionId,
+                    notificationId = sanitized.notificationId,
+                )
+            }
+            refreshLiveCounts()
+        }
+        localNotificationManager.postPushNotification(sanitized)
+        SpokenCuePolicy.cueRequestForPushAlert(
+            kind = sanitized.routing.kind,
+            hostLabel = matchedProfile.name,
+        )?.let { cueRequest ->
+            onSpokenCue(cueRequest)
+        }
+        return true
     }
 
     /** Opt-in toggle for the zero-cloud Background Live Connection (`PushEventsForegroundService`). */
@@ -232,6 +474,7 @@ class NativePushCoordinator(
             scope.launch {
                 fetchAndStoreServerId(target.urlString)
                 syncRegisteredPluggableTokenIfPresent(target)
+                reconcileRemotePushProvidersForActiveServer()
                 flushPendingUnregisters()
             }
             reconcileForegroundService()
@@ -247,6 +490,7 @@ class NativePushCoordinator(
                 },
                 clearAlerts = true,
             )
+            refreshRemotePushStatus()
             scope.launch { flushPendingUnregisters() }
         }
     }
@@ -280,8 +524,10 @@ class NativePushCoordinator(
             scope.launch {
                 fetchAndStoreServerId(profile.urlString)
                 syncRegisteredPluggableTokenIfPresent(profile)
+                reconcileRemotePushProvidersForActiveServer()
             }
         }
+        refreshRemotePushStatus()
         reconcileForegroundService()
     }
 
@@ -317,10 +563,14 @@ class NativePushCoordinator(
     }
 
     /**
-     * Optional pluggable FCM / UnifiedPush token registration hook (never requires Firebase
-     * when using zero-cloud Foreground SSE).
+     * Registers a UnifiedPush or FCM device token with the active server/Hub
+     * (`POST /api/push/native/register`) and persists state in Tink AEAD-encrypted storage.
      */
-    fun syncPluggablePushToken(deviceToken: String, relayUrl: String? = null) {
+    fun syncPluggablePushToken(
+        deviceToken: String,
+        relayUrl: String? = null,
+        provider: RemotePushProvider = if (!relayUrl.isNullOrBlank()) RemotePushProvider.UNIFIED_PUSH else RemotePushProvider.FCM,
+    ) {
         if (!NativePushRegistrationState.isValidAndroidDeviceToken(deviceToken)) return
         val profile = activeProfile ?: serverStore.activeProfile ?: return
         val normalized = normalizeUrl(profile.urlString)
@@ -334,11 +584,13 @@ class NativePushCoordinator(
                 serverUrl = normalized,
                 deviceToken = deviceToken,
                 relayUrl = relayUrl,
+                provider = provider,
             )
             persistStateLocked()
         }
+        refreshRemotePushStatus()
         scope.launch {
-            performRegister(profile.urlString, deviceToken, relayUrl)
+            performRegister(profile.urlString, deviceToken, relayUrl, provider)
             flushPendingUnregisters()
         }
     }
@@ -625,20 +877,82 @@ class NativePushCoordinator(
     }
 
     private suspend fun syncRegisteredPluggableTokenIfPresent(profile: ServerProfile) {
-        val (token, relay) = synchronized(stateLock) {
+        val (token, relay, provider) = synchronized(stateLock) {
             val norm = normalizeUrl(profile.urlString)
             if (state.registeredServerUrl == norm && state.registeredDeviceToken != null) {
-                state.registeredDeviceToken to state.registeredRelayUrl
+                Triple(state.registeredDeviceToken, state.registeredRelayUrl, state.activeRemoteProvider)
             } else {
-                null to null
+                Triple(null, null, RemotePushProvider.NONE)
             }
         }
         if (token != null) {
-            performRegister(profile.urlString, token, relay)
+            performRegister(profile.urlString, token, relay, provider)
         }
     }
 
-    private suspend fun performRegister(serverUrlString: String, deviceToken: String, relayUrl: String?) {
+    private fun reconcileRemotePushProvidersForActiveServer() {
+        val snapshot = synchronized(stateLock) { state }
+        val activeUrl = (activeProfile ?: serverStore.activeProfile)?.urlString?.let(::normalizeUrl) ?: return
+        val alreadyRegisteredHere = snapshot.registeredServerUrl == activeUrl && !snapshot.registeredDeviceToken.isNullOrBlank()
+        if (alreadyRegisteredHere) return
+
+        if (snapshot.unifiedPushEnabled) {
+            unifiedPushManager.register(snapshot.unifiedPushDistributor)
+        } else if (snapshot.fcmEnabled && fcmPushBridge.isConfigured) {
+            fcmPushBridge.fetchToken(
+                context = appContext,
+                onToken = { token -> onFcmTokenReceived(token) },
+                onFailure = { reason ->
+                    lastRemotePushError = reason
+                    refreshRemotePushStatus()
+                },
+            )
+        }
+    }
+
+    private fun disableFcmInternal(enqueueUnregister: Boolean) {
+        synchronized(stateLock) {
+            if (enqueueUnregister &&
+                state.registeredServerUrl != null &&
+                state.registeredDeviceToken != null &&
+                state.activeRemoteProvider == RemotePushProvider.FCM
+            ) {
+                state = state.withEnqueuedUnregister(
+                    state.registeredServerUrl!!,
+                    state.registeredDeviceToken!!,
+                )
+            }
+            state = state.withFcmPreference(enabled = false)
+            persistStateLocked()
+        }
+        lastRemotePushError = null
+        fcmPushBridge.disableAndDeleteToken(appContext)
+    }
+
+    private fun buildRemotePushUiState(): RemotePushUiState {
+        val snapshot = synchronized(stateLock) { state }
+        val activeNorm = (activeProfile ?: serverStore.activeProfile)?.urlString?.let(::normalizeUrl)
+        val registeredHere = activeNorm != null &&
+            snapshot.registeredServerUrl == activeNorm &&
+            !snapshot.registeredDeviceToken.isNullOrBlank()
+        return RemotePushUiState(
+            unifiedPushEnabled = snapshot.unifiedPushEnabled,
+            unifiedPushDistributorPackage = snapshot.unifiedPushDistributor ?: unifiedPushManager.savedDistributor(),
+            availableDistributors = unifiedPushManager.availableDistributors(),
+            fcmBuildConfigured = fcmPushBridge.isConfigured,
+            fcmEnabled = snapshot.fcmEnabled,
+            activeProvider = snapshot.activeRemoteProvider,
+            isRegisteredOnActiveServer = registeredHere,
+            lastError = lastRemotePushError,
+        )
+    }
+
+    private suspend fun performRegister(
+        serverUrlString: String,
+        deviceToken: String,
+        relayUrl: String?,
+        provider: RemotePushProvider = if (!relayUrl.isNullOrBlank()) RemotePushProvider.UNIFIED_PUSH else RemotePushProvider.FCM,
+    ) {
         val origin = Origin.fromUrlString(serverUrlString) ?: return
         val cookieHeader = sessionCookieHeaderFor(origin) ?: return
         val env = if (BuildConfig.DEBUG) NativePushEnvironment.SANDBOX else NativePushEnvironment.PRODUCTION
@@ -663,9 +977,11 @@ class NativePushCoordinator(
                         deviceToken = deviceToken,
                         relayUrl = relayUrl,
                         serverId = sid,
+                        provider = provider,
                     )
                     persistStateLocked()
                 }
+                refreshRemotePushStatus()
             }
         } catch (_: Exception) {
         }

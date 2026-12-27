@@ -22,6 +22,7 @@ import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
+import com.shifamily.pocketagent.notifications.FcmPushManager
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
@@ -131,6 +132,9 @@ class PocketAgentApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
+        // client config was provided; strict no-op in default credential-free builds.
+        FcmPushManager.initializeIfConfigured(this)
         webCacheManager = WebCacheManager(this)
         diagnosticsHealthTracker = DiagnosticsHealthTracker()
         hapticsManager = HapticsManager(this)

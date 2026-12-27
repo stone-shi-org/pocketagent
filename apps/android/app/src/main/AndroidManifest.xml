@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -118,11 +119,43 @@
             </intent-filter>
         </activity>
 
+        <!-- PA-371: Disable Firebase auto-init & analytics so default/free builds compile and run
+             with zero google-services.json or Google credentials. Self-hosters supplying build-time
+             POCKETAGENT_FCM_* parameters initialize Firebase manually in FcmPushManager. -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            tools:node="remove" />
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="firebase_analytics_collection_enabled"
+            android:value="false" />
+
         <!-- PA-371: Zero-cloud opt-in Background Live Connection SSE service over LAN / Tailscale. -->
         <service
             android:name=".notifications.PushEventsForegroundService"
             android:exported="false"
             android:foregroundServiceType="remoteMessaging" />
+
+        <!-- PA-371: UnifiedPush 3.x PushService receiving distributor endpoints & generic push payloads. -->
+        <service
+            android:name=".notifications.PocketAgentUnifiedPushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-371: Optional Firebase Cloud Messaging service (dormant unless build-configured & enabled). -->
+        <service
+            android:name=".notifications.PocketAgentFirebaseMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
 
         <!-- PA-371: Non-exported receiver for lock-screen authenticated Allow / Deny approval actions. -->
         <receiver

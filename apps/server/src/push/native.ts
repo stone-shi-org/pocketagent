@@ -81,6 +81,13 @@ export function wireServerLiveActivityLifecycle(deps: {
         pendingApprovals: 0,
         ...(info.busySince != null ? { startedAtMs: info.busySince } : {}),
       });
+    } else if (info && !isTerminalStatus(info.status)) {
+      push.emitLiveActivity({
+        activityKind: 'agent',
+        targetId: sessionId,
+        phase: 'idle',
+        pendingApprovals: 0,
+      });
     }
   });
 

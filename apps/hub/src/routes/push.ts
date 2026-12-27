@@ -22,14 +22,34 @@ interface HubSseStream {
 }
 
 export const hubPushRoutes: FastifyPluginAsync = async (app) => {
-  const { push, nativePush, pushRelay } = app.hub;
+  const { auth, push, nativePush, pushRelay } = app.hub;
 
   const activeStreams = new Set<HubSseStream>();
+  const streamsBySession = new Map<string, Set<HubSseStream>>();
+
+  const closeStreamsForSession = (sessionId: string): void => {
+    const set = streamsBySession.get(sessionId);
+    if (!set) return;
+    for (const stream of Array.from(set)) {
+      stream.end();
+    }
+  };
+
+  const unsubSessionRevoked = auth.onSessionRevoked(closeStreamsForSession);
+  const unsubAllSessionsRevoked = auth.onAllSessionsRevoked(() => {
+    for (const stream of Array.from(activeStreams)) {
+      stream.end();
+    }
+  });
+
   app.addHook('preClose', async () => {
-    for (const stream of activeStreams) {
+    unsubSessionRevoked();
+    unsubAllSessionsRevoked();
+    for (const stream of Array.from(activeStreams)) {
       stream.end();
     }
     activeStreams.clear();
+    streamsBySession.clear();
   });
 
   /** The VAPID public key the browser needs to create a subscription for the Hub origin. */
@@ -305,6 +325,7 @@ export const hubPushRoutes: FastifyPluginAsync = async (app) => {
 
     let closed = false;
     let heartbeat: NodeJS.Timeout | undefined;
+    const sessionId = session.id;
 
     const cleanup = (): void => {
       if (heartbeat !== undefined) {
@@ -312,8 +333,24 @@ export const hubPushRoutes: FastifyPluginAsync = async (app) => {
         heartbeat = undefined;
       }
       activeStreams.delete(stream);
+      const bucket = streamsBySession.get(sessionId);
+      if (bucket) {
+        bucket.delete(stream);
+        if (bucket.size === 0) {
+          streamsBySession.delete(sessionId);
+        }
+      }
       unsubscribeAlerts();
       unsubscribeLiveActivities();
+    };
+
+    const ensureSessionValid = (): boolean => {
+      if (closed || reply.raw.destroyed) return false;
+      if (auth.validateSession(sessionId, auth.now(), { slide: false }) === null) {
+        stream.end();
+        return false;
+      }
+      return true;
     };
 
     const stream: HubSseStream = {
@@ -345,18 +382,20 @@ export const hubPushRoutes: FastifyPluginAsync = async (app) => {
     });
 
     heartbeat = setInterval(() => {
-      if (closed || reply.raw.destroyed) return;
+      if (!ensureSessionValid()) return;
       reply.raw.write(': ping\n\n');
     }, 15_000);
     heartbeat.unref?.();
 
     const unsubscribeAlerts = push.subscribeEvents((payload, context) => {
+      if (!ensureSessionValid()) return;
       stream.write({
         ...payload,
         ...(context?.hostId && !payload.hostId ? { hostId: context.hostId } : {}),
       });
     });
     const unsubscribeLiveActivities = push.subscribeLiveActivities((update, context) => {
+      if (!ensureSessionValid()) return;
       stream.writeEvent('live-activity', {
         ...update,
         ...(context?.hostId ? { hostId: context.hostId } : {}),
@@ -364,6 +403,20 @@ export const hubPushRoutes: FastifyPluginAsync = async (app) => {
     });
 
     activeStreams.add(stream);
+    let sessionBucket = streamsBySession.get(sessionId);
+    if (!sessionBucket) {
+      sessionBucket = new Set();
+      streamsBySession.set(sessionId, sessionBucket);
+    }
+    sessionBucket.add(stream);
+
     stream.writeEvent('ready', { serverId: nativePush.getServerId() });
+
+    // PA-371 review fix: Replay deduplicated pending approvals immediately on
+    // connect (mirroring standalone server `/api/push/events`) so approvals
+    // raised during a reconnect or App Lock pause are never missed.
+    for (const pending of push.getPendingApprovals()) {
+      stream.write(pending);
+    }
   });
 };

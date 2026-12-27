@@ -14,6 +14,7 @@ import kotlinx.serialization.json.longOrNull
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 
 /**
  * PA-371: Pure Kotlin/JVM Android push primitives mirroring iOS `NativePush.swift` (PA-337).
@@ -604,8 +605,24 @@ data class PendingNativePushUnregister(
  * never stored in plain `SharedPreferences` or cloud backups).
  */
 @Serializable
+enum class RemotePushProvider(val wireValue: String) {
+    @SerialName("none")
+    NONE("none"),
+
+    @SerialName("unified_push")
+    UNIFIED_PUSH("unified_push"),
+
+    @SerialName("fcm")
+    FCM("fcm"),
+}
+
+@Serializable
 data class NativePushRegistrationState(
     val backgroundLiveConnectionEnabled: Boolean = false,
+    val unifiedPushEnabled: Boolean = false,
+    val unifiedPushDistributor: String? = null,
+    val fcmEnabled: Boolean = false,
+    val activeRemoteProvider: RemotePushProvider = RemotePushProvider.NONE,
     val registeredServerUrl: String? = null,
     val registeredDeviceToken: String? = null,
     val registeredRelayUrl: String? = null,
@@ -620,6 +637,30 @@ data class NativePushRegistrationState(
     fun withBackgroundLiveConnection(enabled: Boolean): NativePushRegistrationState =
         copy(backgroundLiveConnectionEnabled = enabled)
 
+    fun withUnifiedPushPreference(
+        enabled: Boolean,
+        distributor: String? = unifiedPushDistributor,
+    ): NativePushRegistrationState = copy(
+        unifiedPushEnabled = enabled,
+        unifiedPushDistributor = distributor?.trim()?.ifEmpty { null },
+        fcmEnabled = if (enabled) false else fcmEnabled,
+        activeRemoteProvider = when {
+            enabled -> RemotePushProvider.UNIFIED_PUSH
+            activeRemoteProvider == RemotePushProvider.UNIFIED_PUSH -> RemotePushProvider.NONE
+            else -> activeRemoteProvider
+        },
+    )
+
+    fun withFcmPreference(enabled: Boolean): NativePushRegistrationState = copy(
+        fcmEnabled = enabled,
+        unifiedPushEnabled = if (enabled) false else unifiedPushEnabled,
+        activeRemoteProvider = when {
+            enabled -> RemotePushProvider.FCM
+            activeRemoteProvider == RemotePushProvider.FCM -> RemotePushProvider.NONE
+            else -> activeRemoteProvider
+        },
+    )
+
     fun withServerId(serverId: String, serverUrl: String): NativePushRegistrationState {
         val valid = NativePushRoutingPayload.sanitizeOpaqueId(serverId) ?: return this
         val normalized = normalizeUrl(serverUrl)
@@ -631,6 +672,7 @@ data class NativePushRegistrationState(
         deviceToken: String,
         relayUrl: String? = null,
         serverId: String? = null,
+        provider: RemotePushProvider = if (!relayUrl.isNullOrBlank()) RemotePushProvider.UNIFIED_PUSH else activeRemoteProvider,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): NativePushRegistrationState {
         val normalized = normalizeUrl(serverUrl)
@@ -645,6 +687,7 @@ data class NativePushRegistrationState(
             it.serverUrlString == normalized && it.deviceToken == trimmedToken
         }
         return copy(
+            activeRemoteProvider = provider,
             registeredServerUrl = normalized,
             registeredDeviceToken = trimmedToken,
             registeredRelayUrl = relayUrl?.trim()?.ifEmpty { null },
@@ -923,7 +966,7 @@ object NativePushRequestBuilder {
 
     @Serializable
     private data class AndroidRegisterBody(
-        val platform: String = "android",
+        val platform: String,
         val deviceToken: String,
         val environment: String,
         val bundleId: String,
@@ -932,7 +975,7 @@ object NativePushRequestBuilder {
 
     @Serializable
     private data class AndroidUnregisterBody(
-        val platform: String = "android",
+        val platform: String,
         val deviceToken: String,
     )
 
@@ -948,6 +991,7 @@ object NativePushRequestBuilder {
         val origin = Origin.fromUrlString(base) ?: return null
         val body = json.encodeToString(
             AndroidRegisterBody(
+                platform = "android",
                 deviceToken = deviceToken.trim(),
                 environment = environment.wireValue,
                 bundleId = bundleId,
@@ -973,7 +1017,12 @@ object NativePushRequestBuilder {
     ): HttpRequest? {
         val base = normalizedBase(baseUrlString) ?: return null
         val origin = Origin.fromUrlString(base) ?: return null
-        val body = json.encodeToString(AndroidUnregisterBody(deviceToken = deviceToken.trim()))
+        val body = json.encodeToString(
+            AndroidUnregisterBody(
+                platform = "android",
+                deviceToken = deviceToken.trim(),
+            ),
+        )
         return HttpRequest(
             url = "$base$UNREGISTER_PATH",
             method = "POST",
@@ -1458,5 +1507,279 @@ class LiveActivityStatusTracker {
         val safeTarget = NativePushRoutingPayload.sanitizeOpaqueId(targetId) ?: return null
         val safeHost = NativePushRoutingPayload.sanitizeOpaqueId(hostId).orEmpty()
         return "$safeHost|$safeTarget"
+    }
+}
+
+// ---- PA-371 review fixes: SSE watchdog timeout & UnifiedPush/FCM client decoding ----
+
+/**
+ * Watchdog timeout & exponential reconnect policy for `PushEventsForegroundService`.
+ *
+ * Server and Hub `GET /api/push/events` emit `: ping` keepalive comments every 15 seconds.
+ * Using a finite 45-second socket read timeout (3x heartbeat) instead of infinite (`0`) ensures
+ * half-open sockets or silent Tailscale/NAT drops trigger `SocketTimeoutException` and enter
+ * the reconnect/backoff loop cleanly.
+ */
+object PushSseConnectionPolicy {
+    const val SERVER_HEARTBEAT_INTERVAL_MS: Long = 15_000L
+    const val DEFAULT_READ_TIMEOUT_MS: Long = 45_000L
+    const val MIN_READ_TIMEOUT_MS: Long = 1_000L
+    const val INITIAL_BACKOFF_MS: Long = 2_000L
+    const val MAX_BACKOFF_MS: Long = 30_000L
+
+    fun effectiveReadTimeoutMs(overrideMs: Long? = null): Long =
+        (overrideMs ?: DEFAULT_READ_TIMEOUT_MS).coerceAtLeast(MIN_READ_TIMEOUT_MS)
+
+    fun nextBackoffMs(currentBackoffMs: Long): Long =
+        (currentBackoffMs.coerceAtLeast(INITIAL_BACKOFF_MS) * 2L).coerceAtMost(MAX_BACKOFF_MS)
+}
+
+/**
+ * Optional compile-time Firebase client config populated ONLY when an operator supplies
+ * their own Firebase project parameters (env vars or untracked local `google-services.json`).
+ * Always empty / null in default credential-free debug & FOSS builds.
+ */
+data class FcmClientConfig(
+    val applicationId: String,
+    val apiKey: String,
+    val projectId: String,
+    val gcmSenderId: String,
+) {
+    val isComplete: Boolean
+        get() = applicationId.isNotBlank() &&
+            apiKey.isNotBlank() &&
+            projectId.isNotBlank() &&
+            gcmSenderId.isNotBlank()
+
+    companion object {
+        fun fromBuildFields(
+            applicationId: String?,
+            apiKey: String?,
+            projectId: String?,
+            gcmSenderId: String?,
+        ): FcmClientConfig? {
+            val cfg = FcmClientConfig(
+                applicationId = applicationId.orEmpty().trim(),
+                apiKey = apiKey.orEmpty().trim(),
+                projectId = projectId.orEmpty().trim(),
+                gcmSenderId = gcmSenderId.orEmpty().trim(),
+            )
+            return if (cfg.isComplete) cfg else null
+        }
+    }
+}
+
+/**
+ * Validates a UnifiedPush endpoint URL and derives a deterministic, opaque, case-safe
+ * Android `deviceToken` (`up_<40 hex chars>`) suitable for `POST /api/push/native/register`.
+ */
+object UnifiedPushTokenFactory {
+    const val MAX_ENDPOINT_URL_LENGTH: Int = 2048
+
+    fun validateEndpointUrl(rawEndpointUrl: String?): String? {
+        val trimmed = rawEndpointUrl?.trim() ?: return null
+        if (trimmed.isEmpty() || trimmed.length > MAX_ENDPOINT_URL_LENGTH) return null
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return null
+        if (!uri.rawUserInfo.isNullOrEmpty()) return null
+        val host = uri.host?.trim()?.trimEnd('.')?.lowercase() ?: return null
+        if (host.isEmpty() ||
+            host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            host.endsWith(".home.arpa") ||
+            (!host.contains('.') && !host.contains(':'))
+        ) {
+            return null
+        }
+        return trimmed
+    }
+
+    fun deriveDeviceToken(rawEndpointUrl: String?): String? {
+        val validUrl = validateEndpointUrl(rawEndpointUrl) ?: return null
+        val digest = MessageDigest.getInstance("SHA-256").digest(validUrl.toByteArray(Charsets.UTF_8))
+        val hex = buildString(40) {
+            for (i in 0 until 20) {
+                val b = digest[i].toInt() and 0xff
+                append("0123456789abcdef"[b ushr 4])
+                append("0123456789abcdef"[b and 0x0f])
+            }
+        }
+        val token = "up_$hex"
+        return if (NativePushRegistrationState.isValidAndroidDeviceToken(token)) token else null
+    }
+}
+
+/**
+ * Decodes incoming remote push payloads from FCM HTTP v1 (`RemoteMessage.data`) and
+ * UnifiedPush distributors (`NativePushAndroidRelayEnvelope` or flat `NativePushAndroidPayload`)
+ * into a [RawPushEvent] ready for [NativePushSanitizer].
+ *
+ * Enforces a strict 16 KiB byte cap and never throws on malformed or hostile input.
+ */
+object NativePushPayloadDecoder {
+    const val MAX_REMOTE_PAYLOAD_BYTES: Int = 16 * 1024
+
+    fun decodeFcmDataMap(data: Map<String, String>): RawPushEvent? {
+        if (data.isEmpty()) return null
+        val kind = data["kind"]?.trim()?.ifEmpty { null }
+        val url = data["url"]?.trim()?.ifEmpty { null }
+        val tag = data["tag"]?.trim()?.ifEmpty { null }
+        val approvalId = data["approvalId"]?.trim()?.ifEmpty { null }
+        val sessionId = data["sessionId"]?.trim()?.ifEmpty { null }
+        val hostId = data["hostId"]?.trim()?.ifEmpty { null }
+        val watchId = data["watchId"]?.trim()?.ifEmpty { null }
+        val serverId = data["serverId"]?.trim()?.ifEmpty { null }
+        val title = data["title"].orEmpty()
+        val body = data["body"].orEmpty()
+
+        val hasAnyRoutingField = kind != null ||
+            url != null ||
+            tag != null ||
+            approvalId != null ||
+            sessionId != null ||
+            hostId != null ||
+            serverId != null
+        if (!hasAnyRoutingField) return null
+
+        return RawPushEvent(
+            title = title,
+            body = body,
+            url = url ?: "/",
+            tag = tag,
+            kind = kind,
+            approvalId = approvalId,
+            sessionId = sessionId,
+            hostId = hostId,
+            watchId = watchId,
+            serverId = serverId,
+        )
+    }
+
+    fun decodeUnifiedPushMessage(rawBytes: ByteArray): RawPushEvent? {
+        if (rawBytes.isEmpty() || rawBytes.size > MAX_REMOTE_PAYLOAD_BYTES) return null
+        val text = try {
+            rawBytes.toString(Charsets.UTF_8)
+        } catch (_: Exception) {
+            return null
+        }
+        val root = try {
+            Json.parseToJsonElement(text).jsonObject
+        } catch (_: Exception) {
+            return null
+        }
+        val nestedPayload = root["payload"] as? JsonObject
+        val payloadObj = nestedPayload ?: root
+        val serverId = payloadObj.str("serverId") ?: root.str("serverId")
+        val tag = payloadObj.str("tag") ?: root.str("collapseKey")
+        val kind = payloadObj.str("kind")
+        val url = payloadObj.str("url")
+        val approvalId = payloadObj.str("approvalId")
+        val sessionId = payloadObj.str("sessionId")
+        val hostId = payloadObj.str("hostId")
+        val watchId = payloadObj.str("watchId")
+        val title = payloadObj.str("title").orEmpty()
+        val body = payloadObj.str("body").orEmpty()
+
+        val hasAnyRoutingField = kind != null ||
+            url != null ||
+            tag != null ||
+            approvalId != null ||
+            sessionId != null ||
+            hostId != null ||
+            serverId != null
+        if (!hasAnyRoutingField) return null
+
+        return RawPushEvent(
+            title = title,
+            body = body,
+            url = url ?: "/",
+            tag = tag,
+            kind = kind,
+            approvalId = approvalId,
+            sessionId = sessionId,
+            hostId = hostId,
+            watchId = watchId,
+            serverId = serverId,
+        )
+    }
+
+    private fun JsonObject.str(key: String): String? {
+        val p = this[key] as? JsonPrimitive ?: return null
+        return if (p.isString) p.contentOrNull?.trim()?.ifEmpty { null } else null
+    }
+}
+
+/**
+ * Pure-JVM server identity resolution for incoming remote push deliveries (FCM / UnifiedPush).
+ *
+ * Ensures a stale remote push from a deleted, logged-out, or detaching server is dropped
+ * cleanly instead of being misattributed to another saved server's origin.
+ */
+object RemotePushReceiverPolicy {
+    fun resolveServer(
+        event: RawPushEvent,
+        profiles: List<ServerProfile>,
+        activeProfile: ServerProfile?,
+        registeredServerUrl: String?,
+        serverIdsByUrl: Map<String, String>,
+        detachingServerUrls: Set<String> = emptySet(),
+    ): ServerProfile? {
+        val normalizedDetaching = detachingServerUrls.mapTo(LinkedHashSet()) { normalizeUrl(it) }
+        val safeServerId = NativePushRoutingPayload.sanitizeOpaqueId(event.serverId)
+
+        if (safeServerId != null) {
+            val matched = NativePushServerMatcher.profileForServerId(
+                serverId = safeServerId,
+                profiles = profiles,
+                activeProfile = activeProfile,
+                serverIdsByUrl = serverIdsByUrl,
+            ) ?: return null
+            if (normalizeUrl(matched.urlString) in normalizedDetaching) return null
+            return matched
+        }
+
+        val normalizedReg = registeredServerUrl?.let(::normalizeUrl)
+        val candidate = if (normalizedReg != null) {
+            profiles.firstOrNull { normalizeUrl(it.urlString) == normalizedReg }
+        } else {
+            activeProfile
+        } ?: return null
+
+        if (normalizeUrl(candidate.urlString) in normalizedDetaching) return null
+        return candidate
+    }
+
+    private fun normalizeUrl(raw: String): String = try {
+        ServerURLNormalizer.normalize(raw)
+    } catch (_: ServerURLValidationError) {
+        raw
+    }
+}
+
+/** UI state for pluggable remote push (UnifiedPush & optional build-configured FCM). */
+data class RemotePushUiState(
+    val unifiedPushEnabled: Boolean = false,
+    val unifiedPushDistributorPackage: String? = null,
+    val availableDistributors: List<Pair<String, String>> = emptyList(),
+    val fcmBuildConfigured: Boolean = false,
+    val fcmEnabled: Boolean = false,
+    val activeProvider: RemotePushProvider = RemotePushProvider.NONE,
+    val isRegisteredOnActiveServer: Boolean = false,
+    val lastError: String? = null,
+) {
+    fun statusSummary(): String = when {
+        unifiedPushEnabled && isRegisteredOnActiveServer -> "UnifiedPush registered"
+        unifiedPushEnabled && lastError != null -> "UnifiedPush: $lastError"
+        unifiedPushEnabled -> "UnifiedPush registering…"
+        fcmEnabled && fcmBuildConfigured && isRegisteredOnActiveServer -> "FCM registered"
+        fcmEnabled && fcmBuildConfigured && lastError != null -> "FCM: $lastError"
+        fcmEnabled && fcmBuildConfigured -> "FCM registering…"
+        else -> "Off"
     }
 }

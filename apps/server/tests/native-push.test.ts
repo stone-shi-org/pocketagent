@@ -40,6 +40,7 @@ import {
 } from '@pocketagent/node-kit';
 import type { InternalApiClient } from '../src/mcp-server/internal-api.js';
 import { ConfigError } from '../src/config/index.js';
+import { openDatabase } from '../src/db/index.js';
 import { createTestApp, makeConfig, TEST_TOKEN, type TestApp } from './helpers.js';
 
 const VALID_TOKEN_A = 'A1B2C3D4'.repeat(8); // 64 hex chars (mixed case -> lowercased in DB)
@@ -1514,5 +1515,112 @@ describe('PA-371: Android push (FCM HTTP v1, UnifiedPush/ntfy relay, pluggable s
     expect(mixedRes).toEqual({ sent: 2, pruned: 0 });
     expect(apnsSent).toHaveLength(1);
     expect(customAndroidSent).toEqual([{ token: FCM_TOKEN_A, approvalId: 'perm-mixed-1' }]);
+  });
+
+  it('PA-371 review fix: routes UnifiedPush relayUrl devices to relay sender (never FCM) when both FCM and relay are configured, without pruning them', async () => {
+    const db = openDatabase(':memory:');
+    const { json: saJson } = generateTestFcmServiceAccountJson('pa-both-senders');
+    const unifiedPushToken = 'up_7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d2c3b4a5f6e';
+    const unifiedPushEndpoint = 'https://ntfy.example.com/up-pocketagent-device?up=1';
+    const operatorRelayUrl = 'https://operator-relay.example.com/android-push';
+
+    const fcmTokensSeen: string[] = [];
+    const relayCalls: Array<{ url: string; auth: string | null; deviceToken: string; payload: unknown }> = [];
+
+    const stubFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      if (urlStr === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.both-test', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (urlStr.startsWith('https://fcm.googleapis.com/')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { message: { token: string } };
+        fcmTokensSeen.push(parsed.message.token);
+        // Real FCM rejects non-FCM UnifiedPush tokens with 404 UNREGISTERED.
+        if (parsed.message.token === unifiedPushToken) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 404,
+                status: 'NOT_FOUND',
+                details: [{ errorCode: 'UNREGISTERED' }],
+              },
+            }),
+            { status: 404 },
+          );
+        }
+        return new Response(JSON.stringify({ name: 'projects/pa-both-senders/messages/1' }), {
+          status: 200,
+        });
+      }
+      const headers = new Headers(init?.headers);
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { deviceToken: string; payload: unknown };
+      relayCalls.push({
+        url: urlStr,
+        auth: headers.get('authorization'),
+        deviceToken: parsed.deviceToken,
+        payload: parsed.payload,
+      });
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const service = new NativePushService(db, null, {
+      androidPush: {
+        fcm: {
+          serviceAccountPath: null,
+          serviceAccountJson: saJson,
+          projectIdOverride: null,
+        },
+        relayUrl: operatorRelayUrl,
+        relayAuthToken: 'operator-secret-bearer',
+        packageId: DEFAULT_ANDROID_PACKAGE_ID,
+      },
+      fetchImpl: stubFetch,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+
+    // Register one direct FCM device (no relayUrl) and one UnifiedPush device (with relayUrl).
+    service.register({
+      platform: 'android',
+      deviceToken: FCM_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+    });
+    service.register({
+      platform: 'android',
+      deviceToken: unifiedPushToken,
+      environment: 'production',
+      bundleId: DEFAULT_ANDROID_PACKAGE_ID,
+      relayUrl: unifiedPushEndpoint,
+    });
+
+    const result = await service.send({
+      title: 'PocketAgent — approval needed',
+      body: 'Secret command: rm -rf /prod',
+      url: '/#/s/sess-both-1',
+      tag: 'approval-sess-both-1',
+      approvalId: 'perm-both-1',
+    });
+
+    expect(result).toEqual({ sent: 2, pruned: 0 });
+    // FCM saw ONLY the FCM token, never the UnifiedPush token.
+    expect(fcmTokensSeen).toEqual([FCM_TOKEN_A]);
+    // UnifiedPush device routed directly to its registered endpoint WITHOUT leaking operator bearer auth.
+    expect(relayCalls).toHaveLength(1);
+    expect(relayCalls[0]).toMatchObject({
+      url: unifiedPushEndpoint,
+      auth: null,
+      deviceToken: unifiedPushToken,
+    });
+    expect(JSON.stringify(relayCalls[0]!.payload)).not.toContain('rm -rf');
+    // Both devices survive — UnifiedPush device was NOT pruned!
+    expect(service.list().map((d) => d.deviceToken).sort()).toEqual(
+      [FCM_TOKEN_A, unifiedPushToken].sort(),
+    );
+
+    service.close();
+    db.close();
   });
 });

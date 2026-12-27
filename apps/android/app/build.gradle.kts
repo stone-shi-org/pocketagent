@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
@@ -13,6 +15,48 @@ android {
   val envVersionName = providers.environmentVariable("POCKETAGENT_VERSION_NAME").orNull?.trim()?.takeIf { it.isNotEmpty() }
     ?: (findProperty("pocketagent.versionName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
+  // PA-371: Optional build-time Firebase client config (NEVER committed).
+  // Free/debug builds compile with empty strings and disable Firebase auto-init,
+  // while self-hosters building a personal APK can supply POCKETAGENT_FCM_* env vars
+  // or drop an untracked (gitignored) google-services.json in apps/android/app/.
+  fun escapeBuildConfig(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+  var fcmAppId = providers.environmentVariable("POCKETAGENT_FCM_APP_ID").orNull?.trim().orEmpty()
+  var fcmApiKey = providers.environmentVariable("POCKETAGENT_FCM_API_KEY").orNull?.trim().orEmpty()
+  var fcmProjectId = providers.environmentVariable("POCKETAGENT_FCM_PROJECT_ID").orNull?.trim().orEmpty()
+  var fcmSenderId = providers.environmentVariable("POCKETAGENT_FCM_SENDER_ID").orNull?.trim().orEmpty()
+
+  val localGoogleServices = file("google-services.json")
+  if (localGoogleServices.isFile && (fcmAppId.isEmpty() || fcmApiKey.isEmpty() || fcmProjectId.isEmpty() || fcmSenderId.isEmpty())) {
+    try {
+      @Suppress("UNCHECKED_CAST")
+      val root = JsonSlurper().parse(localGoogleServices) as? Map<String, Any?>
+      @Suppress("UNCHECKED_CAST")
+      val projectInfo = root?.get("project_info") as? Map<String, Any?>
+      @Suppress("UNCHECKED_CAST")
+      val clients = root?.get("client") as? List<Map<String, Any?>>
+      val matchingClient = clients?.firstOrNull { client ->
+        @Suppress("UNCHECKED_CAST")
+        val clientInfo = client["client_info"] as? Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val androidInfo = clientInfo?.get("android_client_info") as? Map<String, Any?>
+        androidInfo?.get("package_name") == "com.shifamily.pocketagent"
+      } ?: clients?.firstOrNull()
+      @Suppress("UNCHECKED_CAST")
+      val clientInfo = matchingClient?.get("client_info") as? Map<String, Any?>
+      @Suppress("UNCHECKED_CAST")
+      val apiKeys = matchingClient?.get("api_key") as? List<Map<String, Any?>>
+
+      if (fcmProjectId.isEmpty()) fcmProjectId = (projectInfo?.get("project_id") as? String)?.trim().orEmpty()
+      if (fcmSenderId.isEmpty()) fcmSenderId = (projectInfo?.get("project_number") as? String)?.trim().orEmpty()
+      if (fcmAppId.isEmpty()) fcmAppId = (clientInfo?.get("mobilesdk_app_id") as? String)?.trim().orEmpty()
+      if (fcmApiKey.isEmpty()) fcmApiKey = (apiKeys?.firstOrNull()?.get("current_key") as? String)?.trim().orEmpty()
+    } catch (_: Exception) {
+      // Ignore malformed local google-services.json so credential-free builds keep working.
+    }
+  }
+
   defaultConfig {
     applicationId = "com.shifamily.pocketagent"
     minSdk = 31
@@ -20,6 +64,15 @@ android {
     versionCode = envVersionCode ?: 1
     versionName = envVersionName ?: "0.1.0"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    buildConfigField("String", "FCM_APP_ID", escapeBuildConfig(fcmAppId))
+    buildConfigField("String", "FCM_API_KEY", escapeBuildConfig(fcmApiKey))
+    buildConfigField("String", "FCM_PROJECT_ID", escapeBuildConfig(fcmProjectId))
+    buildConfigField("String", "FCM_SENDER_ID", escapeBuildConfig(fcmSenderId))
+    if (fcmAppId.isNotEmpty() && fcmSenderId.isNotEmpty()) {
+      resValue("string", "google_app_id", fcmAppId)
+      resValue("string", "gcm_defaultSenderId", fcmSenderId)
+    }
   }
 
   val keystorePath = providers.environmentVariable("POCKETAGENT_KEYSTORE_PATH").orNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -121,6 +174,11 @@ dependencies {
   implementation(libs.mlkit.document.scanner)
   implementation(libs.mlkit.text.recognition)
   implementation(libs.okhttp)
+  implementation(libs.firebase.messaging)
+  implementation(libs.unifiedpush.connector) {
+    // UnifiedPush pulls JVM `tink`; :app already includes `tink-android` (with Android Keystore).
+    exclude(group = "com.google.crypto.tink", module = "tink")
+  }
   implementation(libs.play.services.wearable)
   implementation(libs.kotlinx.coroutines.play.services)
   implementation(libs.tink.android)

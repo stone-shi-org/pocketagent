@@ -21,6 +21,7 @@ import com.shifamily.pocketagent.core.NotificationChannelSpec
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PushEventsSseParser
+import com.shifamily.pocketagent.core.PushSseConnectionPolicy
 import com.shifamily.pocketagent.core.PushSseFrame
 import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
@@ -62,13 +63,7 @@ class PushEventsForegroundService : Service() {
     @Volatile
     private var currentServerUrl: String? = null
 
-    private val sseClient: OkHttpClient = OkHttpClient.Builder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // Long-lived SSE stream with 15s server heartbeats
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private fun buildSseClient(): OkHttpClient = buildSseHttpClient(sseReadTimeoutMsOverride)
 
     private val app: PocketAgentApplication
         get() = application as PocketAgentApplication
@@ -214,7 +209,10 @@ class PushEventsForegroundService : Service() {
             return
         }
 
-        var backoffMs = INITIAL_BACKOFF_MS
+        val initialBackoff = (initialBackoffMsOverride ?: PushSseConnectionPolicy.INITIAL_BACKOFF_MS)
+            .coerceAtLeast(100L)
+        var backoffMs = initialBackoff
+        val sseClient = buildSseClient()
         while (serviceScope.isActive) {
             if (!coordinator.isBackgroundLiveConnectionEnabled) {
                 coordinator.updateConnectionStatus(LiveConnectionStatus.OFF)
@@ -241,7 +239,7 @@ class PushEventsForegroundService : Service() {
             val base = serverUrl.trimEnd('/')
             var targetUrl = "$base${NativePushRequestBuilder.EVENTS_PATH}"
             coordinator.updateConnectionStatus(
-                if (backoffMs == INITIAL_BACKOFF_MS) LiveConnectionStatus.CONNECTING else LiveConnectionStatus.RECONNECTING,
+                if (backoffMs == initialBackoff) LiveConnectionStatus.CONNECTING else LiveConnectionStatus.RECONNECTING,
             )
 
             var shouldStopService = false
@@ -296,7 +294,7 @@ class PushEventsForegroundService : Service() {
                                 break
                             }
 
-                            backoffMs = INITIAL_BACKOFF_MS
+                            backoffMs = initialBackoff
                             coordinator.updateConnectionStatus(LiveConnectionStatus.CONNECTED)
 
                             val bodyStream = response.body?.byteStream() ?: break
@@ -354,7 +352,11 @@ class PushEventsForegroundService : Service() {
 
             coordinator.updateConnectionStatus(LiveConnectionStatus.RECONNECTING)
             delay(backoffMs)
-            backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+            backoffMs = if (initialBackoffMsOverride != null) {
+                (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+            } else {
+                PushSseConnectionPolicy.nextBackoffMs(backoffMs)
+            }
         }
     }
 
@@ -364,8 +366,27 @@ class PushEventsForegroundService : Service() {
         const val ACTION_DISCONNECT = "com.shifamily.pocketagent.action.LIVE_CONNECTION_DISCONNECT"
         const val EXTRA_SERVER_URL = "com.shifamily.pocketagent.extra.SERVER_URL"
 
-        private const val INITIAL_BACKOFF_MS = 2_000L
-        private const val MAX_BACKOFF_MS = 30_000L
+        /** 45 s socket read timeout (3x the 15 s server/Hub `: ping` heartbeat). */
+        const val DEFAULT_SSE_READ_TIMEOUT_MS = PushSseConnectionPolicy.DEFAULT_READ_TIMEOUT_MS
+
+        @Volatile
+        internal var sseReadTimeoutMsOverride: Long? = null
+
+        @Volatile
+        internal var initialBackoffMsOverride: Long? = null
+
+        internal fun buildSseHttpClient(readTimeoutOverrideMs: Long? = null): OkHttpClient {
+            val readTimeoutMs = PushSseConnectionPolicy.effectiveReadTimeoutMs(readTimeoutOverrideMs)
+            return OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private const val MAX_BACKOFF_MS = PushSseConnectionPolicy.MAX_BACKOFF_MS
         private const val MAX_REDIRECTS = 5
     }
 }

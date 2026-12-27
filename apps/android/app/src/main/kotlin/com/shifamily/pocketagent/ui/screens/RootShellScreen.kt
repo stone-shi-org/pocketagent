@@ -291,6 +291,7 @@ fun RootShellScreen(
     val externalAutomationState by externalAutomationManager.uiState.collectAsState()
     val pipState by pipStatusCoordinator.state.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
+    val remotePushState by nativePushCoordinator.remotePushState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
     val externalDisplayMetrics = rememberExternalDisplayMetrics(layoutProfile)
@@ -334,6 +335,8 @@ fun RootShellScreen(
     }
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var pendingEnableLiveConnection by remember { mutableStateOf(false) }
+    var pendingEnableUnifiedPush by remember { mutableStateOf(false) }
+    var pendingEnableFcm by remember { mutableStateOf(false) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var previousActiveProfileId by remember { mutableStateOf<String?>(null) }
@@ -413,6 +416,18 @@ fun RootShellScreen(
             pendingEnableLiveConnection = false
             if (granted) {
                 nativePushCoordinator.setBackgroundLiveConnectionEnabled(true)
+            }
+        }
+        if (pendingEnableUnifiedPush) {
+            pendingEnableUnifiedPush = false
+            if (granted) {
+                nativePushCoordinator.setUnifiedPushEnabled(true)
+            }
+        }
+        if (pendingEnableFcm) {
+            pendingEnableFcm = false
+            if (granted) {
+                nativePushCoordinator.setFcmEnabled(true)
             }
         }
     }
@@ -2429,12 +2444,16 @@ fun RootShellScreen(
         }
 
         if (showingSwitcher && !appLockState.isLocked) {
+            LaunchedEffect(Unit) {
+                nativePushCoordinator.refreshRemotePushStatus()
+            }
             ServerSwitcherSheet(
                 profiles = storeSnapshot.profiles,
                 activeProfileId = storeSnapshot.activeProfileId,
                 currentUrl = shellState.currentUrl,
                 appLockState = appLockState,
                 liveConnectionState = liveConnectionState,
+                remotePushState = remotePushState,
                 captureQueueCounts = captureQueueCounts,
                 canPostPromotedLiveUpdates = liveUpdateNotificationManager.canPostPromotedNotifications(),
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
@@ -2599,6 +2618,30 @@ fun RootShellScreen(
                         nativePushCoordinator.setBackgroundLiveConnectionEnabled(true)
                     } else {
                         pendingEnableLiveConnection = true
+                        localNotificationManager.markPermissionRequested()
+                        requestPostNotificationsOnce()
+                    }
+                },
+                onToggleUnifiedPush = { requested ->
+                    if (!requested) {
+                        pendingEnableUnifiedPush = false
+                        nativePushCoordinator.setUnifiedPushEnabled(false)
+                    } else if (localNotificationManager.hasNotificationPermission()) {
+                        nativePushCoordinator.setUnifiedPushEnabled(true)
+                    } else {
+                        pendingEnableUnifiedPush = true
+                        localNotificationManager.markPermissionRequested()
+                        requestPostNotificationsOnce()
+                    }
+                },
+                onToggleFcm = { requested ->
+                    if (!requested) {
+                        pendingEnableFcm = false
+                        nativePushCoordinator.setFcmEnabled(false)
+                    } else if (localNotificationManager.hasNotificationPermission()) {
+                        nativePushCoordinator.setFcmEnabled(true)
+                    } else {
+                        pendingEnableFcm = true
                         localNotificationManager.markPermissionRequested()
                         requestPostNotificationsOnce()
                     }

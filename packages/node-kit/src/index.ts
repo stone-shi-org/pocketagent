@@ -232,6 +232,7 @@ export {
   type NativePushStatement,
   type NativePushStatusSnapshot,
 } from './apns.js';
+export { extractPushRouteIds } from './push-shared.js';
 // PA-371: Pluggable Android push sender (FCM HTTP v1 via boot-time service-account
 // credentials + UnifiedPush/ntfy webhook relay) sharing `native_push_devices` and
 // strict privacy-preserving generic payload rules with APNs.

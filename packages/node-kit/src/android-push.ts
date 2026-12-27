@@ -643,9 +643,10 @@ export class FcmHttpV1Sender implements AndroidPushSender {
 /**
  * Generic UnifiedPush / ntfy / webhook relay sender for Android devices.
  *
- * Uses operator-configured `ANDROID_PUSH_RELAY_URL` when set, or falls back to
- * the device's registered `relayUrl` (subject to send-time DNS SSRF validation;
- * operator bearer tokens are NEVER sent to client-supplied relay URLs).
+ * Per-device UnifiedPush `device.relayUrl` always routes directly to that
+ * endpoint (subject to send-time DNS SSRF validation; operator bearer tokens
+ * are NEVER sent to client-supplied relay URLs). Devices without `device.relayUrl`
+ * fall back to the operator-configured `ANDROID_PUSH_RELAY_URL` when set.
  */
 export class AndroidRelayPushSender implements AndroidPushSender {
   readonly mode = 'relay' as const;
@@ -662,8 +663,9 @@ export class AndroidRelayPushSender implements AndroidPushSender {
     device: NativePushDeviceRecord,
     notification: BuiltAndroidPushNotification,
   ): Promise<AndroidPushDeliveryResult> {
-    const isOperatorRelay = Boolean(this.operatorRelayUrl);
-    const targetUrl = this.operatorRelayUrl ?? device.relayUrl;
+    const hasDeviceRelay = Boolean(device.relayUrl);
+    const isOperatorRelay = !hasDeviceRelay && Boolean(this.operatorRelayUrl);
+    const targetUrl = device.relayUrl ?? this.operatorRelayUrl;
     if (!targetUrl) {
       return { status: 0, errorCode: 'NO_RELAY_URL' };
     }
