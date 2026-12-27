@@ -1322,7 +1322,9 @@
         Promise.resolve().then(function () {
           try {
             syncTerminalFocusFromDom((document && document.activeElement) || null);
-          } catch {}
+          } catch {
+            /* ignore */
+          }
         });
       },
       true
@@ -1369,12 +1371,12 @@
     entry.blob = null;
     entry.byteLength = 0;
     if (entry.revokeTimer !== null) {
-      try { clearTimeout(entry.revokeTimer); } catch {}
+      try { clearTimeout(entry.revokeTimer); } catch { /* ignore */ }
       entry.revokeTimer = null;
     }
     if (callDeferredRevoke && entry.deferredRevoke && origRevokeObjectURL) {
       entry.deferredRevoke = false;
-      try { origRevokeObjectURL(url); } catch {}
+      try { origRevokeObjectURL(url); } catch { /* ignore */ }
     }
   }
 
@@ -1450,7 +1452,9 @@
           recordedAt: Date.now(),
         };
       }
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   }
 
   if (pageUrlApi && origCreateObjectURL) {
@@ -1503,10 +1507,14 @@
               totalRetainedBlobBytes += size;
             }
           }
-        } catch {}
+        } catch {
+          /* ignore */
+        }
         return url;
       };
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   }
 
   if (pageUrlApi && origRevokeObjectURL) {
@@ -1531,7 +1539,9 @@
         }
         return origRevokeObjectURL(url);
       };
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   }
 
   if (typeof window.addEventListener === 'function') {
@@ -1551,7 +1561,9 @@
         recordDownloadAnchor(this);
         return origAnchorClick.apply(this, arguments);
       };
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   }
 
   if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
@@ -1563,7 +1575,9 @@
           const anchor =
             target && typeof target.closest === 'function' ? target.closest('a[href]') : null;
           if (anchor) recordDownloadAnchor(anchor);
-        } catch {}
+        } catch {
+          /* ignore */
+        }
       },
       true
     );
@@ -1621,7 +1635,9 @@
       configurable: false,
       enumerable: false,
     });
-  } catch {}
+  } catch {
+    /* ignore */
+  }
 
   // Live fold/unfold & multi-window layout sync dispatched by Kotlin on the allowed main frame
   // so `platform`, `capabilities.multiWindow`, and root CSS classes stay accurate without reload.
