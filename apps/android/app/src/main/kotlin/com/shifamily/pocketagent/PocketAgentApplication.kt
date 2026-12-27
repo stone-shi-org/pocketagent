@@ -6,21 +6,39 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.SpokenCueService
+import com.shifamily.pocketagent.bubble.BubbleNotificationManager
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.AttentionApprovalItem
 import com.shifamily.pocketagent.core.AttentionInboxClient
 import com.shifamily.pocketagent.core.AttentionInboxStore
+import com.shifamily.pocketagent.core.BubbleApprovalPolicy
+import com.shifamily.pocketagent.core.ClientIdentityStore
+import com.shifamily.pocketagent.core.DesktopWindowRegistry
+import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
+import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.NativeApprovalAgentKind
+import com.shifamily.pocketagent.core.NativeChatClient
+import com.shifamily.pocketagent.core.NativeChatStore
+import com.shifamily.pocketagent.core.NativeFleetClient
+import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.SessionDiffApiClient
+import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.VoiceMemoLimits
 import com.shifamily.pocketagent.core.VoiceMemoStagingStore
 import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.display.KeepAwakeManager
+import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
+import com.shifamily.pocketagent.fastpath.SharedPreferencesFastPathPreferenceStore
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.meeting.MeetingRecorderCoordinator
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.notifications.FcmPushManager
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
@@ -30,12 +48,16 @@ import com.shifamily.pocketagent.offline.OfflineNotesCoordinator
 import com.shifamily.pocketagent.palette.CommandPaletteStore
 import com.shifamily.pocketagent.pip.PiPStatusCoordinator
 import com.shifamily.pocketagent.search.AppSearchIndexManager
+import com.shifamily.pocketagent.security.AndroidClientIdentityBackend
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
+import com.shifamily.pocketagent.shortcuts.PocketAgentEntityCoordinator
+import com.shifamily.pocketagent.sync.EncryptedTerminalMacroPersistence
+import com.shifamily.pocketagent.sync.ProfileBackupManager
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -132,6 +154,39 @@ class PocketAgentApplication : Application() {
     lateinit var diagnosticsHealthTracker: DiagnosticsHealthTracker
         private set
 
+    lateinit var clientIdentityStore: ClientIdentityStore
+        private set
+
+    lateinit var terminalMacroStore: TerminalMacroStore
+        private set
+
+    lateinit var diffViewerStoreRegistry: DiffViewerStoreRegistry
+        private set
+
+    lateinit var fastPathRouter: FastPathRouter
+        private set
+
+    lateinit var nativeHomeStore: NativeHomeStore
+        private set
+
+    lateinit var nativeChatStore: NativeChatStore
+        private set
+
+    lateinit var profileBackupManager: ProfileBackupManager
+        private set
+
+    lateinit var bubbleNotificationManager: BubbleNotificationManager
+        private set
+
+    lateinit var desktopWindowRegistry: DesktopWindowRegistry
+        private set
+
+    lateinit var meetingRecorderCoordinator: MeetingRecorderCoordinator
+        private set
+
+    lateinit var entityCoordinator: PocketAgentEntityCoordinator
+        private set
+
     override fun onCreate() {
         super.onCreate()
         // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
@@ -142,12 +197,29 @@ class PocketAgentApplication : Application() {
         hapticsManager = HapticsManager(this)
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
+        appLockManager = AppLockManager(this)
+        clientIdentityStore = ClientIdentityStore(
+            backend = AndroidClientIdentityBackend(this),
+            onIdentitiesChanged = { MTLSClientRegistry.notifyIdentitiesChanged() },
+        )
+        MTLSClientRegistry.install(
+            store = clientIdentityStore,
+            isLockedProvider = { appLockManager.isLocked },
+        )
+        terminalMacroStore = TerminalMacroStore(
+            persistence = EncryptedTerminalMacroPersistence(this),
+        )
+        profileBackupManager = ProfileBackupManager(
+            context = this,
+            serverStore = serverStore,
+            macroStore = terminalMacroStore,
+            isLockedProvider = { appLockManager.isLocked },
+        )
         sessionCookieMirror = EncryptedSessionCookieMirror(this)
         externalAutomationManager = ExternalAutomationManager(this)
         quickLookTempStaging = QuickLookTempStaging(
             baseDirectory = File(cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME),
         )
-        appLockManager = AppLockManager(this)
         pipStatusCoordinator = PiPStatusCoordinator(
             context = this,
             initialLocked = appLockManager.isLocked,
@@ -175,6 +247,9 @@ class PocketAgentApplication : Application() {
                         if (active != null && ::offlineNotesCoordinator.isInitialized && offlineNotesCoordinator.studyQueue.pendingCount(active.id) > 0) {
                             offlineNotesCoordinator.flushActiveProfileNow(active, isLocked = appLockManager.isLocked)
                         }
+                        if (::meetingRecorderCoordinator.isInitialized) {
+                            meetingRecorderCoordinator.onNetworkReconnected()
+                        }
                     }
                 }
             },
@@ -192,6 +267,13 @@ class PocketAgentApplication : Application() {
             audioFocusManager = audioFocusManager,
         )
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
+        desktopWindowRegistry = DesktopWindowRegistry()
+        bubbleNotificationManager = BubbleNotificationManager(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            localNotificationManager = localNotificationManager,
+        )
         liveUpdateNotificationManager = LiveUpdateNotificationManager(
             context = this,
             appLockManager = appLockManager,
@@ -208,6 +290,19 @@ class PocketAgentApplication : Application() {
             serverStore = serverStore,
             cookieMirror = sessionCookieMirror,
         )
+        meetingRecorderCoordinator = MeetingRecorderCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            cookieMirror = sessionCookieMirror,
+            captureQueueCoordinator = captureQueueCoordinator,
+        )
+        entityCoordinator = PocketAgentEntityCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            cookieMirror = sessionCookieMirror,
+        )
         nativePushCoordinator = NativePushCoordinator(
             context = this,
             serverStore = serverStore,
@@ -217,6 +312,38 @@ class PocketAgentApplication : Application() {
             persistence = EncryptedPushStatePersistence(this),
             onLiveActivitySignal = { widgetCoordinator.onLiveActivitySignal() },
             onSpokenCue = { request -> spokenCueService.announce(request) },
+            onUrgentApprovalBubble = { sanitized, matchedProfile ->
+                val activeProfile = serverStore.activeProfile
+                val activeOrigin = activeProfile?.origin?.serialized
+                val matchesActive = matchedProfile != null &&
+                    BubbleApprovalPolicy.isForActiveServer(
+                        targetServerId = matchedProfile.id,
+                        targetOriginSerialized = matchedProfile.origin?.serialized,
+                        activeServerId = activeProfile?.id,
+                        activeOriginSerialized = activeOrigin,
+                    ) &&
+                    sanitized.originSerialized == activeOrigin
+                if (matchesActive) {
+                    val approvalItem = AttentionApprovalItem(
+                        approvalId = sanitized.routing.approvalId,
+                        sessionId = sanitized.routing.sessionId ?: "session",
+                        hostId = sanitized.routing.hostId,
+                        hostLabel = matchedProfile.name,
+                        agentKind = if (sanitized.routing.sessionId?.startsWith("planner") == true) {
+                            NativeApprovalAgentKind.POCKET
+                        } else {
+                            NativeApprovalAgentKind.CODING
+                        },
+                        title = "Approval needed",
+                        route = sanitized.hashRoute,
+                    )
+                    bubbleNotificationManager.postApprovalBubble(
+                        item = approvalItem,
+                        profile = matchedProfile,
+                        autoExpand = false,
+                    )
+                }
+            },
         )
         watchDataLayerBridge = WatchDataLayerBridge(
             context = this,
@@ -242,6 +369,43 @@ class PocketAgentApplication : Application() {
             ),
             initialLocked = appLockManager.isLocked,
         )
+        diffViewerStoreRegistry = DiffViewerStoreRegistry(
+            service = SessionDiffApiClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+        fastPathRouter = FastPathRouter(
+            preferenceStore = SharedPreferencesFastPathPreferenceStore(this),
+            initialLocked = appLockManager.isLocked,
+        )
+        val fastPathTransport = FastPathNetworkFactory.createStreamingHttpTransport()
+        val fastPathCookieProvider: (com.shifamily.pocketagent.core.Origin) -> String? = { origin ->
+            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+        }
+        nativeHomeStore = NativeHomeStore(
+            service = NativeFleetClient(
+                transport = fastPathTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
+        nativeChatStore = NativeChatStore(
+            service = NativeChatClient(
+                transport = fastPathTransport,
+                webSocketFactory = FastPathNetworkFactory.createStructuredWebSocketFactory(),
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
         AppShortcutsManager.syncShortcuts(this)
 
         // Sweep stale orphaned voice memo staging files, camera temp files, and Quick Look
@@ -252,6 +416,7 @@ class PocketAgentApplication : Application() {
             ).pruneStaleFiles()
             quickLookTempStaging.pruneStaleDirectories()
             File(cacheDir, "quick-capture-camera").deleteRecursively()
+            File(cacheDir, "fastpath-camera").deleteRecursively()
         }
 
         // Collector A (full UI lock): abandon AudioFocus, wipe transient Quick Look / Quick Capture
@@ -263,13 +428,22 @@ class PocketAgentApplication : Application() {
                 .distinctUntilChanged { a, b -> a.isEnabled == b.isEnabled && a.isLocked == b.isLocked }
                 .collect { state ->
                     if (state.isLocked) {
-                        audioFocusManager.releaseAll()
+                        audioFocusManager.releaseAll(
+                            preserveMeetingRecorder = meetingRecorderCoordinator.hasActiveRecording,
+                        )
                         liveUpdateNotificationManager.clearAll()
+                        desktopWindowRegistry.redactAllForAppLock()
                         appScope.launch(Dispatchers.IO) {
                             quickLookTempStaging.cleanupAll()
                             File(cacheDir, "quick-capture-camera").deleteRecursively()
                         }
                     }
+                    meetingRecorderCoordinator.onAppLockChanged(state.isLocked)
+                    entityCoordinator.onAppLockChanged(state.isLocked)
+                    bubbleNotificationManager.onAppLockChanged(
+                        isAppLockEnabled = state.isEnabled,
+                        isLocked = state.isLocked,
+                    )
                     keepAwakeManager.setLocked(state.isLocked)
                     pipStatusCoordinator.setAppLockState(
                         isEnabled = state.isEnabled,
@@ -278,6 +452,15 @@ class PocketAgentApplication : Application() {
                     appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
                     commandPaletteStore.setLocked(state.isLocked)
                     attentionInboxStore.setLocked(state.isLocked)
+                    diffViewerStoreRegistry.setLocked(state.isLocked)
+                    fastPathRouter.setLocked(state.isLocked)
+                    nativeHomeStore.setLocked(state.isLocked)
+                    nativeChatStore.setLocked(state.isLocked)
+                    if (state.isLocked) {
+                        appScope.launch(Dispatchers.IO) {
+                            File(cacheDir, "fastpath-camera").deleteRecursively()
+                        }
+                    }
                 }
         }
 
@@ -295,6 +478,12 @@ class PocketAgentApplication : Application() {
             widgets = widgetCoordinator,
             offlineNotes = offlineNotesCoordinator,
             watchBridge = watchDataLayerBridge,
+            bubbleManager = bubbleNotificationManager,
+            entityCoordinator = entityCoordinator,
+            diffViewerStoreRegistry = diffViewerStoreRegistry,
+            fastPathRouter = fastPathRouter,
+            nativeHomeStore = nativeHomeStore,
+            nativeChatStore = nativeChatStore,
         )
 
         appScope.launch {
@@ -325,6 +514,19 @@ class PocketAgentApplication : Application() {
                 val deleted = previousProfileIds.any { it !in currentProfileIds }
                 if (switched || deleted) {
                     appLockManager.clearExpectedExternalActivityLease()
+                    if (switched) {
+                        entityCoordinator.onServerSwitched()
+                        diffViewerStoreRegistry.handleServerSwitched()
+                        fastPathRouter.handleServerSwitched()
+                        nativeHomeStore.handleServerSwitched()
+                        nativeChatStore.handleServerSwitched()
+                    }
+                    if (deleted) {
+                        diffViewerStoreRegistry.handleServerDeleted()
+                        fastPathRouter.handleServerDeleted(remainingEmpty = snapshot.profiles.isEmpty())
+                        nativeHomeStore.handleServerDeleted()
+                        nativeChatStore.handleServerDeleted()
+                    }
                 }
                 previousActiveId = snapshot.activeProfileId
                 previousProfileIds = currentProfileIds
@@ -344,6 +546,7 @@ class PocketAgentApplication : Application() {
                     appLockManager.onAppForegrounded()
                     captureQueueCoordinator.onAppForeground()
                     offlineNotesCoordinator.onAppForeground(isLocked = appLockManager.isLocked)
+                    entityCoordinator.refreshForActiveProfile()
                     if (!appLockManager.isLocked) {
                         appScope.launch {
                             widgetCoordinator.refreshNow(force = false)
@@ -370,11 +573,31 @@ class PocketAgentApplication : Application() {
             widgets: PocketAgentWidgetCoordinator? = null,
             offlineNotes: OfflineNotesCoordinator? = null,
             watchBridge: WatchDataLayerBridge? = null,
+            bubbleManager: BubbleNotificationManager? = null,
+            entityCoordinator: PocketAgentEntityCoordinator? = null,
+            diffViewerStoreRegistry: DiffViewerStoreRegistry? = null,
+            fastPathRouter: FastPathRouter? = null,
+            nativeHomeStore: NativeHomeStore? = null,
+            nativeChatStore: NativeChatStore? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
                     liveUpdateManager?.clearAll()
+                    diffViewerStoreRegistry?.setLocked(true)
+                    fastPathRouter?.setLocked(true)
+                    nativeHomeStore?.setLocked(true)
+                    nativeChatStore?.setLocked(true)
+                } else {
+                    diffViewerStoreRegistry?.setLocked(false)
+                    fastPathRouter?.setLocked(false)
+                    nativeHomeStore?.setLocked(false)
+                    nativeChatStore?.setLocked(false)
                 }
+                entityCoordinator?.onAppLockChanged(effectivelyLocked)
+                bubbleManager?.onAppLockChanged(
+                    isAppLockEnabled = lockManager.isEnabled,
+                    isLocked = effectivelyLocked,
+                )
                 spokenCues?.setLocked(effectivelyLocked)
                 pushCoordinator?.onAppLockChanged(effectivelyLocked)
                 widgets?.onAppLockChanged(effectivelyLocked)

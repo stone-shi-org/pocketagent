@@ -78,10 +78,13 @@
             <parameter
                 android:name="note.text"
                 android:key="text" />
+            <parameter
+                android:name="note.name"
+                android:key="vault_name" />
         </intent>
     </capability>
 
-    <!-- Android App Actions: Open PocketAgent instant Quick Capture. -->
+    <!-- Android App Actions: Open PocketAgent instant Quick Capture or Meeting Recorder. -->
     <capability android:name="actions.intent.OPEN_APP_FEATURE">
         <intent
             android:action="android.intent.action.VIEW"

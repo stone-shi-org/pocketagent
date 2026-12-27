@@ -8,27 +8,28 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.shifamily.pocketagent.MainActivity
 import com.shifamily.pocketagent.R
+import com.shifamily.pocketagent.core.DynamicEntityShortcutActionKind
+import com.shifamily.pocketagent.core.DynamicEntityShortcutPlanner
+import com.shifamily.pocketagent.core.DynamicEntityShortcutSpec
 import com.shifamily.pocketagent.core.HomeQuickAction
+import com.shifamily.pocketagent.core.PocketAgentEntitySnapshot
 
 /**
- * Coordinates Android App Icon Shortcuts via [ShortcutManagerCompat] (PA-384).
+ * Coordinates Android App Icon Shortcuts & dynamic entity shortcuts via [ShortcutManagerCompat]
+ * (`PA-384` + `PA-389`).
  *
- * Ensures all 4 canonical launcher shortcuts are registered without colliding with
- * static manifest shortcuts declared in `res/xml/shortcuts.xml`:
- * 1. Quick Capture (`pocketagent://native-capture`)
- * 2. Voice Mode (`pocketagent://voice-mode`)
- * 3. Attention Inbox (`pocketagent://inbox`)
- * 4. Scan Document (`pocketagent://scan-document`)
- *
- * Every shortcut launches [MainActivity] with its `pocketagent://` URI so `MainActivity`
- * routes it through `DeepLinkRouter` + `DeferredUnlockBuffer` (deferred while App Lock is active).
+ * Ensures all 4 canonical launcher shortcuts remain intact without colliding with static
+ * manifest shortcuts (`res/xml/shortcuts.xml`) or Floating Bubble shortcuts (`pa_bubble_*`),
+ * while dynamically publishing bounded non-sensitive Hosts / Pocket Agents / Notes Vaults
+ * shortcuts when unlocked and immediately removing them on App Lock, logout, server switch,
+ * or server deletion.
  */
 object AppShortcutsManager {
 
     /**
      * Synchronizes dynamic shortcuts via [ShortcutManagerCompat] for any of the 4 canonical
-     * [HomeQuickAction] entries not already published as static manifest shortcuts, and
-     * clears obsolete dynamic shortcuts so launcher slots stay deterministic (max 4).
+     * [HomeQuickAction] entries not already published as static manifest shortcuts, while
+     * preserving active bubble shortcuts.
      */
     fun syncShortcuts(context: Context) {
         val appContext = context.applicationContext
@@ -44,9 +45,6 @@ object AppShortcutsManager {
 
             val missingActions = HomeQuickAction.entries.filter { it.shortcutId !in manifestIds }
             if (missingActions.isEmpty() || remainingSlots == 0) {
-                // Static shortcuts in res/xml/shortcuts.xml already cover all 4 entries;
-                // clear any stale dynamic shortcuts so they never crowd out the canonical 4.
-                ShortcutManagerCompat.setDynamicShortcuts(appContext, emptyList())
                 return
             }
 
@@ -56,6 +54,54 @@ object AppShortcutsManager {
             ShortcutManagerCompat.setDynamicShortcuts(appContext, dynamicInfos)
         } catch (_: Exception) {
             // Never crash startup on OEM launchers that restrict ShortcutManager queries.
+        }
+    }
+
+    /**
+     * Publishes or immediately wipes dynamic entity shortcuts (`pa_entity_*`) for Hosts,
+     * Pocket Agents, and Notes Vaults via [ShortcutManagerCompat] (`PA-389`).
+     *
+     * Whenever [isLocked] is `true` or [snapshot] is `null`/empty, removes every previously
+     * published `pa_entity_*` dynamic shortcut immediately while leaving static shortcuts
+     * and non-entity (e.g. Bubble) shortcuts untouched.
+     */
+    fun syncEntityShortcuts(
+        context: Context,
+        snapshot: PocketAgentEntitySnapshot?,
+        isLocked: Boolean,
+    ) {
+        val appContext = context.applicationContext
+        try {
+            val existingDynamic = ShortcutManagerCompat.getShortcuts(
+                appContext,
+                ShortcutManagerCompat.FLAG_MATCH_DYNAMIC,
+            )
+            val existingEntityIds = existingDynamic
+                .map { it.id }
+                .filter { DynamicEntityShortcutPlanner.isEntityShortcutId(it) }
+
+            val planned = DynamicEntityShortcutPlanner.plan(
+                snapshot = snapshot,
+                isLocked = isLocked,
+            )
+            if (planned.isEmpty()) {
+                if (existingEntityIds.isNotEmpty()) {
+                    ShortcutManagerCompat.removeDynamicShortcuts(appContext, existingEntityIds)
+                }
+                return
+            }
+
+            val plannedIds = planned.mapTo(HashSet()) { it.shortcutId }
+            val obsoleteIds = existingEntityIds.filter { it !in plannedIds }
+            if (obsoleteIds.isNotEmpty()) {
+                ShortcutManagerCompat.removeDynamicShortcuts(appContext, obsoleteIds)
+            }
+
+            for (spec in planned) {
+                ShortcutManagerCompat.pushDynamicShortcut(appContext, buildEntityShortcutInfo(appContext, spec))
+            }
+        } catch (_: Exception) {
+            // Never crash on OEM launchers that restrict dynamic shortcut updates.
         }
     }
 
@@ -86,6 +132,22 @@ object AppShortcutsManager {
             .setIcon(IconCompat.createWithResource(context, iconResFor(action)))
             .setIntent(intent)
             .setRank(action.rank)
+            .build()
+    }
+
+    internal fun buildEntityShortcutInfo(context: Context, spec: DynamicEntityShortcutSpec): ShortcutInfoCompat {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.deepLinkUri), context, MainActivity::class.java)
+        val iconRes = when (spec.actionKind) {
+            DynamicEntityShortcutActionKind.TARGETED_CAPTURE -> R.drawable.ic_shortcut_quick_capture
+            DynamicEntityShortcutActionKind.VOICE_AGENT_QUERY -> R.drawable.ic_shortcut_voice_mode
+            DynamicEntityShortcutActionKind.HOST_STATUS_CHECK -> R.drawable.ic_shortcut_attention_inbox
+        }
+        return ShortcutInfoCompat.Builder(context, spec.shortcutId)
+            .setShortLabel(spec.shortLabel)
+            .setLongLabel(spec.longLabel)
+            .setIcon(IconCompat.createWithResource(context, iconRes))
+            .setIntent(intent)
+            .setRank(HomeQuickAction.entries.size + spec.rank)
             .build()
     }
 

@@ -9,7 +9,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CAMERA" />
@@ -77,6 +79,18 @@
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- PA-390: Opt-in Android Floating Notification Bubble overlay for urgent approvals & pinned Pocket Agent chat. -->
+        <activity
+            android:name=".bubble.BubbleActivity"
+            android:allowEmbedded="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:documentLaunchMode="always"
+            android:exported="false"
+            android:label="@string/bubble_activity_label"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.PocketAgent"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- PA-372: System-wide Share Sheet capture (plain text, URLs, images, PDFs) directly in :app. -->
         <activity
             android:name=".capture.ShareCaptureActivity"
@@ -138,6 +152,12 @@
             android:name=".notifications.PushEventsForegroundService"
             android:exported="false"
             android:foregroundServiceType="remoteMessaging" />
+
+        <!-- PA-389: Crash-safe multi-hour background Meeting & Lecture audio recorder service. -->
+        <service
+            android:name=".meeting.MeetingRecorderService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- PA-371: UnifiedPush 3.x PushService receiving distributor endpoints & generic push payloads. -->
         <service

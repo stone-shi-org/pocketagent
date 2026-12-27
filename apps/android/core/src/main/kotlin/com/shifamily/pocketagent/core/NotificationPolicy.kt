@@ -43,6 +43,24 @@ enum class NotificationChannelSpec(
         displayName = "Live Updates",
         description = "Ongoing progress notifications for running agents and watched CI builds",
         importance = NotificationChannelImportance.DEFAULT,
+    ),
+    BUBBLES(
+        channelId = "pocketagent_bubbles",
+        displayName = "Floating Bubbles",
+        description = "Opt-in floating approval and Pocket Agent chat bubbles over other apps",
+        importance = NotificationChannelImportance.HIGH,
+    ),
+    MEETING_RECORDER(
+        channelId = "pocketagent_meeting_recorder",
+        displayName = "Meeting Recorder",
+        description = "Ongoing background audio recording status with Pause, Resume, and Stop controls",
+        importance = NotificationChannelImportance.LOW,
+    ),
+    MEETING_RECORDER_ALERTS(
+        channelId = "pocketagent_meeting_recorder_alerts",
+        displayName = "Meeting Recorder Alerts",
+        description = "Alerts when background meeting recording pauses permanently and requires tapping Resume",
+        importance = NotificationChannelImportance.HIGH,
     );
 
     val highImportance: Boolean

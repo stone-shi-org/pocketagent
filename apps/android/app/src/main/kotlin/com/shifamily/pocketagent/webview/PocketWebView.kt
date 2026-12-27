@@ -18,6 +18,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ClientCertRequest
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
@@ -68,6 +69,7 @@ import com.shifamily.pocketagent.core.CommandPaletteResyncEventPayload
 import com.shifamily.pocketagent.core.CommandPaletteResyncReason
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.DiffViewerAskAgentPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadRequestValidator
@@ -80,6 +82,9 @@ import com.shifamily.pocketagent.core.InPageDownloadFailureReason
 import com.shifamily.pocketagent.core.LiveTextScanCancelReason
 import com.shifamily.pocketagent.core.LiveTextScanResultPayload
 import com.shifamily.pocketagent.core.LocalNetworkClassifier
+import com.shifamily.pocketagent.core.MTLSChallengeDecision
+import com.shifamily.pocketagent.core.MTLSChallengeHandler
+import com.shifamily.pocketagent.core.MTLSChallengeRequest
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeChromeActionSource
@@ -108,6 +113,7 @@ import com.shifamily.pocketagent.core.WebMediaPermissionDecision
 import com.shifamily.pocketagent.core.WebMediaPermissionPolicy
 import com.shifamily.pocketagent.core.WebMediaResource
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -687,6 +693,34 @@ class PocketWebViewController(
                 window.dispatchEvent(new CustomEvent('pocketagent:navigate', {
                   detail: $detailJson,
                   cancelable: true
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-diff-ask-agent` `CustomEvent`
+     * to pre-fill the active session's `PromptBox` (or insert a bracketed-paste reference
+     * into a PTY terminal). Strictly pre-fill only — NEVER auto-sends. Denied while locked.
+     */
+    fun dispatchDiffAskAgent(payload: DiffViewerAskAgentPayload): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-diff-ask-agent', {
+                  detail: $detailJson
                 }));
               } catch (_) {}
             })();
@@ -1723,7 +1757,7 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase5C(
+            capabilities = BridgeCapabilities.forAndroidPhase6B(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
@@ -1740,6 +1774,8 @@ class PocketWebViewController(
                 supportsAttentionInbox = true,
                 supportsLiveTextScanner = supportsLiveText,
                 supportsPiPStatusMonitor = supportsPiP,
+                supportsDiffViewer = true,
+                supportsTerminalControls = true,
             ),
         )
 
@@ -2085,6 +2121,44 @@ class PocketWebViewController(
                     message = "The PocketAgent server responded with HTTP $status.",
                     guidance = "Check the server or reverse proxy logs and retry.",
                 )
+            }
+        }
+
+        override fun onReceivedClientCertRequest(
+            view: WebView,
+            request: ClientCertRequest,
+        ) {
+            val guard = activeOriginGuard
+            val locked = isLockedProvider()
+            val challenge = MTLSChallengeRequest(
+                host = request.host.orEmpty(),
+                port = request.port,
+                scheme = "https",
+                keyTypes = request.keyTypes?.toList().orEmpty(),
+                isLocked = locked,
+            )
+            val lookup = MTLSClientRegistry.lookup
+            val decision = MTLSChallengeHandler.evaluateWithStore(
+                challenge = challenge,
+                originGuard = guard,
+                store = lookup,
+            )
+            when (decision) {
+                is MTLSChallengeDecision.UseClientIdentity -> {
+                    val credential = lookup.credentialForOrigin(decision.origin)
+                    if (credential != null && !isLockedProvider()) {
+                        request.proceed(credential.privateKey, credential.certificateChain)
+                    } else {
+                        request.ignore()
+                    }
+                }
+
+                MTLSChallengeDecision.CancelAfterPriorFailure -> request.cancel()
+
+                MTLSChallengeDecision.RejectWhileLocked,
+                MTLSChallengeDecision.RejectWrongOrigin,
+                MTLSChallengeDecision.NoIdentityConfigured,
+                -> request.ignore()
             }
         }
 

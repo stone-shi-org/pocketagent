@@ -136,6 +136,11 @@
     'build-passed',
   ]);
   const ATTENTION_INBOX_SECTIONS = new Set(['approvals', 'ci', 'digest']);
+  const DIFF_VIEWER_KINDS = new Set(['session', 'planner']);
+  const DIFF_VIEWER_TABS = new Set(['diff', 'artifacts']);
+  const DIFF_VIEWER_TRANSPORTS = new Set(['structured', 'terminal']);
+  const TERMINAL_TRACKPAD_MODES = new Set(['arrows', 'tmux-scroll']);
+  const DIFF_MAX_INITIAL_PATH_BYTES = 512;
   const LIVE_TEXT_MODES = new Set(['text', 'barcode', 'all']);
   const PIP_SOURCE_KINDS = new Set(['idle', 'agent', 'ci']);
   const PIP_PHASES = new Set(['idle', 'running', 'waiting_approval', 'passed', 'failed']);
@@ -935,6 +940,58 @@
         if (ATTENTION_INBOX_SECTIONS.has(options.section)) {
           payload.section = options.section;
         }
+      }
+      post(payload);
+    },
+    openDiffViewer: function openDiffViewer(options) {
+      if (!capabilities.diffViewer) return;
+      if (!isOnAllowedMainFrame()) return;
+      if (!options || typeof options !== 'object') return;
+      const sessionId = typeof options.sessionId === 'string' ? options.sessionId.trim() : '';
+      if (!OPAQUE_ID_RE.test(sessionId)) return;
+      const payload = { type: 'openDiffViewer', sessionId };
+      if (typeof options.hostId === 'string') {
+        const trimmedHost = options.hostId.trim();
+        if (trimmedHost) {
+          if (!OPAQUE_ID_RE.test(trimmedHost)) return;
+          payload.hostId = trimmedHost;
+        }
+      }
+      if (typeof options.initialPath === 'string') {
+        const cleanPath = options.initialPath.trim().replace(/\\/g, '/');
+        if (cleanPath) {
+          if (
+            cleanPath.startsWith('/') ||
+            /[\x00-\x1f\x7f]/.test(cleanPath) ||
+            utf8ByteLength(cleanPath) > DIFF_MAX_INITIAL_PATH_BYTES ||
+            cleanPath.split('/').some(function (seg) { return seg === '..'; })
+          ) {
+            return;
+          }
+          payload.initialPath = cleanPath;
+        }
+      }
+      if (typeof options.kind === 'string' && DIFF_VIEWER_KINDS.has(options.kind)) {
+        payload.kind = options.kind;
+      }
+      if (typeof options.initialTab === 'string' && DIFF_VIEWER_TABS.has(options.initialTab)) {
+        payload.initialTab = options.initialTab;
+      }
+      if (typeof options.transport === 'string' && DIFF_VIEWER_TRANSPORTS.has(options.transport)) {
+        payload.transport = options.transport;
+      }
+      post(payload);
+    },
+    setTerminalTrackpadMode: function setTerminalTrackpadMode(options) {
+      if (!capabilities.terminalControls) return;
+      if (!isOnAllowedMainFrame()) return;
+      if (!options || typeof options !== 'object') return;
+      const payload = {
+        type: 'setTerminalTrackpadMode',
+        enabled: Boolean(options.enabled),
+      };
+      if (typeof options.mode === 'string' && TERMINAL_TRACKPAD_MODES.has(options.mode)) {
+        payload.mode = options.mode;
       }
       post(payload);
     },

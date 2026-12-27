@@ -21,4 +21,5 @@
     <string name="shortcut_scan_document_short">Scan Document</string>
     <string name="shortcut_scan_document_long">Scan Document to Notes</string>
     <string name="app_actions_label">PocketAgent Actions</string>
+    <string name="bubble_activity_label">PocketAgent Bubble</string>
 </resources>

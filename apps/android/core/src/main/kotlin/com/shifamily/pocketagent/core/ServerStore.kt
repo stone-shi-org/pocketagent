@@ -53,7 +53,27 @@ data class ServerCleanupPlan(
     val mutation: ServerProfileMutationKind,
     val clearWebCaches: Boolean,
     val clearSessionState: Boolean,
+    val revokeMtlsIdentity: Boolean = clearSessionState,
+    val detachUnsentUserData: Boolean = clearSessionState,
 )
+
+/** Record of a non-destructive same-URL profile ID reconciliation during profile sync/import. */
+data class ServerProfileIdRebinding(
+    val localId: String,
+    val remoteId: String,
+    val urlString: String,
+)
+
+/** Lifecycle changes produced by [ServerStore.applyMergedProfiles] so callers run exact cleanup. */
+data class ServerStoreMergeDiff(
+    val removedProfiles: List<ServerProfile> = emptyList(),
+    val originChangedProfiles: List<Pair<ServerProfile, ServerProfile>> = emptyList(),
+    val reboundProfiles: List<ServerProfileIdRebinding> = emptyList(),
+    val activeProfileWasRemoved: Boolean = false,
+) {
+    val hasLifecycleChanges: Boolean
+        get() = removedProfiles.isNotEmpty() || originChangedProfiles.isNotEmpty()
+}
 
 object ServerLifecycleCleanupPolicy {
     fun classifyEdit(previous: ServerProfile, updated: ServerProfile): ServerProfileMutationKind =
@@ -68,6 +88,8 @@ object ServerLifecycleCleanupPolicy {
             mutation = mutation,
             clearWebCaches = false,
             clearSessionState = false,
+            revokeMtlsIdentity = false,
+            detachUnsentUserData = false,
         )
 
         ServerProfileMutationKind.ORIGIN_CHANGED,
@@ -76,6 +98,8 @@ object ServerLifecycleCleanupPolicy {
             mutation = mutation,
             clearWebCaches = true,
             clearSessionState = true,
+            revokeMtlsIdentity = true,
+            detachUnsentUserData = true,
         )
     }
 
@@ -283,6 +307,93 @@ class ServerStore(
         val item = nextProfiles.removeAt(fromIndex)
         nextProfiles.add(toIndex, item)
         commitLocked(current.copy(profiles = nextProfiles))
+    }
+
+    /**
+     * Applies a merged non-secret profile list (from encrypted backup import or Block Store /
+     * Hub sync), preserving device-local metadata (`lastVersion`, `lastConnectedAtEpochMs`)
+     * on same-origin profiles, reconciling same-URL cross-device ID collisions as non-destructive
+     * renames, and returning exact [ServerStoreMergeDiff] records for truly removed or
+     * origin-changed profiles so callers run targeted cleanup (mTLS, cookies, caches).
+     */
+    fun applyMergedProfiles(incomingProfiles: List<ServerProfile>): ServerStoreMergeDiff = synchronized(lock) {
+        val current = _state.value
+        val existingById = current.profiles.associateBy { it.id }
+        val existingByUrl = current.profiles.associateBy { it.urlString }
+        val incomingIds = incomingProfiles.map { it.id }.toSet()
+
+        val nextProfiles = ArrayList<ServerProfile>(incomingProfiles.size)
+        val retainedLocalIds = HashSet<String>()
+        val originChanged = ArrayList<Pair<ServerProfile, ServerProfile>>()
+        val rebindings = ArrayList<ServerProfileIdRebinding>()
+        val seenUrls = HashSet<String>()
+
+        for (incoming in incomingProfiles) {
+            if (Origin.fromUrlString(incoming.urlString) == null) continue
+            if (!seenUrls.add(incoming.urlString)) continue
+
+            val sameIdExisting = existingById[incoming.id]
+            val sameUrlExisting = if (sameIdExisting == null) existingByUrl[incoming.urlString] else null
+
+            when {
+                sameIdExisting != null -> {
+                    retainedLocalIds.add(sameIdExisting.id)
+                    val sameOrigin = sameIdExisting.origin == incoming.origin
+                    val merged = incoming.copy(
+                        lastVersion = if (sameOrigin) (sameIdExisting.lastVersion ?: incoming.lastVersion) else null,
+                        lastConnectedAtEpochMs = if (sameOrigin) {
+                            sameIdExisting.lastConnectedAtEpochMs ?: incoming.lastConnectedAtEpochMs
+                        } else {
+                            null
+                        },
+                        createdAtEpochMs = minOf(sameIdExisting.createdAtEpochMs, incoming.createdAtEpochMs),
+                    )
+                    if (!sameOrigin) {
+                        originChanged.add(sameIdExisting to merged)
+                    }
+                    nextProfiles.add(merged)
+                }
+
+                sameUrlExisting != null &&
+                    sameUrlExisting.id !in incomingIds &&
+                    sameUrlExisting.id !in retainedLocalIds &&
+                    sameUrlExisting.origin == incoming.origin -> {
+                    retainedLocalIds.add(sameUrlExisting.id)
+                    rebindings.add(
+                        ServerProfileIdRebinding(
+                            localId = sameUrlExisting.id,
+                            remoteId = incoming.id,
+                            urlString = incoming.urlString,
+                        ),
+                    )
+                    val rebound = incoming.copy(
+                        id = sameUrlExisting.id,
+                        lastVersion = sameUrlExisting.lastVersion ?: incoming.lastVersion,
+                        lastConnectedAtEpochMs = sameUrlExisting.lastConnectedAtEpochMs ?: incoming.lastConnectedAtEpochMs,
+                        createdAtEpochMs = sameUrlExisting.createdAtEpochMs,
+                    )
+                    nextProfiles.add(rebound)
+                }
+
+                else -> {
+                    nextProfiles.add(incoming)
+                }
+            }
+        }
+
+        val removed = current.profiles.filter { it.id !in retainedLocalIds }
+        val prevActiveId = current.activeProfileId
+        val activeStillPresent = prevActiveId != null && nextProfiles.any { it.id == prevActiveId }
+        val nextActiveId = if (activeStillPresent) prevActiveId else nextProfiles.firstOrNull()?.id
+        val activeRemoved = prevActiveId != null && !activeStillPresent
+
+        commitLocked(ServerStoreSnapshot(profiles = nextProfiles, activeProfileId = nextActiveId))
+        ServerStoreMergeDiff(
+            removedProfiles = removed,
+            originChangedProfiles = originChanged,
+            reboundProfiles = rebindings,
+            activeProfileWasRemoved = activeRemoved,
+        )
     }
 
     private fun commitLocked(next: ServerStoreSnapshot) {

@@ -69,6 +69,9 @@ class LocalNotificationManager(context: Context) {
                     setSound(null, null)
                     enableVibration(false)
                 }
+                if (spec == NotificationChannelSpec.BUBBLES || spec == NotificationChannelSpec.APPROVALS) {
+                    setAllowBubbles(true)
+                }
             }
             nm.createNotificationChannel(channel)
         }

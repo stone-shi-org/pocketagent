@@ -300,14 +300,17 @@ class AudioFocusManager(context: Context) {
     /**
      * Immediately releases every active audio & mic lease, abandons AudioFocus, and tears down
      * `MediaSession` (called on App Lock or process teardown).
+     *
+     * When [preserveMeetingRecorder] is `true`, an already-running `MEETING_RECORDER` foreground
+     * recording keeps its mic lease safely while App Lock is active (`PA-389`).
      */
-    fun releaseAll() {
+    fun releaseAll(preserveMeetingRecorder: Boolean = false) {
         synchronized(sessionLock) {
             leaseOrder.clear()
             nowPlayingByInstance.clear()
         }
         deactivateMediaSession()
-        tracker.releaseAll()
+        tracker.releaseAll(preserveMeetingRecorder = preserveMeetingRecorder)
         deactivateHardwareSession()
     }
 

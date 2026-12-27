@@ -45,6 +45,7 @@ enum class ExpectedExternalActivityKind {
     WEB_PERMISSION_PROMPT,
     DOCUMENT_SCANNER,
     SAF_SAVE_AS,
+    SAF_OPEN_DOCUMENT,
     QUICK_CAPTURE_CAMERA,
     QUICK_CAPTURE_PHOTO_PICKER,
     PERMISSION_PROMPT,
@@ -164,6 +165,7 @@ object AppLockPolicy {
             is PocketAgentDeepLink.RunQuickAction,
             is PocketAgentDeepLink.PrefillServer,
             is PocketAgentDeepLink.PairServer,
+            is PocketAgentDeepLink.OpenDiffViewer,
             -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
             PocketAgentDeepLink.OpenSwitcher -> AppLockAction.DENY
@@ -197,6 +199,9 @@ object AppLockPolicy {
             is BridgeMessage.SetPiPMonitor ->
                 if (bridgeMessage.active) AppLockAction.DENY else AppLockAction.ALLOW
 
+            is BridgeMessage.SetTerminalTrackpadMode ->
+                if (bridgeMessage.request.enabled) AppLockAction.DENY else AppLockAction.ALLOW
+
             is BridgeMessage.Notify,
             is BridgeMessage.SetAuthenticated,
             is BridgeMessage.SetThemeSurface,
@@ -222,6 +227,7 @@ object AppLockPolicy {
             is BridgeMessage.OpenVoiceMode,
             is BridgeMessage.OpenAttentionInbox,
             is BridgeMessage.OpenLiveTextScanner,
+            is BridgeMessage.OpenDiffViewer,
             is BridgeMessage.SyncOfflineNote,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
@@ -731,4 +737,117 @@ object AppLockPolicy {
         isAppLockEnabled = isAppLockEnabled,
         isAppLocked = isAppLocked,
     )
+
+    /**
+     * Opt-in encrypted non-secret profile & macro backup/sync (PA-391) is strictly denied
+     * while App Lock is active (toggling, SAF export/import, and Block Store/Hub sync).
+     */
+    fun allowsProfileBackupAndSync(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Importing or revoking per-profile mTLS `.p12`/`.pfx` client identities (PA-391)
+     * is strictly denied while App Lock is active.
+     */
+    fun allowsMtlsCertificateManagement(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Fail-closed App Lock gate for Floating Notification Bubbles (`PA-390`):
+     * whenever App Lock is active (or effectively locked), bubbles must redact content,
+     * disable approval buttons, and require biometric/device unlock before showing approvals or chat.
+     */
+    fun allowsFloatingBubble(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = !(isAppLockEnabled && isAppLocked) && !isAppLocked
+
+    /**
+     * Fail-closed App Lock gate for submitting Allow / Deny approval decisions from a
+     * Floating Notification Bubble (`PA-390`). Strictly denied whenever locked.
+     */
+    fun allowsFloatingBubbleApprovalDecision(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = allowsFloatingBubble(
+        isAppLockEnabled = isAppLockEnabled,
+        isAppLocked = isAppLocked,
+    )
+
+    /**
+     * Multi-instance Desktop Mode / DeX / ChromeOS window creation (`PA-390`) is strictly
+     * gated by [AppLockGatedEvent.WINDOW_CREATION] and denied while App Lock is active.
+     */
+    fun allowsDesktopWindowCreation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.WINDOW_CREATION, isLocked = isLocked)
+
+    /**
+     * Meeting & Lecture Recorder UI (`PA-389`) is strictly hidden and denied (including export
+     * and session management) while App Lock is active.
+     */
+    fun allowsMeetingRecorderPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Starting or resuming a Meeting & Lecture recording (`PA-389`) requires both modal
+     * presentation and media capture permissions and is strictly denied while App Lock is active.
+     */
+    fun allowsMeetingRecordingStart(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked) &&
+            allows(AppLockGatedEvent.MEDIA_CAPTURE, isLocked = isLocked)
+
+    /**
+     * An ALREADY-RUNNING ForegroundService meeting recording may continue writing bounded
+     * chunks safely in the background while App Lock is active without exposing UI or
+     * transcripts (`PA-389`).
+     */
+    fun allowsMeetingRecordingContinuationWhileLocked(hasActiveSession: Boolean): Boolean =
+        hasActiveSession
+
+    /**
+     * Native Compose Git Diff & Artifact Reviewer (`PA-388`) requires modal presentation
+     * and is strictly denied (and cleared immediately from RAM) while App Lock is active.
+     */
+    fun allowsDiffViewerPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Opt-in 1-finger PTY touch trackpad (`PA-388`) is strictly denied while App Lock is active.
+     */
+    fun allowsTerminalTrackpad(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)
+
+    /**
+     * Custom terminal macro dispatch (`PA-388`) is strictly denied while App Lock is active.
+     */
+    fun allowsTerminalMacroDispatch(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)
+
+    /**
+     * Transcoding, uploading, Notes ingest, and follow-up agent triggers for pending meeting
+     * recordings (`PA-389`) are strictly refused while App Lock is active.
+     */
+    fun allowsMeetingRecordingUpload(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Dynamic entity lookups (Hosts, Pocket Agents, Notes Vaults) for App Shortcuts & App
+     * Actions (`PA-389`) are strictly refused while App Lock is active.
+     */
+    fun allowsEntityQuery(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Compose Fast-Path Home/Fleet browser & streaming Chat (`PA-387`) are strictly
+     * hidden and wiped from RAM whenever App Lock is active.
+     */
+    fun allowsFastPathPresentation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Fast-Path HTTP, SSE, and WebSocket network activity (`PA-387`) is strictly refused
+     * whenever App Lock is active.
+     */
+    fun allowsFastPathNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Inline Allow / Deny approval decisions from Fast-Path Home or Chat (`PA-387`) are
+     * strictly refused whenever App Lock is active (never auto-approved, zero timers).
+     */
+    fun allowsFastPathApprovalDecision(isLocked: Boolean): Boolean = !isLocked
 }

@@ -156,6 +156,7 @@ dependencies {
     // UnifiedPush pulls JVM `tink`; :app already includes `tink-android` (with Android Keystore).
     exclude(group = "com.google.crypto.tink", module = "tink")
   }
+  implementation(libs.play.services.auth.blockstore)
   implementation(libs.play.services.wearable)
   implementation(libs.kotlinx.coroutines.play.services)
   implementation(libs.tink.android)

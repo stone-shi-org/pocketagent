@@ -10,6 +10,7 @@ import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PrefetchedAssetIndex
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -94,16 +95,17 @@ class WebCacheManager(
      * Uses OkHttp's transparent Gzip support so responses are cached compactly and returned
      * decompressed to Chromium's `WebResourceResponse`.
      */
-    private val prefetchClient: OkHttpClient = OkHttpClient.Builder()
-        .cache(httpCache)
-        .cookieJar(CookieJar.NO_COOKIES)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .addNetworkInterceptor(cacheGuardNetworkInterceptor)
-        .connectTimeout(AssetCacheConfig.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .readTimeout(AssetCacheConfig.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .writeTimeout(AssetCacheConfig.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .build()
+    private val prefetchClient: OkHttpClient = MTLSClientRegistry.applyMtls(
+        OkHttpClient.Builder()
+            .cache(httpCache)
+            .cookieJar(CookieJar.NO_COOKIES)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addNetworkInterceptor(cacheGuardNetworkInterceptor)
+            .connectTimeout(AssetCacheConfig.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(AssetCacheConfig.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(AssetCacheConfig.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+    ).build()
 
     private val assetIndex = PrefetchedAssetIndex()
     private val activeJobsByOrigin = ConcurrentHashMap<String, Job>()

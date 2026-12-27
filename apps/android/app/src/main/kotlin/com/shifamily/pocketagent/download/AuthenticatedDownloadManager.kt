@@ -20,6 +20,7 @@ import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectException
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -83,12 +84,13 @@ class AuthenticatedDownloadManager(
     private val activeCalls = Collections.synchronizedSet(LinkedHashSet<Call>())
     private var activeJob: Job? = null
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = MTLSClientRegistry.applyMtls(
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS),
+    ).build()
 
     private val _bannerState = MutableStateFlow<DownloadBannerState?>(null)
     val bannerState: StateFlow<DownloadBannerState?> = _bannerState.asStateFlow()

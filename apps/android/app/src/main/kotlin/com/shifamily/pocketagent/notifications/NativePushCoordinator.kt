@@ -45,6 +45,7 @@ import com.shifamily.pocketagent.core.ServerURLValidationError
 import com.shifamily.pocketagent.core.SpokenCuePolicy
 import com.shifamily.pocketagent.core.SpokenCueRequest
 import com.shifamily.pocketagent.core.UnifiedPushTokenFactory
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.security.AppLockManager
 import kotlinx.coroutines.CoroutineScope
@@ -91,6 +92,7 @@ class NativePushCoordinator(
     private val persistence: NativePushStatePersistence,
     private val onLiveActivitySignal: () -> Unit = {},
     private val onSpokenCue: (SpokenCueRequest) -> Unit = {},
+    private val onUrgentApprovalBubble: (com.shifamily.pocketagent.core.SanitizedPushNotification, ServerProfile?) -> Unit = { _, _ -> },
     private val unifiedPushManager: UnifiedPushManager = UnifiedPushManager(context.applicationContext),
     private val fcmPushBridge: FcmPushBridge = FcmPushManager,
     customTransport: HttpTransport? = null,
@@ -104,13 +106,14 @@ class NativePushCoordinator(
         encodeDefaults = true
     }
 
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient = MTLSClientRegistry.applyMtls(
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS),
+    ).build()
 
     private val transport: HttpTransport = customTransport ?: OkHttpSameOriginTransport(httpClient)
     private val approvalExecutor = ApprovalActionExecutor(transport)
@@ -442,6 +445,9 @@ class NativePushCoordinator(
             refreshLiveCounts()
         }
         localNotificationManager.postPushNotification(sanitized)
+        if (sanitized.routing.kind == com.shifamily.pocketagent.core.NativePushKind.APPROVAL) {
+            onUrgentApprovalBubble(sanitized, matchedProfile)
+        }
         SpokenCuePolicy.cueRequestForPushAlert(
             kind = sanitized.routing.kind,
             hostLabel = matchedProfile.name,
@@ -648,6 +654,9 @@ class NativePushCoordinator(
             refreshLiveCounts()
         }
         localNotificationManager.postPushNotification(sanitized)
+        if (sanitized.routing.kind == com.shifamily.pocketagent.core.NativePushKind.APPROVAL) {
+            onUrgentApprovalBubble(sanitized, activeProfile ?: serverStore.activeProfile)
+        }
         SpokenCuePolicy.cueRequestForPushAlert(
             kind = sanitized.routing.kind,
             hostLabel = (activeProfile ?: serverStore.activeProfile)?.name,

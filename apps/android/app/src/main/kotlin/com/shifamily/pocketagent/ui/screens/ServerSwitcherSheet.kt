@@ -23,17 +23,23 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -77,6 +83,7 @@ import com.shifamily.pocketagent.display.KeepAwakeUiState
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.security.ExternalAutomationUiState
+import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
@@ -104,8 +111,20 @@ fun ServerSwitcherSheet(
     spokenCueState: SpokenCueUiState = SpokenCueUiState(),
     offlineNotesState: OfflineNotesUiState = OfflineNotesUiState(),
     externalAutomationState: ExternalAutomationUiState = ExternalAutomationUiState(),
+    profileBackupState: ProfileBackupUiState = ProfileBackupUiState(),
+    mtlsProfileIds: Set<String> = emptySet(),
+    floatingBubblesEnabled: Boolean = false,
+    osBubblesAllowed: Boolean = true,
+    onToggleFloatingBubbles: (Boolean) -> Unit = {},
+    fastPathEnabled: Boolean = false,
+    onToggleFastPath: (Boolean) -> Unit = {},
+    onOpenFloatingBubbleNow: (() -> Unit)? = null,
+    onOpenBubbleSettings: (() -> Unit)? = null,
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenCommandPalette: (() -> Unit)? = null,
+    onOpenMeetingRecorder: (() -> Unit)? = null,
+    meetingRecorderActive: Boolean = false,
+    meetingRecorderPendingCount: Int = 0,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onOpenDiagnostics: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
@@ -119,6 +138,10 @@ fun ServerSwitcherSheet(
     onToggleExternalAutomation: (Boolean) -> Unit = {},
     onCopyExternalAutomationKey: () -> String? = { null },
     onRotateExternalAutomationKey: () -> Unit = {},
+    onToggleProfileBackupSync: (Boolean) -> Unit = {},
+    onExportEncryptedBackup: () -> Unit = {},
+    onImportEncryptedBackup: () -> Unit = {},
+    onSyncProfilesNow: () -> Unit = {},
     onSelectServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onEditServer: (ServerProfile) -> Unit,
@@ -194,6 +217,28 @@ fun ServerSwitcherSheet(
                                 onClick = {
                                     onOpenNewWindow()
                                     onDismiss()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenMeetingRecorder != null) {
+                            val meetingLabel = when {
+                                meetingRecorderActive -> "Meeting Recorder · Recording"
+                                meetingRecorderPendingCount > 0 ->
+                                    "Meeting Recorder ($meetingRecorderPendingCount pending)"
+                                else -> "Meeting Recorder"
+                            }
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Mic,
+                                label = meetingLabel,
+                                tint = if (meetingRecorderActive) PocketColors.Danger else PocketColors.Text,
+                                enabled = AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.meetingRecorderButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenMeetingRecorder()
+                                    }
                                 },
                             )
                             HorizontalDivider(color = PocketColors.Border)
@@ -383,6 +428,7 @@ fun ServerSwitcherSheet(
                                 val metaParts = buildList {
                                     add(profile.kind.displayName)
                                     profile.lastVersion?.let { add("v$it") }
+                                    if (profile.id in mtlsProfileIds) add("mTLS")
                                 }
                                 Text(
                                     text = metaParts.joinToString(" · "),
@@ -628,6 +674,77 @@ fun ServerSwitcherSheet(
                             }
                         }
                     }
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Floating Approval & Chat Bubbles",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Pop urgent approvals or a pinned Pocket Agent chat into an Android Bubble over other apps. Strictly gated by App Lock, explicit Allow/Deny only (never auto-approves), zero secrets in metadata, and dismisses instantly on logout or server switch.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = floatingBubblesEnabled,
+                            enabled = !appLockState.isLocked,
+                            onCheckedChange = { requested -> onToggleFloatingBubbles(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.floatingBubblesToggle")
+                                .semantics { contentDescription = "Floating Approval & Chat Bubbles" },
+                        )
+                    }
+                    if (floatingBubblesEnabled && !appLockState.isLocked) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (activeProfile != null && onOpenFloatingBubbleNow != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onOpenFloatingBubbleNow()
+                                        onDismiss()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.Accent),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.openFloatingBubbleButton"),
+                                ) {
+                                    Text("Open Bubble", color = PocketColors.Accent)
+                                }
+                            }
+                            if (!osBubblesAllowed && onOpenBubbleSettings != null) {
+                                OutlinedButton(
+                                    onClick = onOpenBubbleSettings,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.bubbleSettingsButton"),
+                                ) {
+                                    Text("Bubble Settings", color = PocketColors.Text)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -805,6 +922,43 @@ fun ServerSwitcherSheet(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Native Fast-Path Home & Chat",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Launch straight into a 120 Hz native Compose Home/Fleet browser and streaming Chat while silently pre-warming WebView off-screen for 1-tap handoff to terminals, Notes/Ink, and Full View. Strictly memory-only (only this toggle is saved) and wiped immediately on App Lock or logout.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = fastPathEnabled,
+                            onCheckedChange = { requested -> onToggleFastPath(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.fastPathToggle")
+                                .semantics { contentDescription = "Native Fast-Path Home & Chat" },
+                        )
+                    }
+                    HorizontalDivider(color = PocketColors.Border)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1190,6 +1344,170 @@ fun ServerSwitcherSheet(
                             ) {
                                 Text("Rotate", color = PocketColors.Text)
                             }
+                        }
+                    }
+                }
+            }
+
+            SectionHeader("Backup & Sync")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Sync / Backup Server List & Macros",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Exports or syncs ONLY normalized server URLs, labels, and non-secret terminal command macros — never cookies, auth tokens, .p12 client certificates, notes, or transcripts. Paused while App Lock is active.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = profileBackupState.isEnabled,
+                            onCheckedChange = { requested -> onToggleProfileBackupSync(requested) },
+                            enabled = AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockState.isLocked) &&
+                                !profileBackupState.isBusy,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.profileSyncToggle")
+                                .semantics { contentDescription = "Sync / Backup Server List & Macros" },
+                        )
+                    }
+
+                    if (profileBackupState.isEnabled && !appLockState.isLocked) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onExportEncryptedBackup,
+                                enabled = !profileBackupState.isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("switcher.exportBackupButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Upload,
+                                    contentDescription = null,
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Export", color = PocketColors.Accent, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onImportEncryptedBackup,
+                                enabled = !profileBackupState.isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("switcher.importBackupButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    tint = PocketColors.Text,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Import", color = PocketColors.Text, maxLines = 1)
+                            }
+                        }
+
+                        if (profileBackupState.blockStoreAvailable) {
+                            OutlinedButton(
+                                onClick = onSyncProfilesNow,
+                                enabled = !profileBackupState.isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("switcher.syncNowButton"),
+                            ) {
+                                if (profileBackupState.isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = PocketColors.Accent,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudSync,
+                                        contentDescription = null,
+                                        tint = PocketColors.Text,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (profileBackupState.blockStoreE2eeAvailable) {
+                                        "Sync via Block Store (E2EE)"
+                                    } else {
+                                        "Sync via Block Store (Local Device)"
+                                    },
+                                    color = PocketColors.Text,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Encrypted file Export / Import works offline on all devices. Android Block Store cloud sync is unavailable on this device.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+
+                        profileBackupState.lastStatusMessage?.let { status ->
+                            Text(
+                                text = status,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.Ok,
+                                modifier = Modifier.testTag("switcher.profileSyncStatus"),
+                            )
+                        }
+                        profileBackupState.lastWarningMessage?.let { warn ->
+                            Text(
+                                text = warn,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.Warn,
+                                modifier = Modifier.testTag("switcher.profileSyncWarning"),
+                            )
+                        }
+                        profileBackupState.lastErrorMessage?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.Danger,
+                                modifier = Modifier.testTag("switcher.profileSyncError"),
+                            )
                         }
                     }
                 }
