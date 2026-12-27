@@ -398,8 +398,15 @@ transitions as a signaling channel:
   first. Whatever it could not complete (the `In Review` transition is still the model's) gets a visible
   `warn` notice and a warning on the delivery row.
 - **Read-only reviewer verification:** before every reviewer run, the server records `HEAD`,
-  `git status --porcelain --untracked-files=all`, and `git for-each-ref` through `execSafeGit`
-  (`git/safe-git.ts`) and **refuses** to start the reviewer if no baseline can be captured. While
+  `git status --porcelain --untracked-files=all`, and a worktree-aware ref snapshot (`symbolic-ref HEAD`,
+  `git worktree list --porcelain`, and `git for-each-ref`) through `execSafeGit` (`git/safe-git.ts`) and
+  **refuses** to start the reviewer if no baseline can be captured. Post-review diffing (`diffGitTreeRefs`)
+  ignores local branches checked out in *sibling* worktrees (at baseline or after, never ignoring the
+  reviewed worktree's own branch) and unrelated remote-tracking refs (`refs/remotes/*` other than the
+  reviewed branch's own short name) so concurrent epics, review loops, commits, worktree operations, or
+  `git fetch`/`push` in other worktrees of the same repository never cause false-positive halts, while
+  still catching `HEAD` detachment/switching, pushing or mutating the reviewed branch, and rogue branch,
+  tag, note, or stash mutations (naming the changed ref(s) in the halt reason). While
   `state === 'awaiting_reviewer'`, `RunQueue` holds the worktree occupied
   (`reviewLoops.awaitingReviewerTreeRoots()`) so queued work cannot enter the tree during async
   post-review verification. Any mismatch immediately halts the loop (`state = 'reviewer_modified_tree'`),

@@ -2019,6 +2019,103 @@ describe('PA-200 epic orchestration end-to-end', () => {
     ).toBe(true);
   });
 
+  it('does not falsely halt epic review when a sibling worktree commits concurrently', async () => {
+    let siblingWorktreeCwd = '';
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Review epic PA-504')) {
+        return {
+          mode: 'complete',
+          text: '- PA-505: Complete — clean implementation.',
+          onPrompt: () => {
+            // Simulate a concurrent epic/session committing in a sibling worktree
+            // sharing the same `.git/` ref database while this reviewer is running.
+            commitFile(siblingWorktreeCwd, 'sibling-change.ts', 'export const other = 1;\n', '[PA-999] sibling');
+          },
+        };
+      }
+      return {
+        mode: 'complete',
+        text: 'Implemented PA-505.',
+        onPrompt: (cwd) =>
+          commitFile(cwd, 'pa-505.ts', 'export const p505 = true;\n', '[PA-505] impl'),
+      };
+    };
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      maxRounds: 2,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1: {
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [{ childKey: 'PA-505', summary: 'Only child', dependsOn: [], labels: [] }],
+            });
+          }
+          case 2:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-505',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-505.',
+            });
+          case 3:
+            return textReply('Waiting on PA-505.');
+          case 4:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'reviewer',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Review epic PA-504.',
+            });
+          case 5:
+            return textReply('Waiting on reviewer.');
+          case 6:
+            return toolCallReply('update_epic_ledger', {
+              childUpdates: [{ childKey: 'PA-505', state: 'complete', lastVerdict: 'approved' }],
+            });
+          default:
+            return textReply('Epic PA-504 complete.');
+        }
+      },
+    });
+
+    // Create a sibling worktree in the same repo before the epic runs.
+    siblingWorktreeCwd = path.join(h.app.projectDir, '.worktrees', 'epic-pa-999');
+    execFileSync('git', ['worktree', 'add', '-b', 'epic/pa-999', siblingWorktreeCwd], {
+      cwd: h.app.projectDir,
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-504',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+      }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    const epicRow = readEpicOrchestration(h.app.db, h.hookId, 'PA-504')!;
+    expect(epicRow.state).toBe('completed');
+    expect(epicRow.error).toBeNull();
+  });
+
   it('enforces the bold same-model-family opening warning on epic review fallback even if the reviewer omits it', async () => {
     let reviewerSummaryDelivered = '';
 

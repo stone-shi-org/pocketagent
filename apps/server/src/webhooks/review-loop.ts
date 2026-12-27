@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type {
   JiraReviewLoopConfig,
   JiraWebhookFilter,
@@ -534,9 +536,189 @@ export function shouldEngageReviewLoop(
 // Git read-only tree snapshot (argv-only, no shell, sanitized child env)
 // ---------------------------------------------------------------------------
 
+interface GitRefsSnapshotV2 {
+  v: 2;
+  /** Symbolic ref of HEAD in this worktree (e.g. `refs/heads/epic/pa-367`), or `null` when detached. */
+  headRef: string | null;
+  /** Local branch refs (`refs/heads/...`) checked out in other worktrees of the same repo. */
+  siblingBranches: string[];
+  /** Map of `<refname> -> <objectname>` from `git for-each-ref`. */
+  refs: Record<string, string>;
+}
+
+interface ParsedGitRefsSnapshot {
+  version: 1 | 2;
+  headRef: string | null;
+  siblingBranches: Set<string>;
+  refs: Map<string, string>;
+}
+
+function parseWorktreePorcelain(
+  stdout: string,
+): Array<{ worktreePath: string; branchRef: string | null }> {
+  const entries: Array<{ worktreePath: string; branchRef: string | null }> = [];
+  let worktreePath: string | null = null;
+  let branchRef: string | null = null;
+
+  const flush = () => {
+    if (worktreePath) {
+      entries.push({ worktreePath, branchRef });
+    }
+    worktreePath = null;
+    branchRef = null;
+  };
+
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (line === '') {
+      flush();
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      if (worktreePath) flush();
+      worktreePath = line.slice('worktree '.length);
+    } else if (line.startsWith('branch ')) {
+      branchRef = line.slice('branch '.length).trim() || null;
+    }
+  }
+  flush();
+  return entries;
+}
+
+function parseForEachRefLines(stdout: string): Record<string, string> {
+  const refs: Record<string, string> = {};
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sp = line.indexOf(' ');
+    if (sp <= 0) continue;
+    const refName = line.slice(0, sp);
+    const objectName = line.slice(sp + 1).trim();
+    if (refName && objectName) {
+      refs[refName] = objectName;
+    }
+  }
+  return refs;
+}
+
+function parseGitRefsSnapshot(raw: string): ParsedGitRefsSnapshot {
+  if (raw.trimStart().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        (parsed as Record<string, unknown>).v === 2 &&
+        (parsed as Record<string, unknown>).refs &&
+        typeof (parsed as Record<string, unknown>).refs === 'object'
+      ) {
+        const obj = parsed as Record<string, unknown>;
+        const headRef =
+          typeof obj.headRef === 'string' && obj.headRef.trim() !== '' ? obj.headRef : null;
+        const siblingBranches = new Set<string>(
+          Array.isArray(obj.siblingBranches)
+            ? obj.siblingBranches.filter((v): v is string => typeof v === 'string' && v !== '')
+            : [],
+        );
+        const refs = new Map<string, string>();
+        for (const [k, v] of Object.entries(obj.refs as Record<string, unknown>)) {
+          if (typeof v === 'string') refs.set(k, v);
+        }
+        return { version: 2, headRef, siblingBranches, refs };
+      }
+    } catch {
+      // Fall through to legacy plain-text `for-each-ref` parsing.
+    }
+  }
+  const refsObj = parseForEachRefLines(raw);
+  return {
+    version: 1,
+    headRef: null,
+    siblingBranches: new Set(),
+    refs: new Map(Object.entries(refsObj)),
+  };
+}
+
 /**
- * Capture `HEAD` and `git status --porcelain --untracked-files=all` for a
- * worktree. Returns `null` if `cwd` is not a git working tree (or git failed).
+ * Compare a pre-review and post-review `GitTreeSnapshot.refs` payload and return
+ * the list of unauthorized ref mutations (empty when unchanged).
+ *
+ * Git worktrees share a single `.git/` ref database, so concurrent commits,
+ * worktree creation/removal, branch switches, or `git fetch`/`push` in sibling
+ * worktrees update shared refs without touching the reviewed worktree. We
+ * ignore:
+ * - local branch refs checked out in *other* worktrees (at baseline or after),
+ *   never ignoring the reviewed worktree's own branch;
+ * - remote-tracking refs (`refs/remotes/<remote>/<branch>`) except those
+ *   matching the reviewed worktree's own branch name (so pushing the reviewed
+ *   branch is still caught).
+ *
+ * Unauthorized mutations still caught include:
+ * - detaching or switching `HEAD` (even at the same commit SHA);
+ * - mutating the reviewed worktree's own branch ref or pushing it;
+ * - creating/modifying/deleting unowned local branches, tags, notes, or stash.
+ */
+export function diffGitTreeRefs(baselineRaw: string, afterRaw: string): string[] {
+  const baseline = parseGitRefsSnapshot(baselineRaw);
+  const after = parseGitRefsSnapshot(afterRaw);
+  const changed: string[] = [];
+
+  if (baseline.version === 2 && after.version === 2 && baseline.headRef !== after.headRef) {
+    changed.push(`HEAD (${baseline.headRef ?? 'detached'} → ${after.headRef ?? 'detached'})`);
+  }
+
+  const selfBranches = new Set<string>();
+  if (baseline.headRef) selfBranches.add(baseline.headRef);
+  if (after.headRef) selfBranches.add(after.headRef);
+
+  const selfShortNames = new Set<string>();
+  for (const branchRef of selfBranches) {
+    if (branchRef.startsWith('refs/heads/')) {
+      selfShortNames.add(branchRef.slice('refs/heads/'.length));
+    }
+  }
+
+  const ignoredSiblingBranches = new Set<string>();
+  for (const b of baseline.siblingBranches) {
+    if (!selfBranches.has(b)) ignoredSiblingBranches.add(b);
+  }
+  for (const b of after.siblingBranches) {
+    if (!selfBranches.has(b)) ignoredSiblingBranches.add(b);
+  }
+
+  const allRefs = new Set<string>([...baseline.refs.keys(), ...after.refs.keys()]);
+  const sortedRefs = [...allRefs].sort();
+
+  for (const ref of sortedRefs) {
+    if (ignoredSiblingBranches.has(ref)) continue;
+    if (ref.startsWith('refs/remotes/')) {
+      const rest = ref.slice('refs/remotes/'.length);
+      const slash = rest.indexOf('/');
+      const remoteBranch = slash >= 0 ? rest.slice(slash + 1) : '';
+      if (!remoteBranch || !selfShortNames.has(remoteBranch)) {
+        continue;
+      }
+    }
+    if (baseline.refs.get(ref) !== after.refs.get(ref)) {
+      changed.push(ref);
+    }
+  }
+
+  return changed;
+}
+
+export function formatChangedGitRefs(changedRefs: readonly string[]): string {
+  const MAX_SHOWN = 5;
+  const shown = changedRefs.slice(0, MAX_SHOWN);
+  const extra = changedRefs.length - shown.length;
+  const list = extra > 0 ? `${shown.join(', ')} (+${extra} more)` : shown.join(', ');
+  return `git refs changed: ${list}`;
+}
+
+/**
+ * Capture `HEAD`, `git status --porcelain --untracked-files=all`, and a
+ * worktree-aware snapshot of git refs for a worktree. Returns `null` if `cwd`
+ * is not a git working tree (or git failed).
  */
 export async function captureGitTreeSnapshot(cwd: string): Promise<GitTreeSnapshot | null> {
   const env = buildChildEnv({ cwd });
@@ -552,33 +734,71 @@ export async function captureGitTreeSnapshot(cwd: string): Promise<GitTreeSnapsh
     return null;
   }
 
-  let head = '(unborn)';
   try {
-    const rev = await execSafeGit(['rev-parse', 'HEAD'], {
-      cwd,
-      env,
-      timeout: GIT_SNAPSHOT_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    });
-    head = rev.stdout.trim();
-  } catch {
-    // Unborn branch with zero commits keeps '(unborn)'.
-  }
+    const [headRes, headRefRes, topLevelRes, statusRes, refsRes, worktreeRes] = await Promise.all([
+      execSafeGit(['rev-parse', 'HEAD'], {
+        cwd,
+        env,
+        timeout: GIT_SNAPSHOT_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      }).catch(() => null),
+      execSafeGit(['symbolic-ref', '-q', 'HEAD'], {
+        cwd,
+        env,
+        timeout: GIT_SNAPSHOT_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      }).catch(() => null),
+      execSafeGit(['rev-parse', '--show-toplevel'], {
+        cwd,
+        env,
+        timeout: GIT_SNAPSHOT_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      }).catch(() => null),
+      execSafeGit(['status', '--porcelain', '--untracked-files=all'], {
+        cwd,
+        env,
+        timeout: GIT_SNAPSHOT_TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+      }),
+      execSafeGit(['for-each-ref', '--format=%(refname) %(objectname)'], {
+        cwd,
+        env,
+        timeout: GIT_SNAPSHOT_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+      }),
+      execSafeGit(['worktree', 'list', '--porcelain'], {
+        cwd,
+        env,
+        timeout: GIT_SNAPSHOT_TIMEOUT_MS,
+        maxBuffer: 2 * 1024 * 1024,
+      }).catch(() => null),
+    ]);
 
-  try {
-    const status = await execSafeGit(['status', '--porcelain', '--untracked-files=all'], {
-      cwd,
-      env,
-      timeout: GIT_SNAPSHOT_TIMEOUT_MS,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    const refs = await execSafeGit(['for-each-ref', '--format=%(refname) %(objectname)'], {
-      cwd,
-      env,
-      timeout: GIT_SNAPSHOT_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    return { head, status: status.stdout, refs: refs.stdout };
+    const head = headRes ? headRes.stdout.trim() : '(unborn)';
+    const headRef = headRefRes?.stdout.trim() || null;
+    const rawTopLevel = topLevelRes?.stdout.trim() || cwd;
+    const selfRoot = await fs.realpath(rawTopLevel).catch(() => path.resolve(rawTopLevel));
+
+    const siblingSet = new Set<string>();
+    if (worktreeRes) {
+      for (const entry of parseWorktreePorcelain(worktreeRes.stdout)) {
+        if (!entry.branchRef) continue;
+        const wtReal = await fs
+          .realpath(entry.worktreePath)
+          .catch(() => path.resolve(entry.worktreePath));
+        if (wtReal !== selfRoot && entry.branchRef !== headRef) {
+          siblingSet.add(entry.branchRef);
+        }
+      }
+    }
+
+    const payload: GitRefsSnapshotV2 = {
+      v: 2,
+      headRef,
+      siblingBranches: [...siblingSet].sort(),
+      refs: parseForEachRefLines(refsRes.stdout),
+    };
+    return { head, status: statusRes.stdout, refs: JSON.stringify(payload) };
   } catch {
     return null;
   }
@@ -2269,9 +2489,12 @@ export class ReviewLoopService {
       const after = await captureGitTreeSnapshot(loop.worktree_cwd);
       const headChanged = after === null || after.head !== loop.reviewer_baseline_head;
       const statusChanged = after === null || after.status !== loop.reviewer_baseline_status;
+      const changedRefs =
+        loop.reviewer_baseline_refs !== null && after !== null
+          ? diffGitTreeRefs(loop.reviewer_baseline_refs, after.refs)
+          : [];
       const refsChanged =
-        loop.reviewer_baseline_refs !== null &&
-        (after === null || after.refs !== loop.reviewer_baseline_refs);
+        loop.reviewer_baseline_refs !== null && (after === null || changedRefs.length > 0);
       if (headChanged || statusChanged || refsChanged) {
         const details: string[] = [];
         if (after === null) {
@@ -2286,7 +2509,7 @@ export class ReviewLoopService {
             details.push('git status --porcelain changed');
           }
           if (refsChanged) {
-            details.push('git refs changed (e.g. branch/tag/push)');
+            details.push(formatChangedGitRefs(changedRefs));
           }
         }
         const reason = `Reviewer modified the working tree (${details.join('; ')}); review loop halted.`;

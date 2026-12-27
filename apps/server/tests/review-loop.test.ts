@@ -31,9 +31,12 @@ import {
 import { readPlannerQueuedPrompts } from '../src/planner/store.js';
 import { parseJiraEvent } from '../src/webhooks/jira.js';
 import {
+  captureGitTreeSnapshot,
+  diffGitTreeRefs,
   extractCreatedCommentId,
   extractStatusNameFromMcpResult,
   filterEligibleReviewers,
+  formatChangedGitRefs,
   hasImplementationApproval,
   isApprovalCommentText,
   isFailedReviewerOutcome,
@@ -3081,6 +3084,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     const loop69 = readReviewLoop(h.app.db, h.hookId, 'PA-69')!;
     expect(loop69.state).toBe('reviewer_modified_tree');
     expect(loop69.error).toMatch(/git refs changed/i);
+    expect(loop69.error).toContain('refs/heads/rogue-reviewer-branch');
   });
 
   // -------------------------------------------------------------------------
@@ -4680,5 +4684,176 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
       isError: false,
     });
     expect(flag()).toBe(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // Worktree-aware git ref snapshot diffing (concurrent worktree regression)
+  // -------------------------------------------------------------------------
+
+  describe('captureGitTreeSnapshot & diffGitTreeRefs (multi-worktree isolation)', () => {
+    const tmpDirs: string[] = [];
+
+    afterEach(() => {
+      for (const dir of tmpDirs.splice(0)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    function initRepoWithWorktrees(): {
+      root: string;
+      mainRepo: string;
+      reviewedWt: string;
+      siblingWt: string;
+    } {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-git-snapshot-'));
+      tmpDirs.push(root);
+      const mainRepo = path.join(root, 'repo');
+      fs.mkdirSync(mainRepo);
+      const git = (cwd: string, args: string[]) =>
+        execFileSync('git', args, {
+          cwd,
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'Test',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'Test',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+          },
+          encoding: 'utf8',
+        });
+
+      git(mainRepo, ['init', '-b', 'master']);
+      fs.writeFileSync(path.join(mainRepo, 'README.md'), 'init\n');
+      git(mainRepo, ['add', 'README.md']);
+      git(mainRepo, ['commit', '-m', 'init']);
+
+      const reviewedWt = path.join(mainRepo, '.worktrees', 'epic-pa-367');
+      const siblingWt = path.join(mainRepo, '.worktrees', 'epic-pa-398');
+      git(mainRepo, ['worktree', 'add', '-b', 'epic/pa-367', reviewedWt]);
+      git(mainRepo, ['worktree', 'add', '-b', 'epic/pa-398', siblingWt]);
+
+      return { root, mainRepo, reviewedWt, siblingWt };
+    }
+
+    function commitIn(cwd: string, file: string, content: string, msg: string): void {
+      fs.writeFileSync(path.join(cwd, file), content);
+      execFileSync('git', ['add', file], { cwd });
+      execFileSync('git', ['commit', '-m', msg], {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      });
+    }
+
+    it('ignores concurrent commits, new/removed worktrees, branch switches, and unrelated remote refs in sibling worktrees', async () => {
+      const { mainRepo, reviewedWt, siblingWt } = initRepoWithWorktrees();
+      const baseline = await captureGitTreeSnapshot(reviewedWt);
+      expect(baseline).not.toBeNull();
+
+      // 1. Concurrent commit in sibling worktree (epic/pa-398) and main checkout (master)
+      commitIn(siblingWt, 'sibling.txt', 'hello\n', 'sibling commit');
+      commitIn(mainRepo, 'main.txt', 'hello\n', 'main commit');
+
+      // 2. Concurrent creation of a brand-new sibling worktree + branch
+      const newSiblingWt = path.join(mainRepo, '.worktrees', 'epic-pa-405');
+      execFileSync('git', ['worktree', 'add', '-b', 'epic/pa-405', newSiblingWt], {
+        cwd: mainRepo,
+      });
+
+      // 3. Concurrent update of an unrelated remote-tracking ref (e.g. git fetch / sibling push)
+      const siblingHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: siblingWt,
+        encoding: 'utf8',
+      }).trim();
+      execFileSync('git', ['update-ref', 'refs/remotes/origin/epic/pa-398', siblingHead], {
+        cwd: mainRepo,
+      });
+      execFileSync('git', ['update-ref', 'refs/remotes/origin/unrelated-pr', siblingHead], {
+        cwd: mainRepo,
+      });
+
+      const after1 = await captureGitTreeSnapshot(reviewedWt);
+      expect(after1).not.toBeNull();
+      expect(after1!.head).toBe(baseline!.head);
+      expect(after1!.status).toBe(baseline!.status);
+      expect(diffGitTreeRefs(baseline!.refs, after1!.refs)).toEqual([]);
+
+      // 4. Concurrent removal of a sibling worktree while keeping its local branch
+      execFileSync('git', ['worktree', 'remove', siblingWt], { cwd: mainRepo });
+      const after2 = await captureGitTreeSnapshot(reviewedWt);
+      expect(after2).not.toBeNull();
+      expect(diffGitTreeRefs(baseline!.refs, after2!.refs)).toEqual([]);
+    });
+
+    it('still catches rogue branches, tags, HEAD detachment, and pushing the reviewed branch', async () => {
+      const { mainRepo, reviewedWt } = initRepoWithWorktrees();
+      const baseline = await captureGitTreeSnapshot(reviewedWt);
+      expect(baseline).not.toBeNull();
+
+      // 1. Rogue local branch created in reviewed worktree
+      execFileSync('git', ['branch', 'rogue-branch'], { cwd: reviewedWt });
+      const afterBranch = await captureGitTreeSnapshot(reviewedWt);
+      const branchDiff = diffGitTreeRefs(baseline!.refs, afterBranch!.refs);
+      expect(branchDiff).toEqual(['refs/heads/rogue-branch']);
+      expect(formatChangedGitRefs(branchDiff)).toBe('git refs changed: refs/heads/rogue-branch');
+      execFileSync('git', ['branch', '-D', 'rogue-branch'], { cwd: reviewedWt });
+
+      // 2. Rogue tag created in reviewed worktree
+      execFileSync('git', ['tag', 'rogue-tag'], { cwd: reviewedWt });
+      const afterTag = await captureGitTreeSnapshot(reviewedWt);
+      expect(diffGitTreeRefs(baseline!.refs, afterTag!.refs)).toEqual(['refs/tags/rogue-tag']);
+      execFileSync('git', ['tag', '-d', 'rogue-tag'], { cwd: reviewedWt });
+
+      // 3. Updating the reviewed branch's own remote-tracking ref (simulates reviewer `git push`)
+      const reviewedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: reviewedWt,
+        encoding: 'utf8',
+      }).trim();
+      execFileSync('git', ['update-ref', 'refs/remotes/origin/epic/pa-367', reviewedHead], {
+        cwd: reviewedWt,
+      });
+      const afterPush = await captureGitTreeSnapshot(reviewedWt);
+      expect(diffGitTreeRefs(baseline!.refs, afterPush!.refs)).toEqual([
+        'refs/remotes/origin/epic/pa-367',
+      ]);
+      execFileSync('git', ['update-ref', '-d', 'refs/remotes/origin/epic/pa-367'], {
+        cwd: mainRepo,
+      });
+
+      // 4. Detaching HEAD at the exact same commit SHA (HEAD SHA and git status stay identical)
+      execFileSync('git', ['checkout', '--detach', 'HEAD'], { cwd: reviewedWt });
+      const afterDetach = await captureGitTreeSnapshot(reviewedWt);
+      expect(afterDetach!.head).toBe(baseline!.head);
+      expect(afterDetach!.status).toBe(baseline!.status);
+      expect(diffGitTreeRefs(baseline!.refs, afterDetach!.refs)).toEqual([
+        'HEAD (refs/heads/epic/pa-367 → detached)',
+      ]);
+    });
+
+    it('remains backward-compatible when baseline refs came from legacy plain-text for-each-ref format', async () => {
+      const { reviewedWt, siblingWt } = initRepoWithWorktrees();
+      const legacyBaselineRefs = execFileSync(
+        'git',
+        ['for-each-ref', '--format=%(refname) %(objectname)'],
+        { cwd: reviewedWt, encoding: 'utf8' },
+      );
+
+      // Concurrent sibling commit must still be ignored against a legacy baseline
+      commitIn(siblingWt, 'sibling2.txt', 'ok\n', 'sibling commit');
+      const afterSibling = await captureGitTreeSnapshot(reviewedWt);
+      expect(diffGitTreeRefs(legacyBaselineRefs, afterSibling!.refs)).toEqual([]);
+
+      // Rogue branch is still caught against a legacy baseline
+      execFileSync('git', ['branch', 'legacy-rogue'], { cwd: reviewedWt });
+      const afterRogue = await captureGitTreeSnapshot(reviewedWt);
+      expect(diffGitTreeRefs(legacyBaselineRefs, afterRogue!.refs)).toEqual([
+        'refs/heads/legacy-rogue',
+      ]);
+    });
   });
 });

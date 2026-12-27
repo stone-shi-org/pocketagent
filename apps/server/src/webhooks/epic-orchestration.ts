@@ -89,9 +89,11 @@ import type { JiraEventFacts } from './jira.js';
 import {
   ORCHESTRATOR_ALLOWED_JIRA_MUTATING_TOOLS,
   captureGitTreeSnapshot,
+  diffGitTreeRefs,
   extractCreatedCommentId,
   extractStatusNameFromMcpResult,
   filterEligibleReviewers,
+  formatChangedGitRefs,
   formatReviewerSkipSummary,
   hasImplementationApproval,
   hasJiraLabel,
@@ -3311,7 +3313,9 @@ export class EpicOrchestrationService {
       const after = await captureGitTreeSnapshot(epic.worktree_cwd);
       const headChanged = after === null || after.head !== epic.reviewer_baseline_head;
       const statusChanged = after === null || after.status !== epic.reviewer_baseline_status;
-      const refsChanged = after === null || after.refs !== epic.reviewer_baseline_refs;
+      const changedRefs =
+        after !== null ? diffGitTreeRefs(epic.reviewer_baseline_refs!, after.refs) : [];
+      const refsChanged = after === null || changedRefs.length > 0;
       if (headChanged || statusChanged || refsChanged) {
         const details: string[] = [];
         if (after === null) {
@@ -3326,7 +3330,7 @@ export class EpicOrchestrationService {
             details.push('git status --porcelain changed');
           }
           if (refsChanged) {
-            details.push('git refs changed');
+            details.push(formatChangedGitRefs(changedRefs));
           }
         }
         const reason = `Epic reviewer modified the working tree (${details.join('; ')}); epic orchestration halted.`;
