@@ -1379,7 +1379,7 @@ class PocketWebViewController(
                 var helper = window.__paAndroidDownloadHelper;
                 var meta = helper && typeof helper.consumeBlob === 'function'
                   ? helper.consumeBlob(blobUrl)
-                  : { filename: null, release: function() {} };
+                  : null;
                 function send(obj) {
                   try { ch.postMessage(JSON.stringify(obj)); } catch (_) {}
                 }
@@ -1392,42 +1392,86 @@ class PocketWebViewController(
                   }
                   return btoa(parts.join(''));
                 }
+                function readSliceBytes(slice) {
+                  if (typeof slice.arrayBuffer === 'function') {
+                    return slice.arrayBuffer().then(function(ab) { return new Uint8Array(ab); });
+                  }
+                  return new Promise(function(resolve, reject) {
+                    var reader = new FileReader();
+                    reader.onload = function() {
+                      if (reader.result instanceof ArrayBuffer) {
+                        resolve(new Uint8Array(reader.result));
+                      } else {
+                        reject(new Error('Unexpected FileReader result'));
+                      }
+                    };
+                    reader.onerror = function() {
+                      reject(reader.error || new Error('FileReader failed'));
+                    };
+                    reader.readAsArrayBuffer(slice);
+                  });
+                }
                 (async function() {
                   try {
-                    var resp = await fetch(blobUrl);
-                    if (!resp || !resp.ok) {
+                    if (!meta) {
                       send({ requestId: reqId, type: 'error', reason: 'fetch_failed' });
                       return;
                     }
-                    var blob = await resp.blob();
-                    if (blob.size > maxBytes) {
+                    if (meta.oversized) {
                       send({ requestId: reqId, type: 'error', reason: 'too_large' });
                       return;
                     }
-                    var ab = await blob.arrayBuffer();
-                    if (ab.byteLength > maxBytes) {
+                    var blob = meta.blob;
+                    if (!blob || typeof blob.size !== 'number') {
+                      send({ requestId: reqId, type: 'error', reason: 'fetch_failed' });
+                      return;
+                    }
+                    var totalSize = blob.size;
+                    if (totalSize > maxBytes) {
                       send({ requestId: reqId, type: 'error', reason: 'too_large' });
                       return;
                     }
-                    var bytes = new Uint8Array(ab);
                     send({
                       requestId: reqId,
                       type: 'start',
-                      totalBytes: bytes.byteLength,
-                      mimeType: blob.type || '',
-                      filename: (meta && typeof meta.filename === 'string') ? meta.filename : ''
+                      totalBytes: totalSize,
+                      mimeType: (typeof blob.type === 'string' && blob.type) ? blob.type : (meta.mimeType || ''),
+                      filename: (typeof meta.filename === 'string') ? meta.filename : ''
                     });
                     var chunkSize = 262144;
                     var idx = 0;
-                    for (var off = 0; off < bytes.byteLength; off += chunkSize) {
-                      var slice = bytes.subarray(off, Math.min(off + chunkSize, bytes.byteLength));
-                      send({
-                        requestId: reqId,
-                        type: 'chunk',
-                        index: idx,
-                        dataBase64: bytesToBase64(slice)
-                      });
-                      idx += 1;
+                    if (typeof blob.slice === 'function') {
+                      for (var off = 0; off < totalSize; off += chunkSize) {
+                        var end = Math.min(off + chunkSize, totalSize);
+                        var chunkBytes = await readSliceBytes(blob.slice(off, end));
+                        if (off + chunkBytes.byteLength > maxBytes) {
+                          send({ requestId: reqId, type: 'error', reason: 'too_large' });
+                          return;
+                        }
+                        send({
+                          requestId: reqId,
+                          type: 'chunk',
+                          index: idx,
+                          dataBase64: bytesToBase64(chunkBytes)
+                        });
+                        idx += 1;
+                      }
+                    } else {
+                      var allBytes = await readSliceBytes(blob);
+                      if (allBytes.byteLength > maxBytes) {
+                        send({ requestId: reqId, type: 'error', reason: 'too_large' });
+                        return;
+                      }
+                      for (var off2 = 0; off2 < allBytes.byteLength; off2 += chunkSize) {
+                        var sliceBytes = allBytes.subarray(off2, Math.min(off2 + chunkSize, allBytes.byteLength));
+                        send({
+                          requestId: reqId,
+                          type: 'chunk',
+                          index: idx,
+                          dataBase64: bytesToBase64(sliceBytes)
+                        });
+                        idx += 1;
+                      }
                     }
                     send({ requestId: reqId, type: 'end' });
                   } catch (_) {

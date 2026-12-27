@@ -1329,33 +1329,75 @@
     );
   }
 
-  // PA-369 review fix: Capture `<a download="...">` filenames for same-origin `blob:` / `data:`
-  // exports and briefly defer synchronous `URL.revokeObjectURL(url)` right after anchor click so
-  // Android WebView's async DownloadListener can fetch the blob in-page before revocation.
-  const MAX_TRACKED_DOWNLOAD_ENTRIES = 8;
+  // PA-369 review fixes (round 1 & round 2): Capture bounded same-origin Blobs at
+  // `URL.createObjectURL` and `<a download="...">` filenames on click, and briefly defer
+  // synchronous `URL.revokeObjectURL(url)` for clicked download anchors so Android WebView
+  // can stream retained Blob bytes directly via `blob.arrayBuffer()` / `FileReader` without
+  // issuing `fetch(blobUrl)` (which production CSP `connect-src 'self' ws: wss:` blocks).
+  const MAX_TRACKED_BLOB_COUNT = 8;
+  const MAX_TRACKED_BLOB_BYTES = 25 * 1024 * 1024;
   const BLOB_REVOKE_DEFER_MS = 10000;
   const trackedBlobDownloads = new Map();
+  let totalRetainedBlobBytes = 0;
   let lastTrackedDataDownload = null;
+  const pageUrlApi = typeof window !== 'undefined' && window.URL ? window.URL : null;
+  const origCreateObjectURL =
+    pageUrlApi && typeof pageUrlApi.createObjectURL === 'function'
+      ? pageUrlApi.createObjectURL.bind(pageUrlApi)
+      : null;
   const origRevokeObjectURL =
-    typeof URL === 'function' && typeof URL.revokeObjectURL === 'function'
-      ? URL.revokeObjectURL.bind(URL)
+    pageUrlApi && typeof pageUrlApi.revokeObjectURL === 'function'
+      ? pageUrlApi.revokeObjectURL.bind(pageUrlApi)
       : null;
 
-  function evictOldestTrackedBlobIfNeeded() {
-    while (trackedBlobDownloads.size >= MAX_TRACKED_DOWNLOAD_ENTRIES) {
+  function isBlobLike(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    if (typeof Blob !== 'undefined' && obj instanceof Blob) return true;
+    return (
+      typeof obj.size === 'number' &&
+      (typeof obj.arrayBuffer === 'function' || typeof obj.slice === 'function')
+    );
+  }
+
+  function removeTrackedBlob(url, callDeferredRevoke) {
+    const entry = trackedBlobDownloads.get(url);
+    if (!entry) return;
+    trackedBlobDownloads.delete(url);
+    if (entry.byteLength > 0) {
+      totalRetainedBlobBytes = Math.max(0, totalRetainedBlobBytes - entry.byteLength);
+    }
+    entry.blob = null;
+    entry.byteLength = 0;
+    if (entry.revokeTimer !== null) {
+      try { clearTimeout(entry.revokeTimer); } catch {}
+      entry.revokeTimer = null;
+    }
+    if (callDeferredRevoke && entry.deferredRevoke && origRevokeObjectURL) {
+      entry.deferredRevoke = false;
+      try { origRevokeObjectURL(url); } catch {}
+    }
+  }
+
+  function evictTrackedBlobsFor(incomingBytes) {
+    while (
+      trackedBlobDownloads.size >= MAX_TRACKED_BLOB_COUNT ||
+      (incomingBytes > 0 &&
+        totalRetainedBlobBytes + incomingBytes > MAX_TRACKED_BLOB_BYTES &&
+        trackedBlobDownloads.size > 0)
+    ) {
       const oldestKey = trackedBlobDownloads.keys().next().value;
       if (oldestKey === undefined) break;
-      const oldest = trackedBlobDownloads.get(oldestKey);
-      trackedBlobDownloads.delete(oldestKey);
-      if (oldest) {
-        if (oldest.revokeTimer !== null) {
-          try { clearTimeout(oldest.revokeTimer); } catch {}
-        }
-        if (oldest.deferredRevoke && origRevokeObjectURL) {
-          try { origRevokeObjectURL(oldestKey); } catch {}
-        }
-      }
+      removeTrackedBlob(oldestKey, true);
     }
+  }
+
+  function clearAllTrackedBlobs() {
+    const keys = Array.from(trackedBlobDownloads.keys());
+    for (let i = 0; i < keys.length; i += 1) {
+      removeTrackedBlob(keys[i], true);
+    }
+    totalRetainedBlobBytes = 0;
+    lastTrackedDataDownload = null;
   }
 
   function recordDownloadAnchor(anchor) {
@@ -1382,12 +1424,21 @@
       if (lower.startsWith('blob:')) {
         const existing = trackedBlobDownloads.get(href);
         if (existing) {
+          existing.clickedForDownload = true;
           if (rawName) existing.filename = rawName;
+          // Refresh Map insertion order so an actively clicked download is not evicted first.
+          trackedBlobDownloads.delete(href);
+          trackedBlobDownloads.set(href, existing);
           return;
         }
-        evictOldestTrackedBlobIfNeeded();
+        evictTrackedBlobsFor(0);
         trackedBlobDownloads.set(href, {
+          blob: null,
+          byteLength: 0,
+          oversized: false,
+          mimeType: '',
           filename: rawName || null,
+          clickedForDownload: true,
           deferredRevoke: false,
           revokeTimer: null,
         });
@@ -1402,28 +1453,90 @@
     } catch {}
   }
 
-  if (origRevokeObjectURL) {
+  if (pageUrlApi && origCreateObjectURL) {
     try {
-      URL.revokeObjectURL = function wrappedRevokeObjectURL(url) {
+      pageUrlApi.createObjectURL = function wrappedCreateObjectURL(obj) {
+        const url = origCreateObjectURL(obj);
+        try {
+          if (
+            isOnAllowedMainFrame() &&
+            typeof url === 'string' &&
+            url.toLowerCase().startsWith('blob:') &&
+            isBlobLike(obj)
+          ) {
+            const size =
+              typeof obj.size === 'number' && Number.isFinite(obj.size) && obj.size >= 0
+                ? obj.size
+                : 0;
+            const mimeType = typeof obj.type === 'string' ? obj.type : '';
+            const fileName =
+              typeof obj.name === 'string' && obj.name.length > 0 ? obj.name : null;
+            if (trackedBlobDownloads.has(url)) {
+              removeTrackedBlob(url, false);
+            }
+            if (size > MAX_TRACKED_BLOB_BYTES) {
+              // Do not retain oversized Blobs in memory; record a lightweight marker so
+              // downloading reports an explicit size-limit failure banner.
+              evictTrackedBlobsFor(0);
+              trackedBlobDownloads.set(url, {
+                blob: null,
+                byteLength: 0,
+                oversized: true,
+                mimeType,
+                filename: fileName,
+                clickedForDownload: false,
+                deferredRevoke: false,
+                revokeTimer: null,
+              });
+            } else {
+              evictTrackedBlobsFor(size);
+              trackedBlobDownloads.set(url, {
+                blob: obj,
+                byteLength: size,
+                oversized: false,
+                mimeType,
+                filename: fileName,
+                clickedForDownload: false,
+                deferredRevoke: false,
+                revokeTimer: null,
+              });
+              totalRetainedBlobBytes += size;
+            }
+          }
+        } catch {}
+        return url;
+      };
+    } catch {}
+  }
+
+  if (pageUrlApi && origRevokeObjectURL) {
+    try {
+      pageUrlApi.revokeObjectURL = function wrappedRevokeObjectURL(url) {
         if (typeof url === 'string') {
           const entry = trackedBlobDownloads.get(url);
-          if (entry && !entry.deferredRevoke) {
-            entry.deferredRevoke = true;
-            if (typeof setTimeout === 'function') {
+          if (entry) {
+            if (entry.clickedForDownload && !entry.deferredRevoke && typeof setTimeout === 'function') {
+              entry.deferredRevoke = true;
               entry.revokeTimer = setTimeout(function () {
                 const current = trackedBlobDownloads.get(url);
                 if (current === entry) {
-                  trackedBlobDownloads.delete(url);
+                  removeTrackedBlob(url, true);
                 }
-                try { origRevokeObjectURL(url); } catch {}
               }, BLOB_REVOKE_DEFER_MS);
               return;
             }
+            // Non-download blobs (e.g. inline image previews) drop references immediately on revoke.
+            removeTrackedBlob(url, false);
           }
         }
         return origRevokeObjectURL(url);
       };
     } catch {}
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', clearAllTrackedBlobs);
+    window.addEventListener('beforeunload', clearAllTrackedBlobs);
   }
 
   if (
@@ -1459,28 +1572,28 @@
   const downloadHelper = Object.freeze({
     consumeBlob: function consumeBlob(blobUrl) {
       if (!isOnAllowedMainFrame() || typeof blobUrl !== 'string') {
-        return { filename: null, release: function () {} };
+        return null;
       }
       const entry = trackedBlobDownloads.get(blobUrl);
       if (!entry) {
-        return { filename: null, release: function () {} };
+        return null;
       }
       let released = false;
+      const retainedBlob = entry.blob;
+      const oversized = Boolean(entry.oversized);
+      const mimeType = entry.mimeType || '';
+      const filename = entry.filename;
       return {
-        filename: entry.filename,
+        blob: retainedBlob,
+        oversized,
+        mimeType,
+        filename,
         release: function () {
           if (released) return;
           released = true;
           const current = trackedBlobDownloads.get(blobUrl);
           if (current === entry) {
-            trackedBlobDownloads.delete(blobUrl);
-          }
-          if (entry.revokeTimer !== null) {
-            try { clearTimeout(entry.revokeTimer); } catch {}
-            entry.revokeTimer = null;
-          }
-          if (entry.deferredRevoke && origRevokeObjectURL) {
-            try { origRevokeObjectURL(blobUrl); } catch {}
+            removeTrackedBlob(blobUrl, true);
           }
         },
       };

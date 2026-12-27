@@ -237,38 +237,105 @@ class Phase1ReviewFixesInstrumentedTest {
 
     @Test
     fun finding2_sameOriginBlobAndDataDownloadsSaveAndBlockOffOriginOrLocked() {
-        val server = Phase1LocalHttpServer { _ ->
-            val html = """
-                <!doctype html>
-                <html>
-                <body>
-                  <script>
-                    window.triggerBlobExport = function() {
-                      var payload = JSON.stringify({ kind: 'transcript', ok: true });
-                      var blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
-                      var url = URL.createObjectURL(blob);
-                      var a = document.createElement('a');
-                      a.href = url;
-                      a.download = 'transcript-export.json';
-                      document.body.appendChild(a);
-                      a.click();
-                      document.body.removeChild(a);
-                      // Synchronous revoke right after click (matching json-transfer.ts)!
-                      URL.revokeObjectURL(url);
-                    };
-                    window.triggerDataExport = function() {
-                      var a = document.createElement('a');
-                      a.href = 'data:text/markdown;charset=utf-8,%23%20Notes%0Aa+b';
-                      a.download = 'notes-export.md';
-                      document.body.appendChild(a);
-                      a.click();
-                      document.body.removeChild(a);
-                    };
-                  </script>
-                </body>
-                </html>
-            """.trimIndent()
-            Phase1HttpReply(200, "text/html; charset=utf-8", html.toByteArray())
+        val securityHeaders = mapOf(
+            "Content-Security-Policy" to PRODUCTION_APP_CSP,
+            "X-Content-Type-Options" to "nosniff",
+            "X-Frame-Options" to "DENY",
+            "Referrer-Policy" to "no-referrer",
+        )
+        val html = """
+            <!doctype html>
+            <html>
+            <body>
+              <script src="/export-test.js"></script>
+            </body>
+            </html>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val scriptJs = """
+            window.__cspBlocksBlobFetch = 'pending';
+            (function verifyCspBlocksBlobFetch() {
+              try {
+                var probeUrl = URL.createObjectURL(new Blob(['probe'], { type: 'text/plain' }));
+                fetch(probeUrl).then(
+                  function() {
+                    URL.revokeObjectURL(probeUrl);
+                    window.__cspBlocksBlobFetch = 'allowed';
+                  },
+                  function() {
+                    URL.revokeObjectURL(probeUrl);
+                    window.__cspBlocksBlobFetch = 'blocked';
+                  }
+                );
+              } catch (_) {
+                window.__cspBlocksBlobFetch = 'blocked';
+              }
+            })();
+
+            window.triggerBlobExport = function() {
+              var payload = JSON.stringify({ kind: 'transcript', ok: true });
+              var blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+              var url = URL.createObjectURL(blob);
+              var a = document.createElement('a');
+              a.href = url;
+              a.download = 'transcript-export.json';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              // Synchronous revoke right after click (matching json-transfer.ts)!
+              URL.revokeObjectURL(url);
+            };
+
+            window.triggerMultiChunkBlobExport = function() {
+              // 600 KiB > 256 KiB chunk size to verify multi-chunk blob.slice() streaming under APP_CSP.
+              var chunk = new Uint8Array(600 * 1024);
+              for (var i = 0; i < chunk.length; i += 1) {
+                chunk[i] = i & 0xff;
+              }
+              var blob = new Blob([chunk], { type: 'application/pdf' });
+              var url = URL.createObjectURL(blob);
+              var a = document.createElement('a');
+              a.href = url;
+              a.download = 'ink-export.pdf';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              URL.revokeObjectURL(url);
+            };
+
+            window.triggerOversizeBlobExport = function() {
+              // 26 MiB real Blob (> 25 MiB cap) built by repeating one 1 MiB Uint8Array buffer.
+              var oneMb = new Uint8Array(1024 * 1024);
+              var parts = [];
+              for (var i = 0; i < 26; i += 1) {
+                parts.push(oneMb);
+              }
+              var huge = new Blob(parts, { type: 'application/octet-stream' });
+              var url = URL.createObjectURL(huge);
+              var a = document.createElement('a');
+              a.href = url;
+              a.download = 'oversize-export.bin';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              URL.revokeObjectURL(url);
+            };
+
+            window.triggerDataExport = function() {
+              var a = document.createElement('a');
+              a.href = 'data:text/markdown;charset=utf-8,%23%20Notes%0Aa+b';
+              a.download = 'notes-export.md';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+            };
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val server = Phase1LocalHttpServer { path ->
+            if (path.startsWith("/export-test.js")) {
+                Phase1HttpReply(200, "application/javascript; charset=utf-8", scriptJs, securityHeaders)
+            } else {
+                Phase1HttpReply(200, "text/html; charset=utf-8", html, securityHeaders)
+            }
         }
         server.start()
 
@@ -330,14 +397,26 @@ class Phase1ReviewFixesInstrumentedTest {
             assertTrue("Test page did not load", pageLoaded.await(15, TimeUnit.SECONDS))
             composeRule.waitForIdle()
 
-            // 1) Trigger same-origin blob: export WITH synchronous URL.revokeObjectURL(url).
+            // 0) Confirm the real production APP_CSP (`connect-src 'self' ws: wss:`) actually
+            //    blocks fetch(blobUrl) in Chromium WebView so this test genuinely covers round 2!
+            composeRule.waitUntil(timeoutMillis = 10_000L) {
+                val status = evalJsSync(controller, "String(window.__cspBlocksBlobFetch || '')")
+                status == "blocked" || status == "allowed"
+            }
+            assertEquals(
+                "Production APP_CSP must block fetch(blobUrl) via connect-src 'self' ws: wss:",
+                "blocked",
+                evalJsSync(controller, "String(window.__cspBlocksBlobFetch || '')"),
+            )
+
+            // 1) Trigger same-origin blob: export WITH synchronous URL.revokeObjectURL(url) under APP_CSP.
             evalJsSync(controller, "window.triggerBlobExport(); 'triggered'")
             composeRule.waitUntil(timeoutMillis = 15_000L) {
                 downloadManager.bannerState.value is DownloadBannerState.Completed ||
                     downloadManager.bannerState.value is DownloadBannerState.Failed
             }
             val blobState = downloadManager.bannerState.value
-            assertTrue("Expected Completed banner for blob export, got $blobState", blobState is DownloadBannerState.Completed)
+            assertTrue("Expected Completed banner for blob export under APP_CSP, got $blobState", blobState is DownloadBannerState.Completed)
             val blobCompleted = blobState as DownloadBannerState.Completed
             savedUrisToClean.add(blobCompleted.savedUri)
             assertEquals("transcript-export.json", blobCompleted.filename)
@@ -347,7 +426,30 @@ class Phase1ReviewFixesInstrumentedTest {
             }
             assertEquals("""{"kind":"transcript","ok":true}""", blobSavedContent)
 
-            // 2) Trigger same-origin data: URL export.
+            // 2) Trigger multi-chunk (600 KiB) blob: export with synchronous revoke under APP_CSP.
+            downloadManager.dismissBanner()
+            evalJsSync(controller, "window.triggerMultiChunkBlobExport(); 'triggered'")
+            composeRule.waitUntil(timeoutMillis = 15_000L) {
+                downloadManager.bannerState.value is DownloadBannerState.Completed ||
+                    downloadManager.bannerState.value is DownloadBannerState.Failed
+            }
+            val multiState = downloadManager.bannerState.value
+            assertTrue("Expected Completed banner for multi-chunk blob export, got $multiState", multiState is DownloadBannerState.Completed)
+            val multiCompleted = multiState as DownloadBannerState.Completed
+            savedUrisToClean.add(multiCompleted.savedUri)
+            assertEquals("ink-export.pdf", multiCompleted.filename)
+            assertEquals("application/pdf", multiCompleted.mimeType)
+            assertEquals(600L * 1024L, multiCompleted.byteCount)
+            val multiBytes = context.contentResolver.openInputStream(multiCompleted.savedUri)?.use {
+                it.readBytes()
+            }
+            assertNotNull(multiBytes)
+            assertEquals(600 * 1024, multiBytes!!.size)
+            assertEquals(0.toByte(), multiBytes[0])
+            assertEquals(17.toByte(), multiBytes[17])
+            assertEquals((599_999 and 0xff).toByte(), multiBytes[599_999])
+
+            // 3) Trigger same-origin data: URL export under APP_CSP.
             downloadManager.dismissBanner()
             evalJsSync(controller, "window.triggerDataExport(); 'triggered'")
             composeRule.waitUntil(timeoutMillis = 15_000L) {
@@ -364,7 +466,43 @@ class Phase1ReviewFixesInstrumentedTest {
             }
             assertEquals("# Notes\na+b", dataSavedContent)
 
-            // 3) Off-origin blob and invalid URL show visible Failed banner instead of silent drop.
+            // 4) Oversize (> 25 MiB) blob export MUST be refused with a visible Failed banner.
+            downloadManager.dismissBanner()
+            evalJsSync(controller, "window.triggerOversizeBlobExport(); 'triggered'")
+            composeRule.waitUntil(timeoutMillis = 15_000L) {
+                downloadManager.bannerState.value is DownloadBannerState.Completed ||
+                    downloadManager.bannerState.value is DownloadBannerState.Failed
+            }
+            val oversizeState = downloadManager.bannerState.value
+            assertTrue(
+                "Oversize >25 MiB blob must show visible Failed banner, got $oversizeState",
+                oversizeState is DownloadBannerState.Failed,
+            )
+            assertTrue(
+                "Oversize error should mention 25 MB limit, got ${(oversizeState as DownloadBannerState.Failed).message}",
+                oversizeState.message.contains("25 MB"),
+            )
+
+            // 5) Off-origin page, off-origin blob, and invalid URL show visible Failed banner instead of silent drop.
+            downloadManager.dismissBanner()
+            composeRule.runOnUiThread {
+                val offOriginPageRes = handleWebDownloadRequest(
+                    url = "blob:$baseUrl/550e8400-e29b-41d4-a716-446655440001",
+                    userAgent = "",
+                    contentDisposition = "",
+                    mimeType = "application/json",
+                    originGuard = guard,
+                    pageUrl = "https://evil.example/phish",
+                    downloadManager = downloadManager,
+                    webController = controller,
+                )
+                assertEquals(DownloadValidationResult.OffOriginPageDenied, offOriginPageRes)
+            }
+            assertTrue(
+                "Off-origin page blob download must show visible Failed banner",
+                downloadManager.bannerState.value is DownloadBannerState.Failed,
+            )
+
             downloadManager.dismissBanner()
             composeRule.runOnUiThread {
                 val res = handleWebDownloadRequest(
@@ -403,11 +541,22 @@ class Phase1ReviewFixesInstrumentedTest {
                 downloadManager.bannerState.value is DownloadBannerState.Failed,
             )
 
-            // 4) App Lock active denies blob and data downloads with zero banner.
+            // 6) App Lock active denies both blob and data downloads with zero banner.
             downloadManager.cancelAllAndClear()
             locked.set(true)
             composeRule.runOnUiThread {
-                val res = handleWebDownloadRequest(
+                val lockedBlobRes = handleWebDownloadRequest(
+                    url = "blob:$baseUrl/550e8400-e29b-41d4-a716-446655440002",
+                    userAgent = "",
+                    contentDisposition = "",
+                    mimeType = "application/json",
+                    originGuard = guard,
+                    pageUrl = controller.currentLiveUrl,
+                    downloadManager = downloadManager,
+                    webController = controller,
+                )
+                assertEquals(DownloadValidationResult.LockedDenied, lockedBlobRes)
+                val lockedDataRes = handleWebDownloadRequest(
                     url = "data:text/plain,secret",
                     userAgent = "",
                     contentDisposition = "",
@@ -417,7 +566,7 @@ class Phase1ReviewFixesInstrumentedTest {
                     downloadManager = downloadManager,
                     webController = controller,
                 )
-                assertEquals(DownloadValidationResult.LockedDenied, res)
+                assertEquals(DownloadValidationResult.LockedDenied, lockedDataRes)
             }
             assertNull("Locked download must not display a banner", downloadManager.bannerState.value)
         } finally {
@@ -622,10 +771,27 @@ class Phase1ReviewFixesInstrumentedTest {
     }
 }
 
+/**
+ * Exact production `APP_CSP` header copied from `apps/server/src/security-headers.ts`
+ * and `apps/hub/src/app.ts` (`connect-src 'self' ws: wss:` blocks `fetch(blob:)`).
+ */
+private val PRODUCTION_APP_CSP = listOf(
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self' data:",
+    "connect-src 'self' ws: wss:",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+).joinToString("; ")
+
 private data class Phase1HttpReply(
     val status: Int,
     val contentType: String,
     val body: ByteArray,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 private class Phase1LocalHttpServer(
@@ -664,6 +830,9 @@ private class Phase1LocalHttpServer(
                                 append("HTTP/1.1 ${reply.status} OK\r\n")
                                 append("Content-Type: ${reply.contentType}\r\n")
                                 append("Content-Length: ${reply.body.size}\r\n")
+                                for ((k, v) in reply.headers) {
+                                    append("$k: $v\r\n")
+                                }
                                 append("Connection: close\r\n")
                                 append("\r\n")
                             }
