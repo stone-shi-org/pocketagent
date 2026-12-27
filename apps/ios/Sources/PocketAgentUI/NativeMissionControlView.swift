@@ -31,7 +31,9 @@ public struct NativeMissionControlView: View {
 
     @State private var selectedColumn: MissionControlColumn = .needsYou
     @State private var didAutoSelectInitialColumn = false
-    @State private var expandedApprovalCardIDs: Set<String> = []
+    /// Keyed by `card.approvalBindingKey` (`"\(card.id)::\(approvalID)"`) so a new
+    /// approval on the same card starts collapsed and requires explicit inspection.
+    @State private var expandedApprovalKeys: Set<String> = []
     @State private var cardPendingStop: MissionControlCard?
 
     public init(
@@ -213,9 +215,16 @@ public struct NativeMissionControlView: View {
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 cardPendingStop = nil
-                expandedApprovalCardIDs.removeAll()
+                expandedApprovalKeys.removeAll()
                 missionStore.clearAll()
             }
+        }
+        .onChange(of: missionStore.allCards) { _, cards in
+            let activeKeys = Set(cards.compactMap(\.approvalBindingKey))
+            expandedApprovalKeys.formIntersection(activeKeys)
+        }
+        .onDisappear {
+            expandedApprovalKeys.removeAll()
         }
     }
 
@@ -742,7 +751,12 @@ public struct NativeMissionControlView: View {
 
     @ViewBuilder
     private func approvalControlsSection(_ card: MissionControlCard, isBusyAction: Bool) -> some View {
-        let isExpanded = expandedApprovalCardIDs.contains(card.id)
+        let renderedApprovalID = card.pendingApprovalID
+        let bindingKey = card.approvalBindingKey
+        let isExpanded = bindingKey.map { expandedApprovalKeys.contains($0) } ?? false
+        let needsExpand = card.approvalPreviewNeedsExpansion
+        let canAllowNow = card.allowsInlineApproval(isInputExpanded: isExpanded)
+
         VStack(alignment: .leading, spacing: 6) {
             if let tool = card.approvalToolName, !tool.isEmpty {
                 HStack(spacing: 5) {
@@ -756,26 +770,62 @@ public struct NativeMissionControlView: View {
             }
 
             if let preview = card.approvalInputPreview, !preview.isEmpty {
-                let needsExpand = preview.count > 120 || preview.contains("\n")
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(preview)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(PocketTheme.text)
-                        .lineLimit(isExpanded ? 12 : 3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    if !needsExpand {
+                        // Short input: render in full with NO line limit so every character is visible.
+                        Text(preview)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(PocketTheme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else if isExpanded {
+                        // Expanded long/multi-line input: render the COMPLETE unclipped text inside a
+                        // scrollable viewport (NO line limit) so lines past line 12 are fully inspectable.
+                        ScrollView(.vertical, showsIndicators: true) {
+                            Text(preview)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(PocketTheme.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 220)
                         .padding(6)
                         .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    if needsExpand {
-                        Button(isExpanded ? "Show less" : "Show full input") {
+                        .accessibilityIdentifier("missionControl.approval.fullInputScroll.\(card.itemID)")
+                    } else {
+                        // Collapsed teaser only — inline Allow stays strictly disabled until expanded.
+                        Text(preview)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(MissionControlCard.collapsedPreviewMaxLines)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+
+                    if needsExpand, let bindingKey {
+                        Button {
+                            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
                             if isExpanded {
-                                expandedApprovalCardIDs.remove(card.id)
+                                expandedApprovalKeys.remove(bindingKey)
                             } else {
-                                expandedApprovalCardIDs.insert(card.id)
+                                expandedApprovalKeys.insert(bindingKey)
                             }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                Text(isExpanded ? "Hide full input" : "Show full input (\(card.approvalInputLineCount) lines · \(preview.count) chars)")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(PocketTheme.accent)
                         }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(PocketTheme.accent)
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("missionControl.approval.toggleFull.\(card.itemID)")
                     }
                 }
             } else if card.isApprovalPreviewLoaded {
@@ -784,19 +834,25 @@ public struct NativeMissionControlView: View {
                     .foregroundStyle(PocketTheme.textDim)
             }
 
-            if card.isApprovalInputTruncated {
-                Text("Input truncated — inspect in Full View before allowing.")
+            if card.hasHiddenOrTruncatedInput {
+                let totalSuffix = card.approvalInputTotalChars.map { " (\($0) chars)" } ?? ""
+                Text("Input exceeds inline preview limit\(totalSuffix) and is truncated — inspect in Full View before allowing.")
                     .font(.caption2)
                     .foregroundStyle(PocketTheme.warn)
             } else if !card.isApprovalPreviewLoaded && card.canDecideDirectly && !card.approvalHasQuestions {
                 Text("Open chat or Full View to inspect command before allowing.")
                     .font(.caption2)
                     .foregroundStyle(PocketTheme.textDim)
+            } else if needsExpand && !isExpanded && card.canDecideDirectly && !card.approvalHasQuestions {
+                Text("Expand and inspect the full input before allowing.")
+                    .font(.caption2)
+                    .foregroundStyle(PocketTheme.warn)
             }
 
-            // Explicit human Allow / Deny buttons — zero timers, never auto-approves.
+            // Explicit human Allow / Deny buttons — bound to `renderedApprovalID`,
+            // zero timers, never auto-approves, never offers Allow for unseen input.
             HStack(spacing: 8) {
-                if !card.canDecideDirectly || card.approvalHasQuestions {
+                if !card.canDecideDirectly || card.approvalHasQuestions || renderedApprovalID == nil {
                     Button {
                         onOpenWebRoute(card.fullWebHashRoute, .fullWebView)
                     } label: {
@@ -809,15 +865,17 @@ public struct NativeMissionControlView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("missionControl.approval.fullView.\(card.itemID)")
-                } else {
-                    if card.allowsInlineApproval {
+                } else if let approvalID = renderedApprovalID {
+                    if canAllowNow {
                         Button {
                             HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                             Task {
                                 let outcome = await missionStore.resolveApproval(
                                     cardID: card.id,
+                                    expectedApprovalID: approvalID,
                                     allow: true,
                                     explicitUserAction: true,
+                                    isInputExpanded: isExpanded,
                                     profile: profile
                                 )
                                 if case .requiresInApp(let route) = outcome {
@@ -830,6 +888,8 @@ public struct NativeMissionControlView: View {
                                     .font(.caption2.weight(.bold))
                                 Text("Allow")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundStyle(.white)
                             .padding(.horizontal, 11)
@@ -839,16 +899,44 @@ public struct NativeMissionControlView: View {
                         .buttonStyle(.plain)
                         .disabled(isBusyAction || appLock.isLocked)
                         .accessibilityIdentifier("missionControl.approval.allow.\(card.itemID)")
+                    } else if needsExpand && !isExpanded && !card.hasHiddenOrTruncatedInput && card.isApprovalPreviewLoaded,
+                              let bindingKey {
+                        Button {
+                            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                            expandedApprovalKeys.insert(bindingKey)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.caption2.weight(.semibold))
+                                Text("Inspect Input")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(PocketTheme.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyAction || appLock.isLocked)
+                        .accessibilityIdentifier("missionControl.approval.inspect.\(card.itemID)")
                     } else {
                         Button {
                             onOpenWebRoute(card.fullWebHashRoute, .fullWebView)
                         } label: {
-                            Label("Full View", systemImage: "arrow.up.right.square")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(PocketTheme.accent, in: Capsule())
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption2.weight(.semibold))
+                                Text("Full View")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(PocketTheme.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("missionControl.approval.fullView.\(card.itemID)")
@@ -859,8 +947,10 @@ public struct NativeMissionControlView: View {
                         Task {
                             let outcome = await missionStore.resolveApproval(
                                 cardID: card.id,
+                                expectedApprovalID: approvalID,
                                 allow: false,
                                 explicitUserAction: true,
+                                isInputExpanded: isExpanded,
                                 profile: profile
                             )
                             if case .requiresInApp(let route) = outcome {
@@ -873,6 +963,8 @@ public struct NativeMissionControlView: View {
                                 .font(.caption2.weight(.bold))
                             Text("Deny")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(PocketTheme.danger)
                         .padding(.horizontal, 11)

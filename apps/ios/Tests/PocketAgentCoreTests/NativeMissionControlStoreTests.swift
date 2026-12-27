@@ -5,22 +5,25 @@ import XCTest
 private final class MockMissionControlService: NativeMissionControlService, @unchecked Sendable {
     var snapshotResult: Result<MissionControlSnapshot, Error> = .success(MissionControlSnapshot())
     var approvalOutcome: AttentionApprovalActionOutcome = .resolved(approvalID: "ap-1", decision: .allow)
-    var resolvedCalls: [(cardID: String, allow: Bool)] = []
+    var resolvedCalls: [(cardID: String, expectedApprovalID: String, allow: Bool)] = []
     var stoppedCardIDs: [String] = []
+    var fetchCount: Int = 0
 
     func fetchBoardSnapshot(
         profile: ServerProfile,
         knownHosts: [FleetHostItem]
     ) async throws -> MissionControlSnapshot {
-        try snapshotResult.get()
+        fetchCount += 1
+        return try snapshotResult.get()
     }
 
     func resolveApproval(
         profile: ServerProfile,
         card: MissionControlCard,
+        expectedApprovalID: String,
         allow: Bool
     ) async -> AttentionApprovalActionOutcome {
-        resolvedCalls.append((card.id, allow))
+        resolvedCalls.append((card.id, expectedApprovalID, allow))
         return approvalOutcome
     }
 
@@ -209,6 +212,7 @@ final class NativeMissionControlStoreTests: XCTestCase {
         // 1. Never auto-approves without explicitUserAction == true.
         let nonExplicit = await store.resolveApproval(
             cardID: loadedApproval.id,
+            expectedApprovalID: "ap-ok",
             allow: true,
             explicitUserAction: false,
             profile: profile
@@ -218,10 +222,13 @@ final class NativeMissionControlStoreTests: XCTestCase {
 
         // 2. Truncated approval fails closed on inline Allow (requires Full View), while Deny still works.
         XCTAssertFalse(truncatedApproval.allowsInlineApproval)
+        XCTAssertFalse(truncatedApproval.allowsInlineApproval(isInputExpanded: true))
         let truncatedAllow = await store.resolveApproval(
             cardID: truncatedApproval.id,
+            expectedApprovalID: "ap-trunc",
             allow: true,
             explicitUserAction: true,
+            isInputExpanded: true,
             profile: profile
         )
         if case .requiresInApp(let route) = truncatedAllow {
@@ -233,11 +240,13 @@ final class NativeMissionControlStoreTests: XCTestCase {
         // 3. Valid explicit Allow resolves and moves card out of Needs You.
         let okOutcome = await store.resolveApproval(
             cardID: loadedApproval.id,
+            expectedApprovalID: "ap-ok",
             allow: true,
             explicitUserAction: true,
             profile: profile
         )
         XCTAssertEqual(okOutcome, .resolved(approvalID: "ap-1", decision: .allow))
+        XCTAssertEqual(service.resolvedCalls.first?.expectedApprovalID, "ap-ok")
         XCTAssertEqual(store.needsYouCards.map(\.itemID), ["s-trunc"])
 
         // 4. Stop strictly requires explicit user confirmation.
@@ -268,6 +277,7 @@ final class NativeMissionControlStoreTests: XCTestCase {
 
         let lockedDecision = await store.resolveApproval(
             cardID: loadedApproval.id,
+            expectedApprovalID: "ap-ok",
             allow: true,
             explicitUserAction: true,
             profile: profile
@@ -301,8 +311,299 @@ final class NativeMissionControlStoreTests: XCTestCase {
             pendingApprovalID: "req-409",
             isApprovalPreviewLoaded: true
         )
-        let outcome = await client.resolveApproval(profile: profile, card: card, allow: true)
+        let outcome = await client.resolveApproval(
+            profile: profile,
+            card: card,
+            expectedApprovalID: "req-409",
+            allow: true
+        )
         XCTAssertEqual(outcome, .requiresInApp(route: "#/s/s-409"))
+    }
+
+    // MARK: - Round 1 Rework: Long-Input Visibility, Approval ID Binding & Exact Preview Matching
+
+    @MainActor
+    func testLongMultiLineInputRequiresFullExpansionBeforeInlineAllowAndTruncatedAlwaysRefuses() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let service = MockMissionControlService()
+
+        // 16-line command where lines 1-14 look harmless and line 15 is destructive (`rm -rf`).
+        var lines = (1...14).map { "echo step \($0)" }
+        lines.append("rm -rf /important/production/data")
+        lines.append("echo done")
+        let hiddenDestructiveCommand = lines.joined(separator: "\n")
+
+        let longCard = MissionControlCard(
+            kind: .codingSession,
+            itemID: "s-long",
+            title: "Multi-line script",
+            agentDisplayName: "Claude Code",
+            isLive: true,
+            awaitingApproval: true,
+            pendingApprovalsCount: 1,
+            pendingApprovalID: "ap-long",
+            approvalToolName: "Bash",
+            approvalInputPreview: hiddenDestructiveCommand,
+            isApprovalPreviewLoaded: true,
+            isApprovalInputTruncated: false,
+            approvalInputTotalChars: hiddenDestructiveCommand.count,
+            approvalHasQuestions: false
+        )
+
+        // Card whose server-reported total length exceeds preview length (hidden tail).
+        let mismatchLengthCard = MissionControlCard(
+            kind: .codingSession,
+            itemID: "s-mismatch",
+            title: "Hidden tail",
+            agentDisplayName: "Claude Code",
+            isLive: true,
+            awaitingApproval: true,
+            pendingApprovalsCount: 1,
+            pendingApprovalID: "ap-mismatch",
+            approvalToolName: "Bash",
+            approvalInputPreview: "echo hi",
+            isApprovalPreviewLoaded: true,
+            isApprovalInputTruncated: false,
+            approvalInputTotalChars: 20_000,
+            approvalHasQuestions: false
+        )
+
+        XCTAssertTrue(longCard.approvalPreviewNeedsExpansion)
+        XCTAssertEqual(longCard.approvalInputLineCount, 16)
+        // Collapsed state MUST disable inline Allow so line 15 (`rm -rf`) cannot be approved unseen.
+        XCTAssertFalse(longCard.allowsInlineApproval)
+        XCTAssertFalse(longCard.allowsInlineApproval(isInputExpanded: false))
+        // Expanded scrollable view shows all 16 lines with zero line limit -> inline Allow unlocks.
+        XCTAssertTrue(longCard.allowsInlineApproval(isInputExpanded: true))
+
+        // Hidden tail / truncated payload MUST NEVER allow inline Allow even when expanded.
+        XCTAssertTrue(mismatchLengthCard.hasHiddenOrTruncatedInput)
+        XCTAssertFalse(mismatchLengthCard.allowsInlineApproval(isInputExpanded: false))
+        XCTAssertFalse(mismatchLengthCard.allowsInlineApproval(isInputExpanded: true))
+
+        service.snapshotResult = .success(MissionControlSnapshot(cards: [longCard, mismatchLengthCard]))
+        service.approvalOutcome = .resolved(approvalID: "ap-long", decision: .allow)
+        let store = NativeMissionControlStore(service: service)
+        await store.refresh(for: profile)
+
+        // 1. Attempting Allow while collapsed (full input not shown) is strictly refused.
+        let collapsedAllow = await store.resolveApproval(
+            cardID: longCard.id,
+            expectedApprovalID: "ap-long",
+            allow: true,
+            explicitUserAction: true,
+            isInputExpanded: false,
+            profile: profile
+        )
+        XCTAssertEqual(collapsedAllow, .requiresInApp(route: "#/s/s-long"))
+        XCTAssertTrue(service.resolvedCalls.isEmpty)
+
+        // 2. Attempting Allow on hidden-tail card even when expanded is strictly refused.
+        let mismatchAllow = await store.resolveApproval(
+            cardID: mismatchLengthCard.id,
+            expectedApprovalID: "ap-mismatch",
+            allow: true,
+            explicitUserAction: true,
+            isInputExpanded: true,
+            profile: profile
+        )
+        XCTAssertEqual(mismatchAllow, .requiresInApp(route: "#/s/s-mismatch"))
+        XCTAssertTrue(service.resolvedCalls.isEmpty)
+
+        // 3. Deny still works on collapsed long-input card (safe fail-closed rejection).
+        service.approvalOutcome = .resolved(approvalID: "ap-mismatch", decision: .deny)
+        let collapsedDeny = await store.resolveApproval(
+            cardID: mismatchLengthCard.id,
+            expectedApprovalID: "ap-mismatch",
+            allow: false,
+            explicitUserAction: true,
+            isInputExpanded: false,
+            profile: profile
+        )
+        XCTAssertEqual(collapsedDeny, .resolved(approvalID: "ap-mismatch", decision: .deny))
+        XCTAssertEqual(service.resolvedCalls.count, 1)
+        XCTAssertEqual(service.resolvedCalls[0].expectedApprovalID, "ap-mismatch")
+        XCTAssertEqual(service.resolvedCalls[0].allow, false)
+
+        // 4. Once expanded into the unclipped scrollable full-input view, explicit Allow succeeds.
+        service.approvalOutcome = .resolved(approvalID: "ap-long", decision: .allow)
+        let expandedAllow = await store.resolveApproval(
+            cardID: longCard.id,
+            expectedApprovalID: "ap-long",
+            allow: true,
+            explicitUserAction: true,
+            isInputExpanded: true,
+            profile: profile
+        )
+        XCTAssertEqual(expandedAllow, .resolved(approvalID: "ap-long", decision: .allow))
+        XCTAssertEqual(service.resolvedCalls.count, 2)
+        XCTAssertEqual(service.resolvedCalls[1].expectedApprovalID, "ap-long")
+        XCTAssertEqual(service.resolvedCalls[1].allow, true)
+    }
+
+    @MainActor
+    func testResolveApprovalRefusesAndReloadsWhenApprovalSwappedBetweenRenderAndTap() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let service = MockMissionControlService()
+
+        let initialCard = MissionControlCard(
+            kind: .codingSession,
+            itemID: "s-swap",
+            title: "Build Agent",
+            agentDisplayName: "Claude Code",
+            isLive: true,
+            awaitingApproval: true,
+            pendingApprovalsCount: 1,
+            pendingApprovalID: "ap-safe-1",
+            approvalToolName: "Bash",
+            approvalInputPreview: "git status",
+            isApprovalPreviewLoaded: true
+        )
+        let swappedCard = MissionControlCard(
+            kind: .codingSession,
+            itemID: "s-swap",
+            title: "Build Agent",
+            agentDisplayName: "Claude Code",
+            isLive: true,
+            awaitingApproval: true,
+            pendingApprovalsCount: 1,
+            pendingApprovalID: "ap-danger-2",
+            approvalToolName: "Bash",
+            approvalInputPreview: "rm -rf /",
+            isApprovalPreviewLoaded: true
+        )
+        // Binding keys MUST differ so UI resets expanded state on approval swap.
+        XCTAssertNotEqual(initialCard.approvalBindingKey, swappedCard.approvalBindingKey)
+
+        service.snapshotResult = .success(MissionControlSnapshot(cards: [initialCard]))
+        let store = NativeMissionControlStore(service: service)
+        await store.refresh(for: profile)
+        XCTAssertEqual(store.needsYouCards.first?.pendingApprovalID, "ap-safe-1")
+
+        // Background poll swaps in `ap-danger-2` just before the user's tap for `ap-safe-1` lands.
+        service.snapshotResult = .success(MissionControlSnapshot(cards: [swappedCard]))
+        await store.refresh(for: profile, silent: true)
+        XCTAssertEqual(store.needsYouCards.first?.pendingApprovalID, "ap-danger-2")
+        let fetchesBeforeTap = service.fetchCount
+
+        // Stale Allow tap bound to rendered `ap-safe-1` MUST be refused, send zero action, and reload.
+        let staleAllow = await store.resolveApproval(
+            cardID: initialCard.id,
+            expectedApprovalID: "ap-safe-1",
+            allow: true,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(staleAllow, .staleGeneration)
+        XCTAssertTrue(service.resolvedCalls.isEmpty)
+        XCTAssertEqual(service.fetchCount, fetchesBeforeTap + 1)
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertEqual(store.needsYouCards.first?.pendingApprovalID, "ap-danger-2")
+
+        // Stale Deny tap bound to rendered `ap-safe-1` MUST also be refused without acting on `ap-danger-2`.
+        let staleDeny = await store.resolveApproval(
+            cardID: initialCard.id,
+            expectedApprovalID: "ap-safe-1",
+            allow: false,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(staleDeny, .staleGeneration)
+        XCTAssertTrue(service.resolvedCalls.isEmpty)
+        XCTAssertEqual(service.fetchCount, fetchesBeforeTap + 2)
+
+        // Direct client-level check also refuses mismatched approval ID without hitting HTTP transport.
+        let transport = MockMissionHTTPTransport()
+        transport.handler = { _, _ in
+            XCTFail("HTTP transport must not be called when expectedApprovalID mismatches card")
+            throw HeadlessClientError.networkUnavailable("should not be reached")
+        }
+        let client = NativeMissionControlClient(
+            transport: transport,
+            cookieProvider: MockMissionCookieProvider(header: "pocketagent_sid=ok")
+        )
+        let clientOutcome = await client.resolveApproval(
+            profile: profile,
+            card: swappedCard,
+            expectedApprovalID: "ap-safe-1",
+            allow: true
+        )
+        XCTAssertEqual(clientOutcome, .staleGeneration)
+    }
+
+    func testApprovalPreviewEnrichmentRequiresExactIDAndNeverFallsBackToAnotherRequest() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let transport = MockMissionHTTPTransport()
+        transport.handler = { req, _ in
+            let url = req.url!
+            switch url.path {
+            case "/api/sessions":
+                // s-mismatch expects `perm-1`, while /permissions only has `perm-2`.
+                // s-nil has awaitingApproval (`pendingApprovalsCount: 1`) with no actionable `pendingApprovalId`.
+                let body = """
+                {"sessions":[
+                  {"id":"s-mismatch","title":"Mismatched","agent":"claude","agentDisplayName":"Claude Code","cwd":"/app","status":"running","transport":"structured","busy":true,"pendingApprovalsCount":1,"pendingApprovalId":"perm-1"},
+                  {"id":"s-nil","title":"Question Only","agent":"claude","agentDisplayName":"Claude Code","cwd":"/app","status":"running","transport":"structured","busy":true,"pendingApprovalsCount":1}
+                ]}
+                """
+                return (Data(body.utf8), Self.makeHTTP(url: url, status: 200))
+            case "/api/sessions/s-mismatch/permissions":
+                let body = """
+                {"permissions":[
+                  {"kind":"permission_request","id":"perm-2","toolName":"Bash","title":"Other","displayName":"Bash","input":{"command":"echo harmless"}}
+                ]}
+                """
+                return (Data(body.utf8), Self.makeHTTP(url: url, status: 200))
+            case "/api/sessions/s-nil/permissions":
+                let body = """
+                {"permissions":[
+                  {"kind":"permission_request","id":"perm-other","toolName":"Bash","title":"Other","displayName":"Bash","input":{"command":"echo other"}}
+                ]}
+                """
+                return (Data(body.utf8), Self.makeHTTP(url: url, status: 200))
+            case "/api/planner/chats":
+                let body = """
+                {"chats":[
+                  {"id":"chat-mismatch","workspaceName":"Ops","title":"Pocket Check","awaitingApproval":true,"pendingApprovalId":"pa-1","busy":true}
+                ]}
+                """
+                return (Data(body.utf8), Self.makeHTTP(url: url, status: 200))
+            case "/api/planner/chats/chat-mismatch/history":
+                let body = """
+                {"events":[
+                  {"kind":"permission_request","id":"pa-2","toolName":"read_file","title":"Read","displayName":"Read","input":{"path":"README.md"}}
+                ]}
+                """
+                return (Data(body.utf8), Self.makeHTTP(url: url, status: 200))
+            case "/api/projects":
+                return (Data(#"{"projects":[]}"#.utf8), Self.makeHTTP(url: url, status: 200))
+            default:
+                return (Data("{}".utf8), Self.makeHTTP(url: url, status: 404))
+            }
+        }
+
+        let client = NativeMissionControlClient(
+            transport: transport,
+            cookieProvider: MockMissionCookieProvider(header: "pocketagent_sid=ok")
+        )
+        let snapshot = try await client.fetchBoardSnapshot(profile: profile)
+
+        let sessionMismatch = try XCTUnwrap(snapshot.cards.first(where: { $0.itemID == "s-mismatch" }))
+        XCTAssertEqual(sessionMismatch.pendingApprovalID, "perm-1")
+        XCTAssertFalse(sessionMismatch.isApprovalPreviewLoaded)
+        XCTAssertNil(sessionMismatch.approvalInputPreview)
+        XCTAssertFalse(sessionMismatch.allowsInlineApproval(isInputExpanded: true))
+
+        let sessionNil = try XCTUnwrap(snapshot.cards.first(where: { $0.itemID == "s-nil" }))
+        XCTAssertNil(sessionNil.pendingApprovalID)
+        XCTAssertFalse(sessionNil.isApprovalPreviewLoaded)
+        XCTAssertFalse(sessionNil.allowsInlineApproval(isInputExpanded: true))
+
+        let pocketMismatch = try XCTUnwrap(snapshot.cards.first(where: { $0.itemID == "chat-mismatch" }))
+        XCTAssertEqual(pocketMismatch.pendingApprovalID, "pa-1")
+        XCTAssertFalse(pocketMismatch.isApprovalPreviewLoaded)
+        XCTAssertNil(pocketMismatch.approvalInputPreview)
+        XCTAssertFalse(pocketMismatch.allowsInlineApproval(isInputExpanded: true))
     }
 
     @MainActor

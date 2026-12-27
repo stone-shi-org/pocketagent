@@ -404,4 +404,215 @@ final class NativeSessionLauncherTests: XCTestCase {
         XCTAssertEqual(paResult.id, "pchat-7")
         XCTAssertEqual(paResult.initialPrompt, "Check CI status")
     }
+
+    // MARK: - Round 1 Rework: Launch Prompt Preservation on Stream / Send Failure
+
+    private final class MockLaunchSocket: NativeStructuredSessionSocket, @unchecked Sendable {
+        private let lock = NSLock()
+        var sentPrompts: [String] = []
+        var failNextSendError: Error?
+        var onSendAttempt: (@MainActor @Sendable () -> Void)?
+
+        func sendPrompt(text: String, attachmentIDs: [String]) async throws {
+            let hook = lock.withLock { onSendAttempt }
+            if let hook {
+                await hook()
+            }
+            let err: Error? = lock.withLock {
+                if let e = failNextSendError {
+                    failNextSendError = nil
+                    return e
+                }
+                sentPrompts.append(text)
+                return nil
+            }
+            if let err { throw err }
+        }
+
+        func sendInterrupt() async throws {}
+        func close() {}
+    }
+
+    private final class MockLaunchChatService: NativeChatService, @unchecked Sendable {
+        var connectError: Error?
+        var socket = MockLaunchSocket()
+        var plannerSendError: Error?
+        var plannerSentMessages: [String] = []
+
+        func fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) async throws -> [NativeChatEvent] {
+            []
+        }
+
+        func subscribePlannerEvents(
+            profile: ServerProfile,
+            chatID: String,
+            hostID: String?,
+            onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+        ) async throws {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+
+        func sendPlannerMessage(
+            profile: ServerProfile,
+            chatID: String,
+            hostID: String?,
+            content: String,
+            attachmentIDs: [String],
+            onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+        ) async throws {
+            if let plannerSendError {
+                throw plannerSendError
+            }
+            plannerSentMessages.append(content)
+            onEvent(.userPrompt(id: "u-1", text: content, attachmentNames: []))
+        }
+
+        func queuePlannerMessage(
+            profile: ServerProfile,
+            chatID: String,
+            hostID: String?,
+            content: String,
+            attachmentIDs: [String]
+        ) async throws -> Int { 1 }
+
+        func cancelPlannerQueuedPrompt(profile: ServerProfile, chatID: String, hostID: String?, promptID: String) async throws {}
+        func cancelSessionQueuedPrompt(profile: ServerProfile, sessionID: String, hostID: String?, promptID: String) async throws {}
+        func resolvePlannerApproval(profile: ServerProfile, chatID: String, hostID: String?, approvalID: String, choice: NativeChatApprovalChoice, onEvent: @escaping @Sendable (NativeChatEvent) -> Void) async throws {}
+        func interruptPlannerChat(profile: ServerProfile, chatID: String, hostID: String?) async throws {}
+        func resolveSessionPermission(profile: ServerProfile, sessionID: String, hostID: String?, requestID: String, choice: NativeChatApprovalChoice) async throws {}
+
+        func connectStructuredSession(
+            profile: ServerProfile,
+            sessionID: String,
+            hostID: String?,
+            afterSeq: Int?,
+            epoch: String?,
+            onFrame: @escaping @Sendable (NativeStructuredWSFrame) -> Void,
+            onClosed: @escaping @Sendable (NativeChatError?) -> Void
+        ) async throws -> NativeStructuredSessionSocket {
+            if let connectError {
+                throw connectError
+            }
+            return socket
+        }
+
+        func uploadAttachment(profile: ServerProfile, hostID: String?, fileName: String, mimeType: String, data: Data) async throws -> String {
+            "att-1"
+        }
+
+        func markRead(profile: ServerProfile, target: FastPathTargetSelection) async {}
+    }
+
+    @MainActor
+    func testLaunchPromptRestoredIntoDraftWhenStreamFailsToConnectAndClearedOnlyOnSuccess() async throws {
+        let profile = try Self.makeProfile(url: "https://standalone.example.com", kind: .standalone)
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "sess-launch-fail",
+            hostID: nil,
+            title: "New Session",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/app",
+            isLive: true
+        )
+
+        let service = MockLaunchChatService()
+        service.connectError = NativeChatError.networkError("WebSocket connect failed")
+        let slowBackoff = NativeChatReconnectBackoffPolicy(
+            baseDelayNs: 60_000_000_000,
+            maxDelayNs: 60_000_000_000
+        )
+        let store = NativeChatStore(service: service, reconnectBackoff: slowBackoff)
+
+        // 1. Queue initial launch prompt, then fail stream connection during `open`.
+        store.queueInitialPromptForLaunch(
+            "Run swift test and inspect failures",
+            profileID: profile.id,
+            targetID: target.id
+        )
+        await store.open(target: target, profile: profile)
+
+        // Prompt must NOT be lost: restored strictly in memory into the draft so user can retry.
+        XCTAssertTrue(service.socket.sentPrompts.isEmpty)
+        XCTAssertEqual(store.draftText, "Run swift test and inspect failures")
+        XCTAssertNotNil(store.errorMessage)
+
+        // 2. When stream subsequently connects, socket.sendPrompt failure STILL preserves draft.
+        service.connectError = nil
+        service.socket.failNextSendError = NativeChatError.networkError("Write timeout")
+        await store.open(target: target, profile: profile)
+        XCTAssertEqual(store.draftText, "Run swift test and inspect failures")
+        await store.sendDraft(profile: profile)
+        XCTAssertTrue(service.socket.sentPrompts.isEmpty)
+        XCTAssertEqual(store.draftText, "Run swift test and inspect failures")
+
+        // 3. Successful retry sends the prompt and ONLY THEN clears the draft.
+        await store.sendDraft(profile: profile)
+        XCTAssertEqual(service.socket.sentPrompts, ["Run swift test and inspect failures"])
+        XCTAssertEqual(store.draftText, "")
+
+        // 4. Pocket Agent launch prompt is also restored in memory when POST fails before delivery.
+        let paTarget = FastPathTargetSelection.plannerChat(
+            chatID: "pchat-fail",
+            hostID: nil,
+            title: "Ops Bot",
+            workspaceName: "Ops"
+        )
+        service.plannerSendError = NativeChatError.networkError("Server unreachable")
+        store.queueInitialPromptForLaunch(
+            "Summarize today's CI failures",
+            profileID: profile.id,
+            targetID: paTarget.id
+        )
+        await store.open(target: paTarget, profile: profile)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(service.plannerSentMessages.isEmpty)
+        XCTAssertEqual(store.draftText, "Summarize today's CI failures")
+
+        // 5. App Lock, logout, server switch, and server delete wipe the restored draft unconditionally.
+        store.setLocked(true)
+        XCTAssertEqual(store.draftText, "")
+        store.setLocked(false)
+        // Re-opening after unlock must NOT resurrect the wiped draft.
+        service.plannerSendError = nil
+        await store.open(target: paTarget, profile: profile)
+        XCTAssertEqual(store.draftText, "")
+
+        // Mid-flight App Lock while sendPrompt fails MUST NEVER restore the prompt into draft.
+        service.socket.failNextSendError = NativeChatError.networkError("Dropped mid-send")
+        service.socket.onSendAttempt = { [weak store] in
+            store?.setLocked(true)
+        }
+        store.queueInitialPromptForLaunch(
+            "Secret prompt wiped on lock",
+            profileID: profile.id,
+            targetID: target.id
+        )
+        await store.open(target: target, profile: profile)
+        XCTAssertEqual(store.draftText, "")
+
+        // Unlock, fail again, then verify logout / server switch / server delete each wipe unconditionally.
+        service.socket.onSendAttempt = nil
+        store.setLocked(false)
+        for wipeAction in ["logout", "switch", "delete"] {
+            service.connectError = NativeChatError.networkError("Offline")
+            store.queueInitialPromptForLaunch(
+                "Prompt before \(wipeAction)",
+                profileID: profile.id,
+                targetID: target.id
+            )
+            await store.open(target: target, profile: profile)
+            XCTAssertEqual(store.draftText, "Prompt before \(wipeAction)")
+
+            switch wipeAction {
+            case "logout":
+                store.setAuthenticated(false)
+                store.setAuthenticated(true)
+            case "switch":
+                store.handleServerSwitched()
+            default:
+                store.handleServerDeleted()
+            }
+            XCTAssertEqual(store.draftText, "", "Expected \(wipeAction) to wipe restored draft")
+        }
+    }
 }

@@ -213,17 +213,72 @@ public struct MissionControlCard: Identifiable, Equatable, Hashable, Sendable {
         }
     }
 
+    /// Thresholds below which a non-truncated approval preview renders completely
+    /// unclipped on the card without requiring expansion into the scrollable viewer.
+    public static let collapsedPreviewMaxChars = 120
+    public static let collapsedPreviewMaxLines = 3
+
     public var canDecideDirectly: Bool {
-        awaitingApproval && pendingApprovalID != nil
+        guard awaitingApproval, let id = pendingApprovalID else { return false }
+        return !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Stable key binding UI expansion and approval decisions to the exact
+    /// `(card.id, pendingApprovalID)` pair so a background poll swapping in a new
+    /// approval resets expansion state and invalidates stale taps.
+    public var approvalBindingKey: String? {
+        guard let id = pendingApprovalID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !id.isEmpty else {
+            return nil
+        }
+        return "\(self.id)::\(id)"
+    }
+
+    /// True when the server/parser truncated the tool input (e.g. > 16 KiB) or
+    /// reported a larger total length than what is present in `approvalInputPreview`.
+    public var hasHiddenOrTruncatedInput: Bool {
+        if isApprovalInputTruncated { return true }
+        if let total = approvalInputTotalChars {
+            let previewLen = approvalInputPreview?.count ?? 0
+            if total > previewLen { return true }
+        }
+        return false
+    }
+
+    /// Number of lines in `approvalInputPreview` (0 when empty/nil).
+    public var approvalInputLineCount: Int {
+        guard let preview = approvalInputPreview, !preview.isEmpty else { return 0 }
+        return preview.components(separatedBy: .newlines).count
+    }
+
+    /// True when the approval preview is long or multi-line enough that the collapsed
+    /// card hides part of it. The user must expand the card's scrollable full-input
+    /// view (`isInputExpanded == true`) before inline Allow unlocks.
+    public var approvalPreviewNeedsExpansion: Bool {
+        guard let preview = approvalInputPreview, !preview.isEmpty else { return false }
+        return preview.count > Self.collapsedPreviewMaxChars
+            || approvalInputLineCount > Self.collapsedPreviewMaxLines
     }
 
     /// Strict fail-closed safety invariant: never allows inline Approve without loaded,
-    /// complete, non-question approval details.
+    /// complete, non-question, fully visible approval details.
+    /// When `approvalPreviewNeedsExpansion` is `true`, callers must pass
+    /// `isInputExpanded: true` only while the unclipped scrollable full input is shown.
     public var allowsInlineApproval: Bool {
-        canDecideDirectly
-            && isApprovalPreviewLoaded
-            && !approvalHasQuestions
-            && !isApprovalInputTruncated
+        allowsInlineApproval(isInputExpanded: false)
+    }
+
+    public func allowsInlineApproval(isInputExpanded: Bool) -> Bool {
+        guard canDecideDirectly,
+              isApprovalPreviewLoaded,
+              !approvalHasQuestions,
+              !hasHiddenOrTruncatedInput else {
+            return false
+        }
+        if approvalPreviewNeedsExpansion {
+            return isInputExpanded
+        }
+        return true
     }
 
     public var decisionTarget: ApprovalDecisionTarget? {
@@ -511,6 +566,7 @@ public protocol NativeMissionControlService: Sendable {
     func resolveApproval(
         profile: ServerProfile,
         card: MissionControlCard,
+        expectedApprovalID: String,
         allow: Bool
     ) async -> AttentionApprovalActionOutcome
 
@@ -740,10 +796,15 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
     public func resolveApproval(
         profile: ServerProfile,
         card: MissionControlCard,
+        expectedApprovalID: String,
         allow: Bool
     ) async -> AttentionApprovalActionOutcome {
-        guard let target = card.decisionTarget, let approvalID = card.pendingApprovalID else {
-            return .requiresInApp(route: card.fullWebHashRoute)
+        let trimmedExpected = expectedApprovalID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedExpected.isEmpty,
+              let approvalID = card.pendingApprovalID,
+              approvalID == trimmedExpected,
+              let target = card.decisionTarget else {
+            return .staleGeneration
         }
         guard let normalized = try? ServerURLNormalizer.normalize(profile.urlString),
               let originGuard = OriginGuard(allowedURLString: normalized),
@@ -988,7 +1049,12 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
 
         for idx in result.indices where budget > 0 {
             let card = result[idx]
-            guard card.awaitingApproval, !card.isApprovalPreviewLoaded else { continue }
+            guard card.awaitingApproval,
+                  !card.isApprovalPreviewLoaded,
+                  let expectedApprovalID = card.pendingApprovalID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !expectedApprovalID.isEmpty else {
+                continue
+            }
             budget -= 1
 
             let matched: NativeChatApprovalRequest?
@@ -1004,12 +1070,9 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
                       let perms = try? NativeChatEventParser.parsePendingPermissionsResponse(data: data) else {
                     continue
                 }
-                if let approvalID = card.pendingApprovalID,
-                   let exact = perms.first(where: { $0.id == approvalID }) {
-                    matched = exact
-                } else {
-                    matched = perms.first(where: { !$0.hasQuestions }) ?? perms.first
-                }
+                // Strict exact-ID match only: NEVER fall back to another pending request,
+                // or a preview from request B could be shown while approving request A.
+                matched = perms.first(where: { $0.id == expectedApprovalID })
 
             case .pocketAgent:
                 guard let histReq = NativeChatRequestBuilder.plannerHistoryRequest(
@@ -1022,10 +1085,10 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
                       let events = try? NativeChatEventParser.parseHistoryResponse(data: data) else {
                     continue
                 }
-                matched = Self.findPendingApproval(in: events, approvalID: card.pendingApprovalID)
+                matched = Self.findPendingApproval(in: events, exactApprovalID: expectedApprovalID)
             }
 
-            guard let matched else { continue }
+            guard let matched, matched.id == expectedApprovalID else { continue }
             result[idx] = MissionControlCard(
                 kind: card.kind,
                 itemID: card.itemID,
@@ -1047,7 +1110,7 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
                 updatedAtMs: card.updatedAtMs,
                 awaitingApproval: card.awaitingApproval,
                 pendingApprovalsCount: card.pendingApprovalsCount,
-                pendingApprovalID: card.pendingApprovalID ?? matched.id,
+                pendingApprovalID: expectedApprovalID,
                 approvalToolName: matched.displayName ?? matched.toolName,
                 approvalInputPreview: matched.inputSummary,
                 isApprovalPreviewLoaded: true,
@@ -1065,8 +1128,9 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
 
     private static func findPendingApproval(
         in events: [NativeChatEvent],
-        approvalID: String?
+        exactApprovalID: String
     ) -> NativeChatApprovalRequest? {
+        guard !exactApprovalID.isEmpty else { return nil }
         var resolvedIDs: Set<String> = []
         var pending: [NativeChatApprovalRequest] = []
         for event in events {
@@ -1080,10 +1144,8 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
             }
         }
         let unresolved = pending.filter { !resolvedIDs.contains($0.id) }
-        if let approvalID, let exact = unresolved.last(where: { $0.id == approvalID }) {
-            return exact
-        }
-        return unresolved.last
+        // Exact ID match only — never fall back to another pending request.
+        return unresolved.last(where: { $0.id == exactApprovalID })
     }
 
     private static func indexProjects(
@@ -1330,13 +1392,23 @@ public final class NativeMissionControlStore: ObservableObject {
 
     // MARK: - Explicit Human Actions (Never Auto-Approve, Always Confirm Stop)
 
-    /// Resolves a pending tool approval strictly on explicit human tap.
-    /// Zero timers; never auto-approves; HTTP 409 returns `.requiresInApp(route:)`.
+    /// Resolves a pending tool approval strictly on explicit human tap, bound to the
+    /// exact `expectedApprovalID` that was rendered on the card.
+    ///
+    /// Safety invariants:
+    /// - Zero timers; never auto-approves (`explicitUserAction` must be `true`).
+    /// - Refuses (reloads board, sends zero network action) if the card's current
+    ///   `pendingApprovalID` differs from `expectedApprovalID` (e.g. a background
+    ///   poll swapped in a different request between render and tap).
+    /// - Refuses inline Allow unless the full tool input was visible (`allowsInlineApproval(isInputExpanded:)`).
+    /// - HTTP 409 returns `.requiresInApp(route:)`.
     @discardableResult
     public func resolveApproval(
         cardID: String,
+        expectedApprovalID: String,
         allow: Bool,
         explicitUserAction: Bool,
+        isInputExpanded: Bool = false,
         profile: ServerProfile?
     ) async -> AttentionApprovalActionOutcome {
         guard explicitUserAction else {
@@ -1348,11 +1420,28 @@ public final class NativeMissionControlStore: ObservableObject {
         guard let profile else {
             return .failed("No active server configured.")
         }
-        guard let card = allCards.first(where: { $0.id == cardID }), card.awaitingApproval else {
+        let trimmedExpectedID = expectedApprovalID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedExpectedID.isEmpty else {
             return .notPending
         }
+        guard !inFlightCardIDs.contains(cardID) else {
+            return .failed("Decision already in progress.")
+        }
+        guard let card = allCards.first(where: { $0.id == cardID }), card.awaitingApproval else {
+            await refresh(for: profile, silent: true)
+            return .notPending
+        }
+        // Strict rendered-ID binding: refuse and reload if a background poll swapped approvals.
+        guard card.pendingApprovalID == trimmedExpectedID else {
+            let capturedGen = stateGeneration
+            await refresh(for: profile, silent: true)
+            if !isLocked, stateGeneration == capturedGen, errorMessage == nil {
+                errorMessage = "Approval request changed before your tap — refreshed. Please review before deciding."
+            }
+            return .staleGeneration
+        }
         if allow {
-            guard card.allowsInlineApproval else {
+            guard card.allowsInlineApproval(isInputExpanded: isInputExpanded) else {
                 return .requiresInApp(route: card.fullWebHashRoute)
             }
         } else {
@@ -1360,15 +1449,17 @@ public final class NativeMissionControlStore: ObservableObject {
                 return .requiresInApp(route: card.fullWebHashRoute)
             }
         }
-        guard !inFlightCardIDs.contains(cardID) else {
-            return .failed("Decision already in progress.")
-        }
 
         let capturedGen = stateGeneration
         inFlightCardIDs.insert(cardID)
         defer { inFlightCardIDs.remove(cardID) }
 
-        let outcome = await service.resolveApproval(profile: profile, card: card, allow: allow)
+        let outcome = await service.resolveApproval(
+            profile: profile,
+            card: card,
+            expectedApprovalID: trimmedExpectedID,
+            allow: allow
+        )
         guard !isLocked, stateGeneration == capturedGen else {
             return .staleGeneration
         }
@@ -1376,35 +1467,46 @@ public final class NativeMissionControlStore: ObservableObject {
         switch outcome {
         case .resolved, .alreadyResolved:
             mutationVersion &+= 1
+            var shouldRefreshForRemaining = false
             if let idx = allCards.firstIndex(where: { $0.id == cardID }) {
                 let current = allCards[idx]
-                allCards[idx] = MissionControlCard(
-                    kind: current.kind,
-                    itemID: current.itemID,
-                    hostID: current.hostID,
-                    hostLabel: current.hostLabel,
-                    title: current.title,
-                    agentID: current.agentID,
-                    agentDisplayName: current.agentDisplayName,
-                    projectName: current.projectName,
-                    workspaceLabel: current.workspaceLabel,
-                    gitBranch: current.gitBranch,
-                    cwd: current.cwd,
-                    model: current.model,
-                    transport: current.transport,
-                    isLive: current.isLive,
-                    isBusy: allow ? true : current.isBusy,
-                    isResuming: current.isResuming,
-                    busySinceMs: current.busySinceMs ?? Int64(Date().timeIntervalSince1970 * 1000),
-                    updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-                    awaitingApproval: false,
-                    pendingApprovalsCount: 0,
-                    pendingApprovalID: nil,
-                    unread: current.unread,
-                    pinned: current.pinned,
-                    adopted: current.adopted,
-                    skipPermissionsEnabled: current.skipPermissionsEnabled
-                )
+                if current.pendingApprovalID == trimmedExpectedID {
+                    if current.pendingApprovalsCount > 1 {
+                        shouldRefreshForRemaining = true
+                    }
+                    allCards[idx] = MissionControlCard(
+                        kind: current.kind,
+                        itemID: current.itemID,
+                        hostID: current.hostID,
+                        hostLabel: current.hostLabel,
+                        title: current.title,
+                        agentID: current.agentID,
+                        agentDisplayName: current.agentDisplayName,
+                        projectName: current.projectName,
+                        workspaceLabel: current.workspaceLabel,
+                        gitBranch: current.gitBranch,
+                        cwd: current.cwd,
+                        model: current.model,
+                        transport: current.transport,
+                        isLive: current.isLive,
+                        isBusy: allow ? true : current.isBusy,
+                        isResuming: current.isResuming,
+                        busySinceMs: current.busySinceMs ?? Int64(Date().timeIntervalSince1970 * 1000),
+                        updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                        awaitingApproval: false,
+                        pendingApprovalsCount: 0,
+                        pendingApprovalID: nil,
+                        unread: current.unread,
+                        pinned: current.pinned,
+                        adopted: current.adopted,
+                        skipPermissionsEnabled: current.skipPermissionsEnabled
+                    )
+                } else {
+                    shouldRefreshForRemaining = true
+                }
+            }
+            if shouldRefreshForRemaining {
+                await refresh(for: profile, silent: true)
             }
         case .needsReauth:
             clearAll()

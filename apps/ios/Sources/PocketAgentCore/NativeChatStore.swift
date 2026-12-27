@@ -882,6 +882,10 @@ public final class NativeChatStore: ObservableObject {
             return
         } catch let err as NativeChatError where Self.isNotFoundError(err) {
             guard !isLocked, stateGeneration == capturedGen else { return }
+            if pendingLaunchInitialPrompt?.profileID == profile.id,
+               pendingLaunchInitialPrompt?.targetID == newTarget.id {
+                pendingLaunchInitialPrompt = nil
+            }
             isLoadingHistory = false
             isStreamClosedForSessionEnd = true
             errorMessage = err.errorDescription
@@ -920,7 +924,11 @@ public final class NativeChatStore: ObservableObject {
                 generation: capturedGen
             )
         default:
-            break
+            restoreUnconsumedLaunchPromptToDraftIfMatching(
+                profile: profile,
+                targetID: newTarget.id,
+                generation: capturedGen
+            )
         }
     }
 
@@ -930,15 +938,92 @@ public final class NativeChatStore: ObservableObject {
         generation: UInt64
     ) async {
         guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
               stateGeneration == generation,
               let pending = pendingLaunchInitialPrompt,
               pending.profileID == profile.id,
               pending.targetID == targetID else {
             return
         }
+        // Keep `pendingLaunchInitialPrompt` and in-memory draft intact until the
+        // send/stream result is actually known; on failure restore into the draft
+        // (memory-only) so the user can retry.
+        await sendDraftInternal(profile: profile, launchPrompt: pending)
+    }
+
+    private func restoreUnconsumedLaunchPromptToDraftIfMatching(
+        profile: ServerProfile,
+        targetID: String,
+        generation: UInt64
+    ) {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              stateGeneration == generation,
+              let pending = pendingLaunchInitialPrompt,
+              pending.profileID == profile.id,
+              pending.targetID == targetID else {
+            return
+        }
+        let sessionKey = activeSessionKey ?? NativePromptSessionKey(profileID: profile.id, targetID: targetID)
+        restoreFailedDraftInMemory(
+            text: pending.text,
+            sessionKey: sessionKey,
+            generation: generation
+        )
         pendingLaunchInitialPrompt = nil
-        setDraftTextWithoutPersisting(pending.text)
-        await sendDraft(profile: profile)
+    }
+
+    private func clearPendingLaunchPromptIfMatching(
+        _ launchPrompt: (profileID: UUID, targetID: String, text: String)?
+    ) {
+        guard let launchPrompt,
+              let current = pendingLaunchInitialPrompt,
+              current.profileID == launchPrompt.profileID,
+              current.targetID == launchPrompt.targetID,
+              current.text == launchPrompt.text else {
+            return
+        }
+        pendingLaunchInitialPrompt = nil
+    }
+
+    private func clearComposerAfterSuccessfulSend(
+        sessionKey: NativePromptSessionKey?,
+        sentText: String
+    ) {
+        if let sessionKey {
+            promptQueueStore.clearDraft(for: sessionKey)
+        }
+        if draftText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
+            setDraftTextWithoutPersisting("")
+        }
+        draftRecoveredBanner = false
+        stagedAttachments = []
+    }
+
+    /// Restores an unsent prompt strictly in memory when sending fails, unless
+    /// App Lock engaged, the store was wiped/switched (`stateGeneration` changed),
+    /// or the user has already entered a different draft.
+    private func restoreFailedDraftInMemory(
+        text: String,
+        attachments: [NativeChatComposerAttachment] = [],
+        sessionKey: NativePromptSessionKey?,
+        generation: UInt64
+    ) {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              stateGeneration == generation else {
+            return
+        }
+        if !text.isEmpty && draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setDraftTextWithoutPersisting(text)
+        }
+        if let sessionKey, !text.isEmpty,
+           draftText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+            promptQueueStore.saveDraft(text, for: sessionKey)
+        }
+        if stagedAttachments.isEmpty && !attachments.isEmpty {
+            stagedAttachments = attachments
+        }
     }
 
     // MARK: - Composer Attachments
@@ -997,19 +1082,29 @@ public final class NativeChatStore: ObservableObject {
     // MARK: - Send Message / Prompt
 
     public func sendDraft(profile: ServerProfile?) async {
+        await sendDraftInternal(profile: profile, launchPrompt: nil)
+    }
+
+    private func sendDraftInternal(
+        profile: ServerProfile?,
+        launchPrompt: (profileID: UUID, targetID: String, text: String)?
+    ) async {
         guard !isLocked,
               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
               let profile,
               let target else {
             return
         }
-        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachmentsToSend = stagedAttachments
+        let text = launchPrompt?.text ?? draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentsToSend = launchPrompt == nil ? stagedAttachments : []
         guard !text.isEmpty || !attachmentsToSend.isEmpty else { return }
 
         let capturedGen = stateGeneration
+        let sessionKey = activeSessionKey
         isSending = true
-        errorMessage = nil
+        if launchPrompt == nil {
+            errorMessage = nil
+        }
 
         // Upload staged attachments first via `POST [/h/<hostId>]/api/attachments`.
         var uploadedIDs: [String] = []
@@ -1038,14 +1133,6 @@ public final class NativeChatStore: ObservableObject {
             }
         }
 
-        // Clear composer & saved in-memory draft immediately once attachments are ready to send.
-        if let sessionKey = activeSessionKey {
-            promptQueueStore.clearDraft(for: sessionKey)
-        }
-        setDraftTextWithoutPersisting("")
-        draftRecoveredBanner = false
-        stagedAttachments = []
-
         switch target {
         case .plannerChat(let chatID, let hostID, _, _, _):
             if isStreaming || !pendingApprovals.isEmpty {
@@ -1059,7 +1146,9 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     )
                     guard !isLocked, stateGeneration == capturedGen else { return }
-                    if let sessionKey = activeSessionKey {
+                    clearPendingLaunchPromptIfMatching(launchPrompt)
+                    clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                    if let sessionKey {
                         promptQueueStore.applyPlannerQueueSnapshot(snapshot, for: sessionKey)
                         syncPublishedQueueFromStore()
                     } else {
@@ -1074,6 +1163,13 @@ public final class NativeChatStore: ObservableObject {
                 } catch {
                     guard !isLocked, stateGeneration == capturedGen else { return }
                     isSending = false
+                    restoreFailedDraftInMemory(
+                        text: text,
+                        attachments: attachmentsToSend,
+                        sessionKey: sessionKey,
+                        generation: capturedGen
+                    )
+                    clearPendingLaunchPromptIfMatching(launchPrompt)
                     errorMessage = error.localizedDescription
                 }
                 return
@@ -1084,6 +1180,7 @@ public final class NativeChatStore: ObservableObject {
             activeTurnTask?.cancel()
             activeTurnTask = Task { @MainActor [weak self] in
                 guard let self else { return }
+                var didConfirmDelivery = false
                 defer {
                     if self.stateGeneration == capturedGen {
                         self.activePlannerPostStreams = max(0, self.activePlannerPostStreams - 1)
@@ -1092,11 +1189,19 @@ public final class NativeChatStore: ObservableObject {
                 }
                 do {
                     let (stream, continuation) = AsyncStream<NativeChatEvent>.makeStream()
-                    let consumer = Task { @MainActor [weak self] in
+                    let consumer = Task<Bool, Never> { @MainActor [weak self] in
+                        var receivedAny = false
                         for await event in stream {
                             guard let self, !self.isLocked, self.stateGeneration == capturedGen else { break }
+                            if !receivedAny {
+                                receivedAny = true
+                                self.clearPendingLaunchPromptIfMatching(launchPrompt)
+                                self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                                self.isSending = false
+                            }
                             self.applyEvent(event, source: .activeTurn)
                         }
+                        return receivedAny
                     }
                     do {
                         try await self.service.sendPlannerMessage(
@@ -1110,13 +1215,18 @@ public final class NativeChatStore: ObservableObject {
                             }
                         )
                         continuation.finish()
-                        await consumer.value
+                        didConfirmDelivery = await consumer.value
                     } catch {
                         continuation.finish()
-                        await consumer.value
+                        didConfirmDelivery = await consumer.value
                         throw error
                     }
                     guard !self.isLocked, self.stateGeneration == capturedGen else { return }
+                    if !didConfirmDelivery {
+                        didConfirmDelivery = true
+                        self.clearPendingLaunchPromptIfMatching(launchPrompt)
+                        self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                    }
                     self.finishAnyOpenStreamingMessage()
                     if self.pendingApprovals.isEmpty {
                         self.isStreaming = false
@@ -1136,6 +1246,9 @@ public final class NativeChatStore: ObservableObject {
                         content: text,
                         attachmentIDs: uploadedIDs
                     ) {
+                        guard !self.isLocked, self.stateGeneration == capturedGen else { return }
+                        self.clearPendingLaunchPromptIfMatching(launchPrompt)
+                        self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                         if let sessionKey = self.activeSessionKey {
                             self.promptQueueStore.applyPlannerQueueSnapshot(snapshot, for: sessionKey)
                             self.syncPublishedQueueFromStore()
@@ -1143,10 +1256,27 @@ public final class NativeChatStore: ObservableObject {
                             self.queuedPromptCount = max(1, snapshot.count)
                         }
                     } else {
+                        guard !self.isLocked, self.stateGeneration == capturedGen else { return }
+                        self.restoreFailedDraftInMemory(
+                            text: text,
+                            attachments: attachmentsToSend,
+                            sessionKey: sessionKey,
+                            generation: capturedGen
+                        )
+                        self.clearPendingLaunchPromptIfMatching(launchPrompt)
                         self.errorMessage = err.errorDescription
                     }
                 } catch {
                     guard !self.isLocked, self.stateGeneration == capturedGen else { return }
+                    if !didConfirmDelivery {
+                        self.restoreFailedDraftInMemory(
+                            text: text,
+                            attachments: attachmentsToSend,
+                            sessionKey: sessionKey,
+                            generation: capturedGen
+                        )
+                        self.clearPendingLaunchPromptIfMatching(launchPrompt)
+                    }
                     self.finishAnyOpenStreamingMessage()
                     self.isStreaming = false
                     self.errorMessage = error.localizedDescription
@@ -1156,16 +1286,27 @@ public final class NativeChatStore: ObservableObject {
         case .codingSession:
             guard let socket = structuredSocket else {
                 isSending = false
-                errorMessage = "Session stream is not connected. Open Full View to continue."
+                restoreFailedDraftInMemory(
+                    text: text,
+                    attachments: attachmentsToSend,
+                    sessionKey: sessionKey,
+                    generation: capturedGen
+                )
+                clearPendingLaunchPromptIfMatching(launchPrompt)
+                if errorMessage == nil {
+                    errorMessage = "Session stream is not connected. Open Full View to continue."
+                }
                 return
             }
             // When the coding session is actively mid-turn and the draft is text-only,
             // queue it as an editable/reorderable follow-up that delivers via WS `prompt` ->
             // `PromptQueueService` when the current turn finishes.
             if isStreaming && uploadedIDs.isEmpty,
-               let sessionKey = activeSessionKey {
+               let sessionKey {
                 do {
                     _ = try promptQueueStore.enqueueSessionLocalFollowUp(text, for: sessionKey)
+                    clearPendingLaunchPromptIfMatching(launchPrompt)
+                    clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                     syncPublishedQueueFromStore()
                     isSending = false
                     return
@@ -1177,16 +1318,33 @@ public final class NativeChatStore: ObservableObject {
                 lastSubmittedCodingPromptText = text
                 try await socket.sendPrompt(text: text, attachmentIDs: uploadedIDs)
                 guard !isLocked, stateGeneration == capturedGen else { return }
+                clearPendingLaunchPromptIfMatching(launchPrompt)
+                clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                 isStreaming = true
                 isSending = false
             } catch {
                 guard !isLocked, stateGeneration == capturedGen else { return }
+                lastSubmittedCodingPromptText = nil
                 isSending = false
+                restoreFailedDraftInMemory(
+                    text: text,
+                    attachments: attachmentsToSend,
+                    sessionKey: sessionKey,
+                    generation: capturedGen
+                )
+                clearPendingLaunchPromptIfMatching(launchPrompt)
                 errorMessage = error.localizedDescription
             }
 
         case .conversation, .notesVault, .terminalSession:
             isSending = false
+            restoreFailedDraftInMemory(
+                text: text,
+                attachments: attachmentsToSend,
+                sessionKey: sessionKey,
+                generation: capturedGen
+            )
+            clearPendingLaunchPromptIfMatching(launchPrompt)
             errorMessage = "Finished transcript — tap Full View to resume."
         }
     }
