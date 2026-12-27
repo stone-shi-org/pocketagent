@@ -44,6 +44,7 @@ data class NativeKeyEventPayload(
 /** Semantic action triggered by a matched hardware keyboard shortcut. */
 sealed class HardwareKeyAction {
     data class ForwardToWeb(val payload: NativeKeyEventPayload) : HardwareKeyAction()
+    data class SelectTab(val tab: NativeDockTab) : HardwareKeyAction()
     data object OpenCommandPalette : HardwareKeyAction()
     data object Reload : HardwareKeyAction()
     data object NavigateBack : HardwareKeyAction()
@@ -196,6 +197,38 @@ object HardwareKeyCatalog {
             discoverabilityTitle = "Back",
             menuGroup = HardwareKeyMenuGroup.NAVIGATION,
             action = HardwareKeyAction.NavigateBack,
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-1",
+            input = HardwareKeyInput.Character("1"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Home Tab",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.SelectTab(NativeDockTab.HOME),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-2",
+            input = HardwareKeyInput.Character("2"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Agents Tab",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.SelectTab(NativeDockTab.AGENTS),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-3",
+            input = HardwareKeyInput.Character("3"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Notes Tab",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.SelectTab(NativeDockTab.NOTES),
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-4",
+            input = HardwareKeyInput.Character("4"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Hub Tab",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.SelectTab(NativeDockTab.HUB),
         ),
 
         // Window (tablets, unfolded foldables, and DeX)
@@ -450,6 +483,10 @@ object HardwareKeyCatalog {
                 "k" -> if (primaryOnly) specsById["ctrl-k"] else null
                 "s" -> if (primaryShift) specsById["ctrl-shift-s"] else null
                 "[" -> if (primaryOnly) specsById["ctrl-left-bracket"] else null
+                "1" -> if (primaryOnly) specsById["ctrl-1"] else null
+                "2" -> if (primaryOnly) specsById["ctrl-2"] else null
+                "3" -> if (primaryOnly) specsById["ctrl-3"] else null
+                "4" -> if (primaryOnly) specsById["ctrl-4"] else null
                 "n" -> if (primaryOnly && supportsMultiWindow) specsById["ctrl-n"] else null
                 else -> null
             }

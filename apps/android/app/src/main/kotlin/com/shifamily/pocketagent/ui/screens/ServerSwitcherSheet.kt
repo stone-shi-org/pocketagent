@@ -112,6 +112,11 @@ fun ServerSwitcherSheet(
     externalAutomationState: ExternalAutomationUiState = ExternalAutomationUiState(),
     profileBackupState: ProfileBackupUiState = ProfileBackupUiState(),
     mtlsProfileIds: Set<String> = emptySet(),
+    floatingBubblesEnabled: Boolean = false,
+    osBubblesAllowed: Boolean = true,
+    onToggleFloatingBubbles: (Boolean) -> Unit = {},
+    onOpenFloatingBubbleNow: (() -> Unit)? = null,
+    onOpenBubbleSettings: (() -> Unit)? = null,
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenCommandPalette: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
@@ -637,6 +642,77 @@ fun ServerSwitcherSheet(
                                     modifier = Modifier.testTag("switcher.liveUpdateSettingsButton"),
                                 ) {
                                     Text("Settings", color = PocketColors.Text)
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Floating Approval & Chat Bubbles",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Pop urgent approvals or a pinned Pocket Agent chat into an Android Bubble over other apps. Strictly gated by App Lock, explicit Allow/Deny only (never auto-approves), zero secrets in metadata, and dismisses instantly on logout or server switch.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = floatingBubblesEnabled,
+                            enabled = !appLockState.isLocked,
+                            onCheckedChange = { requested -> onToggleFloatingBubbles(requested) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.floatingBubblesToggle")
+                                .semantics { contentDescription = "Floating Approval & Chat Bubbles" },
+                        )
+                    }
+                    if (floatingBubblesEnabled && !appLockState.isLocked) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (activeProfile != null && onOpenFloatingBubbleNow != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onOpenFloatingBubbleNow()
+                                        onDismiss()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.Accent),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.openFloatingBubbleButton"),
+                                ) {
+                                    Text("Open Bubble", color = PocketColors.Accent)
+                                }
+                            }
+                            if (!osBubblesAllowed && onOpenBubbleSettings != null) {
+                                OutlinedButton(
+                                    onClick = onOpenBubbleSettings,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("switcher.bubbleSettingsButton"),
+                                ) {
+                                    Text("Bubble Settings", color = PocketColors.Text)
                                 }
                             }
                         }

@@ -77,6 +77,18 @@
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- PA-390: Opt-in Android Floating Notification Bubble overlay for urgent approvals & pinned Pocket Agent chat. -->
+        <activity
+            android:name=".bubble.BubbleActivity"
+            android:allowEmbedded="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:documentLaunchMode="always"
+            android:exported="false"
+            android:label="@string/bubble_activity_label"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.PocketAgent"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- PA-372: System-wide Share Sheet capture (plain text, URLs, images, PDFs) directly in :app. -->
         <activity
             android:name=".capture.ShareCaptureActivity"

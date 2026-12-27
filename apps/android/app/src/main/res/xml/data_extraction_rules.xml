@@ -17,6 +17,7 @@
         <exclude domain="sharedpref" path="pocketagent_appsearch_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_widget_config_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_spoken_cues_prefs.xml" />
+        <exclude domain="sharedpref" path="pocketagent_bubbles_prefs.xml" />
         <!-- Exclude all remaining SharedPreferences (including UnifiedPush connector & FCM SDK prefs)
              as well as all DataStore files under files/. -->
         <exclude domain="sharedpref" path="." />
@@ -39,6 +40,7 @@
         <exclude domain="sharedpref" path="pocketagent_appsearch_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_widget_config_prefs.xml" />
         <exclude domain="sharedpref" path="pocketagent_spoken_cues_prefs.xml" />
+        <exclude domain="sharedpref" path="pocketagent_bubbles_prefs.xml" />
         <!-- Exclude all remaining SharedPreferences (including UnifiedPush connector & FCM SDK prefs)
              as well as all DataStore files under files/. -->
         <exclude domain="sharedpref" path="." />

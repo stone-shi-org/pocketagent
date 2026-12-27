@@ -43,6 +43,12 @@ enum class NotificationChannelSpec(
         displayName = "Live Updates",
         description = "Ongoing progress notifications for running agents and watched CI builds",
         importance = NotificationChannelImportance.DEFAULT,
+    ),
+    BUBBLES(
+        channelId = "pocketagent_bubbles",
+        displayName = "Floating Bubbles",
+        description = "Opt-in floating approval and Pocket Agent chat bubbles over other apps",
+        importance = NotificationChannelImportance.HIGH,
     );
 
     val highImportance: Boolean

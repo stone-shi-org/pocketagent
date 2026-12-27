@@ -81,6 +81,11 @@ import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.DeepLinkRouter
+import com.shifamily.pocketagent.core.DesktopChromeMode
+import com.shifamily.pocketagent.core.DesktopChromePolicy
+import com.shifamily.pocketagent.core.DesktopWindowInstanceState
+import com.shifamily.pocketagent.core.DesktopWindowLaunchTarget
+import com.shifamily.pocketagent.core.DesktopWindowRole
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
@@ -144,6 +149,7 @@ import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivit
 import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
 import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
+import com.shifamily.pocketagent.ui.chrome.DesktopWindowHeaderBar
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
@@ -204,6 +210,7 @@ class BreakoutActivity : AppCompatActivity() {
         val profileId = intent?.getStringExtra(MultiWindowLauncher.EXTRA_PROFILE_ID)
         val targetUrl = intent?.getStringExtra(MultiWindowLauncher.EXTRA_TARGET_URL)
         val isBreakout = intent?.getBooleanExtra(MultiWindowLauncher.EXTRA_IS_BREAKOUT, false) == true
+        val windowRole = DesktopWindowRole.fromWire(intent?.getStringExtra(MultiWindowLauncher.EXTRA_WINDOW_ROLE))
 
         val profile = profileId?.let { app.serverStore.profile(it) } ?: app.serverStore.activeProfile
         val originGuard = profile?.let { OriginGuard.fromUrlString(it.urlString) }
@@ -242,6 +249,7 @@ class BreakoutActivity : AppCompatActivity() {
                     profile = profile,
                     targetUrl = targetUrl,
                     isBreakout = isBreakout,
+                    windowRole = windowRole,
                     hardwareKeyRouter = hardwareKeyRouter,
                     onControllerReady = { controller -> webViewController = controller },
                     onActivityHooksReady = { hooks -> shellHooks = hooks },
@@ -373,6 +381,7 @@ private fun BreakoutShellScreen(
     profile: ServerProfile,
     targetUrl: String,
     isBreakout: Boolean,
+    windowRole: DesktopWindowRole = DesktopWindowRole.CUSTOM,
     hardwareKeyRouter: HardwareKeyRouter,
     onControllerReady: (PocketWebViewController?) -> Unit,
     onActivityHooksReady: (ShellActivityHooks?) -> Unit,
@@ -419,6 +428,36 @@ private fun BreakoutShellScreen(
     val appSearchState by app.appSearchIndexManager.uiState.collectAsState()
     val offlineNotesState by app.offlineNotesCoordinator.uiState.collectAsState()
     val storeSnapshot by app.serverStore.state.collectAsState()
+    val bubbleState by app.bubbleNotificationManager.state.collectAsState()
+    val desktopChromeMode = remember(layoutProfile, externalDisplayMetrics) {
+        DesktopChromePolicy.resolveChromeMode(layoutProfile, externalDisplayMetrics)
+    }
+
+    // Close secondary window immediately if its bound server profile was deleted or origin changed.
+    LaunchedEffect(storeSnapshot.profiles) {
+        val liveProfile = storeSnapshot.profiles.firstOrNull { it.id == profile.id }
+        if (liveProfile == null || liveProfile.origin != profile.origin) {
+            onCloseWindow()
+        }
+    }
+
+    DisposableEffect(windowInstanceId) {
+        val initialHash = DeepLinkRouter.extractHashRoute(targetUrl, allowedOrigin = profile.origin) ?: "#/"
+        app.desktopWindowRegistry.registerWindow(
+            DesktopWindowInstanceState(
+                windowId = windowInstanceId,
+                profileId = profile.id,
+                originSerialized = profile.origin?.serialized,
+                currentRoute = initialHash,
+                role = windowRole,
+                isBreakout = isBreakout,
+                isFocused = true,
+            ),
+        )
+        onDispose {
+            app.desktopWindowRegistry.unregisterWindow(windowInstanceId)
+        }
+    }
 
     val documentScannerLauncher = rememberDocumentScannerLauncher(
         activity = activity,
@@ -535,6 +574,23 @@ private fun BreakoutShellScreen(
         return when (action) {
             is HardwareKeyAction.ForwardToWeb -> {
                 webControllerRef?.dispatchNativeKey(action.payload) == true
+            }
+
+            is HardwareKeyAction.SelectTab -> {
+                val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
+                if (action.tab == com.shifamily.pocketagent.core.NativeDockTab.HUB && !isHub) {
+                    false
+                } else {
+                    val hash = DesktopChromePolicy.hashRouteForTab(action.tab, isHub = isHub)
+                    val dispatched = webControllerRef?.dispatchNavigateEvent(route = hash) == true
+                    if (!dispatched) {
+                        DeepLinkRouter.buildUrl(profile.urlString, hash)?.let {
+                            webControllerRef?.loadSameOriginUrl(it)
+                        }
+                    }
+                    app.desktopWindowRegistry.updateRoute(windowInstanceId, hash)
+                    true
+                }
             }
 
             HardwareKeyAction.OpenCommandPalette -> {
@@ -1381,76 +1437,166 @@ private fun BreakoutShellScreen(
                     },
                 ),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 8.dp)
-                    .testTag("breakout.topBar"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                val headerTitle = when {
-                    appLockState.isLocked || windowTitleMachine.isLoggedOut -> WindowTitlePayload.DEFAULT.title
+            if (desktopChromeMode != DesktopChromeMode.COMPACT) {
+                val windowSubtitle = when {
+                    appLockState.isLocked || windowTitleMachine.isLoggedOut -> null
                     effectiveWindowTitle != WindowTitlePayload.DEFAULT -> effectiveWindowTitle.formatTaskLabel()
-                    isBreakout -> "${profile.name} · Breakout"
-                    else -> "${profile.name} · Window"
+                    windowRole != DesktopWindowRole.CUSTOM -> windowRole.displayLabel
+                    isBreakout -> "Breakout"
+                    else -> "Window"
                 }
+                DesktopWindowHeaderBar(
+                    chromeMode = desktopChromeMode,
+                    serverName = profile.name,
+                    serverKindLabel = profile.kind.displayName,
+                    windowSubtitle = windowSubtitle,
+                    hasLoadError = shellState.loadError != null,
+                    isAppLockEnabled = appLockState.isEnabled,
+                    isLocked = appLockState.isLocked,
+                    isDarkSurface = isDarkChrome,
+                    supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                    isBubblesEnabled = bubbleState.isEnabled,
+                    isSidebarCollapsed = true,
+                    isSecondaryWindow = true,
+                    onQuickCapture = {
+                        val captureIntent = Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("pocketagent://native-capture"),
+                            activity,
+                            MainActivity::class.java,
+                        ).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        activity.startActivity(captureIntent)
+                    },
+                    onOpenCommandPalette = {
+                        if (!app.appLockManager.isLocked) {
+                            showingShortcutHud = false
+                            showingCommandPalette = true
+                        }
+                    },
+                    onOpenDiff = {
+                        if (!app.appLockManager.isLocked) {
+                            val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
+                            val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
+                            val dispatched = webControllerRef?.dispatchNavigateEvent(route = diffHash) == true
+                            if (!dispatched) {
+                                DeepLinkRouter.buildUrl(profile.urlString, diffHash)?.let {
+                                    webControllerRef?.loadSameOriginUrl(it)
+                                }
+                            }
+                        }
+                    },
+                    onReload = {
+                        if (!app.appLockManager.isLocked) {
+                            reloadToken += 1
+                        }
+                    },
+                    onOpenNewWindow = { target ->
+                        MultiWindowLauncher.launchIndependentWindow(
+                            activity = activity,
+                            target = target,
+                            profile = profile,
+                            currentUrl = shellState.currentUrl ?: targetUrl,
+                            originGuard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString),
+                            isLocked = app.appLockManager.isLocked,
+                        )
+                    },
+                    onPinFloatingBubble = {
+                        val currentHash = (shellState.currentUrl ?: targetUrl).let {
+                            DeepLinkRouter.extractHashRoute(it, allowedOrigin = profile.origin)
+                        }
+                        app.bubbleNotificationManager.pinPocketAgentChatBubble(
+                            profile = profile,
+                            hashRoute = currentHash,
+                            label = profile.name,
+                            autoExpand = true,
+                        )
+                    },
+                    onOpenKeyboardShortcuts = {
+                        if (!app.appLockManager.isLocked) {
+                            showingShortcutHud = true
+                        }
+                    },
+                    onCloseWindow = onCloseWindow,
+                    onHaptic = { style ->
+                        app.hapticsManager.trigger(
+                            style = style,
+                            isLocked = app.appLockManager.isLocked,
+                            view = webControllerRef?.webView,
+                        )
+                    },
+                )
+            } else {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 6.dp),
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .padding(horizontal = 8.dp)
+                        .testTag("breakout.topBar"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        text = headerTitle,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = barFg,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("breakout.windowTitle"),
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { reloadToken += 1 },
-                        enabled = !appLockState.isLocked,
+                    val headerTitle = when {
+                        appLockState.isLocked || windowTitleMachine.isLoggedOut -> WindowTitlePayload.DEFAULT.title
+                        effectiveWindowTitle != WindowTitlePayload.DEFAULT -> effectiveWindowTitle.formatTaskLabel()
+                        isBreakout -> "${profile.name} · Breakout"
+                        else -> "${profile.name} · Window"
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
-                            .pocketHoverAndFocusRing(
-                                shape = androidx.compose.foundation.shape.CircleShape,
-                                isDarkSurface = isDarkChrome,
-                                enabled = !appLockState.isLocked,
-                            )
-                            .testTag("breakout.reloadButton"),
+                            .weight(1f)
+                            .padding(start = 6.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Reload",
-                            tint = barSubFg,
-                            modifier = Modifier.size(18.dp),
+                        Text(
+                            text = headerTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = barFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("breakout.windowTitle"),
                         )
                     }
-                    IconButton(
-                        onClick = onCloseWindow,
-                        modifier = Modifier
-                            .pocketHoverAndFocusRing(
-                                shape = androidx.compose.foundation.shape.CircleShape,
-                                isDarkSurface = isDarkChrome,
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { reloadToken += 1 },
+                            enabled = !appLockState.isLocked,
+                            modifier = Modifier
+                                .pocketHoverAndFocusRing(
+                                    shape = androidx.compose.foundation.shape.CircleShape,
+                                    isDarkSurface = isDarkChrome,
+                                    enabled = !appLockState.isLocked,
+                                )
+                                .testTag("breakout.reloadButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Reload",
+                                tint = barSubFg,
+                                modifier = Modifier.size(18.dp),
                             )
-                            .testTag("breakout.closeButton"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close Window",
-                            tint = barSubFg,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        }
+                        IconButton(
+                            onClick = onCloseWindow,
+                            modifier = Modifier
+                                .pocketHoverAndFocusRing(
+                                    shape = androidx.compose.foundation.shape.CircleShape,
+                                    isDarkSurface = isDarkChrome,
+                                )
+                                .testTag("breakout.closeButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close Window",
+                                tint = barSubFg,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
+                HorizontalDivider(color = barBorder)
             }
-            HorizontalDivider(color = barBorder)
 
             Box(
                 modifier = Modifier

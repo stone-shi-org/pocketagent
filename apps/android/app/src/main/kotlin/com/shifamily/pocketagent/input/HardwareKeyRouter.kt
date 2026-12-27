@@ -116,6 +116,10 @@ class HardwareKeyRouter {
             KeyEvent.KEYCODE_S -> HardwareKeyInput.Character("s")
             KeyEvent.KEYCODE_N -> HardwareKeyInput.Character("n")
             KeyEvent.KEYCODE_LEFT_BRACKET -> HardwareKeyInput.Character("[")
+            KeyEvent.KEYCODE_1 -> HardwareKeyInput.Character("1")
+            KeyEvent.KEYCODE_2 -> HardwareKeyInput.Character("2")
+            KeyEvent.KEYCODE_3 -> HardwareKeyInput.Character("3")
+            KeyEvent.KEYCODE_4 -> HardwareKeyInput.Character("4")
             else -> return null
         }
         return HardwareKeyEventInput(
@@ -142,6 +146,10 @@ class HardwareKeyRouter {
                 "s" -> KeyEvent.KEYCODE_S
                 "n" -> KeyEvent.KEYCODE_N
                 "[" -> KeyEvent.KEYCODE_LEFT_BRACKET
+                "1" -> KeyEvent.KEYCODE_1
+                "2" -> KeyEvent.KEYCODE_2
+                "3" -> KeyEvent.KEYCODE_3
+                "4" -> KeyEvent.KEYCODE_4
                 else -> return null
             }
         }

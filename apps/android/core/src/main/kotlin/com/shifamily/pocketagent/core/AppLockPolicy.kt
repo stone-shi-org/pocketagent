@@ -744,4 +744,33 @@ object AppLockPolicy {
      * is strictly denied while App Lock is active.
      */
     fun allowsMtlsCertificateManagement(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Fail-closed App Lock gate for Floating Notification Bubbles (`PA-390`):
+     * whenever App Lock is active (or effectively locked), bubbles must redact content,
+     * disable approval buttons, and require biometric/device unlock before showing approvals or chat.
+     */
+    fun allowsFloatingBubble(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = !(isAppLockEnabled && isAppLocked) && !isAppLocked
+
+    /**
+     * Fail-closed App Lock gate for submitting Allow / Deny approval decisions from a
+     * Floating Notification Bubble (`PA-390`). Strictly denied whenever locked.
+     */
+    fun allowsFloatingBubbleApprovalDecision(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = allowsFloatingBubble(
+        isAppLockEnabled = isAppLockEnabled,
+        isAppLocked = isAppLocked,
+    )
+
+    /**
+     * Multi-instance Desktop Mode / DeX / ChromeOS window creation (`PA-390`) is strictly
+     * gated by [AppLockGatedEvent.WINDOW_CREATION] and denied while App Lock is active.
+     */
+    fun allowsDesktopWindowCreation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.WINDOW_CREATION, isLocked = isLocked)
 }

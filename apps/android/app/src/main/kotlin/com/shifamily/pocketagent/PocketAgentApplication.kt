@@ -6,13 +6,17 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.SpokenCueService
+import com.shifamily.pocketagent.bubble.BubbleNotificationManager
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.AttentionApprovalItem
 import com.shifamily.pocketagent.core.AttentionInboxClient
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.ClientIdentityStore
+import com.shifamily.pocketagent.core.DesktopWindowRegistry
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
@@ -147,6 +151,12 @@ class PocketAgentApplication : Application() {
     lateinit var profileBackupManager: ProfileBackupManager
         private set
 
+    lateinit var bubbleNotificationManager: BubbleNotificationManager
+        private set
+
+    lateinit var desktopWindowRegistry: DesktopWindowRegistry
+        private set
+
     override fun onCreate() {
         super.onCreate()
         // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
@@ -224,6 +234,13 @@ class PocketAgentApplication : Application() {
             audioFocusManager = audioFocusManager,
         )
         localNotificationManager = LocalNotificationManager(this).apply { ensureChannels() }
+        desktopWindowRegistry = DesktopWindowRegistry()
+        bubbleNotificationManager = BubbleNotificationManager(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            localNotificationManager = localNotificationManager,
+        )
         liveUpdateNotificationManager = LiveUpdateNotificationManager(
             context = this,
             appLockManager = appLockManager,
@@ -249,6 +266,26 @@ class PocketAgentApplication : Application() {
             persistence = EncryptedPushStatePersistence(this),
             onLiveActivitySignal = { widgetCoordinator.onLiveActivitySignal() },
             onSpokenCue = { request -> spokenCueService.announce(request) },
+            onUrgentApprovalBubble = { sanitized, matchedProfile ->
+                val approvalItem = AttentionApprovalItem(
+                    approvalId = sanitized.routing.approvalId,
+                    sessionId = sanitized.routing.sessionId ?: "session",
+                    hostId = sanitized.routing.hostId,
+                    hostLabel = matchedProfile?.name,
+                    agentKind = if (sanitized.routing.sessionId?.startsWith("planner") == true) {
+                        NativeApprovalAgentKind.POCKET
+                    } else {
+                        NativeApprovalAgentKind.CODING
+                    },
+                    title = "Approval needed",
+                    route = sanitized.hashRoute,
+                )
+                bubbleNotificationManager.postApprovalBubble(
+                    item = approvalItem,
+                    profile = matchedProfile ?: serverStore.activeProfile,
+                    autoExpand = false,
+                )
+            },
         )
         watchDataLayerBridge = WatchDataLayerBridge(
             context = this,
@@ -297,11 +334,16 @@ class PocketAgentApplication : Application() {
                     if (state.isLocked) {
                         audioFocusManager.releaseAll()
                         liveUpdateNotificationManager.clearAll()
+                        desktopWindowRegistry.redactAllForAppLock()
                         appScope.launch(Dispatchers.IO) {
                             quickLookTempStaging.cleanupAll()
                             File(cacheDir, "quick-capture-camera").deleteRecursively()
                         }
                     }
+                    bubbleNotificationManager.onAppLockChanged(
+                        isAppLockEnabled = state.isEnabled,
+                        isLocked = state.isLocked,
+                    )
                     keepAwakeManager.setLocked(state.isLocked)
                     pipStatusCoordinator.setAppLockState(
                         isEnabled = state.isEnabled,
@@ -327,6 +369,7 @@ class PocketAgentApplication : Application() {
             widgets = widgetCoordinator,
             offlineNotes = offlineNotesCoordinator,
             watchBridge = watchDataLayerBridge,
+            bubbleManager = bubbleNotificationManager,
         )
 
         appScope.launch {
@@ -402,11 +445,16 @@ class PocketAgentApplication : Application() {
             widgets: PocketAgentWidgetCoordinator? = null,
             offlineNotes: OfflineNotesCoordinator? = null,
             watchBridge: WatchDataLayerBridge? = null,
+            bubbleManager: BubbleNotificationManager? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
                     liveUpdateManager?.clearAll()
                 }
+                bubbleManager?.onAppLockChanged(
+                    isAppLockEnabled = lockManager.isEnabled,
+                    isLocked = effectivelyLocked,
+                )
                 spokenCues?.setLocked(effectivelyLocked)
                 pushCoordinator?.onAppLockChanged(effectivelyLocked)
                 widgets?.onAppLockChanged(effectivelyLocked)

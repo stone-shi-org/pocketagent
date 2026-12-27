@@ -136,6 +136,8 @@ class MainActivity : AppCompatActivity() {
                     diagnosticsHealthTracker = app.diagnosticsHealthTracker,
                     clientIdentityStore = app.clientIdentityStore,
                     profileBackupManager = app.profileBackupManager,
+                    bubbleNotificationManager = app.bubbleNotificationManager,
+                    desktopWindowRegistry = app.desktopWindowRegistry,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,

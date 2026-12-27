@@ -92,6 +92,7 @@ class NativePushCoordinator(
     private val persistence: NativePushStatePersistence,
     private val onLiveActivitySignal: () -> Unit = {},
     private val onSpokenCue: (SpokenCueRequest) -> Unit = {},
+    private val onUrgentApprovalBubble: (com.shifamily.pocketagent.core.SanitizedPushNotification, ServerProfile?) -> Unit = { _, _ -> },
     private val unifiedPushManager: UnifiedPushManager = UnifiedPushManager(context.applicationContext),
     private val fcmPushBridge: FcmPushBridge = FcmPushManager,
     customTransport: HttpTransport? = null,
@@ -444,6 +445,9 @@ class NativePushCoordinator(
             refreshLiveCounts()
         }
         localNotificationManager.postPushNotification(sanitized)
+        if (sanitized.routing.kind == com.shifamily.pocketagent.core.NativePushKind.APPROVAL) {
+            onUrgentApprovalBubble(sanitized, matchedProfile)
+        }
         SpokenCuePolicy.cueRequestForPushAlert(
             kind = sanitized.routing.kind,
             hostLabel = matchedProfile.name,
@@ -650,6 +654,9 @@ class NativePushCoordinator(
             refreshLiveCounts()
         }
         localNotificationManager.postPushNotification(sanitized)
+        if (sanitized.routing.kind == com.shifamily.pocketagent.core.NativePushKind.APPROVAL) {
+            onUrgentApprovalBubble(sanitized, activeProfile ?: serverStore.activeProfile)
+        }
         SpokenCuePolicy.cueRequestForPushAlert(
             kind = sanitized.routing.kind,
             hostLabel = (activeProfile ?: serverStore.activeProfile)?.name,

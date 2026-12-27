@@ -79,16 +79,19 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.SpokenCueService
+import com.shifamily.pocketagent.bubble.BubbleNotificationManager
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.capture.NativeQuickCaptureSheet
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.AttentionApprovalItem
 import com.shifamily.pocketagent.core.AttentionInboxClient
 import com.shifamily.pocketagent.core.AttentionInboxSection
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.BridgeMessage
+import com.shifamily.pocketagent.core.BubbleStateMachine
 import com.shifamily.pocketagent.core.ClientIdentityStore
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
@@ -96,6 +99,12 @@ import com.shifamily.pocketagent.core.DeepLinkAction
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockBuffer
 import com.shifamily.pocketagent.core.DeferredUnlockEvent
+import com.shifamily.pocketagent.core.DesktopChromeMode
+import com.shifamily.pocketagent.core.DesktopChromePolicy
+import com.shifamily.pocketagent.core.DesktopWindowInstanceState
+import com.shifamily.pocketagent.core.DesktopWindowLaunchTarget
+import com.shifamily.pocketagent.core.DesktopWindowRegistry
+import com.shifamily.pocketagent.core.DesktopWindowRole
 import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
@@ -197,10 +206,11 @@ import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
 import com.shifamily.pocketagent.sync.ProfileBackupManager
 import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
+import com.shifamily.pocketagent.ui.chrome.DesktopCollapsibleSidebar
+import com.shifamily.pocketagent.ui.chrome.DesktopWindowHeaderBar
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
-import com.shifamily.pocketagent.ui.chrome.NativeNavigationRail
 import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
@@ -288,6 +298,8 @@ fun RootShellScreen(
     diagnosticsHealthTracker: DiagnosticsHealthTracker = remember { DiagnosticsHealthTracker() },
     clientIdentityStore: ClientIdentityStore? = MTLSClientRegistry.store,
     profileBackupManager: ProfileBackupManager? = null,
+    bubbleNotificationManager: BubbleNotificationManager? = null,
+    desktopWindowRegistry: DesktopWindowRegistry? = null,
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
@@ -308,6 +320,8 @@ fun RootShellScreen(
     val externalAutomationState by externalAutomationManager.uiState.collectAsState()
     val profileBackupState by (profileBackupManager?.uiState?.collectAsState()
         ?: remember { mutableStateOf(ProfileBackupUiState()) })
+    val bubbleState by (bubbleNotificationManager?.state?.collectAsState()
+        ?: remember { mutableStateOf(BubbleStateMachine()) })
     val pipState by pipStatusCoordinator.state.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val remotePushState by nativePushCoordinator.remotePushState.collectAsState()
@@ -356,6 +370,19 @@ fun RootShellScreen(
     var pendingEnableLiveConnection by remember { mutableStateOf(false) }
     var pendingEnableUnifiedPush by remember { mutableStateOf(false) }
     var pendingEnableFcm by remember { mutableStateOf(false) }
+    var pendingEnableFloatingBubbles by remember { mutableStateOf(false) }
+    val desktopChromeMode = remember(layoutProfile, externalDisplayMetrics) {
+        DesktopChromePolicy.resolveChromeMode(layoutProfile, externalDisplayMetrics)
+    }
+    var desktopSidebarCollapsed by remember {
+        mutableStateOf(DesktopChromePolicy.defaultSidebarCollapsed(layoutProfile, externalDisplayMetrics))
+    }
+    var didUserToggleSidebar by remember { mutableStateOf(false) }
+    LaunchedEffect(desktopChromeMode, layoutProfile.windowWidthDp) {
+        if (!didUserToggleSidebar) {
+            desktopSidebarCollapsed = DesktopChromePolicy.defaultSidebarCollapsed(layoutProfile, externalDisplayMetrics)
+        }
+    }
     var reloadToken by remember { mutableIntStateOf(0) }
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var previousActiveProfileId by remember { mutableStateOf<String?>(null) }
@@ -457,6 +484,12 @@ fun RootShellScreen(
             pendingEnableFcm = false
             if (granted) {
                 nativePushCoordinator.setFcmEnabled(true)
+            }
+        }
+        if (pendingEnableFloatingBubbles) {
+            pendingEnableFloatingBubbles = false
+            if (granted) {
+                bubbleNotificationManager?.setEnabled(true)
             }
         }
     }
@@ -572,6 +605,21 @@ fun RootShellScreen(
         )
     }
 
+    fun launchIndependentDesktopWindow(target: DesktopWindowLaunchTarget) {
+        val profile = latestActiveProfile ?: return
+        val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+        val current = shellState.currentUrl?.takeIf { guard?.isSameOriginNavigation(it) == true }
+            ?: profile.urlString
+        MultiWindowLauncher.launchIndependentWindow(
+            activity = activity,
+            target = target,
+            profile = profile,
+            currentUrl = current,
+            originGuard = guard,
+            isLocked = appLockManager.isLocked,
+        )
+    }
+
     fun dispatchResolvedRoute(
         hashRoute: String,
         action: DeepLinkAction?,
@@ -646,6 +694,27 @@ fun RootShellScreen(
                 webControllerRef?.loadSameOriginUrl(fullUrl)
             }
         }
+    }
+
+    fun selectDockTabNow(tab: com.shifamily.pocketagent.core.NativeDockTab): Boolean {
+        if (appLockManager.isLocked) return false
+        val profile = latestActiveProfile ?: return false
+        val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
+        if (tab == com.shifamily.pocketagent.core.NativeDockTab.HUB && !isHub) {
+            return false
+        }
+        val chromeAction = chromeStore.dock.actionForTabTap(tab)
+        if (chromeAction != null && webControllerRef?.dispatchNativeChromeAction(chromeAction) == true) {
+            return true
+        }
+        val hash = DesktopChromePolicy.hashRouteForTab(tab, isHub = isHub)
+        dispatchResolvedRoute(
+            hashRoute = hash,
+            action = null,
+            prefersAdjacentWindow = false,
+            targetProfile = profile,
+        )
+        return true
     }
 
     fun openAttentionInboxIfUnlocked(
@@ -857,6 +926,10 @@ fun RootShellScreen(
         return when (action) {
             is HardwareKeyAction.ForwardToWeb -> {
                 webControllerRef?.dispatchNativeKey(action.payload) == true
+            }
+
+            is HardwareKeyAction.SelectTab -> {
+                selectDockTabNow(action.tab)
             }
 
             HardwareKeyAction.OpenCommandPalette -> {
@@ -1086,6 +1159,13 @@ fun RootShellScreen(
                             authenticated = message.authenticated,
                             profile = latestActiveProfile,
                         )
+                        bubbleNotificationManager?.onAuthenticatedChanged(
+                            authenticated = message.authenticated,
+                            profile = latestActiveProfile,
+                        )
+                        if (!message.authenticated) {
+                            latestActiveProfile?.id?.let { desktopWindowRegistry?.detachWindowsOnLogout(it) }
+                        }
                         captureQueueCoordinator.onAuthenticated(
                             authenticated = message.authenticated,
                             profile = latestActiveProfile,
@@ -1301,6 +1381,24 @@ fun RootShellScreen(
                             profile = latestActiveProfile,
                             isLocked = appLockManager.isLocked,
                         )
+                        if (bubbleNotificationManager?.isEnabled == true && !appLockManager.isLocked) {
+                            val active = latestActiveProfile
+                            if (active != null) {
+                                bubbleNotificationManager.postApprovalBubble(
+                                    item = AttentionApprovalItem(
+                                        approvalId = message.payload.approvalId,
+                                        sessionId = message.payload.sessionId,
+                                        hostId = message.payload.hostId,
+                                        hostLabel = active.name,
+                                        agentKind = message.payload.agentKind,
+                                        title = message.payload.agentKind.shortLabel,
+                                        route = message.payload.url,
+                                    ),
+                                    profile = active,
+                                    autoExpand = false,
+                                )
+                            }
+                        }
                     }
 
                     is BridgeMessage.DismissApprovalBanner -> {
@@ -1309,6 +1407,7 @@ fun RootShellScreen(
                             approvalId = message.payload.approvalId,
                             isLocked = appLockManager.isLocked,
                         )
+                        bubbleNotificationManager?.onApprovalResolved(message.payload.approvalId)
                     }
 
                     is BridgeMessage.SyncVoiceState -> {
@@ -1464,6 +1563,10 @@ fun RootShellScreen(
             },
             onVisitedUrl = { profileId, url ->
                 lastRouteStore.recordUrl(url, profileId)
+                val hash = DeepLinkRouter.extractHashRoute(url, allowedOrigin = latestActiveProfile?.origin)
+                if (hash != null) {
+                    desktopWindowRegistry?.updateRoute(windowInstanceId, hash)
+                }
             },
         )
     }
@@ -1471,6 +1574,17 @@ fun RootShellScreen(
     DisposableEffect(controller) {
         webControllerRef = controller
         onControllerReady(controller)
+        desktopWindowRegistry?.registerWindow(
+            DesktopWindowInstanceState(
+                windowId = windowInstanceId,
+                profileId = latestActiveProfile?.id,
+                originSerialized = latestActiveProfile?.origin?.serialized,
+                currentRoute = "#/",
+                role = DesktopWindowRole.MAIN,
+                sidebarCollapsed = desktopSidebarCollapsed,
+                isFocused = true,
+            ),
+        )
         audioFocusManager.registerRemoteCommandHandler(windowInstanceId) { command ->
             val action = chromeStore.voice.actionForRemoteCommand(
                 command = command,
@@ -1513,6 +1627,7 @@ fun RootShellScreen(
             audioFocusManager.releaseInstance(windowInstanceId)
             chromeStore.resetStateOnLogoutOrServerSwitch()
             downloadManager.cancelAllAndClear()
+            desktopWindowRegistry?.unregisterWindow(windowInstanceId)
             controller.destroy()
         }
     }
@@ -1652,6 +1767,12 @@ fun RootShellScreen(
         }
         offlineNotesCoordinator.refreshForProfile(activeProfile, isLocked = appLockManager.isLocked)
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
+        bubbleNotificationManager?.onActiveProfileChanged(activeProfile)
+        desktopWindowRegistry?.bindWindowToServer(
+            windowId = windowInstanceId,
+            profileId = activeProfile?.id,
+            originSerialized = activeProfile?.origin?.serialized,
+        )
         captureQueueCoordinator.onActiveProfileChanged(activeProfile)
     }
 
@@ -1688,7 +1809,10 @@ fun RootShellScreen(
     // Keep live WebView state cleanly refreshed when a lock-screen/notification Allow/Deny resolves.
     LaunchedEffect(nativePushCoordinator) {
         nativePushCoordinator.approvalResolvedEvents.collect { resolved ->
-            resolved.approvalId?.let { chromeStore.dismissApprovalById(it) }
+            resolved.approvalId?.let {
+                chromeStore.dismissApprovalById(it)
+                bubbleNotificationManager?.onApprovalResolved(it)
+            }
             val currentOrigin = latestActiveProfile?.origin?.serialized
             if (!appLockManager.isLocked &&
                 resolved.originSerialized != null &&
@@ -2023,17 +2147,41 @@ fun RootShellScreen(
                         },
                     ),
             ) {
-                // Expanded screens (tablet / unfolded fold): persistent Material 3 NavigationRail
+                // Expanded screens (tablet / unfolded fold / DeX / ChromeOS): persistent collapsible desktop sidebar
                 AnimatedVisibility(
                     visible = chromeStore.dock.isNavigationRailVisible && !hasNativeModal && !isTabletopSplitActive,
                     enter = if (reducedMotion) EnterTransition.None else expandHorizontally() + fadeIn(),
                     exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally() + fadeOut(),
                 ) {
-                    NativeNavigationRail(
+                    DesktopCollapsibleSidebar(
                         state = chromeStore.dock,
+                        collapsed = desktopSidebarCollapsed,
                         isDarkSurface = isDarkChrome,
                         isVoiceActive = chromeStore.isVoiceHudVisible,
+                        supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                        isBubblesEnabled = bubbleState.isEnabled,
+                        reducedMotion = reducedMotion,
                         onSelectTab = handleDockTabTap,
+                        onOpenTabInNewWindow = { tab ->
+                            val launchTarget = when (tab) {
+                                com.shifamily.pocketagent.core.NativeDockTab.HOME -> DesktopWindowLaunchTarget.CURRENT_PAGE
+                                com.shifamily.pocketagent.core.NativeDockTab.AGENTS -> DesktopWindowLaunchTarget.AGENTS
+                                com.shifamily.pocketagent.core.NativeDockTab.NOTES -> DesktopWindowLaunchTarget.NOTES
+                                com.shifamily.pocketagent.core.NativeDockTab.HUB -> DesktopWindowLaunchTarget.HUB
+                            }
+                            launchIndependentDesktopWindow(launchTarget)
+                        },
+                        onPinTabAsBubble = { tab ->
+                            val isHub = chromeStore.dock.nav.isHub || activeProfile.kind == ServerKind.HUB
+                            val hash = DesktopChromePolicy.hashRouteForTab(tab, isHub = isHub)
+                            bubbleNotificationManager?.pinPocketAgentChatBubble(
+                                profile = activeProfile,
+                                hashRoute = hash,
+                                hostId = lastRouteStore.snapshot(activeProfile.id).lastHostId,
+                                label = "${activeProfile.name} · ${tab.title}",
+                                autoExpand = true,
+                            )
+                        },
                         onOpenInbox = handleDockInboxTap,
                         onTriggerVoice = handleDockVoiceTap,
                         onOpenCommandPalette = {
@@ -2043,6 +2191,7 @@ fun RootShellScreen(
                                 showingCommandPalette = true
                             }
                         },
+                        onOpenNewWindow = { launchIndependentDesktopWindow(DesktopWindowLaunchTarget.CURRENT_PAGE) },
                         onOpenServerSwitcher = handleDockSwitcherTap,
                         onQuickCapture = handleDockQuickCaptureTap,
                         onHaptic = triggerChromeHaptic,
@@ -2054,7 +2203,71 @@ fun RootShellScreen(
                         .weight(1f)
                         .fillMaxHeight(),
                 ) {
-                    if (chromeStore.dock.shouldShowTopServerBar && !isTabletopSplitActive) {
+                    if (desktopChromeMode != DesktopChromeMode.COMPACT && !isTabletopSplitActive) {
+                        DesktopWindowHeaderBar(
+                            chromeMode = desktopChromeMode,
+                            serverName = activeProfile.name,
+                            serverKindLabel = activeProfile.kind.displayName,
+                            hasLoadError = shellState.loadError != null,
+                            isAppLockEnabled = appLockState.isEnabled,
+                            isLocked = appLockState.isLocked,
+                            isDarkSurface = isDarkChrome,
+                            supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                            isBubblesEnabled = bubbleState.isEnabled,
+                            isSidebarCollapsed = desktopSidebarCollapsed,
+                            isSecondaryWindow = false,
+                            onToggleSidebar = {
+                                didUserToggleSidebar = true
+                                desktopSidebarCollapsed = !desktopSidebarCollapsed
+                                desktopWindowRegistry?.setSidebarCollapsed(windowInstanceId, desktopSidebarCollapsed)
+                            },
+                            onOpenServerSwitcher = handleDockSwitcherTap,
+                            onQuickCapture = handleDockQuickCaptureTap,
+                            onOpenCommandPalette = {
+                                if (!appLockManager.isLocked) {
+                                    showingSwitcher = false
+                                    showingShortcutHud = false
+                                    showingCommandPalette = true
+                                }
+                            },
+                            onOpenDiff = {
+                                if (!appLockManager.isLocked) {
+                                    val isHub = chromeStore.dock.nav.isHub || activeProfile.kind == ServerKind.HUB
+                                    val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
+                                    dispatchResolvedRoute(
+                                        hashRoute = diffHash,
+                                        action = null,
+                                        prefersAdjacentWindow = false,
+                                    )
+                                }
+                            },
+                            onReload = {
+                                if (!appLockManager.isLocked) {
+                                    reloadToken += 1
+                                }
+                            },
+                            onOpenNewWindow = { target -> launchIndependentDesktopWindow(target) },
+                            onPinFloatingBubble = {
+                                val currentHash = shellState.currentUrl?.let {
+                                    DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
+                                }
+                                bubbleNotificationManager?.pinPocketAgentChatBubble(
+                                    profile = activeProfile,
+                                    hashRoute = currentHash,
+                                    hostId = lastRouteStore.snapshot(activeProfile.id).lastHostId,
+                                    label = activeProfile.name,
+                                    autoExpand = true,
+                                )
+                            },
+                            onOpenKeyboardShortcuts = {
+                                if (!appLockManager.isLocked) {
+                                    showingSwitcher = false
+                                    showingShortcutHud = true
+                                }
+                            },
+                            onHaptic = triggerChromeHaptic,
+                        )
+                    } else if (chromeStore.dock.shouldShowTopServerBar && !isTabletopSplitActive) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2555,6 +2768,7 @@ fun RootShellScreen(
                             toastPresenter.dismiss()
                             pipStatusCoordinator.resetOnServerSwitchOrDelete()
                             liveUpdateNotificationManager.clearAll()
+                            bubbleNotificationManager?.onActiveProfileChanged(saved)
                             widgetCoordinator.onServerSwitchedOrCleared()
                             watchDataLayerBridge?.handleServerSwitched(
                                 toProfile = saved,
@@ -2585,6 +2799,8 @@ fun RootShellScreen(
                 clientIdentityStore?.handleServerDeleted(removed)
                 diagnosticsHealthTracker.remove(removed.id)
                 nativePushCoordinator.onServerDetaching(removed)
+                bubbleNotificationManager?.onServerDeleted(removed.id)
+                desktopWindowRegistry?.detachWindowsForDeletedProfile(removed.id)
                 captureQueueCoordinator.onServerDeleted(removed)
                 appSearchIndexManager.handleServerDeleted(removed)
                 commandPaletteStore.handleServerDeleted(removed)
@@ -2609,6 +2825,8 @@ fun RootShellScreen(
                 )
                 diagnosticsHealthTracker.remove(previous.id)
                 nativePushCoordinator.onServerDetaching(previous)
+                bubbleNotificationManager?.onServerDeleted(previous.id)
+                desktopWindowRegistry?.detachWindowsForDeletedProfile(previous.id)
                 captureQueueCoordinator.onServerOriginChanged(previous)
                 appSearchIndexManager.handleServerDeleted(previous)
                 commandPaletteStore.handleServerDeleted(previous)
@@ -2664,6 +2882,44 @@ fun RootShellScreen(
                 externalAutomationState = externalAutomationState,
                 profileBackupState = profileBackupState,
                 mtlsProfileIds = mtlsProfileIds,
+                floatingBubblesEnabled = bubbleState.isEnabled,
+                osBubblesAllowed = bubbleNotificationManager?.areOsBubblesAllowed() != false,
+                onToggleFloatingBubbles = { requested ->
+                    if (!requested) {
+                        pendingEnableFloatingBubbles = false
+                        bubbleNotificationManager?.setEnabled(false)
+                    } else if (localNotificationManager.hasNotificationPermission()) {
+                        bubbleNotificationManager?.setEnabled(true)
+                    } else {
+                        pendingEnableFloatingBubbles = true
+                        localNotificationManager.markPermissionRequested()
+                        requestPostNotificationsOnce()
+                    }
+                },
+                onOpenFloatingBubbleNow = {
+                    val active = activeProfile
+                    if (active != null && !appLockManager.isLocked) {
+                        val currentHash = shellState.currentUrl?.let {
+                            DeepLinkRouter.extractHashRoute(it, allowedOrigin = active.origin)
+                        }
+                        bubbleNotificationManager?.pinPocketAgentChatBubble(
+                            profile = active,
+                            hashRoute = currentHash,
+                            hostId = lastRouteStore.snapshot(active.id).lastHostId,
+                            label = active.name,
+                            autoExpand = true,
+                        )
+                    }
+                },
+                onOpenBubbleSettings = {
+                    bubbleNotificationManager?.buildBubbleSettingsIntent()?.let { intent ->
+                        try {
+                            appLockManager.markOneShotExternalActivityLaunched()
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                        }
+                    }
+                },
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
                 onOpenCommandPalette = {
                     if (!appLockManager.isLocked) {
@@ -2765,6 +3021,8 @@ fun RootShellScreen(
                     profileBackupManager?.recordProfileDeleted(target.id)
                     diagnosticsHealthTracker.remove(target.id)
                     nativePushCoordinator.onServerDetaching(target)
+                    bubbleNotificationManager?.onServerDeleted(target.id)
+                    desktopWindowRegistry?.detachWindowsForDeletedProfile(target.id)
                     captureQueueCoordinator.onServerDeleted(target)
                     appSearchIndexManager.handleServerDeleted(target)
                     commandPaletteStore.handleServerDeleted(target)
