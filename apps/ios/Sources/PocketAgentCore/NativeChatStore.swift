@@ -115,6 +115,9 @@ public enum NativeChatStreamSource: Equatable, Sendable {
     case activeTurn
     case observer
     case structuredWS
+    /// Historical replay events delivered inside a `.attached` WS frame.
+    /// Never triggers live haptics or local follow-up queue flushes.
+    case structuredReplay
 }
 
 /// Attachment staged in RAM inside the native chat composer before send.
@@ -469,6 +472,8 @@ public final class NativeChatStore: ObservableObject {
     private var isNetworkOnline: Bool = true
     private var networkOnlineProvider: (@MainActor () -> Bool)?
     private var isStreamClosedForSessionEnd: Bool = false
+    /// Prevents concurrent local follow-up flushes while a WS `sendPrompt` is in flight.
+    private var isFlushingLocalFollowUp: Bool = false
     /// Strictly memory-only, single-use initial prompt handed off from `NativeNewSessionSheet`
     /// (PA-393) when the user explicitly enters an opening prompt during session creation.
     /// Wiped immediately on App Lock, logout, server switch, or deletion.
@@ -647,6 +652,7 @@ public final class NativeChatStore: ObservableObject {
         didEnterBackground = false
         isNetworkOnline = networkOnlineProvider?() ?? true
         isStreamClosedForSessionEnd = false
+        isFlushingLocalFollowUp = false
     }
 
     public func setLocked(_ locked: Bool) {
@@ -836,6 +842,7 @@ public final class NativeChatStore: ObservableObject {
         hasAttachedStructuredOnce = false
         didEnterBackground = false
         isStreamClosedForSessionEnd = false
+        isFlushingLocalFollowUp = false
         syncPublishedQueueFromStore()
         switch newTarget {
         case .plannerChat:
@@ -1218,6 +1225,7 @@ public final class NativeChatStore: ObservableObject {
               let key = activeSessionKey else {
             return
         }
+        let capturedGen = stateGeneration
         errorMessage = nil
         isMutatingQueue = true
         defer { syncPublishedQueueFromStore() }
@@ -1277,10 +1285,17 @@ public final class NativeChatStore: ObservableObject {
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return }
             clearAll()
             requiresWebLogin = true
             onUnauthorized?()
         } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return }
+            let recovered = promptQueueStore.draft(for: key)
+            if !recovered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, recovered != draftText {
+                setDraftTextWithoutPersisting(recovered)
+                draftRecoveredBanner = true
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -1297,6 +1312,7 @@ public final class NativeChatStore: ObservableObject {
               let key = activeSessionKey else {
             return
         }
+        let capturedGen = stateGeneration
         errorMessage = nil
         isMutatingQueue = true
         defer { syncPublishedQueueFromStore() }
@@ -1336,10 +1352,17 @@ public final class NativeChatStore: ObservableObject {
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return }
             clearAll()
             requiresWebLogin = true
             onUnauthorized?()
         } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return }
+            let recovered = promptQueueStore.draft(for: key)
+            if !recovered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, recovered != draftText {
+                setDraftTextWithoutPersisting(recovered)
+                draftRecoveredBanner = true
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -1355,6 +1378,7 @@ public final class NativeChatStore: ObservableObject {
               let key = activeSessionKey else {
             return
         }
+        let capturedGen = stateGeneration
         errorMessage = nil
         isMutatingQueue = true
         defer { syncPublishedQueueFromStore() }
@@ -1395,10 +1419,12 @@ public final class NativeChatStore: ObservableObject {
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return }
             clearAll()
             requiresWebLogin = true
             onUnauthorized?()
         } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -1422,6 +1448,8 @@ public final class NativeChatStore: ObservableObject {
     private func flushNextLocalFollowUpIfReady() {
         guard !isLocked,
               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              !isStreaming,
+              !isFlushingLocalFollowUp,
               pendingApprovals.isEmpty,
               sessionIsLive,
               let socket = structuredSocket,
@@ -1429,18 +1457,40 @@ public final class NativeChatStore: ObservableObject {
               case .codingSession = target else {
             return
         }
-        guard let next = promptQueueStore.takeNextLocalFollowUp(for: key) else { return }
-        syncPublishedQueueFromStore()
-        let capturedGen = stateGeneration
+        guard let popped = promptQueueStore.takeNextLocalFollowUpWithIndex(for: key) else { return }
+        let capturedStoreGen = stateGeneration
+        let capturedQueueGen = promptQueueStore.stateGeneration
+        isFlushingLocalFollowUp = true
         isStreaming = true
-        lastSubmittedCodingPromptText = next.text
+        lastSubmittedCodingPromptText = popped.item.text
+        syncPublishedQueueFromStore()
+
         Task { @MainActor [weak self] in
+            defer {
+                if let self, self.stateGeneration == capturedStoreGen {
+                    self.isFlushingLocalFollowUp = false
+                }
+            }
             do {
-                try await socket.sendPrompt(text: next.text, attachmentIDs: [])
+                try await socket.sendPrompt(text: popped.item.text, attachmentIDs: [])
             } catch {
-                guard let self, !self.isLocked, self.stateGeneration == capturedGen else { return }
+                guard let self else { return }
+                // Put the prompt back at its original position unless a security wipe
+                // (App Lock, logout, server switch, or server delete) occurred.
+                if !self.isLocked && self.promptQueueStore.stateGeneration == capturedQueueGen {
+                    self.promptQueueStore.restoreLocalFollowUp(
+                        popped.item,
+                        at: popped.originalIndex,
+                        for: key
+                    )
+                }
+                guard !self.isLocked, self.stateGeneration == capturedStoreGen else { return }
                 self.isStreaming = false
+                if self.lastSubmittedCodingPromptText == popped.item.text {
+                    self.lastSubmittedCodingPromptText = nil
+                }
                 self.errorMessage = error.localizedDescription
+                self.syncPublishedQueueFromStore()
             }
         }
     }
@@ -1610,6 +1660,8 @@ public final class NativeChatStore: ObservableObject {
             seenEventKeys.insert(dedupeKey)
         }
 
+        let isReplayOrHistory = (source == .history || source == .structuredReplay)
+
         switch event {
         case .userPrompt(let id, let text, let attachmentNames):
             finishAnyOpenStreamingMessage()
@@ -1621,7 +1673,7 @@ public final class NativeChatStore: ObservableObject {
                 isStreaming: false,
                 isInterim: false
             ))
-            if source != .history {
+            if !isReplayOrHistory {
                 isStreaming = true
             }
             streamTick &+= 1
@@ -1741,7 +1793,7 @@ public final class NativeChatStore: ObservableObject {
             finishAnyOpenStreamingMessage()
             if !pendingApprovals.contains(where: { $0.id == req.id }) {
                 pendingApprovals.append(req)
-                if source != .history {
+                if !isReplayOrHistory {
                     onApprovalHaptic?(.warning)
                 }
             }
@@ -1763,7 +1815,9 @@ public final class NativeChatStore: ObservableObject {
 
         case .turnComplete(let isError, let durationMs, let inputTokens, let outputTokens, let costUsd, _):
             finishAnyOpenStreamingMessage()
-            isStreaming = false
+            if !isReplayOrHistory {
+                isStreaming = false
+            }
             let stats = NativeChatTurnStats(
                 durationMs: durationMs,
                 inputTokens: inputTokens,
@@ -1774,7 +1828,7 @@ public final class NativeChatStore: ObservableObject {
             if stats.compactLabel != nil || isError {
                 timeline.append(.turnFooter(id: UUID().uuidString, stats: stats))
             }
-            if source != .history {
+            if !isReplayOrHistory {
                 onApprovalHaptic?(isError ? .error : .success)
                 if !isError {
                     flushNextLocalFollowUpIfReady()
@@ -1858,7 +1912,14 @@ public final class NativeChatStore: ObservableObject {
                 if entry.seq > 0 {
                     lastStructuredSeq = entry.seq
                 }
-                applyEvent(entry.event, source: .structuredWS)
+                applyEvent(entry.event, source: .structuredReplay)
+            }
+
+            // Restore the server's authoritative live busy state after replay finishes
+            // so historical replay events never clobber `busy` or prematurely flush queues.
+            isStreaming = busy
+            if !busy {
+                finishAnyOpenStreamingMessage()
             }
 
             if hasAttachedStructuredOnce || needsReset {
@@ -1871,6 +1932,12 @@ public final class NativeChatStore: ObservableObject {
                 }
             }
             hasAttachedStructuredOnce = true
+
+            // After attach completes, flush at most ONE local follow-up prompt only if
+            // the session is live, idle, and has zero pending approvals.
+            if sessionIsLive && !busy && pendingApprovals.isEmpty {
+                flushNextLocalFollowUpIfReady()
+            }
 
         case .agentEvent(let seq, let event):
             if seq > 0 && seq <= lastStructuredSeq {
@@ -2181,6 +2248,9 @@ public final class NativeChatStore: ObservableObject {
                 return
             }
             structuredSocket = socket
+            if hasAttachedStructuredOnce && sessionIsLive && !isStreaming && pendingApprovals.isEmpty {
+                flushNextLocalFollowUpIfReady()
+            }
         } catch let err as NativeChatError where err == .unauthorized {
             guard !isLocked, stateGeneration == generation, activeConnectionID == myConnID else { return }
             clearAll()

@@ -977,6 +977,8 @@ function checkBoundingBoxOverlaps({
   orientation = 'portrait',
   route = '',
   tolerancePx = 1.0,
+  allowEmptyNative = false,
+  allowEmptyWeb = false,
 }) {
   const parsedNative = typeof nativeSnapshot === 'string'
     ? { children: parseAxInspectText(nativeSnapshot) }
@@ -1059,8 +1061,16 @@ function checkBoundingBoxOverlaps({
     }
   }
 
+  const errors = [];
+  if (!allowEmptyNative && nativeElements.length === 0) {
+    errors.push('No native chrome elements found in snapshot (probe may have failed). Pass --allow-empty-native only when intentionally checking a chromeless view.');
+  }
+  if (!allowEmptyWeb && webElements.length === 0) {
+    errors.push('No web chrome elements found in web bounds (probe may have failed). Pass --allow-empty-web only when intentionally checking a view with no web chrome.');
+  }
+
   return {
-    passed: collisions.length === 0,
+    passed: collisions.length === 0 && errors.length === 0,
     device,
     orientation,
     route: route || unwrappedWebBounds?.hash || '',
@@ -1069,6 +1079,7 @@ function checkBoundingBoxOverlaps({
     webElementsChecked: webElements.map((e) => ({ id: e.id, kind: e.kind, screenRect: e.screenRect })),
     collisionCount: collisions.length,
     collisions,
+    errors,
   };
 }
 
@@ -1169,6 +1180,40 @@ function runOverlapSelfTests() {
     },
   });
 
+  // 5. Empty probe inputs MUST fail by default so a broken probe never looks clean.
+  const emptyNativeFails = checkBoundingBoxOverlaps({
+    device: 'ipad',
+    orientation: 'portrait',
+    nativeSnapshot: { children: [] },
+    webBounds: {
+      hash: '#/s/demo',
+      elements: [
+        { id: 'web-topbar', kind: 'web-topbar', rect: { left: 0, top: 0, right: 820, bottom: 56, width: 820, height: 56 } },
+      ],
+    },
+  });
+  const emptyWebFails = checkBoundingBoxOverlaps({
+    device: 'iphone',
+    orientation: 'portrait',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'dock.container', frame: { x: 14, y: 780, width: 374, height: 60 } },
+      ],
+    },
+    webBounds: { hash: '#/', elements: [] },
+  });
+  const emptyWebAllowedWithOptOut = checkBoundingBoxOverlaps({
+    device: 'iphone',
+    orientation: 'portrait',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'dock.container', frame: { x: 14, y: 780, width: 374, height: 60 } },
+      ],
+    },
+    webBounds: { hash: '#/', elements: [] },
+    allowEmptyWeb: true,
+  });
+
   const ok =
     ipadLandscapeClean.passed === true &&
     ipadLandscapeCollision.passed === false &&
@@ -1178,7 +1223,12 @@ function runOverlapSelfTests() {
     iphonePortraitNotesClean.passed === true &&
     axInspectClean.passed === true &&
     axInspectClean.nativeElementsChecked.length === 2 &&
-    axInspectClean.webAreaRect?.top === 70;
+    axInspectClean.webAreaRect?.top === 70 &&
+    emptyNativeFails.passed === false &&
+    emptyNativeFails.errors.length === 1 &&
+    emptyWebFails.passed === false &&
+    emptyWebFails.errors.length === 1 &&
+    emptyWebAllowedWithOptOut.passed === true;
 
   return {
     passed: ok,
@@ -1187,6 +1237,9 @@ function runOverlapSelfTests() {
       ipadLandscapeCollisionDetected: !ipadLandscapeCollision.passed,
       iphonePortraitNotesClean,
       axInspectClean,
+      emptyNativeRejected: !emptyNativeFails.passed,
+      emptyWebRejected: !emptyWebFails.passed,
+      emptyWebAllowedWithOptOut: emptyWebAllowedWithOptOut.passed,
     },
   };
 }
@@ -1568,6 +1621,8 @@ async function main() {
         orientation: flags.orientation || 'portrait',
         route: flags.route || '',
         tolerancePx: flags.tolerance ? Number(flags.tolerance) : 1.0,
+        allowEmptyNative: Boolean(flags['allow-empty-native']),
+        allowEmptyWeb: Boolean(flags['allow-empty-web']),
       });
       console.log(JSON.stringify(result, null, 2));
       if (!result.passed) process.exitCode = 1;

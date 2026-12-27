@@ -218,11 +218,24 @@ public final class NativePromptQueueStore: ObservableObject {
     /// can never write stale items back after App Lock, logout, or server switch.
     public private(set) var stateGeneration: UInt64 = 0
 
+    private enum WipeReason {
+        case none
+        case appLock
+        case other
+    }
+
+    private var lastWipeReason: WipeReason = .none
+
     public init() {}
 
     // MARK: - Lifecycle & Immediate Memory-Only Wipes
 
     public func clearAll() {
+        clearState(reason: .other)
+    }
+
+    private func clearState(reason: WipeReason) {
+        lastWipeReason = reason
         stateGeneration &+= 1
         draftsBySession.removeAll()
         queuesBySession.removeAll()
@@ -233,22 +246,22 @@ public final class NativePromptQueueStore: ObservableObject {
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         if locked {
-            clearAll()
+            clearState(reason: .appLock)
         }
     }
 
     public func setAuthenticated(_ authenticated: Bool) {
         if !authenticated {
-            clearAll()
+            clearState(reason: .other)
         }
     }
 
     public func handleServerSwitched() {
-        clearAll()
+        clearState(reason: .other)
     }
 
     public func handleServerDeleted() {
-        clearAll()
+        clearState(reason: .other)
     }
 
     // MARK: - Per-Session In-Memory Draft Recovery
@@ -412,6 +425,14 @@ public final class NativePromptQueueStore: ObservableObject {
     /// Removes and returns the earliest mid-turn local follow-up prompt when the
     /// session completes its current turn (strictly while unlocked).
     public func takeNextLocalFollowUp(for key: NativePromptSessionKey) -> NativeQueuedPromptItem? {
+        takeNextLocalFollowUpWithIndex(for: key)?.item
+    }
+
+    /// Removes and returns the earliest mid-turn local follow-up prompt together with its
+    /// original index so callers can restore it to its exact original slot if sending fails.
+    public func takeNextLocalFollowUpWithIndex(
+        for key: NativePromptSessionKey
+    ) -> (item: NativeQueuedPromptItem, originalIndex: Int)? {
         guard AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else {
             return nil
         }
@@ -425,7 +446,32 @@ public final class NativePromptQueueStore: ObservableObject {
         } else {
             queuesBySession[key] = renumber(current)
         }
-        return next
+        return (next, idx)
+    }
+
+    /// Restores a previously popped local follow-up prompt back to its original position
+    /// (ahead of any subsequent local follow-ups) after a failed send. Strictly ignored
+    /// when locked so zero prompt text is retained after App Lock.
+    public func restoreLocalFollowUp(
+        _ item: NativeQueuedPromptItem,
+        at originalIndex: Int,
+        for key: NativePromptSessionKey
+    ) {
+        guard AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked),
+              item.origin == .sessionLocalFollowUp else {
+            return
+        }
+        var current = queuesBySession[key] ?? []
+        guard !current.contains(where: { $0.id == item.id }) else { return }
+        let clampedOriginal = max(0, min(originalIndex, current.count))
+        let insertIndex: Int
+        if let firstLocalIdx = current.firstIndex(where: { $0.origin == .sessionLocalFollowUp }) {
+            insertIndex = min(clampedOriginal, firstLocalIdx)
+        } else {
+            insertIndex = clampedOriginal
+        }
+        current.insert(item, at: insertIndex)
+        queuesBySession[key] = renumber(current)
     }
 
     // MARK: - Edit, Reorder & Cancel Operations
@@ -507,25 +553,19 @@ public final class NativePromptQueueStore: ObservableObject {
                     "Cannot edit ahead of a queued prompt with attachments. Cancel and re-send instead."
                 )
             }
-            isMutatingQueue = true
-            defer {
-                if stateGeneration == capturedGen {
-                    isMutatingQueue = false
-                }
-            }
             let suffix = Array(items[idx...])
-            var replacementTexts: [String] = []
-            for (offset, entry) in suffix.enumerated() {
-                try await cancelServerPrompt(entry.id)
-                guard !isLocked, stateGeneration == capturedGen else { return }
-                replacementTexts.append(offset == 0 ? trimmed : entry.text)
+            let desiredSuffixTexts = suffix.enumerated().map { offset, entry in
+                offset == 0 ? trimmed : entry.text
             }
-            var latestSnapshot: [NativeQueuedPromptSummary] = []
-            for text in replacementTexts {
-                latestSnapshot = try await enqueueServerPrompt(text)
-                guard !isLocked, stateGeneration == capturedGen else { return }
-            }
-            applyPlannerQueueSnapshot(latestSnapshot, for: key)
+            try await rewritePlannerServerSuffix(
+                originalItems: items,
+                startIndex: idx,
+                desiredSuffixTexts: desiredSuffixTexts,
+                for: key,
+                capturedGen: capturedGen,
+                cancelServerPrompt: cancelServerPrompt,
+                enqueueServerPrompt: enqueueServerPrompt
+            )
 
         case .sessionServer:
             guard let cancelServerPrompt, let enqueueServerPrompt else {
@@ -538,9 +578,38 @@ public final class NativePromptQueueStore: ObservableObject {
                 }
             }
             try await cancelServerPrompt(item.id)
-            guard !isLocked, stateGeneration == capturedGen else { return }
+            if isLocked || stateGeneration != capturedGen {
+                if lastWipeReason == .appLock {
+                    // Best-effort server-side restore of the cancelled prompt without
+                    // retaining any local state after App Lock.
+                    _ = try? await enqueueServerPrompt(item.text)
+                }
+                return
+            }
             applySessionPromptReleased(promptID: item.id, for: key)
-            _ = try await enqueueServerPrompt(trimmed)
+            do {
+                _ = try await enqueueServerPrompt(trimmed)
+            } catch {
+                if isLocked || stateGeneration != capturedGen {
+                    if lastWipeReason == .appLock {
+                        _ = try? await enqueueServerPrompt(item.text)
+                    }
+                    return
+                }
+                // Roll back to the original server prompt; if restore also fails,
+                // keep the unrestored text in the session's in-memory draft.
+                do {
+                    _ = try await enqueueServerPrompt(item.text)
+                } catch {
+                    if !isLocked && stateGeneration == capturedGen {
+                        preserveUnrestoredTextsAsDraft([trimmed], for: key)
+                    }
+                }
+                if !isLocked && stateGeneration == capturedGen {
+                    lastQueueError = error.localizedDescription
+                }
+                throw error
+            }
         }
     }
 
@@ -585,33 +654,232 @@ public final class NativePromptQueueStore: ObservableObject {
             let start = min(idx, dest)
             var reordered = items
             reordered.swapAt(idx, dest)
-
-            isMutatingQueue = true
-            defer {
-                if stateGeneration == capturedGen {
-                    isMutatingQueue = false
-                }
-            }
-
-            let originalSuffix = Array(items[start...])
             let desiredSuffixTexts = Array(reordered[start...]).map(\.text)
 
-            for entry in originalSuffix {
-                try await cancelServerPrompt(entry.id)
-                guard !isLocked, stateGeneration == capturedGen else { return }
-            }
-            var latestSnapshot: [NativeQueuedPromptSummary] = []
-            for text in desiredSuffixTexts {
-                latestSnapshot = try await enqueueServerPrompt(text)
-                guard !isLocked, stateGeneration == capturedGen else { return }
-            }
-            applyPlannerQueueSnapshot(latestSnapshot, for: key)
+            try await rewritePlannerServerSuffix(
+                originalItems: items,
+                startIndex: start,
+                desiredSuffixTexts: desiredSuffixTexts,
+                for: key,
+                capturedGen: capturedGen,
+                cancelServerPrompt: cancelServerPrompt,
+                enqueueServerPrompt: enqueueServerPrompt
+            )
 
         case .sessionServer:
             throw NativePromptQueueError.mutationUnsupported(
                 "Directory-queued coding session prompts follow server FIFO order."
             )
         }
+    }
+
+    /// Cancels `originalItems[startIndex...]` tail-to-head and re-enqueues `desiredSuffixTexts`
+    /// with full rollback on failure, in-memory draft preservation for any unrestored prompt,
+    /// and lock-safe server-side restore (never retaining local prompt text after App Lock).
+    private func rewritePlannerServerSuffix(
+        originalItems: [NativeQueuedPromptItem],
+        startIndex: Int,
+        desiredSuffixTexts: [String],
+        for key: NativePromptSessionKey,
+        capturedGen: UInt64,
+        cancelServerPrompt: @MainActor (String) async throws -> Void,
+        enqueueServerPrompt: @MainActor (String) async throws -> [NativeQueuedPromptSummary]
+    ) async throws {
+        isMutatingQueue = true
+        defer {
+            if stateGeneration == capturedGen {
+                isMutatingQueue = false
+            }
+        }
+
+        let originalSuffix = Array(originalItems[startIndex...])
+        // Cancel from tail to head so rolling back `cancelledEntries.reversed()`
+        // restores the server queue in its exact original FIFO order.
+        var cancelledEntries: [NativeQueuedPromptItem] = []
+
+        for entry in originalSuffix.reversed() {
+            if isLocked || stateGeneration != capturedGen {
+                if lastWipeReason == .appLock && !cancelledEntries.isEmpty {
+                    await bestEffortServerRestoreWhileLocked(
+                        cancelledEntries.reversed().map(\.text),
+                        enqueueServerPrompt: enqueueServerPrompt
+                    )
+                }
+                return
+            }
+            do {
+                try await cancelServerPrompt(entry.id)
+                cancelledEntries.append(entry)
+            } catch let cancelError {
+                if isLocked || stateGeneration != capturedGen {
+                    if lastWipeReason == .appLock && !cancelledEntries.isEmpty {
+                        await bestEffortServerRestoreWhileLocked(
+                            cancelledEntries.reversed().map(\.text),
+                            enqueueServerPrompt: enqueueServerPrompt
+                        )
+                    }
+                    return
+                }
+                let toRestore = cancelledEntries.reversed().map(\.text)
+                let cancelledIDs = Set(cancelledEntries.map(\.id))
+                await rollbackOrPreserveDraft(
+                    textsToRestore: toRestore,
+                    fallbackRemainingItems: originalItems.filter { !cancelledIDs.contains($0.id) },
+                    for: key,
+                    capturedGen: capturedGen,
+                    enqueueServerPrompt: enqueueServerPrompt
+                )
+                if !isLocked && stateGeneration == capturedGen {
+                    lastQueueError = cancelError.localizedDescription
+                }
+                throw cancelError
+            }
+        }
+
+        var latestSnapshot: [NativeQueuedPromptSummary]? = nil
+        var enqueuedCount = 0
+
+        for (idx, text) in desiredSuffixTexts.enumerated() {
+            if isLocked || stateGeneration != capturedGen {
+                if lastWipeReason == .appLock {
+                    let serverRestoreTexts = enqueuedCount == 0
+                        ? originalSuffix.map(\.text)
+                        : Array(desiredSuffixTexts[enqueuedCount...])
+                    await bestEffortServerRestoreWhileLocked(
+                        serverRestoreTexts,
+                        enqueueServerPrompt: enqueueServerPrompt
+                    )
+                }
+                return
+            }
+            do {
+                latestSnapshot = try await enqueueServerPrompt(text)
+                enqueuedCount = idx + 1
+            } catch let enqueueError {
+                if isLocked || stateGeneration != capturedGen {
+                    if lastWipeReason == .appLock {
+                        let serverRestoreTexts = enqueuedCount == 0
+                            ? originalSuffix.map(\.text)
+                            : Array(desiredSuffixTexts[enqueuedCount...])
+                        await bestEffortServerRestoreWhileLocked(
+                            serverRestoreTexts,
+                            enqueueServerPrompt: enqueueServerPrompt
+                        )
+                    }
+                    return
+                }
+                let textsToRestore = enqueuedCount == 0
+                    ? originalSuffix.map(\.text)
+                    : Array(desiredSuffixTexts[enqueuedCount...])
+                let fallbackItems: [NativeQueuedPromptItem]
+                if let latestSnapshot {
+                    fallbackItems = latestSnapshot.enumerated().map { offset, summary in
+                        NativeQueuedPromptItem(
+                            id: summary.id,
+                            text: summary.text,
+                            position: offset + 1,
+                            hasImage: summary.hasImage,
+                            attachmentNames: summary.attachmentNames,
+                            createdAtMs: summary.createdAtMs,
+                            origin: .plannerServer
+                        )
+                    }
+                } else {
+                    fallbackItems = Array(originalItems[..<startIndex])
+                }
+                await rollbackOrPreserveDraft(
+                    textsToRestore: textsToRestore,
+                    fallbackRemainingItems: fallbackItems,
+                    for: key,
+                    capturedGen: capturedGen,
+                    enqueueServerPrompt: enqueueServerPrompt
+                )
+                if !isLocked && stateGeneration == capturedGen {
+                    lastQueueError = enqueueError.localizedDescription
+                }
+                throw enqueueError
+            }
+        }
+
+        guard !isLocked, stateGeneration == capturedGen else { return }
+        if let latestSnapshot {
+            applyPlannerQueueSnapshot(latestSnapshot, for: key)
+        }
+    }
+
+    private func bestEffortServerRestoreWhileLocked(
+        _ texts: [String],
+        enqueueServerPrompt: @MainActor (String) async throws -> [NativeQueuedPromptSummary]
+    ) async {
+        // Never write into `queuesBySession`, `draftsBySession`, or `lastQueueError`
+        // so zero prompt text is retained in local memory after App Lock.
+        for text in texts {
+            _ = try? await enqueueServerPrompt(text)
+        }
+    }
+
+    private func rollbackOrPreserveDraft(
+        textsToRestore: [String],
+        fallbackRemainingItems: [NativeQueuedPromptItem],
+        for key: NativePromptSessionKey,
+        capturedGen: UInt64,
+        enqueueServerPrompt: @MainActor (String) async throws -> [NativeQueuedPromptSummary]
+    ) async {
+        var restoredSnapshot: [NativeQueuedPromptSummary]? = nil
+        var unrestoredTexts: [String] = []
+
+        for (idx, text) in textsToRestore.enumerated() {
+            if isLocked || stateGeneration != capturedGen {
+                if lastWipeReason == .appLock {
+                    await bestEffortServerRestoreWhileLocked(
+                        Array(textsToRestore[idx...]),
+                        enqueueServerPrompt: enqueueServerPrompt
+                    )
+                }
+                return
+            }
+            do {
+                restoredSnapshot = try await enqueueServerPrompt(text)
+            } catch {
+                unrestoredTexts.append(text)
+            }
+        }
+
+        guard !isLocked, stateGeneration == capturedGen else { return }
+        if let restoredSnapshot {
+            applyPlannerQueueSnapshot(restoredSnapshot, for: key)
+        } else if fallbackRemainingItems.isEmpty {
+            queuesBySession.removeValue(forKey: key)
+        } else {
+            queuesBySession[key] = renumber(fallbackRemainingItems)
+        }
+        if !unrestoredTexts.isEmpty {
+            preserveUnrestoredTextsAsDraft(unrestoredTexts, for: key)
+        }
+    }
+
+    private func preserveUnrestoredTextsAsDraft(
+        _ texts: [String],
+        for key: NativePromptSessionKey
+    ) {
+        guard AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else {
+            return
+        }
+        let nonEmpty = texts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return }
+        let recovered = nonEmpty.joined(separator: "\n\n")
+        let existing = draftsBySession[key]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let combined: String
+        if existing.isEmpty {
+            combined = recovered
+        } else if existing == recovered {
+            combined = existing
+        } else {
+            combined = existing + "\n\n" + recovered
+        }
+        saveDraft(combined, for: key)
     }
 
     /// Cancels a queued prompt (local follow-up or server-backed queue entry).
