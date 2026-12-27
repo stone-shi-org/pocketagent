@@ -2771,6 +2771,92 @@ export function writePlannerChatMemoryFoldedTurns(db: Db, id: string, foldedTurn
   db.prepare('UPDATE planner_chats SET memory_folded_turns = ? WHERE id = ?').run(foldedTurns, id);
 }
 
+const AUTOMATED_PLANNER_CHAT_IDS_SQL = `
+  WITH RECURSIVE automated(chat_id) AS (
+    SELECT id AS chat_id FROM planner_chats WHERE cron_job_id IS NOT NULL
+    UNION
+    SELECT agent_session_id AS chat_id
+      FROM cron_runs
+     WHERE agent_session_id IS NOT NULL
+       AND (agent = 'pocketagent' OR agent LIKE 'pocket:%' OR session_id LIKE 'planner_%')
+    UNION
+    SELECT substr(session_id, 9) AS chat_id
+      FROM cron_runs
+     WHERE agent_session_id IS NULL
+       AND session_id LIKE 'planner_%'
+    UNION
+    SELECT planner_chat_id AS chat_id FROM webhook_deliveries WHERE planner_chat_id IS NOT NULL
+    UNION
+    SELECT planner_chat_id AS chat_id FROM webhook_issue_sessions WHERE planner_chat_id IS NOT NULL
+    UNION
+    SELECT orchestrator_chat_id AS chat_id FROM review_loops WHERE orchestrator_chat_id IS NOT NULL
+    UNION
+    SELECT orchestrator_chat_id AS chat_id FROM epic_orchestrations WHERE orchestrator_chat_id IS NOT NULL
+    UNION
+    SELECT c.id AS chat_id
+      FROM planner_chats c
+      JOIN automated a ON c.parent_chat_id = a.chat_id
+  )
+  SELECT chat_id FROM automated
+`;
+
+const DIRECT_AUTOMATED_PLANNER_CHAT_SQL = `
+  SELECT 1 AS hit WHERE EXISTS (
+    SELECT 1 FROM planner_chats WHERE id = ? AND cron_job_id IS NOT NULL
+  ) OR EXISTS (
+    SELECT 1 FROM cron_runs
+     WHERE (agent_session_id = ? AND (agent = 'pocketagent' OR agent LIKE 'pocket:%' OR session_id LIKE 'planner_%'))
+        OR session_id = 'planner_' || ?
+  ) OR EXISTS (
+    SELECT 1 FROM webhook_deliveries WHERE planner_chat_id = ?
+  ) OR EXISTS (
+    SELECT 1 FROM webhook_issue_sessions WHERE planner_chat_id = ?
+  ) OR EXISTS (
+    SELECT 1 FROM review_loops WHERE orchestrator_chat_id = ?
+  ) OR EXISTS (
+    SELECT 1 FROM epic_orchestrations WHERE orchestrator_chat_id = ?
+  )
+`;
+
+/**
+ * Returns every Pocket Agent chat ID originated by a cron job or inbound
+ * webhook (including review-loop / epic-orchestration runs and any pocket
+ * subagent chats descended from them). Used to keep job-specific prompt
+ * instructions from being folded or consolidated into global agent memories.
+ */
+export function readAutomatedPlannerChatIds(db: Db): Set<string> {
+  const rows = db.prepare(AUTOMATED_PLANNER_CHAT_IDS_SQL).all() as { chat_id: string }[];
+  return new Set(rows.map((r) => r.chat_id));
+}
+
+/** Point-lookup counterpart of `readAutomatedPlannerChatIds` for a single chat. */
+export function isAutomatedPlannerChat(
+  db: Db,
+  chat: Pick<PlannerChat, 'id' | 'cronJobId' | 'parentChatId'>,
+): boolean {
+  if (chat.cronJobId) return true;
+  const visited = new Set<string>();
+  let currentId: string | null | undefined = chat.id;
+  let nextParentId: string | null | undefined = chat.parentChatId;
+  while (currentId && !visited.has(currentId) && visited.size < 16) {
+    visited.add(currentId);
+    const hit = db
+      .prepare(DIRECT_AUTOMATED_PLANNER_CHAT_SQL)
+      .get(currentId, currentId, currentId, currentId, currentId, currentId, currentId) as
+      | { hit: number }
+      | undefined;
+    if (hit) return true;
+    if (!nextParentId) break;
+    currentId = nextParentId;
+    const parent = db
+      .prepare('SELECT cron_job_id, parent_chat_id FROM planner_chats WHERE id = ?')
+      .get(currentId) as { cron_job_id: string | null; parent_chat_id: string | null } | undefined;
+    if (parent?.cron_job_id) return true;
+    nextParentId = parent?.parent_chat_id ?? null;
+  }
+  return false;
+}
+
 // ---- planner_tool_approvals ---------------------------------------------------
 
 export type PlannerApprovalScope = 'global' | 'workspace';

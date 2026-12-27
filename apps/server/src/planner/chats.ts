@@ -114,6 +114,7 @@ import {
   decryptPlannerProviderSecret,
   deletePlannerChat,
   insertPlannerChat,
+  isAutomatedPlannerChat,
   readDefaultOrFirstPlannerProvider,
   readDisabledToolNames,
   readGlobalDisabledToolNames,
@@ -7688,7 +7689,13 @@ export class PlannerChatService {
     // PA-121: the summary replaces PA-29's heuristic fold as what an agent
     // with memory remembers of the part of a chat that no longer fits.
     // Capped, because the top memories are sent on every turn.
-    if (this.memoryEnabledFor(chat.workspaceId) && chat.workspaceId) {
+    // Skip automated (cron/webhook) chats so their task-specific prompts and
+    // run state do not bleed into the agent's shared memory across chats.
+    if (
+      this.memoryEnabledFor(chat.workspaceId) &&
+      chat.workspaceId &&
+      !isAutomatedPlannerChat(this.opts.db, chat)
+    ) {
       const title = this.get(chat.id)?.title ?? 'untitled chat';
       const content = `Summary of an earlier part of the chat "${title}":\n${summary}`;
       await this.opts.memory.save(chat.workspaceId, content.length > 1500 ? `${content.slice(0, 1499)}…` : content, 3, chat.id);
@@ -7797,7 +7804,12 @@ export class PlannerChatService {
     const alreadyFolded = readPlannerChatMemoryFoldedTurns(this.opts.db, chat.id);
     if (keepFrom > alreadyFolded) {
       const newlyEvicted = turns.slice(alreadyFolded, keepFrom);
-      if (memoryEnabled && chat.workspaceId && newlyEvicted.length > 0) {
+      if (
+        memoryEnabled &&
+        chat.workspaceId &&
+        newlyEvicted.length > 0 &&
+        !isAutomatedPlannerChat(this.opts.db, chat)
+      ) {
         await this.opts.memory.save(chat.workspaceId, summarizeFoldedTurns(newlyEvicted), 3, chat.id);
       }
       writePlannerChatMemoryFoldedTurns(this.opts.db, chat.id, keepFrom);

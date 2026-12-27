@@ -4,6 +4,7 @@ import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces
 import type { PlannerMemoryService } from './memory.js';
 import {
   decryptPlannerProviderSecret,
+  readAutomatedPlannerChatIds,
   readPlannerChats,
   readPlannerSettings,
   resolvePlannerModel,
@@ -46,10 +47,10 @@ const CONSOLIDATION_SYSTEM_PROMPT =
   "given the agent's short-term memories (already-summarized notes) and recent transcript excerpts " +
   'from its conversations. Extract only facts genuinely worth remembering indefinitely: durable ' +
   "preferences, decisions, and recurring facts about the user, their projects, or how they like " +
-  'things done — not one-off task details or anything already fully captured by an existing ' +
-  'short-term note verbatim. Reply with ONLY a JSON array (no prose, no markdown fence), each ' +
-  'element shaped {"content": string, "importance": integer from 1 (trivial) to 5 (critical)}. ' +
-  'Reply with an empty array [] if nothing is worth keeping long-term.';
+  'things done — not one-off task details, per-job prompt constraints, or anything already fully ' +
+  'captured by an existing short-term note verbatim. Reply with ONLY a JSON array (no prose, no ' +
+  'markdown fence), each element shaped {"content": string, "importance": integer from 1 (trivial) ' +
+  'to 5 (critical)}. Reply with an empty array [] if nothing is worth keeping long-term.';
 
 export interface MemoryConsolidationServiceOptions {
   db: Db;
@@ -155,7 +156,20 @@ export class MemoryConsolidationService {
    */
   private async consolidateWorkspace(workspace: PlannerWorkspaceRow, now: number): Promise<void> {
     const since = workspace.lastConsolidatedAt ?? workspace.createdAt;
-    const shortTermMemories = this.opts.memory.list(workspace.id, 'short');
+    // Exclude cron- and webhook-originated chats (and automatic short-term
+    // folds sourced from them) so job-specific prompt templates — e.g.
+    // "execute strictly sequentially: ONE tool call per step" in an email
+    // cron job — are never promoted into global standing preferences for
+    // unrelated interactive or orchestration chats on the same agent.
+    // Explicit `memory_save` calls store `sourceChatId: null` and are kept.
+    const automatedChatIds = readAutomatedPlannerChatIds(this.opts.db);
+    const allShortTermMemories = this.opts.memory.list(workspace.id, 'short');
+    const automatedShortTermMemories = allShortTermMemories.filter(
+      (m) => m.sourceChatId !== null && automatedChatIds.has(m.sourceChatId),
+    );
+    const shortTermMemories = allShortTermMemories.filter(
+      (m) => m.sourceChatId === null || !automatedChatIds.has(m.sourceChatId),
+    );
     // Transcript events carry no per-event timestamp (only `TurnCompleteEvent
     // .completedAt` does, and Pocket Agent turns are the only source of that
     // field at all) — so "since the last consolidation" is approximated at
@@ -167,11 +181,16 @@ export class MemoryConsolidationService {
     // unlike the rolling-window fold, this pass has no obligation to touch
     // each turn exactly once.
     const activeChats = readPlannerChats(this.opts.db, workspace.id).filter(
-      (chat) => chat.lastActivityAt >= since,
+      (chat) => chat.lastActivityAt >= since && !automatedChatIds.has(chat.id),
     );
     const transcriptExcerpt = await buildTranscriptExcerpt(workspace.path, activeChats);
 
     if (shortTermMemories.length === 0 && transcriptExcerpt.length === 0) {
+      // Prune any legacy short-term folds sourced from automated chats so they
+      // cannot linger, then advance the marker without calling the LLM.
+      for (const memory of automatedShortTermMemories) {
+        this.opts.memory.remove(memory.id);
+      }
       // Nothing to fold this cycle. Still worth advancing the marker: the
       // alternative (leaving it alone) means this workspace stays "due" on
       // every tick from now on and this exact same empty check re-runs
@@ -244,6 +263,9 @@ export class MemoryConsolidationService {
     // same async call (a race with `save`'s own budget eviction) is never
     // deleted out from under a conversation that just wrote it.
     for (const memory of shortTermMemories) {
+      this.opts.memory.remove(memory.id);
+    }
+    for (const memory of automatedShortTermMemories) {
       this.opts.memory.remove(memory.id);
     }
     this.opts.plannerWorkspaces.setLastConsolidatedAt(workspace.id, now);
