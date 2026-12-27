@@ -35,6 +35,15 @@ public struct RootShellView: View {
     @StateObject private var nativeChatStore = NativeChatStore(
         service: NativeChatClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var nativeNotesStore = NativeNotesBrowserStore(
+        service: NativeNotesClient(cookieProvider: ZeroLoadSessionCookieProvider()),
+        offlineCache: OfflineNotesStore.shared.cache
+    )
+    @StateObject private var studyDeckStore = NativeStudyDeckStore(
+        service: NativeStudyDeckClient(cookieProvider: ZeroLoadSessionCookieProvider()),
+        offlineCache: OfflineNotesStore.shared.cache,
+        studyQueue: OfflineNotesStore.shared.studyQueue
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -59,6 +68,14 @@ public struct RootShellView: View {
         let colorBadge: HostColorBadgeInfo?
     }
 
+    private struct FlashcardStudyRequest: Identifiable, Equatable {
+        let id = UUID()
+        let vaultID: String?
+        let vaultName: String
+        let hostID: String?
+        let focusPath: String?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -71,6 +88,7 @@ public struct RootShellView: View {
         case diffViewer(DiffViewerOpenRequest)
         case routeHandoffQR(RouteHandoffQRRequest)
         case onDeviceSummary
+        case flashcardStudy(FlashcardStudyRequest)
     }
 
     @State private var showingSwitcher = false
@@ -88,6 +106,7 @@ public struct RootShellView: View {
     @State private var activeDiffViewerRequest: DiffViewerOpenRequest?
     @State private var activeRouteHandoffQR: RouteHandoffQRRequest?
     @State private var showingOnDeviceSummary = false
+    @State private var activeFlashcardStudyRequest: FlashcardStudyRequest?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -272,6 +291,24 @@ public struct RootShellView: View {
         )
     }
 
+    private var flashcardStudyBinding: Binding<FlashcardStudyRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appLock.isLocked)
+                    ? activeFlashcardStudyRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeFlashcardStudyRequest = nil
+                    studyDeckStore.clearAll()
+                } else {
+                    activeFlashcardStudyRequest = newValue
+                }
+            }
+        )
+    }
+
     private var showReturnToNativeHomeBar: Bool {
         !isShowingNativeFastPath
             && !appLock.isLocked
@@ -376,6 +413,8 @@ public struct RootShellView: View {
                                         attentionInboxStore.setAuthenticated(authenticated)
                                         nativeHomeStore.setAuthenticated(authenticated)
                                         nativeChatStore.setAuthenticated(authenticated)
+                                        nativeNotesStore.setAuthenticated(authenticated)
+                                        studyDeckStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -385,6 +424,7 @@ public struct RootShellView: View {
                                             activeDiffViewerRequest = nil
                                             activeRouteHandoffQR = nil
                                             showingOnDeviceSummary = false
+                                            activeFlashcardStudyRequest = nil
                                             diffViewerStore.clearAll()
                                         } else if fastPathRouter.shouldShowNativeSurface {
                                             Task { @MainActor in
@@ -498,6 +538,7 @@ public struct RootShellView: View {
                             router: fastPathRouter,
                             homeStore: nativeHomeStore,
                             chatStore: nativeChatStore,
+                            notesStore: nativeNotesStore,
                             profile: activeProfile,
                             isMultiWindowSupported: isMultiWindowSupported,
                             onOpenWebRoute: { hashRoute, reason in
@@ -527,6 +568,14 @@ public struct RootShellView: View {
                             },
                             onOpenVoiceMode: {
                                 openVoiceModeOverlay(for: activeProfile, triggerWebStart: !chromeStore.voice.voice.active)
+                            },
+                            onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
+                                openFlashcardStudyIfUnlocked(
+                                    vaultID: vaultID,
+                                    vaultName: vaultName,
+                                    hostID: hostID,
+                                    focusPath: focusPath
+                                )
                             },
                             onShareRouteQR: { payload, serverName, badge in
                                 openRouteHandoffQRIfUnlocked(
@@ -749,6 +798,26 @@ public struct RootShellView: View {
                 notesStore: offlineNotesStore,
                 appLock: appLock,
                 profile: activeProfile,
+                onOpenInWebView: { hashRoute in
+                    guard let profile = activeProfile else { return }
+                    let context = deepLinkContext(for: profile)
+                    if let resolved = DeepLinkRouter.resolve(rawRoute: hashRoute, context: context) {
+                        dispatchResolvedRoute(
+                            resolved,
+                            profile: profile,
+                            actionOverride: nil,
+                            notificationTag: nil
+                        )
+                    }
+                },
+                onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
+                    openFlashcardStudyIfUnlocked(
+                        vaultID: vaultID,
+                        vaultName: vaultName,
+                        hostID: hostID,
+                        focusPath: focusPath
+                    )
+                },
                 onDismiss: {
                     showingOfflineReader = false
                 }
@@ -858,6 +927,14 @@ public struct RootShellView: View {
                 onOpenDiffViewer: { diffReq in
                     openDiffViewerIfUnlocked(diffReq)
                 },
+                onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
+                    openFlashcardStudyIfUnlocked(
+                        vaultID: vaultID,
+                        vaultName: vaultName,
+                        hostID: hostID,
+                        focusPath: focusPath
+                    )
+                },
                 onInboxWebEvent: { payload in
                     inboxEventCommand = WebAttentionInboxEventCommand(payload: payload)
                     if let approvalID = payload.approvalId, payload.kind == .approvalResolved {
@@ -942,6 +1019,48 @@ public struct RootShellView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: flashcardStudyBinding, onDismiss: {
+            studyDeckStore.clearAll()
+            offlineNotesStore.refresh(for: activeProfile)
+            promotePendingNextSheetIfAllowed()
+        }) { studyReq in
+            NativeFlashcardStudyView(
+                deckStore: studyDeckStore,
+                appLock: appLock,
+                profile: activeProfile,
+                vaultID: studyReq.vaultID,
+                vaultName: studyReq.vaultName,
+                hostID: studyReq.hostID,
+                focusPath: studyReq.focusPath,
+                onOpenNoteInReader: { vaultID, vaultName, hostID, path in
+                    guard fastPathRouter.isFastPathEnabled else { return }
+                    fastPathRouter.selectNativeTarget(.notesVault(
+                        vaultID: vaultID,
+                        hostID: hostID,
+                        name: vaultName,
+                        initialNotePath: path
+                    ))
+                },
+                onOpenInWebView: { hashRoute in
+                    guard let profile = activeProfile else { return }
+                    let context = deepLinkContext(for: profile)
+                    if let resolved = DeepLinkRouter.resolve(rawRoute: hashRoute, context: context) {
+                        dispatchResolvedRoute(
+                            resolved,
+                            profile: profile,
+                            actionOverride: nil,
+                            notificationTag: nil
+                        )
+                    }
+                },
+                onDismiss: {
+                    activeFlashcardStudyRequest = nil
+                    studyDeckStore.clearAll()
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .onOpenURL { url in
             handleDeepLink(url)
         }
@@ -977,6 +1096,8 @@ public struct RootShellView: View {
             fastPathRouter.setLocked(newLocked)
             nativeHomeStore.setLocked(newLocked)
             nativeChatStore.setLocked(newLocked)
+            nativeNotesStore.setLocked(newLocked)
+            studyDeckStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1029,6 +1150,7 @@ public struct RootShellView: View {
             if !enabled {
                 nativeHomeStore.clearAll()
                 nativeChatStore.clearAll()
+                nativeNotesStore.clearAll()
             } else if let profile = activeProfile, !appLock.isLocked {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
@@ -1048,6 +1170,8 @@ public struct RootShellView: View {
                 fastPathRouter.handleServerSwitched()
                 nativeHomeStore.handleServerSwitched()
                 nativeChatStore.handleServerSwitched()
+                nativeNotesStore.handleServerSwitched()
+                studyDeckStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1089,6 +1213,8 @@ public struct RootShellView: View {
                 fastPathRouter.handleServerDeleted(remainingEmpty: true)
                 nativeHomeStore.handleServerDeleted()
                 nativeChatStore.handleServerDeleted()
+                nativeNotesStore.handleServerDeleted()
+                studyDeckStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -1198,10 +1324,19 @@ public struct RootShellView: View {
             fastPathRouter.setLocked(appLock.isLocked)
             nativeHomeStore.setLocked(appLock.isLocked)
             nativeChatStore.setLocked(appLock.isLocked)
+            nativeNotesStore.setLocked(appLock.isLocked)
+            studyDeckStore.setLocked(appLock.isLocked)
             nativeHomeStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             nativeChatStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            nativeNotesStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            studyDeckStore.onUnauthorized = {
+                activeFlashcardStudyRequest = nil
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             KeepAwakeManager.shared.setLocked(appLock.isLocked)
@@ -1396,6 +1531,17 @@ public struct RootShellView: View {
                         state: chromeStore.dock,
                         isDarkSurface: isDarkSurfaceActive,
                         onSelectTab: { tab in
+                            if tab == .notes,
+                               fastPathRouter.isFastPathEnabled,
+                               AppLockPolicy.allowsNativeNotesPresentation(isLocked: appLock.isLocked),
+                               let firstVault = nativeHomeStore.vaults.first {
+                                fastPathRouter.selectNativeTarget(.notesVault(
+                                    vaultID: firstVault.vaultID,
+                                    hostID: firstVault.hostID,
+                                    name: firstVault.name
+                                ))
+                                return
+                            }
                             guard let action = chromeStore.dock.actionForTabTap(tab) else { return }
                             chromeActionCommand = WebChromeActionCommand(payload: action)
                         },
@@ -1534,6 +1680,7 @@ public struct RootShellView: View {
             || activeDiffViewerRequest != nil
             || activeRouteHandoffQR != nil
             || showingOnDeviceSummary
+            || activeFlashcardStudyRequest != nil
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -1558,7 +1705,9 @@ public struct RootShellView: View {
         activeDiffViewerRequest = nil
         activeRouteHandoffQR = nil
         showingOnDeviceSummary = false
+        activeFlashcardStudyRequest = nil
         diffViewerStore.clearAll()
+        studyDeckStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -1603,6 +1752,8 @@ public struct RootShellView: View {
         case .routeHandoffQR(let req) where activeRouteHandoffQR?.payload == req.payload:
             return
         case .onDeviceSummary where showingOnDeviceSummary:
+            return
+        case .flashcardStudy(let req) where activeFlashcardStudyRequest?.vaultID == req.vaultID && activeFlashcardStudyRequest?.focusPath == req.focusPath:
             return
         default:
             break
@@ -1676,7 +1827,27 @@ public struct RootShellView: View {
         case .onDeviceSummary:
             guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appLock.isLocked) else { return }
             showingOnDeviceSummary = true
+        case .flashcardStudy(let req):
+            guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeFlashcardStudyRequest = req
         }
+    }
+
+    private func openFlashcardStudyIfUnlocked(
+        vaultID: String?,
+        vaultName: String,
+        hostID: String?,
+        focusPath: String?
+    ) {
+        guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.flashcardStudy(FlashcardStudyRequest(
+            vaultID: vaultID,
+            vaultName: vaultName,
+            hostID: hostID,
+            focusPath: focusPath
+        )))
     }
 
     private func openRouteHandoffQRIfUnlocked(
@@ -1894,7 +2065,7 @@ public struct RootShellView: View {
                 matchesTarget = payload.kind == .session && sid == payload.sessionId && hid == payload.hostId
             case .plannerChat(let cid, let hid, _, _, _):
                 matchesTarget = payload.kind == .plannerChat && cid == payload.sessionId && hid == payload.hostId
-            case .conversation:
+            case .conversation, .notesVault:
                 matchesTarget = false
             }
             if matchesTarget {

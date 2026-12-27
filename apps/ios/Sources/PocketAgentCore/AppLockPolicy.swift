@@ -251,6 +251,24 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Native online + offline Notes Browser & Reader (`PA-396`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsNativeNotesPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Notes API calls (tree, read, task toggle, quick capture) are strictly
+    /// refused while App Lock is active (PA-396).
+    public static func allowsNativeNotesNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// 120 Hz Knowledge Studio Flashcard Study Mode (`PA-396`) must stay hidden and
+    /// wiped from memory while App Lock is active.
+    public static func allowsFlashcardStudyPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

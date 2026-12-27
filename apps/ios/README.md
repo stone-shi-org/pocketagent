@@ -65,7 +65,8 @@ apps/ios/
 │   │                             #   FastPathRouter, NativeFleetClient, NativeHomeStore,
 │   │                             #   NativeChatClient, NativeChatStore, MTLSChallengeHandler,
 │   │                             #   ClientIdentityStore, ICloudProfileSync, HostColorTag,
-│   │                             #   RouteHandoffQR, NativePromptQueueStore, OnDeviceSummaryPolicy
+│   │                             #   RouteHandoffQR, NativePromptQueueStore, OnDeviceSummaryPolicy,
+│   │                             #   NativeNotesClient, NativeStudyDeckStore
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -82,6 +83,7 @@ apps/ios/
 │   │   │                         #   TerminalMacroBarView, NativeDiffViewerView,
 │   │   │                         #   NativeHomeView, NativeChatView, ICloudProfileSyncManager,
 │   │   │                         #   HostColorBadgeView, RouteHandoffQRView, OnDeviceSummaryService,
+│   │   │                         #   NativeNotesBrowserView, NativeNoteReaderView, NativeFlashcardStudyView,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
@@ -105,10 +107,15 @@ apps/ios/
                                   #   TerminalMacroStoreTests, NativeFastPathTests,
                                   #   MTLSChallengePolicyTests, ICloudProfileSyncTests,
                                   #   HostColorTagTests, RouteHandoffQRTests,
-                                  #   NativePromptQueueStoreTests, OnDeviceSummaryPolicyTests, ...)
+                                  #   NativePromptQueueStoreTests, OnDeviceSummaryPolicyTests,
+                                  #   NativeNotesClientTests, NativeStudyDeckStoreTests, ...)
 ```
 
 ### Key shell behaviors
+
+- **Online + offline Native Fast-Path Notes Reader & 120 Hz Knowledge Studio Flashcards (PA-396, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Native Notes Reader (`NativeNotesClient.swift`, `NativeNotesBrowserView.swift`, `NativeNoteReaderView.swift`):** Accessible from `NativeHomeView`'s Notes Vaults section and Fast-Path bottom dock (`Home | Notes | Study`), reusing existing `/api/notes/vaults`, `/tree`, `/index/notes`, `/note`, `/tasks/toggle`, `/capture`, and `/search` endpoints (zero new backend endpoints) with automatic `OfflineNotesCache` fallback when offline. Features an adaptive folder tree, instant search, light-mode Markdown reader (YAML frontmatter pills, aligned GFM tables, dark `#0B0E13` syntax-tinted code cards with 1-tap Copy, foldable Obsidian callouts, native Obsidian wikilink navigation, live tappable `- [ ]` checkboxes with `baseVersion` 409 conflict auto-reload), Quick Append Bullet / dictation / voice memo bar (online capture or `OfflineCaptureQueueStore` offline), and persistent 1-tap **Full Editor / Ink** handoff into the exact note in the pre-warmed `WKWebView`. Strictly obeys the `.obsidian/` no-write/read-only invariant, persists to disk ONLY when PA-352's opt-in **Cache Recent Notes Offline** toggle is enabled, and wipes memory immediately on App Lock, logout, server switch, or deletion.
+  - **120 Hz Swipeable Flashcard & Study Deck (`NativeStudyDeckStore.swift`, `NativeFlashcardStudyView.swift`):** Launchable from `NativeNotesBrowserView`, `NativeNoteReaderView`, `AttentionInboxView` (*Due Reviews*), and upgraded `OfflineReaderView` (which now shares `NativeNoteMarkdownView` and 1-tap Full Editor handoff). Loads due Knowledge Studio lessons (`GET .../learning/status` + cached metadata) into a 120 Hz swipeable 3D-flip card stack with subtle haptics, progress bar, and explicit **Again / Hard / Good / Easy** buttons; syncs immediately via `PATCH .../learning/mastery` when online or queues into `OfflineStudySyncQueue` when offline (handling `409 version_conflict` with explicit user confirmation).
 
 - **Dogfooding UI overlap polish, native Prompt Queue & draft recovery, per-host safety color badges, zero-secret route QR handoff & opt-in iOS 26+ Apple Intelligence summaries (PA-397, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Overlap-free `< Native Home` bar & automated `x86sim-qa.mjs check-overlaps`:** Dedicated 38 pt `nativeReturnHeaderBar` above `WebShellView` eliminates iPad/iPhone collisions with web `.tab-bar`, `.topbar`, and detached `.floating-sidebar-panel`; `x86sim-qa.mjs` adds `webChromeBounds` and AABB `check-overlaps` (`--self-test` + live `ax_inspect` & JSON inputs).

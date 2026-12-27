@@ -1321,6 +1321,8 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
                 conversationID: conversationID,
                 cookieHeader: cookieHeader
             )
+        case .notesVault:
+            throw NativeChatError.notConfigured
         }
         guard let request else {
             throw NativeChatError.notConfigured
@@ -1623,7 +1625,7 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         case .codingSession(let sessionID, _, _, _, _, _, _):
             kind = "session"
             id = sessionID
-        case .conversation:
+        case .conversation, .notesVault:
             return
         }
         guard let req = NativeFleetRequestBuilder.markChatReadRequest(

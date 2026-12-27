@@ -63,6 +63,12 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
         agentDisplayName: String,
         cwd: String?
     )
+    case notesVault(
+        vaultID: String,
+        hostID: String?,
+        name: String,
+        initialNotePath: String? = nil
+    )
 
     public var id: String {
         switch self {
@@ -72,6 +78,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
             return "session:\(hostID ?? "local"):\(sessionID)"
         case .conversation(let conversationID, let hostID, _, _, _):
             return "conv:\(hostID ?? "local"):\(conversationID)"
+        case .notesVault(let vaultID, let hostID, _, _):
+            return "vault:\(hostID ?? "local"):\(vaultID)"
         }
     }
 
@@ -79,7 +87,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
         switch self {
         case .plannerChat(_, let hostID, _, _, _),
              .codingSession(_, let hostID, _, _, _, _, _),
-             .conversation(_, let hostID, _, _, _):
+             .conversation(_, let hostID, _, _, _),
+             .notesVault(_, let hostID, _, _):
             return hostID
         }
     }
@@ -97,6 +106,9 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
         case .conversation(_, _, let title, let agentDisplayName, _):
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? agentDisplayName : trimmed
+        case .notesVault(_, _, let name, _):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Notes Vault" : trimmed
         }
     }
 
@@ -112,6 +124,8 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
         case .conversation(_, let hostID, _, let agentDisplayName, _):
             let base = "\(agentDisplayName) · Transcript"
             return hostID.map { "\($0) · \(base)" } ?? base
+        case .notesVault(_, let hostID, _, _):
+            return hostID.map { "\($0) · Notes Vault" } ?? "Notes Vault"
         }
     }
 
@@ -124,6 +138,15 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
             return FastPathRouteBuilder.sessionHash(sessionID: sessionID, hostID: hostID)
         case .conversation(let conversationID, let hostID, _, _, _):
             return FastPathRouteBuilder.conversationHash(conversationID: conversationID, hostID: hostID)
+        case .notesVault(let vaultID, let hostID, _, let initialNotePath):
+            if let initialNotePath, !initialNotePath.isEmpty {
+                return FastPathRouteBuilder.notesDocumentHash(
+                    vaultID: vaultID,
+                    notePath: initialNotePath,
+                    hostID: hostID
+                )
+            }
+            return FastPathRouteBuilder.notesVaultHash(vaultID: vaultID, hostID: hostID)
         }
     }
 
@@ -149,7 +172,7 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
                 kind: .plannerChat,
                 initialTab: .artifacts
             )
-        case .conversation:
+        case .conversation, .notesVault:
             return nil
         }
     }
@@ -161,6 +184,11 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
 
     public var isPlannerChat: Bool {
         if case .plannerChat = self { return true }
+        return false
+    }
+
+    public var isNotesVault: Bool {
+        if case .notesVault = self { return true }
         return false
     }
 }
@@ -194,6 +222,18 @@ public enum FastPathRouteBuilder {
         let leaf = "notes/\(encodeSegment(vaultID))"
         guard let safeHost = sanitizeSegment(hostID) else { return "#/\(leaf)" }
         return "#/h/\(encodeSegment(safeHost))/\(leaf)"
+    }
+
+    public static func notesDocumentHash(
+        vaultID: String,
+        notePath: String,
+        hostID: String? = nil
+    ) -> String {
+        AttentionInboxRequestBuilder.buildNoteHashRoute(
+            vaultID: vaultID,
+            notePath: notePath,
+            hostID: hostID
+        )
     }
 
     public static func composeHash(cwd: String? = nil, hostID: String? = nil) -> String {

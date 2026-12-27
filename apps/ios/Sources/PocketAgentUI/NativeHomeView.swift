@@ -18,6 +18,8 @@ public struct NativeHomeView: View {
     @ObservedObject public var router: FastPathRouter
     @ObservedObject public var homeStore: NativeHomeStore
     @ObservedObject public var chatStore: NativeChatStore
+    @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
 
     public let profile: ServerProfile
     public let isMultiWindowSupported: Bool
@@ -29,6 +31,7 @@ public struct NativeHomeView: View {
     public let onOpenAttentionInbox: () -> Void
     public let onOpenCommandPalette: () -> Void
     public let onOpenVoiceMode: () -> Void
+    public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -42,6 +45,7 @@ public struct NativeHomeView: View {
         router: FastPathRouter,
         homeStore: NativeHomeStore,
         chatStore: NativeChatStore,
+        notesStore: NativeNotesBrowserStore,
         profile: ServerProfile,
         isMultiWindowSupported: Bool,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
@@ -52,6 +56,7 @@ public struct NativeHomeView: View {
         onOpenAttentionInbox: @escaping () -> Void,
         onOpenCommandPalette: @escaping () -> Void,
         onOpenVoiceMode: @escaping () -> Void,
+        onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void = { _, _, _, _ in },
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
     ) {
         self.profileStore = profileStore
@@ -59,6 +64,7 @@ public struct NativeHomeView: View {
         self.router = router
         self.homeStore = homeStore
         self.chatStore = chatStore
+        self.notesStore = notesStore
         self.profile = profile
         self.isMultiWindowSupported = isMultiWindowSupported
         self.onOpenWebRoute = onOpenWebRoute
@@ -69,6 +75,7 @@ public struct NativeHomeView: View {
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenVoiceMode = onOpenVoiceMode
+        self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onShareRouteQR = onShareRouteQR
     }
 
@@ -195,7 +202,7 @@ public struct NativeHomeView: View {
                 pocketAgentsSection
             }
 
-            if !homeStore.filteredVaults.isEmpty {
+            if !effectiveVaults.isEmpty {
                 notesVaultsSection
             }
 
@@ -237,6 +244,11 @@ public struct NativeHomeView: View {
         )
         .navigationTitle(profile.name)
         .navigationBarTitleDisplayMode(.large)
+        .safeAreaInset(edge: .bottom) {
+            if !appLock.isLocked && !effectiveVaults.isEmpty {
+                fastPathBottomDockBar
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
@@ -984,39 +996,152 @@ public struct NativeHomeView: View {
         }
     }
 
+    private var effectiveVaults: [FleetVaultItem] {
+        if !homeStore.filteredVaults.isEmpty {
+            return homeStore.filteredVaults
+        }
+        guard offlineNotesStore.isEnabled, !appLock.isLocked else { return [] }
+        let q = homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var seen: Set<String> = []
+        var offlineVaults: [FleetVaultItem] = []
+        for note in offlineNotesStore.cachedNotes {
+            let key = "\(note.hostId ?? "local"):\(note.vaultId)"
+            guard seen.insert(key).inserted else { continue }
+            let name = (note.vaultName?.isEmpty == false) ? note.vaultName! : note.vaultId
+            if !q.isEmpty && !name.lowercased().contains(q) { continue }
+            offlineVaults.append(FleetVaultItem(
+                vaultID: note.vaultId,
+                name: name,
+                hostID: note.hostId,
+                pinned: false
+            ))
+        }
+        return offlineVaults
+    }
+
+    private var fastPathBottomDockBar: some View {
+        let isNotesActive = router.selectedTarget?.isNotesVault == true
+        return HStack(spacing: 2) {
+            Button {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                router.selectNativeTarget(nil)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isNotesActive ? "house" : "house.fill")
+                    Text("Home")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isNotesActive ? PocketTheme.textDim : PocketTheme.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    isNotesActive ? Color.clear : PocketTheme.accent.opacity(0.12),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("nativeHome.dock.homeButton")
+
+            Button {
+                guard let firstVault = effectiveVaults.first else { return }
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                router.selectNativeTarget(.notesVault(
+                    vaultID: firstVault.vaultID,
+                    hostID: firstVault.hostID,
+                    name: firstVault.name
+                ))
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isNotesActive ? "book.closed.fill" : "book.closed")
+                    Text("Notes")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isNotesActive ? PocketTheme.accent : PocketTheme.textDim)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    isNotesActive ? PocketTheme.accent.opacity(0.12) : Color.clear,
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("nativeHome.dock.notesButton")
+
+            Button {
+                guard let firstVault = effectiveVaults.first else { return }
+                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                onStartFlashcardStudy(firstVault.vaultID, firstVault.name, firstVault.hostID, nil)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "rectangle.stack.fill")
+                    Text("Study")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PocketTheme.textDim)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("nativeHome.dock.studyButton")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .pocketGlassSurface(in: Capsule(), interactive: true, isDarkSurface: false)
+        .padding(.bottom, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nativeHome.fastPathDock")
+    }
+
     private var notesVaultsSection: some View {
         Section {
-            ForEach(homeStore.filteredVaults) { vault in
-                Button {
-                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                    onOpenWebRoute(vault.hashRoute, .notes)
-                } label: {
+            ForEach(effectiveVaults) { vault in
+                let target = FastPathTargetSelection.notesVault(
+                    vaultID: vault.vaultID,
+                    hostID: vault.hostID,
+                    name: vault.name
+                )
+                let isSelected = router.selectedTarget?.id == target.id
+                let primaryColor: Color = isSelected ? .white : PocketTheme.text
+                let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
+
+                NavigationLink(value: target) {
                     HStack(spacing: 10) {
                         Image(systemName: "book.closed.fill")
                             .font(.subheadline)
-                            .foregroundStyle(PocketTheme.accent)
+                            .foregroundStyle(isSelected ? .white : PocketTheme.accent)
                             .frame(width: 18)
                         Text(vault.name)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PocketTheme.text)
+                            .foregroundStyle(primaryColor)
                             .lineLimit(1)
                         Spacer()
-                        Text("Notes")
-                            .font(.caption2)
-                            .foregroundStyle(PocketTheme.textDim)
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.caption)
-                            .foregroundStyle(PocketTheme.textDim)
+                        Text("Reader")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(secondaryColor)
                     }
                     .padding(.vertical, 2)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .contextMenu {
+                    Button {
+                        router.selectNativeTarget(target)
+                    } label: {
+                        Label("Open Native Notes Reader", systemImage: "book.pages")
+                    }
+                    Button {
+                        onStartFlashcardStudy(vault.vaultID, vault.name, vault.hostID, nil)
+                    } label: {
+                        Label("Flashcard Study Mode", systemImage: "rectangle.stack.fill")
+                    }
                     Button {
                         onOpenWebRoute(vault.hashRoute, .notes)
                     } label: {
-                        Label("Open in Pre-Warmed WebView", systemImage: "book.closed")
+                        Label("Open Full Editor / Ink", systemImage: "pencil.and.scribble")
                     }
                     if isMultiWindowSupported {
                         Button {
@@ -1165,21 +1290,40 @@ public struct NativeHomeView: View {
     @ViewBuilder
     private var detailColumn: some View {
         if let target = router.selectedTarget, !appLock.isLocked {
-            NativeChatView(
-                chatStore: chatStore,
-                appLock: appLock,
-                profile: profile,
-                target: target,
-                onOpenFullWebView: { hashRoute in
-                    onOpenWebRoute(hashRoute, .fullWebView)
-                },
-                onOpenDiffViewer: { diffReq in
-                    onOpenDiffViewer(diffReq)
-                },
-                onOpenVoiceMode: onOpenVoiceMode,
-                onShareRouteQR: onShareRouteQR
-            )
-            .id(target.id)
+            switch target {
+            case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
+                NativeNotesBrowserView(
+                    notesStore: notesStore,
+                    appLock: appLock,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: name,
+                    hostID: hostID,
+                    initialNotePath: initialNotePath,
+                    onOpenFullWebView: { hashRoute in
+                        onOpenWebRoute(hashRoute, .notes)
+                    },
+                    onStartFlashcardStudy: onStartFlashcardStudy,
+                    onShareRouteQR: onShareRouteQR
+                )
+                .id(target.id)
+            case .plannerChat, .codingSession, .conversation:
+                NativeChatView(
+                    chatStore: chatStore,
+                    appLock: appLock,
+                    profile: profile,
+                    target: target,
+                    onOpenFullWebView: { hashRoute in
+                        onOpenWebRoute(hashRoute, .fullWebView)
+                    },
+                    onOpenDiffViewer: { diffReq in
+                        onOpenDiffViewer(diffReq)
+                    },
+                    onOpenVoiceMode: onOpenVoiceMode,
+                    onShareRouteQR: onShareRouteQR
+                )
+                .id(target.id)
+            }
         } else {
             detailPlaceholder
         }

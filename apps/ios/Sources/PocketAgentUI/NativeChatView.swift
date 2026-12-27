@@ -75,7 +75,7 @@ public struct NativeChatView: View {
         switch target {
         case .plannerChat(_, _, _, _, let skip): return skip
         case .codingSession(_, _, _, _, _, _, let skip): return skip
-        case .conversation: return false
+        case .conversation, .notesVault: return false
         }
     }
 

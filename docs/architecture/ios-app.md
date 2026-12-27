@@ -770,6 +770,33 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     error logs (ANSI-stripped, tail-preserving), multi-file Git diffs, and offline/voice notes — strictly memory-only,
     gated by `AppLockPolicy.allowsOnDeviceSummary`, wiped on lock/logout/switch, and never auto-sending or executing
     actions.
+- **Online + offline Native Fast-Path Notes Reader & 120 Hz Knowledge Studio Flashcards (PA-396, `FreeDev` / `FreeRelease` / `PaidRelease`, zero new backend endpoints):**
+  - **Native Notes Reader (`NativeNotesClient.swift`, `NativeNotesBrowserView.swift`, `NativeNoteReaderView.swift`):**
+    Accessible from `NativeHomeView`'s Notes Vaults section, Fast-Path bottom dock (`Home | Notes | Study`), and
+    `NativeBottomDockView`'s Notes tab in Fast-Path mode. Reuses existing cookie-authenticated standalone and Hub
+    endpoints (`GET [/h/<hostId>]/api/notes/vaults`, `GET .../tree`, `GET .../index/notes`, `GET .../note`,
+    `POST .../tasks/toggle`, `POST .../capture`, `POST .../search`) via `OriginGuard` + `SameOriginRedirectDelegate`
+    and falls back cleanly to PA-352's `OfflineNotesCache` when offline. Provides an adaptive folder tree (side-by-side
+    collapsible 264 pt tree on wide iPad layouts `>= 620 pt`; crisp single-pane tree ↔ reader switcher on compact iPhone
+    and narrow iPad portrait), instant local + online search, light-mode rich Markdown (`NativeNoteMarkdownView` shared
+    with upgraded `OfflineReaderView`: YAML frontmatter pills, headings with anchor slugs, aligned GFM pipe tables,
+    dark `#0B0E13` syntax-tinted code cards with 1-tap Copy, foldable Obsidian callouts, clickable wikilinks resolved
+    via `NativeWikilinkResolver` matching `wikilink-resolver.ts`, live tappable `- [ ]` checkboxes with `baseVersion`
+    HTTP `409` auto-reload & conflict banner), bottom Quick Append Bullet + dictation + voice memo bar (`POST .../capture`
+    online or `OfflineCaptureQueueStore` offline), and persistent 1-tap **Full Editor / Ink** handoff to the exact
+    `#/notes/<vaultId>/<path>` route in the pre-warmed `WKWebView`. Strictly enforces `NativeNotesPathPolicy`
+    (no reads or writes under `.obsidian/`, `.git/`, `.worktrees/`, `.annotations/`, `.pocketagent-notes/`, or traversal
+    paths) and writes to disk ONLY when PA-352's opt-in **Cache Recent Notes Offline** toggle is enabled.
+  - **120 Hz Swipeable Knowledge Studio Flashcard & Study Deck (`NativeStudyDeckStore.swift`, `NativeFlashcardStudyView.swift`, `AttentionInboxView.swift`, `OfflineReaderView.swift`):**
+    Launchable from `NativeNotesBrowserView`, `NativeNoteReaderView`, `NativeHomeView`'s Study dock button,
+    `AttentionInboxView` (*Due Reviews*), and `OfflineReaderView`. Fetches due lessons via
+    `GET [/h/<hostId>]/api/notes/vaults/:id/learning/status` (with lazy `GET .../note` body prefetch and `OfflineNotesCache`
+    fallback when offline), extracts front recall questions and back Markdown notes (`StudyFlashcardExtractor`), and
+    renders a 120 Hz swipeable 3D Y-axis flip card stack with depth preview, haptics, live progress bar, and explicit
+    **Again / Hard / Good / Easy** rating buttons (`StudyCardScheduler`, UTC Gregorian ISO intervals + `.again` session
+    requeue). Syncs mastery immediately via `PATCH [/h/<hostId>]/api/notes/vaults/:id/learning/mastery` when online,
+    queues into `OfflineStudySyncQueue` when offline (only when opt-in offline caching is enabled; zero disk writes when
+    OFF), and surfaces HTTP `409 version_conflict` with explicit user confirmation (**Reload Latest** or **Keep My Rating**).
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -811,6 +838,11 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   strictly denied while locked (`AppLockPolicy.allowsFastPathPresentation` / `allowsFastPathNetworkActivity` /
   `allowsFastPathApprovalDecision`) with immediate in-memory wipe of `FastPathRouter.selectedTarget`, `NativeHomeStore`,
   and `NativeChatStore` on lock, logout, server switch, or server deletion;
+  Native Notes Reader & Flashcard Study presentation and network activity are strictly denied while locked
+  (`AppLockPolicy.allowsNativeNotesPresentation` / `allowsNativeNotesNetworkActivity` /
+  `allowsFlashcardStudyPresentation`) with immediate in-memory wipe of `NativeNotesBrowserStore` and
+  `NativeStudyDeckStore` (tree, open notes, search results, quick-append draft, cards, and conflict state) on App Lock,
+  logout, server switch, or server deletion;
   non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
   unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `syncPiPStatus`, `setPiPMonitor(false)`,

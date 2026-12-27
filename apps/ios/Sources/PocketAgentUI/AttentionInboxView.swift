@@ -25,6 +25,7 @@ public struct AttentionInboxView: View {
     public let initialSection: AttentionInboxSection?
     public let onOpenRoute: (String) -> Void
     public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
+    public let onStartFlashcardStudy: ((String, String, String?, String?) -> Void)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
 
@@ -39,6 +40,7 @@ public struct AttentionInboxView: View {
         initialSection: AttentionInboxSection? = nil,
         onOpenRoute: @escaping (String) -> Void,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
+        onStartFlashcardStudy: ((String, String, String?, String?) -> Void)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
     ) {
@@ -49,6 +51,7 @@ public struct AttentionInboxView: View {
         self.initialSection = initialSection
         self.onOpenRoute = onOpenRoute
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
     }
@@ -557,12 +560,49 @@ public struct AttentionInboxView: View {
 
     private var dueReviewsSection: some View {
         Section {
+            if let first = inboxStore.dueReviews.first, let onStartFlashcardStudy {
+                Button {
+                    guard !appLock.isLocked else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onStartFlashcardStudy(first.vaultID, first.vaultName, first.hostID, nil)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "rectangle.stack.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(PocketTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Study \(inboxStore.dueReviews.count) Due Flashcard\(inboxStore.dueReviews.count == 1 ? "" : "s")")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PocketTheme.accent)
+                            Text("120 Hz swipeable recall deck · \(first.vaultName)")
+                                .font(.caption2)
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
+                        Spacer()
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(PocketTheme.accent)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pocketPointerEffect(.lift, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .disabled(appLock.isLocked)
+                .accessibilityIdentifier("inbox.studyFlashcardsButton")
+            }
+
             ForEach(inboxStore.dueReviews) { review in
                 Button {
                     guard !appLock.isLocked else { return }
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenRoute(review.route)
-                    onDismiss()
+                    if let onStartFlashcardStudy {
+                        onStartFlashcardStudy(review.vaultID, review.vaultName, review.hostID, review.path)
+                    } else {
+                        onOpenRoute(review.route)
+                        onDismiss()
+                    }
                 } label: {
                     HStack(spacing: 10) {
                         Text("L\(review.mastery)")
@@ -593,9 +633,20 @@ public struct AttentionInboxView: View {
 
                         Spacer()
 
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(PocketTheme.textDim)
+                        Button {
+                            guard !appLock.isLocked else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenRoute(review.route)
+                            onDismiss()
+                        } label: {
+                            Image(systemName: "safari")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PocketTheme.textDim)
+                                .padding(6)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open \(review.title) in WebView")
+                        .accessibilityIdentifier("inbox.reviewOpenWeb.\(review.path)")
                     }
                     .contentShape(Rectangle())
                 }
