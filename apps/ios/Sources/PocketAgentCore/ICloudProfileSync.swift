@@ -56,7 +56,8 @@ public enum ICloudSyncError: Error, Equatable, LocalizedError, Sendable {
 /// Strictly non-secret server profile record eligible for iCloud KVS sync.
 ///
 /// Zero-secret invariant: carries ONLY `id`, display `name`, normalized base `urlString`
-/// (never containing credentials, queries, or fragments), `kind`, and `updatedAtEpochMs`.
+/// (never containing credentials, queries, or fragments), `kind`, optional non-secret
+/// `colorTag` / `hostColorTags` (PA-397), and `updatedAtEpochMs`.
 /// Cookies, session IDs, auth tokens, APNs tokens, and mTLS client identities are
 /// NEVER represented in this schema.
 public struct SyncedServerProfileRecord: Codable, Equatable, Hashable, Sendable {
@@ -65,13 +66,17 @@ public struct SyncedServerProfileRecord: Codable, Equatable, Hashable, Sendable 
     public let urlString: String
     public let kind: ServerKind
     public let updatedAtEpochMs: Int64
+    public let colorTag: HostColorTag?
+    public let hostColorTags: [String: HostColorTag]?
 
     public init(
         id: UUID,
         name: String,
         urlString: String,
         kind: ServerKind = .unknown,
-        updatedAtEpochMs: Int64
+        updatedAtEpochMs: Int64,
+        colorTag: HostColorTag? = nil,
+        hostColorTags: [String: HostColorTag]? = nil
     ) throws {
         let normalizedURL: String
         do {
@@ -83,11 +88,23 @@ public struct SyncedServerProfileRecord: Codable, Equatable, Hashable, Sendable 
         if ICloudSyncSchemaGuard.containsSecretPattern(cleanName) {
             throw ICloudSyncError.forbiddenSecretDetected("profile.name")
         }
+        let cleanedHostTags: [String: HostColorTag]?
+        if let rawTags = hostColorTags, !rawTags.isEmpty {
+            let sanitized = HostColorTagValidator.sanitizeHostColorTags(rawTags)
+            guard sanitized.count == rawTags.count else {
+                throw ICloudSyncError.malformedPayload
+            }
+            cleanedHostTags = sanitized
+        } else {
+            cleanedHostTags = nil
+        }
         self.id = id
         self.name = cleanName
         self.urlString = normalizedURL
         self.kind = kind
         self.updatedAtEpochMs = max(0, updatedAtEpochMs)
+        self.colorTag = colorTag
+        self.hostColorTags = cleanedHostTags
     }
 
     public init(profile: ServerProfile) throws {
@@ -96,7 +113,9 @@ public struct SyncedServerProfileRecord: Codable, Equatable, Hashable, Sendable 
             name: profile.name,
             urlString: profile.urlString,
             kind: profile.kind,
-            updatedAtEpochMs: profile.updatedAtEpochMs
+            updatedAtEpochMs: profile.updatedAtEpochMs,
+            colorTag: profile.colorTag,
+            hostColorTags: profile.hostColorTags.isEmpty ? nil : profile.hostColorTags
         )
     }
 
@@ -110,7 +129,9 @@ public struct SyncedServerProfileRecord: Codable, Equatable, Hashable, Sendable 
             lastVersion: nil,
             lastConnectedAt: nil,
             createdAt: createdDate,
-            updatedAtEpochMs: updatedAtEpochMs
+            updatedAtEpochMs: updatedAtEpochMs,
+            colorTag: colorTag,
+            hostColorTags: hostColorTags ?? [:]
         )
     }
 
@@ -298,6 +319,8 @@ public enum ICloudSyncSchemaGuard {
         "urlString",
         "kind",
         "updatedAtEpochMs",
+        "colorTag",
+        "hostColorTags",
     ]
 
     public static let allowedMacroKeys: Set<String> = [
@@ -390,7 +413,9 @@ public enum ICloudSyncSchemaGuard {
                 name: profile.name,
                 urlString: profile.urlString,
                 kind: profile.kind,
-                updatedAtEpochMs: profile.updatedAtEpochMs
+                updatedAtEpochMs: profile.updatedAtEpochMs,
+                colorTag: profile.colorTag,
+                hostColorTags: profile.hostColorTags
             )
         }
         for macro in payload.macros {
@@ -444,7 +469,9 @@ public enum ICloudSyncSchemaGuard {
                 name: profile.name,
                 urlString: profile.urlString,
                 kind: profile.kind,
-                updatedAtEpochMs: profile.updatedAtEpochMs
+                updatedAtEpochMs: profile.updatedAtEpochMs,
+                colorTag: profile.colorTag,
+                hostColorTags: profile.hostColorTags
             )
             cleanProfiles.append(validated)
         }
@@ -485,6 +512,18 @@ public enum ICloudSyncSchemaGuard {
             for entry in profiles {
                 try validateDictionaryKeys(entry, allowed: allowedProfileKeys)
                 try scanValuesForSecrets(entry)
+                if let rawColorTag = entry["colorTag"] {
+                    guard let tagStr = rawColorTag as? String,
+                          HostColorTag(rawValue: tagStr) != nil else {
+                        throw ICloudSyncError.malformedPayload
+                    }
+                }
+                if let rawHostTags = entry["hostColorTags"] {
+                    guard let map = rawHostTags as? [String: Any] else {
+                        throw ICloudSyncError.malformedPayload
+                    }
+                    _ = try HostColorTagValidator.validateStrictRawMap(map)
+                }
             }
         } else if root["profiles"] != nil {
             throw ICloudSyncError.malformedPayload
@@ -663,7 +702,9 @@ public enum ICloudSyncMerger {
                 name: candidate.name,
                 urlString: candidate.urlString,
                 kind: candidate.kind,
-                updatedAtEpochMs: candidate.updatedAtEpochMs
+                updatedAtEpochMs: candidate.updatedAtEpochMs,
+                colorTag: candidate.colorTag,
+                hostColorTags: candidate.hostColorTags
             ) else {
                 continue
             }
@@ -1116,7 +1157,9 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
                         name: profile.name,
                         urlString: profile.urlString,
                         kind: profile.kind,
-                        updatedAtEpochMs: profile.updatedAtEpochMs
+                        updatedAtEpochMs: profile.updatedAtEpochMs,
+                        colorTag: profile.colorTag,
+                        hostColorTags: profile.hostColorTags.isEmpty ? nil : profile.hostColorTags
                     )
                 )
             } catch {
@@ -1198,7 +1241,9 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
                     lastVersion: nil,
                     lastConnectedAt: nil,
                     createdAt: profile.createdAt,
-                    updatedAtEpochMs: profile.updatedAtEpochMs
+                    updatedAtEpochMs: profile.updatedAtEpochMs,
+                    colorTag: profile.colorTag,
+                    hostColorTags: profile.hostColorTags
                 ) {
                     profile = rebound
                     if existingLocalID != record.id {
@@ -1219,7 +1264,9 @@ public final class ICloudProfileSyncEngine: @unchecked Sendable {
                     lastVersion: nil,
                     lastConnectedAt: nil,
                     createdAt: localSameURL.createdAt,
-                    updatedAtEpochMs: profile.updatedAtEpochMs
+                    updatedAtEpochMs: profile.updatedAtEpochMs,
+                    colorTag: profile.colorTag,
+                    hostColorTags: profile.hostColorTags
                 ) {
                     profile = rebound
                     nextAliases[localSameURL.id] = record.id

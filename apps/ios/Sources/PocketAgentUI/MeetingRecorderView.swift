@@ -13,6 +13,7 @@ import UIKit
 public struct MeetingRecorderView: View {
     @ObservedObject public var recorder: LongFormAudioRecorder
     @ObservedObject public var appLock: AppLockManager
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
     public let profile: ServerProfile?
     public let initialHostID: String?
     public let onDismiss: () -> Void
@@ -31,6 +32,7 @@ public struct MeetingRecorderView: View {
     @State private var confirmDiscardActive = false
     @State private var confirmDeleteSession: MeetingRecordingSession?
     @State private var exportItemURLs: [URL]?
+    @State private var showingSummarySheet = false
 
     public init(
         recorder: LongFormAudioRecorder = .shared,
@@ -110,6 +112,8 @@ public struct MeetingRecorderView: View {
             .onChange(of: appLock.isLocked) { _, locked in
                 if locked {
                     exportItemURLs = nil
+                    showingSummarySheet = false
+                    summaryManager.clearAll()
                     onDismiss()
                 }
             }
@@ -149,6 +153,22 @@ public struct MeetingRecorderView: View {
                 if let urls = exportItemURLs {
                     MeetingAudioExportSheet(urls: urls)
                 }
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { showingSummarySheet && !appLock.isLocked },
+                    set: { showingSummarySheet = appLock.isLocked ? false : $0 }
+                )
+            ) {
+                OnDeviceSummarySheet(
+                    manager: summaryManager,
+                    appLock: appLock,
+                    onDismiss: {
+                        showingSummarySheet = false
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
         }
     }
@@ -550,6 +570,31 @@ public struct MeetingRecorderView: View {
                 .buttonStyle(.bordered)
                 .disabled(isUploading || appLock.isLocked)
                 .accessibilityIdentifier("meetingRecorder.exportButton.\(session.id.uuidString)")
+
+                let stitchedLocalTranscript = session.chunks
+                    .compactMap { $0.transcriptText?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+                if summaryManager.shouldShowAction(isLocked: appLock.isLocked),
+                   stitchedLocalTranscript.count >= OnDeviceSummaryConfig.minInputChars {
+                    Button {
+                        guard summaryManager.summarize(
+                            rawText: stitchedLocalTranscript,
+                            kind: .voiceNote,
+                            sourceTitle: session.title,
+                            isLocked: appLock.isLocked
+                        ) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        showingSummarySheet = true
+                    } label: {
+                        Label("Summarize", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(PocketTheme.accent)
+                    .disabled(isUploading || appLock.isLocked)
+                    .accessibilityIdentifier("meetingRecorder.summarizeButton.\(session.id.uuidString)")
+                }
 
                 Spacer()
 

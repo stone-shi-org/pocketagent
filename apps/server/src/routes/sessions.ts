@@ -27,12 +27,20 @@ import { PiSession } from '../sessions/pi-session.js';
 import { CronServiceError } from '../cron/index.js';
 import { readSessionHistory } from '../sessions/history.js';
 import { readSessionGitDiff, SessionDiffError } from '../sessions/diff.js';
+import {
+  listSessionWorkspaceFiles,
+  listWorkspaceFiles,
+  readSessionWorkspaceFilePreview,
+  readWorkspaceFilePreview,
+  WorkspaceFileError,
+} from '../sessions/workspace-files.js';
 import type { HistoryWindowOptions } from '../transcript-search/chunker.js';
 import {
   listSessionArtifacts,
   resolveSessionArtifactFile,
 } from '../sessions/session-artifacts.js';
 import {
+  mimeTypeForSessionImage,
   resolveSessionAttachmentDownload,
   resolveSessionImagePath,
 } from '../sessions/session-files.js';
@@ -501,6 +509,101 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
 
   app.get('/api/workspaces', async () => ({ workspaces: await workspaces.list() }));
 
+  function mapWorkspaceFileError(reply: FastifyReply, err: unknown): FastifyReply | never {
+    if (err instanceof WorkspaceFileError) {
+      return reply
+        .code(err.statusCode)
+        .header('Cache-Control', 'no-store')
+        .send({ error: { code: err.code, message: err.message } });
+    }
+    if (err instanceof WorkspaceError) {
+      const status = err.code === 'forbidden' ? 403 : err.code === 'not_found' ? 404 : 400;
+      return reply
+        .code(status)
+        .header('Cache-Control', 'no-store')
+        .send({ error: { code: err.code, message: err.message } });
+    }
+    throw err;
+  }
+
+  function parseOptionalStrictInt(
+    raw: string | undefined,
+    fieldName: string,
+    reply: FastifyReply,
+  ): { ok: true; value: number | undefined } | { ok: false } {
+    if (raw === undefined) return { ok: true, value: undefined };
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return { ok: true, value: undefined };
+    if (!/^-?\d+$/.test(trimmed)) {
+      void reply
+        .code(400)
+        .header('Cache-Control', 'no-store')
+        .send({ error: { code: 'bad_request', message: `${fieldName} must be an integer.` } });
+      return { ok: false };
+    }
+    return { ok: true, value: Number.parseInt(trimmed, 10) };
+  }
+
+  /**
+   * PA-395: Read-only workspace directory listing for a registered project
+   * directory (`GET /api/workspaces/files?cwd=...&path=...`).
+   * Strictly browser cookie / bound Hub `pah_` auth only, `Cache-Control: no-store`,
+   * `resolveWorkspacePath` containment, skipping `.git/` & `node_modules/` by default.
+   */
+  app.get<{
+    Querystring: { cwd?: string; path?: string; recursive?: string; limit?: string };
+  }>('/api/workspaces/files', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Workspace files')) return;
+    const rawCwd = typeof request.query.cwd === 'string' ? request.query.cwd.trim() : '';
+    if (!rawCwd) {
+      return reply
+        .code(400)
+        .header('Cache-Control', 'no-store')
+        .send({ error: { code: 'bad_request', message: 'Missing required cwd query parameter.' } });
+    }
+    const parsedLimit = parseOptionalStrictInt(request.query.limit, 'limit', reply);
+    if (!parsedLimit.ok) return reply;
+    const recursive = request.query.recursive === '1' || request.query.recursive === 'true';
+    try {
+      const result = await listWorkspaceFiles({ workspaces }, rawCwd, {
+        ...(request.query.path !== undefined ? { relPath: request.query.path } : {}),
+        recursive,
+        ...(parsedLimit.value !== undefined ? { limit: parsedLimit.value } : {}),
+      });
+      return reply.header('Cache-Control', 'no-store').send(result);
+    } catch (err) {
+      return mapWorkspaceFileError(reply, err);
+    }
+  });
+
+  /**
+   * PA-395: Read-only bounded text preview (<= 256 KiB) for a file inside a
+   * registered workspace directory (`GET /api/workspaces/file?cwd=...&path=...`).
+   */
+  app.get<{
+    Querystring: { cwd?: string; path?: string; maxBytes?: string };
+  }>('/api/workspaces/file', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Workspace file preview')) return;
+    const rawCwd = typeof request.query.cwd === 'string' ? request.query.cwd.trim() : '';
+    if (!rawCwd) {
+      return reply
+        .code(400)
+        .header('Cache-Control', 'no-store')
+        .send({ error: { code: 'bad_request', message: 'Missing required cwd query parameter.' } });
+    }
+    const parsedMaxBytes = parseOptionalStrictInt(request.query.maxBytes, 'maxBytes', reply);
+    if (!parsedMaxBytes.ok) return reply;
+    try {
+      const result = await readWorkspaceFilePreview({ workspaces }, rawCwd, {
+        relPath: request.query.path ?? '',
+        ...(parsedMaxBytes.value !== undefined ? { maxBytes: parsedMaxBytes.value } : {}),
+      });
+      return reply.header('Cache-Control', 'no-store').send(result);
+    } catch (err) {
+      return mapWorkspaceFileError(reply, err);
+    }
+  });
+
   /**
    * Add a project folder.
    *
@@ -955,26 +1058,98 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 
-  app.get<{ Params: { id: string }; Querystring: { path?: string; download?: string } }>(
+  /**
+   * PA-395: Read-only directory listing for a session's workspace-contained
+   * working directory (`GET /api/sessions/:id/files`).
+   * Browser cookie / bound Hub `pah_` auth only, `Cache-Control: no-store`,
+   * skipping `.git/` and `node_modules/` by default.
+   */
+  app.get<{
+    Params: { id: string };
+    Querystring: { path?: string; recursive?: string; limit?: string };
+  }>('/api/sessions/:id/files', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Session workspace files')) return;
+    const parsedLimit = parseOptionalStrictInt(request.query.limit, 'limit', reply);
+    if (!parsedLimit.ok) return reply;
+    const recursive = request.query.recursive === '1' || request.query.recursive === 'true';
+    try {
+      const result = await listSessionWorkspaceFiles({ sessions, workspaces }, request.params.id, {
+        ...(request.query.path !== undefined ? { relPath: request.query.path } : {}),
+        recursive,
+        ...(parsedLimit.value !== undefined ? { limit: parsedLimit.value } : {}),
+      });
+      return reply.header('Cache-Control', 'no-store').send(result);
+    } catch (err) {
+      return mapWorkspaceFileError(reply, err);
+    }
+  });
+
+  app.get<{
+    Params: { id: string };
+    Querystring: {
+      path?: string;
+      download?: string;
+      mode?: string;
+      preview?: string;
+      format?: string;
+      maxBytes?: string;
+    };
+  }>(
     '/api/sessions/:id/file',
     async (request, reply) => {
-      const info = sessions.find(request.params.id);
-      if (!info) {
-        return reply
-          .code(404)
-          .send({ error: { code: 'not_found', message: 'No such session.' } });
+      if (refuseDisallowedPrincipal(request, reply, 'Session file preview')) return;
+
+      const requestedPath = request.query.path;
+      const forceTextPreview =
+        request.query.mode === 'text' ||
+        request.query.preview === '1' ||
+        request.query.preview === 'true' ||
+        request.query.format === 'json';
+
+      // Preserve inline image streaming (`<img>` transcript references & `download=1`)
+      // when an image extension is requested without explicit text preview mode.
+      const isImageRef =
+        !forceTextPreview &&
+        typeof requestedPath === 'string' &&
+        mimeTypeForSessionImage(requestedPath.trim()) !== null;
+
+      if (isImageRef) {
+        const info = sessions.find(request.params.id);
+        if (!info) {
+          return reply
+            .code(404)
+            .header('Cache-Control', 'no-store')
+            .send({ error: { code: 'not_found', message: 'No such session.' } });
+        }
+        const conversationId = info.agentSessionId ?? sessions.resumedConversationId(info.id);
+        const agyArtifactDir =
+          info.agent === 'agy' && conversationId
+            ? agyTranscripts.artifactDirFor(conversationId)
+            : null;
+        reply.header('Cache-Control', 'no-store');
+        return serveSessionImage(reply, {
+          requestedPath,
+          download: request.query.download,
+          cwd: info.cwd,
+          agyArtifactDir,
+        });
       }
-      const conversationId = info.agentSessionId ?? sessions.resumedConversationId(info.id);
-      const agyArtifactDir =
-        info.agent === 'agy' && conversationId
-          ? agyTranscripts.artifactDirFor(conversationId)
-          : null;
-      return serveSessionImage(reply, {
-        requestedPath: request.query.path,
-        download: request.query.download,
-        cwd: info.cwd,
-        agyArtifactDir,
-      });
+
+      const parsedMaxBytes = parseOptionalStrictInt(request.query.maxBytes, 'maxBytes', reply);
+      if (!parsedMaxBytes.ok) return reply;
+      try {
+        const result = await readSessionWorkspaceFilePreview(
+          { sessions, workspaces },
+          request.params.id,
+          {
+            relPath: requestedPath ?? '',
+            ...(parsedMaxBytes.value !== undefined ? { maxBytes: parsedMaxBytes.value } : {}),
+          },
+        );
+        return reply.header('Cache-Control', 'no-store').send(result);
+      } catch (err) {
+        return mapWorkspaceFileError(reply, err);
+      }
     },
   );
 

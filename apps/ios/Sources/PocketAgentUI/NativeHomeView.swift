@@ -18,17 +18,32 @@ public struct NativeHomeView: View {
     @ObservedObject public var router: FastPathRouter
     @ObservedObject public var homeStore: NativeHomeStore
     @ObservedObject public var chatStore: NativeChatStore
+    @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject public var terminalStore: NativeTerminalStore
+    @ObservedObject public var missionControlStore: NativeMissionControlStore
+    @ObservedObject public var usageStore: NativeUsageStore
+    @ObservedObject public var macroStore: TerminalMacroStore
+    @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
 
     public let profile: ServerProfile
     public let isMultiWindowSupported: Bool
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
+    public let onOpenOpsConsole: (NativeOpsConsoleTab, String?) -> Void
+    public let onOpenNewSession: (NativeSessionLaunchKind, String?, String?) -> Void
+    public let onOpenUsageDetail: () -> Void
+    public let onOpenMacroEditor: () -> Void
+    public let onSummarizeTerminalLog: ((String) -> Void)?
+    public let onShowToast: (NativeToastPayload) -> Void
     public let onOpenServerSwitcher: () -> Void
     public let onOpenQuickCapture: (String?) -> Void
     public let onOpenAttentionInbox: () -> Void
     public let onOpenCommandPalette: () -> Void
     public let onOpenVoiceMode: () -> Void
+    public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
+    public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var sessionPendingStop: FleetSessionItem?
@@ -41,32 +56,60 @@ public struct NativeHomeView: View {
         router: FastPathRouter,
         homeStore: NativeHomeStore,
         chatStore: NativeChatStore,
+        notesStore: NativeNotesBrowserStore,
+        terminalStore: NativeTerminalStore,
+        missionControlStore: NativeMissionControlStore,
+        usageStore: NativeUsageStore,
+        macroStore: TerminalMacroStore = .shared,
         profile: ServerProfile,
         isMultiWindowSupported: Bool,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void = { _ in },
+        onOpenOpsConsole: @escaping (NativeOpsConsoleTab, String?) -> Void = { _, _ in },
+        onOpenNewSession: @escaping (NativeSessionLaunchKind, String?, String?) -> Void = { _, _, _ in },
+        onOpenUsageDetail: @escaping () -> Void = {},
+        onOpenMacroEditor: @escaping () -> Void = {},
+        onSummarizeTerminalLog: ((String) -> Void)? = nil,
+        onShowToast: @escaping (NativeToastPayload) -> Void = { _ in },
         onOpenServerSwitcher: @escaping () -> Void,
         onOpenQuickCapture: @escaping (String?) -> Void,
         onOpenAttentionInbox: @escaping () -> Void,
         onOpenCommandPalette: @escaping () -> Void,
-        onOpenVoiceMode: @escaping () -> Void
+        onOpenVoiceMode: @escaping () -> Void,
+        onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void = { _, _, _, _ in },
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
     ) {
         self.profileStore = profileStore
         self.appLock = appLock
         self.router = router
         self.homeStore = homeStore
         self.chatStore = chatStore
+        self.notesStore = notesStore
+        self.terminalStore = terminalStore
+        self.missionControlStore = missionControlStore
+        self.usageStore = usageStore
+        self.macroStore = macroStore
         self.profile = profile
         self.isMultiWindowSupported = isMultiWindowSupported
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenOpsConsole = onOpenOpsConsole
+        self.onOpenNewSession = onOpenNewSession
+        self.onOpenUsageDetail = onOpenUsageDetail
+        self.onOpenMacroEditor = onOpenMacroEditor
+        self.onSummarizeTerminalLog = onSummarizeTerminalLog
+        self.onShowToast = onShowToast
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenQuickCapture = onOpenQuickCapture
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenVoiceMode = onOpenVoiceMode
+        self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onShareRouteQR = onShareRouteQR
     }
 
     private var selectionBinding: Binding<FastPathTargetSelection?> {
@@ -79,15 +122,39 @@ public struct NativeHomeView: View {
     }
 
     public var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebarList
-        } detail: {
-            detailColumn
+        Group {
+            if router.isShowingMissionControl
+                && AppLockPolicy.allowsMissionControlPresentation(isLocked: appLock.isLocked) {
+                NativeMissionControlView(
+                    missionStore: missionControlStore,
+                    appLock: appLock,
+                    profile: profile,
+                    knownHosts: homeStore.hosts,
+                    useNativeTerminal: router.shouldUseNativeTerminal,
+                    onBackToHome: {
+                        router.closeMissionControl()
+                    },
+                    onOpenNativeTarget: { target in
+                        router.selectNativeTarget(target)
+                    },
+                    onOpenWebRoute: onOpenWebRoute,
+                    onOpenDiffViewer: onOpenDiffViewer,
+                    onOpenNewSession: { kind, hostID in
+                        onOpenNewSession(kind, hostID ?? homeStore.selectedHostID, nil)
+                    }
+                )
+            } else {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebarList
+                } detail: {
+                    detailColumn
+                }
+                .navigationSplitViewStyle(.balanced)
+                .accessibilityIdentifier("nativeHome.splitView")
+            }
         }
-        .navigationSplitViewStyle(.balanced)
         .tint(PocketTheme.accent)
         .preferredColorScheme(.light)
-        .accessibilityIdentifier("nativeHome.splitView")
         .confirmationDialog(
             "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
             isPresented: Binding(
@@ -114,14 +181,17 @@ public struct NativeHomeView: View {
         .task(id: profile.id) {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
                 homeStore.clearAll()
+                usageStore.clearAll()
                 return
             }
             await homeStore.refresh(for: profile)
+            await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 sessionPendingStop = nil
                 expandedApprovalIDs.removeAll()
+                usageStore.clearAll()
             }
         }
     }
@@ -130,6 +200,32 @@ public struct NativeHomeView: View {
 
     private var sidebarList: some View {
         List(selection: selectionBinding) {
+            if let headerBadge = HostColorTagResolver.resolveBadge(
+                for: profile,
+                hostID: homeStore.selectedHostID,
+                hostLabel: homeStore.selectedHostLabel
+            ) {
+                Section {
+                    HStack(spacing: 8) {
+                        HostColorBadgePill(badge: headerBadge, compact: true)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .accessibilityIdentifier("nativeHome.headerColorBadge")
+                        Spacer(minLength: 4)
+                        Text(profile.origin?.host ?? profile.urlString)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(PocketTheme.textDim)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 2))
+                    .listRowBackground(Color.clear)
+                }
+            }
+
+            if !appLock.isLocked {
+                summaryHeaderSection
+            }
+
             if let error = homeStore.errorMessage, !homeStore.requiresWebLogin {
                 Section {
                     HStack(spacing: 10) {
@@ -170,7 +266,7 @@ public struct NativeHomeView: View {
                 pocketAgentsSection
             }
 
-            if !homeStore.filteredVaults.isEmpty {
+            if !effectiveVaults.isEmpty {
                 notesVaultsSection
             }
 
@@ -204,6 +300,7 @@ public struct NativeHomeView: View {
             guard !appLock.isLocked else { return }
             HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
             await homeStore.refresh(for: profile)
+            await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
         }
         .searchable(
             text: $homeStore.searchQuery,
@@ -212,6 +309,11 @@ public struct NativeHomeView: View {
         )
         .navigationTitle(profile.name)
         .navigationBarTitleDisplayMode(.large)
+        .safeAreaInset(edge: .bottom) {
+            if !appLock.isLocked {
+                fastPathBottomDockBar
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
@@ -226,14 +328,47 @@ public struct NativeHomeView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenNewSession(.codingSession, homeStore.selectedHostID, nil)
+                    } label: {
+                        Label("New Session", systemImage: "terminal")
+                    }
+                    .accessibilityIdentifier("nativeHome.newSessionButton")
+
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenNewSession(.pocketAgent, homeStore.selectedHostID, nil)
+                    } label: {
+                        Label("New Chat", systemImage: "sparkles")
+                    }
+                    .accessibilityIdentifier("nativeHome.newChatButton")
+
+                    Divider()
+
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenQuickCapture(homeStore.selectedHostID)
+                    } label: {
+                        Label("Quick Capture", systemImage: "square.and.pencil")
+                    }
+                    .accessibilityIdentifier("nativeHome.quickCaptureMenuItem")
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .foregroundStyle(PocketTheme.accent)
+                }
+                .accessibilityLabel("New Session or Chat")
+                .accessibilityIdentifier("nativeHome.newMenu")
+
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenQuickCapture(homeStore.selectedHostID)
+                    onOpenOpsConsole(.cron, homeStore.selectedHostID)
                 } label: {
-                    Image(systemName: "plus.circle")
+                    Image(systemName: "clock.badge.checkmark")
                 }
-                .accessibilityLabel("Quick Capture")
-                .accessibilityIdentifier("nativeHome.quickCaptureButton")
+                .accessibilityLabel("Cron, Webhooks and CI Ops Console")
+                .accessibilityIdentifier("nativeHome.opsConsoleButton")
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -260,6 +395,86 @@ public struct NativeHomeView: View {
             }
         }
         .accessibilityIdentifier("nativeHome.list")
+    }
+
+    // MARK: - Header Summary (Mission Control & 120 Hz Usage Rings)
+
+    private var summaryHeaderSection: some View {
+        let usageProviders = usageStore.renderableProviders(
+            forHostID: profile.kind == .hub ? homeStore.selectedHostID : nil
+        )
+        let runningSessionsCount = homeStore.sessions.filter { $0.isLive && $0.isBusy }.count
+            + homeStore.plannerChats.filter(\.isBusy).count
+        let approvalCount = homeStore.pendingApprovals.count
+
+        return Section {
+            VStack(spacing: 8) {
+                Button {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    router.openMissionControl()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "rectangle.3.group.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(PocketTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Agent Mission Control")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PocketTheme.text)
+                            Text(
+                                approvalCount > 0
+                                    ? "\(approvalCount) need you · \(runningSessionsCount) running"
+                                    : (runningSessionsCount > 0 ? "\(runningSessionsCount) running · Kanban board" : "Kanban board for live agents")
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(approvalCount > 0 ? PocketTheme.warn : PocketTheme.textDim)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if approvalCount > 0 {
+                            Text("\(approvalCount)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(PocketTheme.warn, in: Capsule())
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(approvalCount > 0 ? PocketTheme.warn.opacity(0.45) : PocketTheme.border, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("nativeHome.missionControlCard")
+
+                if AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked),
+                   !usageProviders.isEmpty {
+                    NativeUsageSummaryCard(
+                        providers: usageProviders,
+                        hostLabel: profile.kind == .hub ? homeStore.selectedHostLabel : nil,
+                        isLoading: usageStore.isLoading,
+                        onTapExpand: {
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenUsageDetail()
+                        }
+                    )
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .listRowBackground(Color.clear)
+        }
     }
 
     // MARK: - Sections
@@ -297,7 +512,13 @@ public struct NativeHomeView: View {
                             Text(item.subtitle)
                                 .font(.caption)
                                 .foregroundStyle(PocketTheme.textDim)
-                            if let host = item.hostLabel {
+                            if let badge = HostColorTagResolver.resolveBadge(
+                                for: profile,
+                                hostID: item.hostID,
+                                hostLabel: item.hostLabel
+                            ) {
+                                HostColorBadgePill(badge: badge, compact: true)
+                            } else if let host = item.hostLabel {
                                 Text("· \(host)")
                                     .font(.caption)
                                     .foregroundStyle(PocketTheme.textDim)
@@ -529,6 +750,13 @@ public struct NativeHomeView: View {
                                 Text(host.label)
                                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
                                     .foregroundStyle(host.enabled ? PocketTheme.text : PocketTheme.textDim)
+                                if let hostTag = profile.hostColorTags[host.id] {
+                                    HostColorBadgePill(
+                                        tag: hostTag,
+                                        label: hostTag.displayName,
+                                        compact: true
+                                    )
+                                }
                                 if host.isDefault {
                                     Text("Default")
                                         .font(.caption2.weight(.semibold))
@@ -573,6 +801,30 @@ public struct NativeHomeView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!host.enabled)
+                .contextMenu {
+                    Menu {
+                        Button {
+                            profileStore.setHostColorTag(nil, forHostID: host.id, onServerID: profile.id)
+                        } label: {
+                            Label(
+                                "None",
+                                systemImage: profile.hostColorTags[host.id] == nil ? "checkmark" : "nosign"
+                            )
+                        }
+                        ForEach(HostColorTag.allCases) { tag in
+                            Button {
+                                profileStore.setHostColorTag(tag, forHostID: host.id, onServerID: profile.id)
+                            } label: {
+                                Label(
+                                    tag.displayName,
+                                    systemImage: profile.hostColorTags[host.id] == tag ? "checkmark.circle.fill" : "circle.fill"
+                                )
+                            }
+                        }
+                    } label: {
+                        Label("Safety Color Tag", systemImage: "tag")
+                    }
+                }
                 .accessibilityIdentifier("nativeHome.host.\(host.id)")
             }
         } header: {
@@ -711,6 +963,19 @@ public struct NativeHomeView: View {
                         Label("View Diff", systemImage: "doc.text.magnifyingglass")
                     }
                 }
+                Button {
+                    onOpenFileBrowser(FileBrowserOpenRequest(
+                        source: .session(
+                            sessionID: session.sessionID,
+                            hostID: session.hostID,
+                            title: session.displayTitle,
+                            cwd: session.cwd.isEmpty ? nil : session.cwd,
+                            transport: .structured
+                        )
+                    ))
+                } label: {
+                    Label("Browse Files", systemImage: "folder")
+                }
                 Divider()
                 Button {
                     Task { await homeStore.togglePinSession(session, profile: profile) }
@@ -731,43 +996,66 @@ public struct NativeHomeView: View {
         }
     }
 
+    @ViewBuilder
     private func terminalShellRow(_ shell: FleetSessionItem) -> some View {
-        Button {
-            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-            onOpenWebRoute(shell.hashRoute, .terminal)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "terminal.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(shell.isLive ? PocketTheme.ok : PocketTheme.textDim)
-                    .frame(width: 18)
+        let nativeTarget = shell.nativeTerminalTarget
+        let useNative = router.shouldUseNativeTerminal && nativeTarget != nil
+        let isSelected = useNative && router.selectedTarget == nativeTarget
+        let primaryColor: Color = isSelected ? .white : PocketTheme.text
+        let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        if shell.pinned {
-                            Image(systemName: "pin.fill")
-                                .font(.caption2)
-                                .foregroundStyle(PocketTheme.accent)
-                        }
-                        Text(shell.displayTitle)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PocketTheme.text)
-                            .lineLimit(1)
+        let rowContent = HStack(spacing: 10) {
+            Image(systemName: "terminal.fill")
+                .font(.subheadline)
+                .foregroundStyle(isSelected ? .white : (shell.isLive ? PocketTheme.ok : PocketTheme.textDim))
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    if shell.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(isSelected ? .white : PocketTheme.accent)
                     }
-                    Text(shell.workspaceLabel.isEmpty ? "Terminal (WebView)" : "\(shell.workspaceLabel) · Terminal")
-                        .font(.caption)
-                        .foregroundStyle(PocketTheme.textDim)
+                    Text(shell.displayTitle)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(primaryColor)
                         .lineLimit(1)
                 }
-                Spacer()
+                Text(
+                    shell.workspaceLabel.isEmpty
+                        ? (useNative ? "Native Terminal" : "Terminal (WebView)")
+                        : "\(shell.workspaceLabel) · \(useNative ? "Native PTY" : "Terminal")"
+                )
+                .font(.caption)
+                .foregroundStyle(secondaryColor)
+                .lineLimit(1)
+            }
+            Spacer()
+            if !useNative {
                 Image(systemName: "arrow.up.right.square")
                     .font(.caption)
-                    .foregroundStyle(PocketTheme.textDim)
+                    .foregroundStyle(secondaryColor)
             }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+
+        Group {
+            if useNative, let nativeTarget {
+                NavigationLink(value: nativeTarget) {
+                    rowContent
+                }
+            } else {
+                Button {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    onOpenWebRoute(shell.hashRoute, .terminal)
+                } label: {
+                    rowContent
+                }
+                .buttonStyle(.plain)
+            }
+        }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
@@ -788,15 +1076,22 @@ public struct NativeHomeView: View {
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
             } label: {
-                Label("Open in Terminal", systemImage: "terminal")
+                Label("Web Terminal", systemImage: "safari")
             }
             .tint(.indigo)
         }
         .contextMenu {
+            if let nativeTarget {
+                Button {
+                    router.selectNativeTarget(nativeTarget)
+                } label: {
+                    Label("Open Native Terminal", systemImage: "terminal.fill")
+                }
+            }
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
             } label: {
-                Label("Open Full Web View", systemImage: "terminal")
+                Label("Open Web Terminal (xterm.js)", systemImage: "safari")
             }
             if isMultiWindowSupported {
                 Button {
@@ -811,6 +1106,19 @@ public struct NativeHomeView: View {
                 } label: {
                     Label("View Diff", systemImage: "doc.text.magnifyingglass")
                 }
+            }
+            Button {
+                onOpenFileBrowser(FileBrowserOpenRequest(
+                    source: .session(
+                        sessionID: shell.sessionID,
+                        hostID: shell.hostID,
+                        title: shell.displayTitle,
+                        cwd: shell.cwd.isEmpty ? nil : shell.cwd,
+                        transport: .terminal
+                    )
+                ))
+            } label: {
+                Label("Browse Files", systemImage: "folder")
             }
             if shell.isLive {
                 Button(role: .destructive) {
@@ -922,39 +1230,190 @@ public struct NativeHomeView: View {
         }
     }
 
+    private var effectiveVaults: [FleetVaultItem] {
+        if !homeStore.filteredVaults.isEmpty {
+            return homeStore.filteredVaults
+        }
+        guard offlineNotesStore.isEnabled, !appLock.isLocked else { return [] }
+        let q = homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var seen: Set<String> = []
+        var offlineVaults: [FleetVaultItem] = []
+        for note in offlineNotesStore.cachedNotes {
+            let key = "\(note.hostId ?? "local"):\(note.vaultId)"
+            guard seen.insert(key).inserted else { continue }
+            let name = (note.vaultName?.isEmpty == false) ? note.vaultName! : note.vaultId
+            if !q.isEmpty && !name.lowercased().contains(q) { continue }
+            offlineVaults.append(FleetVaultItem(
+                vaultID: note.vaultId,
+                name: name,
+                hostID: note.hostId,
+                pinned: false
+            ))
+        }
+        return offlineVaults
+    }
+
+    private var fastPathBottomDockBar: some View {
+        let isNotesActive = router.selectedTarget?.isNotesVault == true
+        let approvalCount = homeStore.pendingApprovals.count
+        let runningCount = homeStore.sessions.filter { $0.isLive && $0.isBusy }.count
+            + homeStore.plannerChats.filter(\.isBusy).count
+
+        return HStack(spacing: 2) {
+            Button {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                router.closeMissionControl()
+                router.selectNativeTarget(nil)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isNotesActive ? "house" : "house.fill")
+                    Text("Home")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isNotesActive ? PocketTheme.textDim : PocketTheme.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    isNotesActive ? Color.clear : PocketTheme.accent.opacity(0.12),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("nativeHome.dock.homeButton")
+
+            Button {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                router.openMissionControl()
+            } label: {
+                HStack(spacing: 4) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "rectangle.3.group")
+                        if approvalCount > 0 {
+                            Circle()
+                                .fill(PocketTheme.warn)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 4, y: -3)
+                        } else if runningCount > 0 {
+                            Circle()
+                                .fill(PocketTheme.accent)
+                                .frame(width: 6, height: 6)
+                                .offset(x: 4, y: -2)
+                        }
+                    }
+                    Text("Agents")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(approvalCount > 0 ? PocketTheme.warn : PocketTheme.textDim)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("nativeHome.dock.agentsButton")
+
+            if !effectiveVaults.isEmpty {
+                Button {
+                    guard let firstVault = effectiveVaults.first else { return }
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    router.selectNativeTarget(.notesVault(
+                        vaultID: firstVault.vaultID,
+                        hostID: firstVault.hostID,
+                        name: firstVault.name
+                    ))
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isNotesActive ? "book.closed.fill" : "book.closed")
+                        Text("Notes")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isNotesActive ? PocketTheme.accent : PocketTheme.textDim)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        isNotesActive ? PocketTheme.accent.opacity(0.12) : Color.clear,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("nativeHome.dock.notesButton")
+
+                Button {
+                    guard let firstVault = effectiveVaults.first else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onStartFlashcardStudy(firstVault.vaultID, firstVault.name, firstVault.hostID, nil)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "rectangle.stack.fill")
+                        Text("Study")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("nativeHome.dock.studyButton")
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .pocketGlassSurface(in: Capsule(), interactive: true, isDarkSurface: false)
+        .padding(.bottom, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nativeHome.fastPathDock")
+    }
+
     private var notesVaultsSection: some View {
         Section {
-            ForEach(homeStore.filteredVaults) { vault in
-                Button {
-                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                    onOpenWebRoute(vault.hashRoute, .notes)
-                } label: {
+            ForEach(effectiveVaults) { vault in
+                let target = FastPathTargetSelection.notesVault(
+                    vaultID: vault.vaultID,
+                    hostID: vault.hostID,
+                    name: vault.name
+                )
+                let isSelected = router.selectedTarget?.id == target.id
+                let primaryColor: Color = isSelected ? .white : PocketTheme.text
+                let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
+
+                NavigationLink(value: target) {
                     HStack(spacing: 10) {
                         Image(systemName: "book.closed.fill")
                             .font(.subheadline)
-                            .foregroundStyle(PocketTheme.accent)
+                            .foregroundStyle(isSelected ? .white : PocketTheme.accent)
                             .frame(width: 18)
                         Text(vault.name)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PocketTheme.text)
+                            .foregroundStyle(primaryColor)
                             .lineLimit(1)
                         Spacer()
-                        Text("Notes")
-                            .font(.caption2)
-                            .foregroundStyle(PocketTheme.textDim)
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.caption)
-                            .foregroundStyle(PocketTheme.textDim)
+                        Text("Reader")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(secondaryColor)
                     }
                     .padding(.vertical, 2)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .contextMenu {
+                    Button {
+                        router.selectNativeTarget(target)
+                    } label: {
+                        Label("Open Native Notes Reader", systemImage: "book.pages")
+                    }
+                    Button {
+                        onStartFlashcardStudy(vault.vaultID, vault.name, vault.hostID, nil)
+                    } label: {
+                        Label("Flashcard Study Mode", systemImage: "rectangle.stack.fill")
+                    }
                     Button {
                         onOpenWebRoute(vault.hashRoute, .notes)
                     } label: {
-                        Label("Open in Pre-Warmed WebView", systemImage: "book.closed")
+                        Label("Open Full Editor / Ink", systemImage: "pencil.and.scribble")
                     }
                     if isMultiWindowSupported {
                         Button {
@@ -983,66 +1442,110 @@ public struct NativeHomeView: View {
         }
     }
 
+    private func projectFileBrowserRequest(for project: FleetProjectItem) -> FileBrowserOpenRequest {
+        let activeRef = project.chats.first(where: { $0.isLive && $0.sessionID != nil })
+            ?? project.chats.first(where: { $0.sessionID != nil })
+        let transport: DiffViewerSessionTransport? = activeRef.map {
+            $0.isTerminal ? .terminal : .structured
+        }
+        return FileBrowserOpenRequest(
+            source: .workspace(
+                cwd: project.cwd,
+                hostID: project.hostID ?? homeStore.selectedHostID,
+                name: project.name,
+                askAgentSessionID: activeRef?.sessionID,
+                askAgentTransport: transport
+            )
+        )
+    }
+
     private func projectRow(_ project: FleetProjectItem) -> some View {
         let isExpanded = expandedProjectIDs.contains(project.id)
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                if project.chats.isEmpty {
-                    onOpenWebRoute(project.composeHashRoute, .compose)
-                } else if isExpanded {
-                    expandedProjectIDs.remove(project.id)
-                } else {
-                    expandedProjectIDs.insert(project.id)
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: project.isGitRepo ? "folder.badge.gearshape" : "folder.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(PocketTheme.accent)
-                        .frame(width: 18)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(project.name)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PocketTheme.text)
-                            .lineLimit(1)
-                        HStack(spacing: 6) {
-                            if let branch = project.gitBranch, !branch.isEmpty {
-                                Label(branch, systemImage: "arrow.triangle.branch")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(gitStatusColor(project.gitStatus))
-                                    .lineLimit(1)
-                            } else {
-                                Text(project.workspaceLabel)
-                                    .font(.caption2)
-                                    .foregroundStyle(PocketTheme.textDim)
-                                    .lineLimit(1)
-                            }
-                            if project.liveChatCount > 0 {
-                                Text("· \(project.liveChatCount) live")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(PocketTheme.ok)
+            HStack(spacing: 8) {
+                Button {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    if project.chats.isEmpty {
+                        onOpenFileBrowser(projectFileBrowserRequest(for: project))
+                    } else if isExpanded {
+                        expandedProjectIDs.remove(project.id)
+                    } else {
+                        expandedProjectIDs.insert(project.id)
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: project.isGitRepo ? "folder.badge.gearshape" : "folder.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(PocketTheme.accent)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(project.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(PocketTheme.text)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if let branch = project.gitBranch, !branch.isEmpty {
+                                    Label(branch, systemImage: "arrow.triangle.branch")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(gitStatusColor(project.gitStatus))
+                                        .lineLimit(1)
+                                } else {
+                                    Text(project.workspaceLabel)
+                                        .font(.caption2)
+                                        .foregroundStyle(PocketTheme.textDim)
+                                        .lineLimit(1)
+                                }
+                                if project.liveChatCount > 0 {
+                                    Text("· \(project.liveChatCount) live")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.ok)
+                                }
                             }
                         }
+                        Spacer()
+                        if !project.chats.isEmpty {
+                            Text("\(project.chats.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(PocketTheme.textDim)
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
                     }
-                    Spacer()
-                    if !project.chats.isEmpty {
-                        Text("\(project.chats.count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(PocketTheme.textDim)
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(PocketTheme.textDim)
-                    }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenFileBrowser(projectFileBrowserRequest(for: project))
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PocketTheme.accent)
+                        .padding(6)
+                        .background(PocketTheme.accent.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appLock.isLocked)
+                .accessibilityLabel("Browse files in \(project.name)")
+                .accessibilityIdentifier("nativeHome.project.browseFiles.\(project.name)")
             }
-            .buttonStyle(.plain)
             .contextMenu {
+                Button {
+                    onOpenNewSession(.codingSession, project.hostID ?? homeStore.selectedHostID, project.cwd)
+                } label: {
+                    Label("New Session Here…", systemImage: "plus.circle")
+                }
+                Button {
+                    onOpenFileBrowser(projectFileBrowserRequest(for: project))
+                } label: {
+                    Label("Browse Workspace Files", systemImage: "folder")
+                }
                 Button {
                     onOpenWebRoute(project.composeHashRoute, .compose)
                 } label: {
-                    Label("New Session in Web View", systemImage: "plus.bubble")
+                    Label("New Session in Web View", systemImage: "safari")
                 }
                 if isMultiWindowSupported {
                     Button {
@@ -1057,6 +1560,11 @@ public struct NativeHomeView: View {
                 ForEach(project.chats.prefix(8)) { chatRef in
                     if let target = chatRef.nativeChatTarget {
                         NavigationLink(value: target) {
+                            projectChatSubrow(chatRef)
+                        }
+                        .padding(.leading, 22)
+                    } else if router.shouldUseNativeTerminal, let termTarget = chatRef.nativeTerminalTarget {
+                        NavigationLink(value: termTarget) {
                             projectChatSubrow(chatRef)
                         }
                         .padding(.leading, 22)
@@ -1103,20 +1611,89 @@ public struct NativeHomeView: View {
     @ViewBuilder
     private var detailColumn: some View {
         if let target = router.selectedTarget, !appLock.isLocked {
-            NativeChatView(
-                chatStore: chatStore,
-                appLock: appLock,
-                profile: profile,
-                target: target,
-                onOpenFullWebView: { hashRoute in
-                    onOpenWebRoute(hashRoute, .fullWebView)
-                },
-                onOpenDiffViewer: { diffReq in
-                    onOpenDiffViewer(diffReq)
-                },
-                onOpenVoiceMode: onOpenVoiceMode
-            )
-            .id(target.id)
+            switch target {
+            case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
+                NativeNotesBrowserView(
+                    notesStore: notesStore,
+                    appLock: appLock,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: name,
+                    hostID: hostID,
+                    initialNotePath: initialNotePath,
+                    onOpenFullWebView: { hashRoute in
+                        onOpenWebRoute(hashRoute, .notes)
+                    },
+                    onStartFlashcardStudy: onStartFlashcardStudy,
+                    onShareRouteQR: onShareRouteQR
+                )
+                .id(target.id)
+            case .terminalSession(
+                let sessionID,
+                let hostID,
+                let title,
+                let agentDisplayName,
+                let cwd,
+                let isLive,
+                let adopted,
+                let skipPermissionsEnabled
+            ):
+                NativeTerminalView(
+                    terminalStore: terminalStore,
+                    macroStore: macroStore,
+                    appLock: appLock,
+                    profile: profile,
+                    sessionID: sessionID,
+                    hostID: hostID,
+                    initialTitle: title,
+                    agentDisplayName: agentDisplayName,
+                    cwd: cwd,
+                    isLive: isLive,
+                    adopted: adopted,
+                    skipPermissionsEnabled: skipPermissionsEnabled,
+                    onBack: horizontalSizeClass == .compact ? {
+                        router.selectNativeTarget(nil)
+                    } : nil,
+                    onOpenWebFallback: { hashRoute in
+                        onOpenWebRoute(hashRoute, .terminal)
+                    },
+                    onOpenDiffViewer: { diffReq in
+                        onOpenDiffViewer(diffReq)
+                    },
+                    onOpenFileBrowser: { fileReq in
+                        onOpenFileBrowser(fileReq)
+                    },
+                    onOpenMacroEditor: onOpenMacroEditor,
+                    onSummarizeTerminalLog: onSummarizeTerminalLog,
+                    onShowToast: onShowToast,
+                    onSessionStopped: {
+                        Task {
+                            await homeStore.refresh(for: profile)
+                        }
+                    },
+                    onShareRouteQR: onShareRouteQR
+                )
+                .id(target.id)
+            case .plannerChat, .codingSession, .conversation:
+                NativeChatView(
+                    chatStore: chatStore,
+                    appLock: appLock,
+                    profile: profile,
+                    target: target,
+                    onOpenFullWebView: { hashRoute in
+                        onOpenWebRoute(hashRoute, .fullWebView)
+                    },
+                    onOpenDiffViewer: { diffReq in
+                        onOpenDiffViewer(diffReq)
+                    },
+                    onOpenFileBrowser: { fileReq in
+                        onOpenFileBrowser(fileReq)
+                    },
+                    onOpenVoiceMode: onOpenVoiceMode,
+                    onShareRouteQR: onShareRouteQR
+                )
+                .id(target.id)
+            }
         } else {
             detailPlaceholder
         }
@@ -1139,13 +1716,23 @@ public struct NativeHomeView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    onOpenQuickCapture(homeStore.selectedHostID)
+                    onOpenNewSession(.codingSession, homeStore.selectedHostID, nil)
                 } label: {
-                    Label("Quick Capture", systemImage: "plus.circle.fill")
+                    Label("New Session", systemImage: "plus.circle.fill")
                         .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(PocketTheme.accent)
+                .accessibilityIdentifier("nativeHome.detailNewSessionButton")
+
+                Button {
+                    router.openMissionControl()
+                } label: {
+                    Label("Mission Control", systemImage: "rectangle.3.group")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("nativeHome.detailMissionControlButton")
 
                 Button {
                     onOpenWebRoute(
@@ -1153,7 +1740,7 @@ public struct NativeHomeView: View {
                         .fullWebView
                     )
                 } label: {
-                    Label("Full Web View", systemImage: "safari")
+                    Label("Full Web", systemImage: "safari")
                         .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
@@ -1180,14 +1767,23 @@ public struct NativeHomeView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PocketTheme.text)
             if homeStore.searchQuery.isEmpty {
-                Button("Open Full Web View") {
-                    onOpenWebRoute(
-                        FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
-                        .fullWebView
-                    )
+                HStack(spacing: 8) {
+                    Button("New Session") {
+                        onOpenNewSession(.codingSession, homeStore.selectedHostID, nil)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(PocketTheme.accent)
+                    .controlSize(.small)
+
+                    Button("Full Web") {
+                        onOpenWebRoute(
+                            FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
+                            .fullWebView
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity)

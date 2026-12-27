@@ -135,7 +135,7 @@ public enum AppLockPolicy {
     ) -> AppLockAction {
         guard isLocked else { return .allow }
         switch deepLink {
-        case .openRoute, .quickAction, .prefillServer, .pairServer, .openDiffViewer:
+        case .openRoute, .quickAction, .prefillServer, .pairServer, .handoffRoute, .openDiffViewer:
             return .deferUntilUnlocked
         case .openSwitcher:
             return .deny
@@ -231,6 +231,137 @@ public enum AppLockPolicy {
     /// confirmation and are strictly denied while App Lock is active (PA-361).
     public static func allowsFastPathApprovalDecision(isLocked: Bool) -> Bool {
         allows(chromeAction: .approvalAllow, isLocked: isLocked)
+    }
+
+    /// Native prompt queue edits, reorders, cancellations, and in-memory draft saves
+    /// are strictly denied while App Lock is active (PA-397).
+    public static func allowsPromptQueueMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Cross-device zero-secret route QR handoff presentation is strictly denied while
+    /// App Lock is active (PA-397).
+    public static func allowsRouteHandoffQR(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Opt-in on-device Apple Intelligence summarization (`#if canImport(FoundationModels)`)
+    /// is strictly denied while App Lock is active (PA-397).
+    public static func allowsOnDeviceSummary(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native online + offline Notes Browser & Reader (`PA-396`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsNativeNotesPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Notes API calls (tree, read, task toggle, quick capture) are strictly
+    /// refused while App Lock is active (PA-396).
+    public static func allowsNativeNotesNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// 120 Hz Knowledge Studio Flashcard Study Mode (`PA-396`) must stay hidden and
+    /// wiped from memory while App Lock is active.
+    public static func allowsFlashcardStudyPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Workspace File Browser & syntax-highlighted Code Reader (`PA-395`) must
+    /// stay hidden and strictly wiped from memory while App Lock is active.
+    public static func allowsFileBrowserPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Workspace File Browser directory/preview fetches are strictly refused
+    /// while App Lock is active (`PA-395`).
+    public static func allowsFileBrowserNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native CI Build Log Viewer (`PA-395`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsCiLogViewerPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Cron & Webhook Ops Console (`PA-395`) must stay hidden and strictly
+    /// wiped from memory while App Lock is active.
+    public static func allowsOpsConsolePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Ops Console network reads and mutations (pause/resume, manual run,
+    /// send CI failure) are strictly refused while App Lock is active (`PA-395`).
+    public static func allowsOpsMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native 120 Hz CoreText PTY Terminal view (`PA-394`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsNativeTerminalPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native PTY WebSocket connections, reconnects, and stop calls are strictly
+    /// refused while App Lock is active (`PA-394`).
+    public static func allowsNativeTerminalNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native PTY keyboard, macro, trackpad, paste, and signal dispatch are strictly
+    /// refused while App Lock is active (`PA-394`).
+    public static func allowsNativeTerminalInput(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
+    /// OSC 52 clipboard writes from a remote PTY are strictly refused while App Lock
+    /// is active (`PA-394`).
+    public static func allowsNativeTerminalClipboardWrite(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native New Session / New Chat launcher (`PA-393`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsSessionLauncherPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Session Launcher metadata fetches and creation POSTs are strictly
+    /// refused while App Lock is active (`PA-393`).
+    public static func allowsSessionLauncherNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native 120 Hz Agents Mission Control / Kanban (`PA-393`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsMissionControlPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Mission Control polling, stop/interrupt, and approval fetches are
+    /// strictly refused while App Lock is active (`PA-393`).
+    public static func allowsMissionControlNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Mission Control inline Allow / Deny decisions require explicit human
+    /// action and are strictly refused while App Lock is active (`PA-393`).
+    public static func allowsMissionControlApprovalDecision(isLocked: Bool) -> Bool {
+        allows(chromeAction: .approvalAllow, isLocked: isLocked)
+    }
+
+    /// Native 120 Hz Usage & Quota rings and detail sheet (`PA-393`) must stay
+    /// hidden and wiped from memory while App Lock is active.
+    public static func allowsUsagePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Usage & Quota API fetches are strictly refused while App Lock is active (`PA-393`).
+    public static func allowsUsageNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
     }
 
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
@@ -475,7 +606,7 @@ public enum AppLockPolicy {
     ) -> Bool {
         guard !isLocked else { return false }
         switch deepLink {
-        case .openRoute, .quickAction, .openDiffViewer:
+        case .openRoute, .quickAction, .openDiffViewer, .handoffRoute:
             return true
         case .openSwitcher, .prefillServer, .pairServer:
             return false

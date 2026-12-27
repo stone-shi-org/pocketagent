@@ -214,7 +214,9 @@ public final class ICloudProfileSyncManager: ObservableObject {
             if serverStore.profiles.map(\.id) != result.mergedProfiles.map(\.id)
                 || serverStore.profiles.map(\.urlString) != result.mergedProfiles.map(\.urlString)
                 || serverStore.profiles.map(\.name) != result.mergedProfiles.map(\.name)
-                || serverStore.profiles.map(\.kind) != result.mergedProfiles.map(\.kind) {
+                || serverStore.profiles.map(\.kind) != result.mergedProfiles.map(\.kind)
+                || serverStore.profiles.map(\.colorTag) != result.mergedProfiles.map(\.colorTag)
+                || serverStore.profiles.map(\.hostColorTags) != result.mergedProfiles.map(\.hostColorTags) {
                 serverStore.applyMergedProfiles(
                     result.mergedProfiles,
                     cleanupHandler: cleanupHandler ?? ServerProfileLifecycleCleanup.shared

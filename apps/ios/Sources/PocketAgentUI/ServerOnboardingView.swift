@@ -51,6 +51,7 @@ public struct ServerOnboardingView: View {
 
     @State private var urlInput: String
     @State private var nameInput: String
+    @State private var selectedColorTag: HostColorTag?
     @State private var validationError: String?
     @State private var probeState: ProbeState = .idle
     @State private var probeTask: Task<Void, Never>?
@@ -91,21 +92,25 @@ public struct ServerOnboardingView: View {
         case .initial:
             _urlInput = State(initialValue: "")
             _nameInput = State(initialValue: "")
+            _selectedColorTag = State(initialValue: nil)
             _draftProfileID = State(initialValue: UUID())
             _importedCertificate = State(initialValue: nil)
         case .add(let prefillURL, let prefillName):
             _urlInput = State(initialValue: prefillURL ?? "")
             _nameInput = State(initialValue: prefillName ?? "")
+            _selectedColorTag = State(initialValue: nil)
             _draftProfileID = State(initialValue: UUID())
             _importedCertificate = State(initialValue: nil)
         case .pair(let payload):
             _urlInput = State(initialValue: payload.normalizedURLString)
             _nameInput = State(initialValue: payload.name ?? "")
+            _selectedColorTag = State(initialValue: nil)
             _draftProfileID = State(initialValue: UUID())
             _importedCertificate = State(initialValue: nil)
         case .edit(let profile):
             _urlInput = State(initialValue: profile.urlString)
             _nameInput = State(initialValue: profile.name)
+            _selectedColorTag = State(initialValue: profile.colorTag)
             _draftProfileID = State(initialValue: profile.id)
             _importedCertificate = State(initialValue: ClientIdentityStore.shared.metadata(forProfileID: profile.id))
         }
@@ -208,6 +213,8 @@ public struct ServerOnboardingView: View {
                                 )
                                 .accessibilityIdentifier("onboarding.nameField")
                         }
+
+                        HostColorTagPicker(selection: $selectedColorTag)
 
                         if let validationError {
                             HStack(alignment: .top, spacing: 8) {
@@ -1270,6 +1277,7 @@ public struct ServerOnboardingView: View {
                     urlString: urlInput,
                     kind: probedKind,
                     lastVersion: probedVersion,
+                    colorTag: selectedColorTag,
                     select: true
                 )
             case .edit(let existing):
@@ -1279,7 +1287,8 @@ public struct ServerOnboardingView: View {
                     name: nameInput,
                     urlString: urlInput,
                     kind: probedKind == .unknown ? existing.kind : probedKind,
-                    lastVersion: probedVersion ?? existing.lastVersion
+                    lastVersion: probedVersion ?? existing.lastVersion,
+                    colorTag: .some(selectedColorTag)
                 )
                 if ServerLifecycleCleanupPolicy.classifyEdit(previous: existing, updated: saved) == .originChanged {
                     // Real origin change (`scheme`, `host`, or `port` changed): revokes stale

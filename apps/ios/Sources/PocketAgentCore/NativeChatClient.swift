@@ -175,7 +175,7 @@ public enum NativeChatEvent: Equatable, Sendable {
     case contextCompaction(id: String, summary: String, tokensBefore: Int, tokensAfter: Int)
     case browserHelpRequest(id: String, browserID: String, reason: String)
     case browserHelpResolved(id: String, outcome: String)
-    case promptQueue(count: Int)
+    case promptQueue(prompts: [NativeQueuedPromptSummary])
     case unknown(kind: String)
 
     /// Deduplication key shared across `GET /events` observer stream and `POST /messages`
@@ -379,8 +379,9 @@ public enum NativeChatEventParser {
             return .browserHelpResolved(id: id, outcome: outcome)
 
         case "prompt_queue":
-            let prompts = raw["prompts"] as? [[String: Any]] ?? []
-            return .promptQueue(count: prompts.count)
+            let rawPrompts = raw["prompts"] as? [[String: Any]] ?? []
+            let parsed = rawPrompts.compactMap { NativeQueuedPromptSummary.parse(dictionary: $0) }
+            return .promptQueue(prompts: parsed)
 
         default:
             return .unknown(kind: kind)
@@ -547,7 +548,14 @@ public enum NativeStructuredWSFrame: Equatable, Sendable {
     case status(status: String, busy: Bool?)
     case exit(exitCode: Int?)
     case error(code: String, message: String)
-    case promptQueued(promptID: String, position: Int)
+    case promptQueued(
+        promptID: String,
+        position: Int,
+        treeRoot: String = "",
+        waitingForResume: Bool = false,
+        failedReason: String? = nil,
+        text: String? = nil
+    )
     case promptReleased(promptID: String, reason: String)
     case pong
     case unknown(type: String)
@@ -624,7 +632,18 @@ public enum NativeStructuredWSFrame: Equatable, Sendable {
         case "prompt_queued":
             let promptID = (raw["promptId"] as? String) ?? ""
             let position = (raw["position"] as? Int) ?? 1
-            return .promptQueued(promptID: promptID, position: position)
+            let treeRoot = (raw["treeRoot"] as? String) ?? ""
+            let waitingForResume = (raw["waitingForResume"] as? Bool) ?? false
+            let failedReason = raw["failedReason"] as? String
+            let text = raw["text"] as? String
+            return .promptQueued(
+                promptID: promptID,
+                position: position,
+                treeRoot: treeRoot,
+                waitingForResume: waitingForResume,
+                failedReason: failedReason,
+                text: text
+            )
 
         case "prompt_released":
             let promptID = (raw["promptId"] as? String) ?? ""
@@ -701,6 +720,64 @@ public enum NativeChatRequestBuilder {
             accept: "text/event-stream, application/json",
             cookieHeader: cookieHeader,
             timeout: 300
+        )
+    }
+
+    public static func plannerChatDetailRequest(
+        baseURLString: String,
+        hostID: String?,
+        chatID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(chatID) else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let enc = AttentionInboxRequestBuilder.encodeSegment(chatID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/chats/\(enc)",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 20
+        )
+    }
+
+    public static func plannerCancelQueuedPromptRequest(
+        baseURLString: String,
+        hostID: String?,
+        chatID: String,
+        promptID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(chatID),
+              NativeChromeValidator.isValidOpaqueID(promptID) else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encChat = AttentionInboxRequestBuilder.encodeSegment(chatID)
+        let encPrompt = AttentionInboxRequestBuilder.encodeSegment(promptID)
+        return makeDelete(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/chats/\(encChat)/queue/\(encPrompt)",
+            cookieHeader: cookieHeader,
+            timeout: 20
+        )
+    }
+
+    public static func sessionCancelQueuedPromptRequest(
+        baseURLString: String,
+        hostID: String?,
+        sessionID: String,
+        promptID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(sessionID),
+              NativeChromeValidator.isValidOpaqueID(promptID) else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encSess = AttentionInboxRequestBuilder.encodeSegment(sessionID)
+        let encPrompt = AttentionInboxRequestBuilder.encodeSegment(promptID)
+        return makeDelete(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/sessions/\(encSess)/queued-prompts/\(encPrompt)",
+            cookieHeader: cookieHeader,
+            timeout: 20
         )
     }
 
@@ -918,6 +995,39 @@ public enum NativeChatRequestBuilder {
         ])
     }
 
+    public static func encodeWSQueuedPromptActionFrame(
+        sessionID: String,
+        promptID: String,
+        action: String
+    ) -> String? {
+        guard action == "cancel" || action == "force",
+              NativeChromeValidator.isValidOpaqueID(promptID) else { return nil }
+        return encodeJSON([
+            "type": "queued_prompt",
+            "sessionId": sessionID,
+            "promptId": promptID,
+            "action": action,
+        ])
+    }
+
+    private static func makeDelete(
+        baseURLString: String,
+        path: String,
+        cookieHeader: String,
+        timeout: TimeInterval
+    ) -> URLRequest? {
+        guard let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let url = URL(string: "\(normalized)\(path)") else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = "DELETE"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        return req
+    }
+
     private static func encodeJSON(_ object: [String: Any]) -> String? {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
               let str = String(data: data, encoding: .utf8) else {
@@ -974,7 +1084,12 @@ public enum NativeChatRequestBuilder {
 public protocol NativeStructuredSessionSocket: AnyObject, Sendable {
     func sendPrompt(text: String, attachmentIDs: [String]) async throws
     func sendInterrupt() async throws
+    func sendQueuedPromptAction(promptID: String, action: String) async throws
     func close()
+}
+
+public extension NativeStructuredSessionSocket {
+    func sendQueuedPromptAction(promptID: String, action: String) async throws {}
 }
 
 // MARK: - Service Protocol & Authenticated Client
@@ -1008,6 +1123,34 @@ public protocol NativeChatService: Sendable {
         content: String,
         attachmentIDs: [String]
     ) async throws -> Int
+
+    func fetchPlannerQueuedPrompts(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws -> [NativeQueuedPromptSummary]
+
+    func queuePlannerMessageWithSnapshot(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String]
+    ) async throws -> [NativeQueuedPromptSummary]
+
+    func cancelPlannerQueuedPrompt(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws
+
+    func cancelSessionQueuedPrompt(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws
 
     func resolvePlannerApproval(
         profile: ServerProfile,
@@ -1054,6 +1197,52 @@ public protocol NativeChatService: Sendable {
         profile: ServerProfile,
         target: FastPathTargetSelection
     ) async
+}
+
+public extension NativeChatService {
+    func fetchPlannerQueuedPrompts(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws -> [NativeQueuedPromptSummary] {
+        []
+    }
+
+    func queuePlannerMessageWithSnapshot(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String]
+    ) async throws -> [NativeQueuedPromptSummary] {
+        let count = try await queuePlannerMessage(
+            profile: profile,
+            chatID: chatID,
+            hostID: hostID,
+            content: content,
+            attachmentIDs: attachmentIDs
+        )
+        return (0..<max(0, count)).map { idx in
+            NativeQueuedPromptSummary(
+                id: "queued-\(idx + 1)",
+                text: idx == count - 1 ? content : ""
+            )
+        }
+    }
+
+    func cancelPlannerQueuedPrompt(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws {}
+
+    func cancelSessionQueuedPrompt(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws {}
 }
 
 /// Origin-scoped, cookie-authenticated streaming chat client for both Pocket Agent
@@ -1132,6 +1321,8 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
                 conversationID: conversationID,
                 cookieHeader: cookieHeader
             )
+        case .notesVault, .terminalSession:
+            throw NativeChatError.notConfigured
         }
         guard let request else {
             throw NativeChatError.notConfigured
@@ -1187,6 +1378,45 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         content: String,
         attachmentIDs: [String] = []
     ) async throws -> Int {
+        let snapshot = try await queuePlannerMessageWithSnapshot(
+            profile: profile,
+            chatID: chatID,
+            hostID: hostID,
+            content: content,
+            attachmentIDs: attachmentIDs
+        )
+        return max(1, snapshot.count)
+    }
+
+    public func fetchPlannerQueuedPrompts(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws -> [NativeQueuedPromptSummary] {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let request = NativeChatRequestBuilder.plannerChatDetailRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            chatID: chatID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        let (data, _) = try await performData(request, originGuard: originGuard)
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let queued = raw["queuedPrompts"] as? [[String: Any]] else {
+            return []
+        }
+        return queued.compactMap { NativeQueuedPromptSummary.parse(dictionary: $0) }
+    }
+
+    public func queuePlannerMessageWithSnapshot(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String] = []
+    ) async throws -> [NativeQueuedPromptSummary] {
         let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
         guard let request = NativeChatRequestBuilder.plannerQueuePromptRequest(
             baseURLString: normalized,
@@ -1201,9 +1431,47 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         let (data, _) = try await performData(request, originGuard: originGuard)
         if let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
            let queued = raw["queuedPrompts"] as? [[String: Any]] {
-            return queued.count
+            return queued.compactMap { NativeQueuedPromptSummary.parse(dictionary: $0) }
         }
-        return 1
+        return []
+    }
+
+    public func cancelPlannerQueuedPrompt(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let request = NativeChatRequestBuilder.plannerCancelQueuedPromptRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            chatID: chatID,
+            promptID: promptID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        _ = try await performData(request, originGuard: originGuard)
+    }
+
+    public func cancelSessionQueuedPrompt(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let request = NativeChatRequestBuilder.sessionCancelQueuedPromptRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            sessionID: sessionID,
+            promptID: promptID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        _ = try await performData(request, originGuard: originGuard)
     }
 
     public func resolvePlannerApproval(
@@ -1357,7 +1625,7 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         case .codingSession(let sessionID, _, _, _, _, _, _):
             kind = "session"
             id = sessionID
-        case .conversation:
+        case .conversation, .notesVault, .terminalSession:
             return
         }
         guard let req = NativeFleetRequestBuilder.markChatReadRequest(
@@ -1571,6 +1839,17 @@ private final class URLSessionStructuredSocket: NativeStructuredSessionSocket, @
 
     func sendInterrupt() async throws {
         guard let frame = NativeChatRequestBuilder.encodeWSInterruptFrame(sessionID: sessionID) else {
+            return
+        }
+        try await task.send(.string(frame))
+    }
+
+    func sendQueuedPromptAction(promptID: String, action: String) async throws {
+        guard let frame = NativeChatRequestBuilder.encodeWSQueuedPromptActionFrame(
+            sessionID: sessionID,
+            promptID: promptID,
+            action: action
+        ) else {
             return
         }
         try await task.send(.string(frame))

@@ -20,7 +20,10 @@ public struct OfflineReaderView: View {
     @ObservedObject public var notesStore: OfflineNotesStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
     public let profile: ServerProfile?
+    public let onOpenInWebView: ((String) -> Void)?
+    public let onStartFlashcardStudy: ((String?, String, String?, String?) -> Void)?
     public let onDismiss: () -> Void
 
     @State private var filterTab: FilterTab = .all
@@ -29,16 +32,21 @@ public struct OfflineReaderView: View {
     @State private var quickNoteDraft: String = ""
     @State private var quickNoteStatus: String?
     @State private var checkedChecklistLines: [String: Set<Int>] = [:]
+    @State private var showingSummarySheet = false
 
     public init(
         notesStore: OfflineNotesStore = .shared,
         appLock: AppLockManager,
         profile: ServerProfile?,
+        onOpenInWebView: ((String) -> Void)? = nil,
+        onStartFlashcardStudy: ((String?, String, String?, String?) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.notesStore = notesStore
         self.appLock = appLock
         self.profile = profile
+        self.onOpenInWebView = onOpenInWebView
+        self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onDismiss = onDismiss
     }
 
@@ -71,6 +79,26 @@ public struct OfflineReaderView: View {
                 .navigationTitle("Offline Reader")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if let onStartFlashcardStudy, !notesStore.cachedNotes.isEmpty {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                guard !appLock.isLocked else { return }
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                let active = selectedNote
+                                onStartFlashcardStudy(
+                                    active?.vaultId,
+                                    active?.vaultName ?? "Offline Study",
+                                    active?.hostId,
+                                    active?.path
+                                )
+                            } label: {
+                                Label("Flashcards", systemImage: "rectangle.stack.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .accessibilityIdentifier("offlineReader.studyFlashcardsButton")
+                        }
+                    }
+
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Done", action: onDismiss)
                             .fontWeight(.semibold)
@@ -93,8 +121,26 @@ public struct OfflineReaderView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
+                showingSummarySheet = false
+                summaryManager.clearAll()
                 onDismiss()
             }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { showingSummarySheet && !appLock.isLocked },
+                set: { showingSummarySheet = appLock.isLocked ? false : $0 }
+            )
+        ) {
+            OnDeviceSummarySheet(
+                manager: summaryManager,
+                appLock: appLock,
+                onDismiss: {
+                    showingSummarySheet = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .accessibilityIdentifier("offlineReader.container")
     }
@@ -248,7 +294,6 @@ public struct OfflineReaderView: View {
     }
 
     private func noteDetailView(note: OfflineCachedNote, profile: ServerProfile) -> some View {
-        let parsed = OfflineMarkdownDocument.parse(note.markdown)
         let pendingUpdate = pendingUpdateFor(note: note)
 
         return ScrollView {
@@ -274,6 +319,69 @@ public struct OfflineReaderView: View {
                             .font(.caption)
                             .foregroundStyle(PocketTheme.textDim)
                     }
+                    HStack(spacing: 8) {
+                        if let onOpenInWebView {
+                            Button {
+                                guard !appLock.isLocked else { return }
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
+                                    vaultID: note.vaultId,
+                                    notePath: note.path,
+                                    hostID: note.hostId
+                                )
+                                onOpenInWebView(route)
+                                onDismiss()
+                            } label: {
+                                Label("Full Editor / Ink", systemImage: "pencil.and.scribble")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .tint(PocketTheme.accent)
+                            .accessibilityIdentifier("offlineReader.openFullEditorButton")
+                        }
+
+                        if let onStartFlashcardStudy {
+                            Button {
+                                guard !appLock.isLocked else { return }
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                onStartFlashcardStudy(
+                                    note.vaultId,
+                                    note.vaultName ?? "Knowledge Studio",
+                                    note.hostId,
+                                    note.path
+                                )
+                            } label: {
+                                Label("Flashcards", systemImage: "rectangle.stack.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(PocketTheme.accent)
+                            .accessibilityIdentifier("offlineReader.studyNoteFlashcardsButton")
+                        }
+
+                        if summaryManager.shouldShowAction(isLocked: appLock.isLocked),
+                           note.markdown.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
+                            Button {
+                                guard summaryManager.summarize(
+                                    rawText: note.markdown,
+                                    kind: .voiceNote,
+                                    sourceTitle: note.title,
+                                    isLocked: appLock.isLocked
+                                ) else { return }
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                showingSummarySheet = true
+                            } label: {
+                                Label("Summarize", systemImage: "sparkles")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(PocketTheme.accent)
+                            .accessibilityIdentifier("offlineReader.summarizeNoteButton")
+                        }
+                    }
                 }
 
                 if note.truncated {
@@ -292,12 +400,39 @@ public struct OfflineReaderView: View {
                 // Knowledge Studio mastery & review study card
                 studyCard(note: note, profile: profile, pendingUpdate: pendingUpdate)
 
-                // Rendered Markdown body + interactive checklist items
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(parsed.blocks.enumerated()), id: \.offset) { blockIdx, block in
-                        renderBlock(block, noteID: note.id, blockIndex: blockIdx)
+                // Rendered Markdown body (headings, tables, code cards, callouts, wikilinks, offline checklists)
+                NativeNoteMarkdownView(
+                    markdown: offlineMarkdownWithLocalChecklistOverrides(for: note),
+                    isInteractiveCheckboxesEnabled: !appLock.isLocked,
+                    isLocked: appLock.isLocked,
+                    onToggleCheckbox: { line in
+                        var set = checkedChecklistLines[note.id] ?? []
+                        if set.contains(line) {
+                            set.remove(line)
+                        } else {
+                            set.insert(line)
+                        }
+                        checkedChecklistLines[note.id] = set
+                    },
+                    onTapWikilink: { rawInner in
+                        let entries = NativeVaultTreeBuilder.syntheticEntries(
+                            from: notesStore.cachedNotes,
+                            vaultID: note.vaultId,
+                            hostID: note.hostId
+                        )
+                        if case .resolved(let targetPath, _, _, _, _, _) = NativeWikilinkResolver.resolve(
+                            inner: rawInner,
+                            entries: entries,
+                            sourcePath: note.path
+                        ),
+                           let match = notesStore.cachedNotes.first(where: {
+                               $0.vaultId == note.vaultId && $0.hostId == note.hostId && $0.path == targetPath
+                           }) {
+                            selectedNoteID = match.id
+                            notesStore.markNoteRead(match, for: profile)
+                        }
                     }
-                }
+                )
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -498,118 +633,6 @@ public struct OfflineReaderView: View {
         )
     }
 
-    @ViewBuilder
-    private func renderBlock(
-        _ block: OfflineMarkdownBlock,
-        noteID: String,
-        blockIndex: Int
-    ) -> some View {
-        switch block {
-        case .heading(let level, let text):
-            inlineMarkdownText(text)
-                .font(headingFont(for: level))
-                .foregroundStyle(PocketTheme.text)
-                .padding(.top, level <= 2 ? 6 : 2)
-
-        case .paragraph(let text):
-            inlineMarkdownText(text)
-                .font(.body)
-                .foregroundStyle(PocketTheme.text)
-                .fixedSize(horizontal: false, vertical: true)
-
-        case .codeBlock(let language, let code):
-            VStack(alignment: .leading, spacing: 4) {
-                if let language, !language.isEmpty {
-                    Text(language)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(Color.white.opacity(0.65))
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(code)
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .textSelection(.enabled)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-        case .checklistItem(let initiallyChecked, let text):
-            let overridden = checkedChecklistLines[noteID]?.contains(blockIndex) ?? false
-            let isChecked = initiallyChecked != overridden
-            Button {
-                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                var set = checkedChecklistLines[noteID] ?? []
-                if set.contains(blockIndex) {
-                    set.remove(blockIndex)
-                } else {
-                    set.insert(blockIndex)
-                }
-                checkedChecklistLines[noteID] = set
-            } label: {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                        .foregroundStyle(isChecked ? PocketTheme.ok : PocketTheme.textDim)
-                        .padding(.top, 2)
-                    inlineMarkdownText(text)
-                        .font(.body)
-                        .foregroundStyle(isChecked ? PocketTheme.textDim : PocketTheme.text)
-                        .strikethrough(isChecked)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .buttonStyle(.plain)
-
-        case .bulletItem(let text):
-            HStack(alignment: .top, spacing: 8) {
-                Text("•")
-                    .font(.body.weight(.bold))
-                    .foregroundStyle(PocketTheme.accent)
-                inlineMarkdownText(text)
-                    .font(.body)
-                    .foregroundStyle(PocketTheme.text)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-        case .blockquote(let text):
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(PocketTheme.accent.opacity(0.6))
-                    .frame(width: 3)
-                inlineMarkdownText(text)
-                    .font(.body)
-                    .italic()
-                    .foregroundStyle(PocketTheme.textDim)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.vertical, 2)
-
-        case .divider:
-            Divider().padding(.vertical, 4)
-        }
-    }
-
-    private func inlineMarkdownText(_ raw: String) -> Text {
-        if let attributed = try? AttributedString(
-            markdown: raw,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attributed)
-        }
-        return Text(raw)
-    }
-
-    private func headingFont(for level: Int) -> Font {
-        switch level {
-        case 1: return .title2.weight(.bold)
-        case 2: return .title3.weight(.bold)
-        case 3: return .headline.weight(.semibold)
-        default: return .subheadline.weight(.semibold)
-        }
-    }
-
     private var emptyDetailState: some View {
         VStack(spacing: 12) {
             Image(systemName: "book.pages")
@@ -627,6 +650,24 @@ public struct OfflineReaderView: View {
         notesStore.pendingStudyUpdates.first {
             $0.vaultId == note.vaultId && $0.path == note.path && $0.hostId == note.hostId
         }
+    }
+
+    private func offlineMarkdownWithLocalChecklistOverrides(for note: OfflineCachedNote) -> String {
+        guard let toggled = checkedChecklistLines[note.id], !toggled.isEmpty else {
+            return note.markdown
+        }
+        var current = note.markdown
+        let parsed = NativeNoteMarkdownParser.parse(current)
+        for block in parsed.blocks {
+            if case .checklistItem(let line, _, let checked, _, _) = block, toggled.contains(line) {
+                current = NativeNoteMarkdownParser.spliceChecklistStatus(
+                    in: current,
+                    line: line,
+                    statusChar: checked ? " " : "x"
+                )
+            }
+        }
+        return current
     }
 
     private func appendOfflineQuickNote(for note: OfflineCachedNote, profile: ServerProfile) {
@@ -670,133 +711,6 @@ public struct OfflineReaderView: View {
         formatter.timeZone = .current
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: date)
-    }
-}
-
-// MARK: - Lightweight block-level Markdown parser for native SwiftUI rendering
-
-private enum OfflineMarkdownBlock: Equatable {
-    case heading(level: Int, text: String)
-    case paragraph(String)
-    case codeBlock(language: String?, code: String)
-    case checklistItem(checked: Bool, text: String)
-    case bulletItem(String)
-    case blockquote(String)
-    case divider
-}
-
-private struct OfflineMarkdownDocument {
-    let blocks: [OfflineMarkdownBlock]
-
-    static func parse(_ raw: String) -> OfflineMarkdownDocument {
-        let normalized = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        var lines = normalized.components(separatedBy: "\n")
-
-        // Strip leading YAML frontmatter cleanly so the reader focuses on prose.
-        if lines.first?.trimmingCharacters(in: .whitespaces) == "---" {
-            if let endIdx = lines.dropFirst().firstIndex(where: {
-                let t = $0.trimmingCharacters(in: .whitespaces)
-                return t == "---" || t == "..."
-            }) {
-                lines = Array(lines.dropFirst(endIdx + 1))
-            }
-        }
-
-        var blocks: [OfflineMarkdownBlock] = []
-        var paragraphBuffer: [String] = []
-        var inCodeFence = false
-        var codeFenceLang: String?
-        var codeLines: [String] = []
-
-        func flushParagraph() {
-            guard !paragraphBuffer.isEmpty else { return }
-            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty {
-                blocks.append(.paragraph(joined))
-            }
-            paragraphBuffer.removeAll()
-        }
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            if trimmed.hasPrefix("```") {
-                if inCodeFence {
-                    blocks.append(.codeBlock(language: codeFenceLang, code: codeLines.joined(separator: "\n")))
-                    inCodeFence = false
-                    codeFenceLang = nil
-                    codeLines.removeAll()
-                } else {
-                    flushParagraph()
-                    inCodeFence = true
-                    let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    codeFenceLang = lang.isEmpty ? nil : lang
-                }
-                continue
-            }
-
-            if inCodeFence {
-                codeLines.append(line)
-                continue
-            }
-
-            if trimmed.isEmpty {
-                flushParagraph()
-                continue
-            }
-
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                flushParagraph()
-                blocks.append(.divider)
-                continue
-            }
-
-            if trimmed.hasPrefix("#") {
-                let hashes = trimmed.prefix { $0 == "#" }
-                let level = hashes.count
-                let rest = String(trimmed.dropFirst(level))
-                if (1...6).contains(level), rest.hasPrefix(" ") {
-                    flushParagraph()
-                    blocks.append(.heading(level: level, text: rest.trimmingCharacters(in: .whitespaces)))
-                    continue
-                }
-            }
-
-            if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") {
-                flushParagraph()
-                blocks.append(.checklistItem(checked: false, text: String(trimmed.dropFirst(6))))
-                continue
-            }
-            if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ")
-                || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ") {
-                flushParagraph()
-                blocks.append(.checklistItem(checked: true, text: String(trimmed.dropFirst(6))))
-                continue
-            }
-
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                flushParagraph()
-                blocks.append(.bulletItem(String(trimmed.dropFirst(2))))
-                continue
-            }
-
-            if trimmed.hasPrefix("> ") {
-                flushParagraph()
-                blocks.append(.blockquote(String(trimmed.dropFirst(2))))
-                continue
-            }
-
-            paragraphBuffer.append(line)
-        }
-
-        if inCodeFence && !codeLines.isEmpty {
-            blocks.append(.codeBlock(language: codeFenceLang, code: codeLines.joined(separator: "\n")))
-        }
-        flushParagraph()
-
-        return OfflineMarkdownDocument(blocks: blocks)
     }
 }
 #endif

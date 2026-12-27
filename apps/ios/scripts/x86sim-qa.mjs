@@ -25,6 +25,13 @@
  *     Asserts zero leaked auth tokens, session cookies, or bearer credentials in
  *     Diagnostics sheet text / copied summaries.
  *
+ *   check-overlaps --native=<snapshot.json> --web=<web-bounds.json> [--device=...] [--orientation=...]
+ *     Computes exact 2D bounding-box intersections between native floating pills/docks
+ *     (`shell.returnToNativeHomePill`, `dock.container`, `shell.menuButton`, etc.) and
+ *     web chrome elements (`.topbar`, `.tab-bar`, `.floating-sidebar-panel`,
+ *     `.pa-selection-bar`, `.pa-selection-dock`) mapped via the `WKWebView` screen frame,
+ *     exiting non-zero on any collision (PA-397). Pass `--self-test` to verify the engine.
+ *
  *   write-report --input=<results.json> [--output=apps/ios/build/qa-report/report.json]
  *     Writes the deterministic JSON pass/fail QA report and exits non-zero on failure.
  *
@@ -323,9 +330,27 @@ async function runStartServer(flags) {
   const reportDir = path.resolve(flags['report-dir'] || DEFAULT_REPORT_DIR);
   fs.mkdirSync(reportDir, { recursive: true });
 
-  const serverEntry = path.join(REPO_ROOT, 'apps/server/dist/server.js');
+  let serverRoot = flags['server-root'] ? path.resolve(flags['server-root']) : REPO_ROOT;
+  let serverEntry = path.join(serverRoot, 'apps/server/dist/server.js');
+  if (!fs.existsSync(serverEntry) && !flags['server-root']) {
+    try {
+      const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        timeout: 2000,
+      }).trim();
+      const commonRoot = path.resolve(REPO_ROOT, commonDir, '..');
+      const candidate = path.join(commonRoot, 'apps/server/dist/server.js');
+      if (fs.existsSync(candidate)) {
+        serverRoot = commonRoot;
+        serverEntry = candidate;
+      }
+    } catch {
+      // Ignore git worktree lookup errors.
+    }
+  }
   if (!fs.existsSync(serverEntry)) {
-    throw new Error(`Built server not found at ${serverEntry}. Run \`pnpm build\` first.`);
+    throw new Error(`Built server not found at ${serverEntry}. Run \`pnpm build\` first or pass --server-root=<path>.`);
   }
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-x86sim-qa-'));
@@ -350,7 +375,7 @@ async function runStartServer(flags) {
   const hostIP = detectReachableIP();
 
   const child = spawn(process.execPath, [serverEntry], {
-    cwd: REPO_ROOT,
+    cwd: serverRoot,
     env: {
       ...process.env,
       HOST: '0.0.0.0',
@@ -704,6 +729,518 @@ function buildProbes() {
         capabilities: window.__pocketAgentNative?.capabilities || null,
       };
     })()`,
+
+    webChromeBounds: `(() => {
+      const html = document.documentElement;
+      const dockInsetRaw = getComputedStyle(html).getPropertyValue('--ios-native-dock-inset').trim();
+      const selectors = [
+        ['web-topbar', '.topbar'],
+        ['web-ink-tabbar', '.ink-breakout-tabbar'],
+        ['web-tab-strip', '.tab-bar'],
+        ['web-nested-tab-strip', '.tab-bar--nested'],
+        ['web-detached-sidebar', '.floating-sidebar-panel'],
+        ['web-sidebar-drawer', '.sidebar--drawer'],
+        ['web-sidebar-head', '.sidebar .sidebar-head'],
+        ['notes-selection-bar', '.pa-selection-bar'],
+        ['notes-selection-dock', '.pa-selection-dock-inner'],
+        ['notes-floating-chat-launcher', '.notes-floating-chat-launcher'],
+        ['notes-floating-chat-window', '.notes-floating-chat-window'],
+        ['notes-question-chips', '.detected-question-chips--floating'],
+      ];
+      const elements = [];
+      for (const [kind, selector] of selectors) {
+        const nodes = Array.from(document.querySelectorAll(selector));
+        nodes.forEach((el, idx) => {
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.01) {
+            return;
+          }
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 2 || rect.height < 2) return;
+          if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
+            return;
+          }
+          elements.push({
+            id: nodes.length > 1 ? kind + '#' + idx : kind,
+            kind,
+            selector,
+            rect: {
+              left: Number(rect.left.toFixed(2)),
+              top: Number(rect.top.toFixed(2)),
+              right: Number(rect.right.toFixed(2)),
+              bottom: Number(rect.bottom.toFixed(2)),
+              width: Number(rect.width.toFixed(2)),
+              height: Number(rect.height.toFixed(2)),
+            },
+          });
+        });
+      }
+      return {
+        hash: location.hash,
+        isIosNative: html.classList.contains('ios-native'),
+        isIosNativeIpad: html.classList.contains('ios-native-ipad'),
+        dockAttr: html.getAttribute('data-native-dock'),
+        macroBarAttr: html.getAttribute('data-native-macro-bar'),
+        dockInsetPx: parseFloat(dockInsetRaw) || 0,
+        viewport: {
+          width: window.innerWidth,
+          height: window.innerHeight,
+        },
+        elements,
+      };
+    })()`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Bounding-Box Overlap Regression Engine (PA-397)
+// ---------------------------------------------------------------------------
+
+const NATIVE_CHROME_IDS = new Set([
+  'shell.returnToNativeHomePill',
+  'shell.returnToNativeHomeBar',
+  'shell.returnBarColorBadge',
+  'shell.returnBarShareQRButton',
+  'dock.container',
+  'dock.quickCaptureButton',
+  'dock.serverSwitcherButton',
+  'shell.menuButton',
+  'shell.activeMeetingPill',
+  'approvalBanner.container',
+  'voiceHUD.container',
+  'liveStatusPill.container',
+  'terminalMacroBar.strip',
+]);
+
+/**
+ * Parses one or more `x86sim ax_inspect` text records (separated by `Ref ` headers
+ * or blank lines) into structured element nodes `{ role, label, identifier, frame }`.
+ */
+function parseAxInspectText(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  const blocks = text.split(/(?=^Ref\s+)/m).map((b) => b.trim()).filter(Boolean);
+  const nodes = [];
+  for (const block of blocks) {
+    const node = {};
+    for (const line of block.split(/\r?\n/)) {
+      const m = line.match(/^([A-Za-z][A-Za-z0-9 ]*?)\s{2,}(.+)$/);
+      if (!m) continue;
+      const key = m[1].trim().toLowerCase();
+      const val = m[2].trim();
+      if (key === 'role') node.role = val;
+      else if (key === 'label') node.label = val;
+      else if (key === 'identifier') node.identifier = val;
+      else if (key === 'value') node.value = val;
+      else if (key === 'frame') {
+        const fm = val.match(/x\s+(-?\d+(?:\.\d+)?)\s+y\s+(-?\d+(?:\.\d+)?)\s+w\s+(-?\d+(?:\.\d+)?)\s+h\s+(-?\d+(?:\.\d+)?)/i);
+        if (fm) {
+          node.frame = {
+            x: Number(fm[1]),
+            y: Number(fm[2]),
+            width: Number(fm[3]),
+            height: Number(fm[4]),
+          };
+        }
+      }
+    }
+    if (node.frame) nodes.push(node);
+  }
+  return nodes;
+}
+
+function loadNativeSnapshotFile(filePath) {
+  const raw = fs.readFileSync(path.resolve(filePath), 'utf8').trim();
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    return JSON.parse(raw);
+  }
+  return { children: parseAxInspectText(raw) };
+}
+
+function normalizeRect(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.left === 'number' && typeof raw.top === 'number' && typeof raw.right === 'number' && typeof raw.bottom === 'number') {
+    const width = Math.max(0, raw.right - raw.left);
+    const height = Math.max(0, raw.bottom - raw.top);
+    if (width <= 0 || height <= 0) return null;
+    return { left: raw.left, top: raw.top, right: raw.right, bottom: raw.bottom, width, height };
+  }
+  const x = typeof raw.x === 'number' ? raw.x : (typeof raw.left === 'number' ? raw.left : null);
+  const y = typeof raw.y === 'number' ? raw.y : (typeof raw.top === 'number' ? raw.top : null);
+  const w = typeof raw.width === 'number' ? raw.width : (typeof raw.w === 'number' ? raw.w : null);
+  const h = typeof raw.height === 'number' ? raw.height : (typeof raw.h === 'number' ? raw.h : null);
+  if (x === null || y === null || w === null || h === null || w <= 0 || h <= 0) return null;
+  return { left: x, top: y, right: x + w, bottom: y + h, width: w, height: h };
+}
+
+function rectIntersection(a, b, tolerancePx = 1.0) {
+  const left = Math.max(a.left, b.left);
+  const top = Math.max(a.top, b.top);
+  const right = Math.min(a.right, b.right);
+  const bottom = Math.min(a.bottom, b.bottom);
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= tolerancePx || height <= tolerancePx) return null;
+  return {
+    left: Number(left.toFixed(2)),
+    top: Number(top.toFixed(2)),
+    right: Number(right.toFixed(2)),
+    bottom: Number(bottom.toFixed(2)),
+    width: Number(width.toFixed(2)),
+    height: Number(height.toFixed(2)),
+    areaPx2: Number((width * height).toFixed(1)),
+  };
+}
+
+function extractNodeRect(node) {
+  if (!node || typeof node !== 'object') return null;
+  return (
+    normalizeRect(node.frame) ||
+    normalizeRect(node.rect) ||
+    normalizeRect(node.bounds) ||
+    (Array.isArray(node.frame) && node.frame.length === 4
+      ? normalizeRect({ x: node.frame[0], y: node.frame[1], width: node.frame[2], height: node.frame[3] })
+      : null) ||
+    normalizeRect(node)
+  );
+}
+
+function extractNativeChromeFromSnapshot(snapshot) {
+  const nativeElements = [];
+  let webAreaRect = null;
+  const seenNativeIDs = new Set();
+
+  function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+
+    const id = String(node.identifier || node.accessibilityIdentifier || node.id || '').trim();
+    const role = String(node.role || node.type || node.elementType || '').toLowerCase();
+    const label = String(node.label || node.name || node.title || '').trim();
+    const rect = extractNodeRect(node);
+
+    // Detect the WKWebView / AXWebArea container rect so web CSS coordinates align
+    // with native SwiftUI screen coordinates.
+    if (rect && (role.includes('webarea') || role.includes('webview') || id === 'wkWebView')) {
+      if (!webAreaRect || (rect.width * rect.height) > (webAreaRect.width * webAreaRect.height)) {
+        webAreaRect = rect;
+      }
+    }
+
+    const isTrackedNative =
+      (id && (NATIVE_CHROME_IDS.has(id) || id.startsWith('dock.tab.'))) ||
+      label === 'Native Home';
+
+    if (rect && isTrackedNative) {
+      const canonicalID = id || 'shell.returnToNativeHomePill';
+      if (!seenNativeIDs.has(canonicalID)) {
+        seenNativeIDs.add(canonicalID);
+        nativeElements.push({
+          id: canonicalID,
+          label: label || canonicalID,
+          rect,
+        });
+      }
+    }
+
+    const childKeys = ['children', 'elements', 'nodes', 'items', 'subviews'];
+    for (const key of childKeys) {
+      if (Array.isArray(node[key])) {
+        for (const child of node[key]) walk(child);
+      }
+    }
+    if (node.tree) walk(node.tree);
+    if (node.root) walk(node.root);
+  }
+
+  walk(snapshot);
+
+  // If `dock.container` is present, omit nested `dock.tab.*` / `dock.quickCaptureButton`
+  // / `dock.serverSwitcherButton` duplicates to keep collision reports crisp.
+  const hasDockContainer = nativeElements.some((el) => el.id === 'dock.container');
+  const filteredNative = hasDockContainer
+    ? nativeElements.filter((el) => el.id === 'dock.container' || !el.id.startsWith('dock.'))
+    : nativeElements;
+
+  // Similarly, if `shell.returnToNativeHomePill` is inside `shell.returnToNativeHomeBar`,
+  // keep both or check the outer bar + pill (never self-colliding).
+  return { webAreaRect, nativeElements: filteredNative };
+}
+
+function checkBoundingBoxOverlaps({
+  nativeSnapshot,
+  webBounds,
+  device = 'unknown',
+  orientation = 'portrait',
+  route = '',
+  tolerancePx = 1.0,
+  allowEmptyNative = false,
+  allowEmptyWeb = false,
+}) {
+  const parsedNative = typeof nativeSnapshot === 'string'
+    ? { children: parseAxInspectText(nativeSnapshot) }
+    : (nativeSnapshot || {});
+  const unwrappedWebBounds = (webBounds && typeof webBounds === 'object' && webBounds.value && typeof webBounds.value === 'object')
+    ? webBounds.value
+    : (webBounds || {});
+  const { webAreaRect, nativeElements } = extractNativeChromeFromSnapshot(parsedNative);
+  const originX = webAreaRect ? webAreaRect.left : 0;
+  const originY = webAreaRect ? webAreaRect.top : 0;
+
+  const rawWebElements = Array.isArray(unwrappedWebBounds?.elements) ? unwrappedWebBounds.elements : [];
+  const webElements = rawWebElements
+    .map((el) => {
+      const r = normalizeRect(el.rect || el);
+      if (!r) return null;
+      return {
+        id: el.id || el.kind || 'web-element',
+        kind: el.kind || 'web-chrome',
+        viewportRect: r,
+        screenRect: {
+          left: Number((originX + r.left).toFixed(2)),
+          top: Number((originY + r.top).toFixed(2)),
+          right: Number((originX + r.right).toFixed(2)),
+          bottom: Number((originY + r.bottom).toFixed(2)),
+          width: r.width,
+          height: r.height,
+        },
+      };
+    })
+    .filter(Boolean);
+
+  const collisions = [];
+
+  // 1. Native floating chrome / return bar vs every visible web chrome bar/strip.
+  for (const nativeEl of nativeElements) {
+    for (const webEl of webElements) {
+      const inter = rectIntersection(nativeEl.rect, webEl.screenRect, tolerancePx);
+      if (inter) {
+        collisions.push({
+          category: 'native-vs-web',
+          nativeId: nativeEl.id,
+          nativeRect: nativeEl.rect,
+          webId: webEl.id,
+          webKind: webEl.kind,
+          webScreenRect: webEl.screenRect,
+          overlap: inter,
+        });
+      }
+    }
+  }
+
+  // 2. Native chrome vs unrelated native chrome (ignoring parent/child container pairs).
+  const isReturnBarChild = (id) =>
+    id === 'shell.returnToNativeHomePill' ||
+    id === 'shell.returnBarColorBadge' ||
+    id === 'shell.returnBarShareQRButton';
+  const isParentChildPair = (a, b) =>
+    (a === 'shell.returnToNativeHomeBar' && isReturnBarChild(b)) ||
+    (b === 'shell.returnToNativeHomeBar' && isReturnBarChild(a)) ||
+    (a === 'dock.container' && b.startsWith('dock.')) ||
+    (b === 'dock.container' && a.startsWith('dock.'));
+
+  for (let i = 0; i < nativeElements.length; i++) {
+    for (let j = i + 1; j < nativeElements.length; j++) {
+      const a = nativeElements[i];
+      const b = nativeElements[j];
+      if (isParentChildPair(a.id, b.id)) continue;
+      const inter = rectIntersection(a.rect, b.rect, tolerancePx);
+      if (inter) {
+        collisions.push({
+          category: 'native-vs-native',
+          nativeId: a.id,
+          nativeRect: a.rect,
+          otherNativeId: b.id,
+          otherNativeRect: b.rect,
+          overlap: inter,
+        });
+      }
+    }
+  }
+
+  const errors = [];
+  if (!allowEmptyNative && nativeElements.length === 0) {
+    errors.push('No native chrome elements found in snapshot (probe may have failed). Pass --allow-empty-native only when intentionally checking a chromeless view.');
+  }
+  if (!allowEmptyWeb && webElements.length === 0) {
+    errors.push('No web chrome elements found in web bounds (probe may have failed). Pass --allow-empty-web only when intentionally checking a view with no web chrome.');
+  }
+
+  return {
+    passed: collisions.length === 0 && errors.length === 0,
+    device,
+    orientation,
+    route: route || unwrappedWebBounds?.hash || '',
+    webAreaRect,
+    nativeElementsChecked: nativeElements.map((e) => ({ id: e.id, rect: e.rect })),
+    webElementsChecked: webElements.map((e) => ({ id: e.id, kind: e.kind, screenRect: e.screenRect })),
+    collisionCount: collisions.length,
+    collisions,
+    errors,
+  };
+}
+
+function runOverlapSelfTests() {
+  // 1. iPad landscape with dedicated native return bar above WKWebView -> ZERO collisions.
+  const ipadLandscapeClean = checkBoundingBoxOverlaps({
+    device: 'ipad',
+    orientation: 'landscape',
+    route: '#/s/demo',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'shell.returnToNativeHomeBar', frame: { x: 0, y: 24, width: 1180, height: 38 } },
+        { identifier: 'shell.returnToNativeHomePill', frame: { x: 12, y: 30, width: 112, height: 26 } },
+        { role: 'AXWebArea', frame: { x: 0, y: 62, width: 1180, height: 758 } },
+        { identifier: 'dock.container', frame: { x: 350, y: 744, width: 480, height: 60 } },
+      ],
+    },
+    webBounds: {
+      hash: '#/s/demo',
+      elements: [
+        { id: 'web-tab-strip', kind: 'web-tab-strip', rect: { left: 0, top: 0, right: 1180, bottom: 36, width: 1180, height: 36 } },
+        { id: 'web-detached-sidebar', kind: 'web-detached-sidebar', rect: { left: 12, top: 44, right: 272, bottom: 380, width: 260, height: 336 } },
+        { id: 'notes-selection-dock', kind: 'notes-selection-dock', rect: { left: 320, top: 610, right: 860, bottom: 656, width: 540, height: 46 } },
+      ],
+    },
+  });
+
+  // 2. Regression fixture: old floating `< Native Home` pill colliding with iPad tab strip -> MUST FAIL.
+  const ipadLandscapeCollision = checkBoundingBoxOverlaps({
+    device: 'ipad',
+    orientation: 'landscape',
+    route: '#/s/demo',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'shell.returnToNativeHomePill', frame: { x: 12, y: 30, width: 112, height: 28 } },
+        { role: 'AXWebArea', frame: { x: 0, y: 24, width: 1180, height: 796 } },
+      ],
+    },
+    webBounds: {
+      hash: '#/s/demo',
+      elements: [
+        { id: 'web-tab-strip', kind: 'web-tab-strip', rect: { left: 0, top: 0, right: 1180, bottom: 36, width: 1180, height: 36 } },
+      ],
+    },
+  });
+
+  // 3. iPhone portrait Notes selection dock clearing NativeBottomDockView -> ZERO collisions.
+  const iphonePortraitNotesClean = checkBoundingBoxOverlaps({
+    device: 'iphone',
+    orientation: 'portrait',
+    route: '#/notes/vault-1',
+    nativeSnapshot: {
+      children: [
+        { role: 'AXWebArea', frame: { x: 0, y: 59, width: 402, height: 781 } },
+        { identifier: 'dock.container', frame: { x: 14, y: 780, width: 374, height: 60 } },
+      ],
+    },
+    webBounds: {
+      hash: '#/notes/vault-1',
+      elements: [
+        { id: 'web-topbar', kind: 'web-topbar', rect: { left: 0, top: 0, right: 402, bottom: 48, width: 402, height: 48 } },
+        { id: 'notes-selection-dock', kind: 'notes-selection-dock', rect: { left: 12, top: 640, right: 390, bottom: 688, width: 378, height: 48 } },
+      ],
+    },
+  });
+
+  // 4. Raw `x86sim ax_inspect` text records + `web_eval` envelope format -> ZERO collisions.
+  const axInspectTextSample = [
+    'Ref  @e1545',
+    'Role  button',
+    'Label  Native Home',
+    'Identifier  shell.returnToNativeHomePill',
+    'Frame  x 12.0  y 39.0  w 113.0  h 24.5',
+    '',
+    'Ref  @e1791',
+    'Role  text',
+    'Label  PA397 QA, Red host badge',
+    'Identifier  shell.returnBarColorBadge',
+    'Frame  x 132.6  y 41.6  w 79.8  h 19.3',
+    '',
+    'Ref  @e1793',
+    'Role  webview',
+    'Label  PocketAgent',
+    'Frame  x 0.0  y 70.0  w 1180.0  h 730.0',
+  ].join('\n');
+  const axInspectClean = checkBoundingBoxOverlaps({
+    device: 'ipad',
+    orientation: 'landscape',
+    nativeSnapshot: axInspectTextSample,
+    webBounds: {
+      value: {
+        hash: '#/s/demo',
+        elements: [
+          { id: 'web-tab-strip', kind: 'web-tab-strip', rect: { left: 312, top: 0, right: 1180, bottom: 44.5, width: 868, height: 44.5 } },
+          { id: 'web-topbar', kind: 'web-topbar', rect: { left: 312, top: 44.5, right: 1180, bottom: 110.75, width: 868, height: 66.25 } },
+        ],
+      },
+    },
+  });
+
+  // 5. Empty probe inputs MUST fail by default so a broken probe never looks clean.
+  const emptyNativeFails = checkBoundingBoxOverlaps({
+    device: 'ipad',
+    orientation: 'portrait',
+    nativeSnapshot: { children: [] },
+    webBounds: {
+      hash: '#/s/demo',
+      elements: [
+        { id: 'web-topbar', kind: 'web-topbar', rect: { left: 0, top: 0, right: 820, bottom: 56, width: 820, height: 56 } },
+      ],
+    },
+  });
+  const emptyWebFails = checkBoundingBoxOverlaps({
+    device: 'iphone',
+    orientation: 'portrait',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'dock.container', frame: { x: 14, y: 780, width: 374, height: 60 } },
+      ],
+    },
+    webBounds: { hash: '#/', elements: [] },
+  });
+  const emptyWebAllowedWithOptOut = checkBoundingBoxOverlaps({
+    device: 'iphone',
+    orientation: 'portrait',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'dock.container', frame: { x: 14, y: 780, width: 374, height: 60 } },
+      ],
+    },
+    webBounds: { hash: '#/', elements: [] },
+    allowEmptyWeb: true,
+  });
+
+  const ok =
+    ipadLandscapeClean.passed === true &&
+    ipadLandscapeCollision.passed === false &&
+    ipadLandscapeCollision.collisions.some(
+      (c) => c.nativeId === 'shell.returnToNativeHomePill' && c.webId === 'web-tab-strip'
+    ) &&
+    iphonePortraitNotesClean.passed === true &&
+    axInspectClean.passed === true &&
+    axInspectClean.nativeElementsChecked.length === 2 &&
+    axInspectClean.webAreaRect?.top === 70 &&
+    emptyNativeFails.passed === false &&
+    emptyNativeFails.errors.length === 1 &&
+    emptyWebFails.passed === false &&
+    emptyWebFails.errors.length === 1 &&
+    emptyWebAllowedWithOptOut.passed === true;
+
+  return {
+    passed: ok,
+    cases: {
+      ipadLandscapeClean,
+      ipadLandscapeCollisionDetected: !ipadLandscapeCollision.passed,
+      iphonePortraitNotesClean,
+      axInspectClean,
+      emptyNativeRejected: !emptyNativeFails.passed,
+      emptyWebRejected: !emptyWebFails.passed,
+      emptyWebAllowedWithOptOut: emptyWebAllowedWithOptOut.passed,
+    },
   };
 }
 
@@ -950,12 +1487,18 @@ PocketAgent x86sim Automated Visual & UI Regression Runbook (PA-365)
         * .terminal-page.terminal-page--pty dark #0b0e13 surface + high-contrast topbar/keybar
         * NativeBottomDockView hidden inside Terminal
       - Capture screenshot -> inspect-png --expect=dark-terminal (verifies dark surface + light status bar glyphs).
-   f) Attention Inbox, Command Palette (Cmd+K), Diagnostics (zero secret leaks), Fast-Path Home/Chat:
+   f) Attention Inbox, Command Palette (Cmd+K), Diagnostics (zero secret leaks), Fast-Path Home/Chat & Overlap Checks (PA-397):
       - open_url("pocketagent://inbox") -> assert Attention Inbox opens cleanly, screenshot, dismiss.
       - key("cmd+k") or switcher.commandPaletteButton -> assert Command Palette opens, dismiss.
       - Server Switcher -> switcher.diagnosticsButton -> snapshot + check-leaks (zero tokens/cookies), dismiss.
       - Toggle switcher.fastPathToggle ON -> verify NativeHomeView renders seeded sessions/projects,
-        open NativeChatView for structured session, screenshot, then toggle Fast-Path back OFF.
+        open NativeChatView for structured session, screenshot, tap "Full View" to return to WebView
+        with '< Native Home' bar active, then capture snapshot(json=true) + web_eval(probes.webChromeBounds)
+        and run:
+          node apps/ios/scripts/x86sim-qa.mjs check-overlaps --native=<snap.json> --web=<bounds.json> --device=<dev> --orientation=<orient>
+        asserting ZERO bounding-box collisions between shell.returnToNativeHomePill / dock.container,
+        web .topbar, .tab-bar, detached .floating-sidebar-panel, and Notes .pa-selection-bar/.pa-selection-dock
+        across iphone and ipad (portrait & landscape). Then toggle Fast-Path back OFF.
    g) App Lock ON (with sim_biometric enroll/match):
       - sim_biometric(action="enroll"), enable switcher.appLockToggle, confirm with sim_biometric(action="match").
       - Background/relaunch app -> assert lock.screen covers full viewport (inspect-png --expect=lock-screen),
@@ -1049,6 +1592,43 @@ async function main() {
       break;
     }
 
+    case 'check-overlaps': {
+      if (flags['self-test']) {
+        const result = runOverlapSelfTests();
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.passed) process.exitCode = 1;
+        break;
+      }
+      let nativeSnapshot = {};
+      let webBounds = {};
+      if (flags.input) {
+        const combined = JSON.parse(fs.readFileSync(path.resolve(flags.input), 'utf8'));
+        nativeSnapshot = combined.nativeSnapshot || combined.native || {};
+        webBounds = combined.webBounds || combined.web || {};
+      } else {
+        if (!flags.native || !flags.web) {
+          throw new Error(
+            'Usage: x86sim-qa.mjs check-overlaps --native=<snapshot.json> --web=<web-bounds.json> [--device=...] [--orientation=...] OR --self-test'
+          );
+        }
+        nativeSnapshot = loadNativeSnapshotFile(flags.native);
+        webBounds = JSON.parse(fs.readFileSync(path.resolve(flags.web), 'utf8'));
+      }
+      const result = checkBoundingBoxOverlaps({
+        nativeSnapshot,
+        webBounds,
+        device: flags.device || 'unknown',
+        orientation: flags.orientation || 'portrait',
+        route: flags.route || '',
+        tolerancePx: flags.tolerance ? Number(flags.tolerance) : 1.0,
+        allowEmptyNative: Boolean(flags['allow-empty-native']),
+        allowEmptyWeb: Boolean(flags['allow-empty-web']),
+      });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.passed) process.exitCode = 1;
+      break;
+    }
+
     case 'write-report':
       writeReport(flags);
       break;
@@ -1077,7 +1657,7 @@ async function main() {
     }
 
     default:
-      throw new Error(`Unknown subcommand "${command}". Use: start-server | probes | inspect-png | check-leaks | write-report | runbook | run`);
+      throw new Error(`Unknown subcommand "${command}". Use: start-server | probes | inspect-png | check-leaks | check-overlaps | write-report | runbook | run`);
   }
 }
 

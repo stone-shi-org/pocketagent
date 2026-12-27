@@ -14,6 +14,7 @@ import SwiftUI
 public struct ApprovalBannerView: View {
     public let banner: ApprovalBannerPayload
     public let additionalQueuedCount: Int
+    public let colorBadge: HostColorBadgeInfo?
     public let isLocked: Bool
     public let isDarkSurface: Bool
     public let containerSize: CGSize
@@ -25,6 +26,7 @@ public struct ApprovalBannerView: View {
     public init(
         banner: ApprovalBannerPayload,
         additionalQueuedCount: Int = 0,
+        colorBadge: HostColorBadgeInfo? = nil,
         isLocked: Bool = false,
         isDarkSurface: Bool = false,
         containerSize: CGSize = .zero,
@@ -35,6 +37,7 @@ public struct ApprovalBannerView: View {
     ) {
         self.banner = banner
         self.additionalQueuedCount = additionalQueuedCount
+        self.colorBadge = colorBadge
         self.isLocked = isLocked
         self.isDarkSurface = isDarkSurface
         self.containerSize = containerSize
@@ -60,10 +63,19 @@ public struct ApprovalBannerView: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(banner.agentKind.bannerTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isDarkSurface ? .white : PocketTheme.text)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(banner.agentKind.bannerTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isDarkSurface ? .white : PocketTheme.text)
+                            .lineLimit(1)
+                        if let colorBadge {
+                            HostColorBadgePill(
+                                badge: colorBadge,
+                                isDarkSurface: isDarkSurface,
+                                compact: true
+                            )
+                        }
+                    }
 
                     if additionalQueuedCount > 0 {
                         Text("+\(additionalQueuedCount) more waiting")

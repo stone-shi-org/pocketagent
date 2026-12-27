@@ -275,7 +275,8 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
         FastPathRouteBuilder.sessionHash(sessionID: sessionID, hostID: hostID)
     }
 
-    /// Structured sessions open in `NativeChatView`; raw PTY terminals hand off to `WKWebView`.
+    /// Structured sessions open in `NativeChatView`; raw PTY terminals open in
+    /// `NativeTerminalView` (via `nativeTerminalTarget`) or hand off to `WKWebView`.
     public var nativeChatTarget: FastPathTargetSelection? {
         guard !isTerminal else { return nil }
         return .codingSession(
@@ -285,6 +286,21 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
             agentDisplayName: agentDisplayName,
             cwd: cwd.isEmpty ? nil : cwd,
             isLive: isLive,
+            skipPermissionsEnabled: skipPermissionsEnabled
+        )
+    }
+
+    /// Native 120 Hz CoreText PTY target when `isTerminal` is true (PA-394).
+    public var nativeTerminalTarget: FastPathTargetSelection? {
+        guard isTerminal else { return nil }
+        return .terminalSession(
+            sessionID: sessionID,
+            hostID: hostID,
+            title: displayTitle,
+            agentDisplayName: agentDisplayName,
+            cwd: cwd.isEmpty ? nil : cwd,
+            isLive: isLive,
+            adopted: adopted,
             skipPermissionsEnabled: skipPermissionsEnabled
         )
     }
@@ -471,6 +487,21 @@ public struct FleetProjectChatRef: Identifiable, Equatable, Hashable, Sendable {
             )
         }
         return nil
+    }
+
+    /// Native 120 Hz CoreText PTY target for live/existing terminal sessions inside a project (PA-394).
+    public var nativeTerminalTarget: FastPathTargetSelection? {
+        guard isTerminal, let sessionID else { return nil }
+        return .terminalSession(
+            sessionID: sessionID,
+            hostID: hostID,
+            title: title,
+            agentDisplayName: agentDisplayName,
+            cwd: cwd.isEmpty ? nil : cwd,
+            isLive: isLive,
+            adopted: false,
+            skipPermissionsEnabled: false
+        )
     }
 }
 

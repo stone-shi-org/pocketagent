@@ -367,6 +367,8 @@ public final class ServerStore: ObservableObject {
         urlString: String,
         kind: ServerKind = .unknown,
         lastVersion: String? = nil,
+        colorTag: HostColorTag? = nil,
+        hostColorTags: [String: HostColorTag] = [:],
         select: Bool = true
     ) throws -> ServerProfile {
         let now = Date()
@@ -379,7 +381,9 @@ public final class ServerStore: ObservableObject {
                 kind: kind,
                 lastVersion: lastVersion,
                 createdAt: now,
-                updatedAtEpochMs: Int64(now.timeIntervalSince1970 * 1000)
+                updatedAtEpochMs: Int64(now.timeIntervalSince1970 * 1000),
+                colorTag: colorTag,
+                hostColorTags: hostColorTags
             )
         } catch let error as ServerURLValidationError {
             throw ServerStoreError.invalidURL(error)
@@ -403,7 +407,8 @@ public final class ServerStore: ObservableObject {
         name: String,
         urlString: String,
         kind: ServerKind? = nil,
-        lastVersion: String? = nil
+        lastVersion: String? = nil,
+        colorTag: HostColorTag?? = nil
     ) throws -> ServerProfile {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else {
             throw ServerStoreError.notFound
@@ -430,10 +435,44 @@ public final class ServerStore: ObservableObject {
         if let lastVersion {
             updated.lastVersion = lastVersion
         }
+        if let colorTag {
+            updated.colorTag = colorTag
+        }
         updated.updatedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
         profiles[index] = updated
         persist()
         return updated
+    }
+
+    /// Updates a server's optional safety color tag (same-origin metadata edit;
+    /// never revokes credentials or caches).
+    public func setColorTag(_ colorTag: HostColorTag?, forServerID id: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        guard profiles[index].colorTag != colorTag else { return }
+        var updated = profiles[index]
+        updated.colorTag = colorTag
+        updated.updatedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+        profiles[index] = updated
+        persist()
+    }
+
+    /// Updates an individual Hub host's optional safety color tag (same-origin metadata edit).
+    public func setHostColorTag(_ colorTag: HostColorTag?, forHostID hostID: String, onServerID id: UUID) {
+        guard HostColorTagValidator.isValidHostID(hostID),
+              let index = profiles.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        var updated = profiles[index]
+        if let colorTag {
+            guard updated.hostColorTags[hostID] != colorTag else { return }
+            updated.hostColorTags[hostID] = colorTag
+            updated.hostColorTags = HostColorTagValidator.sanitizeHostColorTags(updated.hostColorTags)
+        } else {
+            guard updated.hostColorTags.removeValue(forKey: hostID) != nil else { return }
+        }
+        updated.updatedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+        profiles[index] = updated
+        persist()
     }
 
     public func updateProbeMetadata(
@@ -596,6 +635,8 @@ public final class ServerStore: ObservableObject {
                 if let incomingConnected = incoming.lastConnectedAt {
                     rebound.lastConnectedAt = incomingConnected
                 }
+                rebound.colorTag = incoming.colorTag
+                rebound.hostColorTags = HostColorTagValidator.sanitizeHostColorTags(incoming.hostColorTags)
                 rebound.updatedAtEpochMs = max(localSameURL.updatedAtEpochMs, incoming.updatedAtEpochMs)
                 resolved = rebound
                 reboundProfiles.append(

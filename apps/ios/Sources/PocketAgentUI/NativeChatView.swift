@@ -16,15 +16,19 @@ import UIKit
 /// - Persistent 1-tap **"Full View"** jump into pre-warmed `WKWebView`, plus
 ///   **"View Diff"** wired directly to PA-362's `NativeDiffViewerView`.
 public struct NativeChatView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject public var chatStore: NativeChatStore
     @ObservedObject public var appLock: AppLockManager
+    @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
     @StateObject private var speechRecognizer = OnDeviceSpeechRecognizer()
 
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
     public let onOpenFullWebView: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
     public let onOpenVoiceMode: () -> Void
+    public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
 
     @State private var expandedToolIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
@@ -36,6 +40,9 @@ public struct NativeChatView: View {
     @State private var showingCameraPicker = false
     @State private var showingDocumentScanner = false
     @State private var showingLiveTextScanner = false
+    @State private var editingQueuedItem: NativeQueuedPromptItem?
+    @State private var editingQueuedDraftText: String = ""
+    @State private var showingLocalSummarySheet = false
     @FocusState private var isComposerFocused: Bool
 
     public init(
@@ -45,7 +52,9 @@ public struct NativeChatView: View {
         target: FastPathTargetSelection,
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
-        onOpenVoiceMode: @escaping () -> Void
+        onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
+        onOpenVoiceMode: @escaping () -> Void,
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
     ) {
         self.chatStore = chatStore
         self.appLock = appLock
@@ -53,14 +62,52 @@ public struct NativeChatView: View {
         self.target = target
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenFileBrowser = onOpenFileBrowser
         self.onOpenVoiceMode = onOpenVoiceMode
+        self.onShareRouteQR = onShareRouteQR
+    }
+
+    private var resolvedColorBadge: HostColorBadgeInfo? {
+        HostColorTagResolver.resolveBadge(
+            for: profile,
+            hostID: target.hostID
+        )
     }
 
     private var showsSkipPermissionsBanner: Bool {
         switch target {
         case .plannerChat(_, _, _, _, let skip): return skip
         case .codingSession(_, _, _, _, _, _, let skip): return skip
-        case .conversation: return false
+        case .conversation, .notesVault, .terminalSession: return false
+        }
+    }
+
+    private var fileBrowserRequestForTarget: FileBrowserOpenRequest? {
+        switch target {
+        case .codingSession(let sid, let hid, let title, _, let cwd, _, _):
+            guard NativeChromeValidator.isValidOpaqueID(sid) else { return nil }
+            return FileBrowserOpenRequest(
+                source: .session(
+                    sessionID: sid,
+                    hostID: hid,
+                    title: title,
+                    cwd: cwd,
+                    transport: .structured
+                )
+            )
+        case .conversation(_, let hid, let title, _, let cwd):
+            guard let cwd, !cwd.isEmpty else { return nil }
+            return FileBrowserOpenRequest(
+                source: .workspace(
+                    cwd: cwd,
+                    hostID: hid,
+                    name: title,
+                    askAgentSessionID: nil,
+                    askAgentTransport: nil
+                )
+            )
+        case .plannerChat, .notesVault, .terminalSession:
+            return nil
         }
     }
 
@@ -108,6 +155,10 @@ public struct NativeChatView: View {
                 pendingApprovalsDock
             }
 
+            if !chatStore.queuedPrompts.isEmpty {
+                promptQueueManagerDock
+            }
+
             floatingGlassComposer
         }
         .background(PocketTheme.background)
@@ -116,10 +167,17 @@ public struct NativeChatView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
-                    Text(target.displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PocketTheme.text)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(target.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                            .lineLimit(1)
+                        if horizontalSizeClass != .compact, let badge = resolvedColorBadge {
+                            HostColorBadgePill(badge: badge, compact: true)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .accessibilityIdentifier("nativeChat.headerColorBadge")
+                        }
+                    }
                     HStack(spacing: 5) {
                         if chatStore.isStreaming {
                             Circle()
@@ -134,15 +192,55 @@ public struct NativeChatView: View {
                                 .fill(PocketTheme.ok)
                                 .frame(width: 6, height: 6)
                         }
-                        Text(chatStore.isReconnecting ? "Reconnecting…" : target.subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(chatStore.isReconnecting ? PocketTheme.warn : PocketTheme.textDim)
-                            .lineLimit(1)
+                        if horizontalSizeClass == .compact, let badge = resolvedColorBadge {
+                            Text(badge.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(badge.tag.swiftUIColor())
+                                .lineLimit(1)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("\(badge.label), \(badge.tag.accessibilityLabel)")
+                                .accessibilityIdentifier("nativeChat.headerColorBadge")
+                        } else {
+                            Text(chatStore.isReconnecting ? "Reconnecting…" : target.subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(chatStore.isReconnecting ? PocketTheme.warn : PocketTheme.textDim)
+                                .lineLimit(1)
+                        }
                     }
                 }
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if let onShareRouteQR,
+                   case .success(let qrPayload) = RouteHandoffQRBuilder.build(
+                       profile: profile,
+                       hashRoute: target.fullWebHashRoute
+                   ) {
+                    Button {
+                        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onShareRouteQR(qrPayload, profile.name, resolvedColorBadge)
+                    } label: {
+                        Label("Share View as QR", systemImage: "qrcode")
+                            .labelStyle(.iconOnly)
+                    }
+                    .disabled(!AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked))
+                    .accessibilityLabel("Share View as QR")
+                    .accessibilityIdentifier("nativeChat.shareRouteQRButton")
+                }
+
+                if let onOpenFileBrowser, let fileRequest = fileBrowserRequestForTarget {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenFileBrowser(fileRequest)
+                    } label: {
+                        Label("Browse Files", systemImage: "folder")
+                            .labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel("Browse Workspace Files")
+                    .accessibilityIdentifier("nativeChat.browseFilesButton")
+                }
+
                 if let diffRequest = target.diffViewerRequest {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -157,19 +255,18 @@ public struct NativeChatView: View {
                     .accessibilityLabel(target.isCodingSession ? "View Diff" : "View Artifacts")
                     .accessibilityIdentifier("nativeChat.viewDiffButton")
                 }
+            }
 
+            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     onOpenFullWebView(target.fullWebHashRoute)
                 } label: {
                     Text("Full View")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(PocketTheme.elevated, in: Capsule())
-                        .overlay(Capsule().stroke(PocketTheme.borderStrong, lineWidth: 0.5))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .buttonStyle(.plain)
                 .foregroundStyle(PocketTheme.accent)
                 .accessibilityLabel("Open Full View in WebView")
                 .accessibilityIdentifier("nativeChat.fullViewButton")
@@ -200,6 +297,9 @@ public struct NativeChatView: View {
                 showingCameraPicker = false
                 showingDocumentScanner = false
                 showingLiveTextScanner = false
+                editingQueuedItem = nil
+                editingQueuedDraftText = ""
+                showingLocalSummarySheet = false
             }
         }
         .onChange(of: selectedPhotoItems) { _, items in
@@ -232,6 +332,67 @@ public struct NativeChatView: View {
                 }
             )
             .ignoresSafeArea()
+        }
+        .sheet(item: $editingQueuedItem) { item in
+            NavigationStack {
+                Form {
+                    Section("Queued Prompt #\(item.position)") {
+                        TextEditor(text: $editingQueuedDraftText)
+                            .frame(minHeight: 120)
+                            .font(.body)
+                            .accessibilityIdentifier("nativeChat.editQueuedPromptField")
+                    }
+                }
+                .navigationTitle("Edit Queued Prompt")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            editingQueuedItem = nil
+                            editingQueuedDraftText = ""
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            let updated = editingQueuedDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let targetItem = item
+                            editingQueuedItem = nil
+                            editingQueuedDraftText = ""
+                            guard !updated.isEmpty else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            Task {
+                                await chatStore.editQueuedPrompt(
+                                    itemID: targetItem.id,
+                                    newText: updated,
+                                    profile: profile
+                                )
+                            }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(editingQueuedDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("nativeChat.saveQueuedPromptButton")
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+            .preferredColorScheme(.light)
+            .accessibilityIdentifier("nativeChat.editQueuedPromptSheet")
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { showingLocalSummarySheet && !appLock.isLocked },
+                set: { showingLocalSummarySheet = appLock.isLocked ? false : $0 }
+            )
+        ) {
+            OnDeviceSummarySheet(
+                manager: summaryManager,
+                appLock: appLock,
+                onDismiss: {
+                    showingLocalSummarySheet = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         #if canImport(VisionKit)
         .fullScreenCover(isPresented: $showingDocumentScanner) {
@@ -646,6 +807,26 @@ public struct NativeChatView: View {
                             .foregroundStyle(tool.status == .error ? PocketTheme.danger : PocketTheme.text)
                             .textSelection(.enabled)
                             .lineLimit(14)
+
+                        if summaryManager.shouldShowAction(isLocked: appLock.isLocked),
+                           (tool.status == .error || output.count >= 240) {
+                            Button {
+                                guard summaryManager.summarize(
+                                    rawText: output,
+                                    kind: .terminalErrorLog,
+                                    sourceTitle: "\(tool.name) output",
+                                    isLocked: appLock.isLocked
+                                ) else { return }
+                                showingLocalSummarySheet = true
+                            } label: {
+                                Label("Summarize Error Log On Device", systemImage: "sparkles")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(PocketTheme.accent)
+                            .accessibilityIdentifier("nativeChat.toolSummarize.\(tool.id)")
+                        }
                     }
                 }
                 .padding(10)
@@ -717,9 +898,14 @@ public struct NativeChatView: View {
                     .font(.title3)
                     .foregroundStyle(PocketTheme.warn)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(approval.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PocketTheme.text)
+                    HStack(spacing: 6) {
+                        Text(approval.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.text)
+                        if let badge = resolvedColorBadge {
+                            HostColorBadgePill(badge: badge, compact: true)
+                        }
+                    }
                     Text(approval.displayName ?? approval.toolName)
                         .font(.caption.monospaced())
                         .foregroundStyle(PocketTheme.textDim)
@@ -959,10 +1145,221 @@ public struct NativeChatView: View {
         .accessibilityIdentifier("nativeChat.approvalCard.\(approval.id)")
     }
 
+    // MARK: - Native Prompt Queue Manager Dock (PA-397)
+
+    private var promptQueueManagerDock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.accent)
+                Text("Queued Follow-Ups (\(chatStore.queuedPrompts.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.text)
+                Spacer()
+                if chatStore.isMutatingQueue {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+
+            VStack(spacing: 6) {
+                ForEach(chatStore.queuedPrompts) { item in
+                    queuedPromptRow(item)
+                }
+            }
+        }
+        .padding(10)
+        .pocketGlassSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(PocketTheme.borderStrong, lineWidth: 0.75)
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nativeChat.promptQueueCard")
+    }
+
+    private func queuedPromptRow(_ item: NativeQueuedPromptItem) -> some View {
+        let canUp = chatStore.canMoveQueuedPrompt(itemID: item.id, direction: .up)
+        let canDown = chatStore.canMoveQueuedPrompt(itemID: item.id, direction: .down)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top, spacing: 8) {
+                Text("#\(item.position)")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(PocketTheme.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(PocketTheme.accent.opacity(0.12), in: Capsule())
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.text.isEmpty ? "(Queued prompt)" : item.text)
+                        .font(.caption)
+                        .foregroundStyle(PocketTheme.text)
+                        .lineLimit(2)
+
+                    if case .sessionServer(let treeRoot, let waitingForResume, let failedReason) = item.origin {
+                        if let failedReason {
+                            Text("Resume failed: \(failedReason)")
+                                .font(.caption2)
+                                .foregroundStyle(PocketTheme.danger)
+                        } else if waitingForResume {
+                            Text("Waiting for session resume in \(treeRoot)")
+                                .font(.caption2)
+                                .foregroundStyle(PocketTheme.textDim)
+                        } else if !treeRoot.isEmpty {
+                            Text("Waiting on working tree: \(treeRoot)")
+                                .font(.caption2)
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
+                    } else if item.hasMediaAttachments {
+                        Text(
+                            item.attachmentNames.isEmpty
+                                ? "Includes attached image"
+                                : "Attachments: \(item.attachmentNames.joined(separator: ", "))"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.textDim)
+                    }
+                }
+
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 6) {
+                if canUp {
+                    Button {
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        Task {
+                            await chatStore.moveQueuedPrompt(itemID: item.id, direction: .up, profile: profile)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 24, height: 22)
+                            .background(PocketTheme.elevated, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(chatStore.isMutatingQueue || appLock.isLocked)
+                    .accessibilityLabel("Move queued prompt \(item.position) up")
+                    .accessibilityIdentifier("nativeChat.queue.moveUp.\(item.id)")
+                }
+
+                if canDown {
+                    Button {
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        Task {
+                            await chatStore.moveQueuedPrompt(itemID: item.id, direction: .down, profile: profile)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 24, height: 22)
+                            .background(PocketTheme.elevated, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(chatStore.isMutatingQueue || appLock.isLocked)
+                    .accessibilityLabel("Move queued prompt \(item.position) down")
+                    .accessibilityIdentifier("nativeChat.queue.moveDown.\(item.id)")
+                }
+
+                if item.canEdit {
+                    Button {
+                        editingQueuedDraftText = item.text
+                        editingQueuedItem = item
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(PocketTheme.elevated, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(PocketTheme.accent)
+                    .disabled(chatStore.isMutatingQueue || appLock.isLocked)
+                    .accessibilityIdentifier("nativeChat.queue.edit.\(item.id)")
+                }
+
+                if item.canForceSend {
+                    Button {
+                        HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                        Task {
+                            await chatStore.forceQueuedPrompt(itemID: item.id)
+                        }
+                    } label: {
+                        Text("Send Anyway")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(PocketTheme.warn.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(PocketTheme.warn)
+                    .disabled(chatStore.isMutatingQueue || appLock.isLocked)
+                    .accessibilityIdentifier("nativeChat.queue.force.\(item.id)")
+                }
+
+                Spacer(minLength: 4)
+
+                Button(role: .destructive) {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    Task {
+                        await chatStore.cancelQueuedPrompt(itemID: item.id, profile: profile)
+                    }
+                } label: {
+                    Label("Cancel", systemImage: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(PocketTheme.danger.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(PocketTheme.danger)
+                .disabled(chatStore.isMutatingQueue || appLock.isLocked)
+                .accessibilityIdentifier("nativeChat.queue.cancel.\(item.id)")
+            }
+        }
+        .padding(8)
+        .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(PocketTheme.border, lineWidth: 0.5)
+        )
+        .accessibilityIdentifier("nativeChat.queue.row.\(item.id)")
+    }
+
     // MARK: - Floating Liquid Glass Composer
 
     private var floatingGlassComposer: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if chatStore.draftRecoveredBanner && !chatStore.draftText.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.accent)
+                    Text("Recovered unsent draft")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(PocketTheme.textDim)
+                    Spacer()
+                    Button("Clear") {
+                        chatStore.discardCurrentDraft()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PocketTheme.danger)
+                    .accessibilityIdentifier("nativeChat.clearRecoveredDraftButton")
+                    Button {
+                        chatStore.dismissRecoveredDraftBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .accessibilityIdentifier("nativeChat.draftRecoveredBanner")
+            }
+
             if !chatStore.stagedAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -993,7 +1390,7 @@ public struct NativeChatView: View {
                 }
             }
 
-            if chatStore.queuedPromptCount > 0 {
+            if chatStore.queuedPromptCount > 0 && chatStore.queuedPrompts.isEmpty {
                 Text("\(chatStore.queuedPromptCount) queued follow-up\(chatStore.queuedPromptCount == 1 ? "" : "s")")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(PocketTheme.accent)
@@ -1119,8 +1516,8 @@ public struct NativeChatView: View {
         if speechRecognizer.isListening {
             return "Listening on device…"
         }
-        if chatStore.isStreaming && target.isPlannerChat {
-            return "Queue follow-up message…"
+        if chatStore.isStreaming {
+            return target.isPlannerChat ? "Queue follow-up message…" : "Queue follow-up after turn…"
         }
         return "Message \(target.displayTitle)…"
     }

@@ -79,6 +79,21 @@ struct PocketAgentMacApp: App {
             appState.openServerSwitcherInWindow()
         case .prefillServer, .pairServer:
             appState.openMainWindow()
+        case .handoffRoute(let payload):
+            if let existing = appState.serverStore.profiles.first(where: { $0.origin == payload.origin }) {
+                if existing.id != appState.serverStore.activeProfileID {
+                    appState.serverStore.select(id: existing.id)
+                }
+                let ctx = DeepLinkContext(serverKind: existing.kind)
+                if let resolved = DeepLinkRouter.resolve(rawRoute: payload.hashRoute, context: ctx),
+                   !resolved.hashRoute.isEmpty {
+                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                } else {
+                    appState.openMainWindow()
+                }
+            } else {
+                appState.openMainWindow()
+            }
         case .openDiffViewer(let req):
             let route = AttentionInboxRequestBuilder.buildSessionHashRoute(
                 agentKind: req.kind == .plannerChat ? .pocket : .coding,

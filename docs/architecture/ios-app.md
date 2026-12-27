@@ -731,8 +731,91 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     available for Export Audio / explicit user Discard), and the opt-in
     **Sync Server List & Macros via iCloud** toggle in `ServerSwitcherView` (strictly OFF by default, disabled while
     App Lock is active) are compiled strictly under `#if PAID_RELEASE`. Syncs ONLY normalized `ServerProfile` URLs +
-    display labels/kinds and validated `TerminalMacroStore` snippets — cookies, session IDs, tokens, APNs tokens,
-    mTLS identities, Spotlight indexes, notes, transcripts, and offline captures can never be serialized into KVS.
+    display labels/kinds/optional safety color tags and validated `TerminalMacroStore` snippets — cookies, session IDs,
+    tokens, APNs tokens, mTLS identities, Spotlight indexes, notes, transcripts, and offline captures can never be
+    serialized into KVS.
+- **Dogfooding UI overlap polish, native Prompt Queue & draft recovery, per-host safety color badges, zero-secret route QR handoff & opt-in iOS 26+ Apple Intelligence summaries (PA-397, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Non-overlapping `< Native Home` return header & automated overlap regression checks (`RootShellView.swift`, `scripts/x86sim-qa.mjs`):**
+    Relocated `shell.returnToNativeHomePill` out of the `WKWebView` `ZStack` overlay into a dedicated 38 pt
+    `nativeReturnHeaderBar` (`VStack(spacing: 0)` strictly above `WebShellView` and `nativeChromeOverlays`, with
+    `webContainerBounds` measured inside the inner `ZStack`), eliminating collisions with iPad web `.tab-bar`,
+    `.topbar`, and detached `.floating-sidebar-panel`. Extended `apps/ios/scripts/x86sim-qa.mjs` with the
+    `webChromeBounds` DOM probe and `check-overlaps` AABB bounding-box verifier (supporting both JSON snapshots and
+    raw `x86sim ax_inspect` text records + `web_eval` envelopes, plus `--self-test`).
+  - **Native Prompt Queue Manager & in-memory draft recovery (`NativePromptQueueStore.swift`, `NativeChatClient.swift`, `NativeChatStore.swift`, `NativeChatView.swift`):**
+    Displays queued follow-up prompts above the composer when an agent is mid-turn with edit, reorder (preserving order
+    via cancel + re-queue on text-only Pocket Agent items while protecting media-bearing items), force-send, and cancel
+    controls backed by existing Pocket Agent (`/api/planner/chats/:id`, `POST /queue`, `DELETE /queue/:promptId`) and
+    coding-session (`PromptQueueService` WS `prompt` / `prompt_queued` / `queued_prompt` + `DELETE /api/sessions/:id/queued-prompts/:promptId`)
+    endpoints. Retains unsent per-session drafts strictly in RAM while unlocked (recovered on accidental navigation or
+    sheet dismiss with a subtle **Recovered unsent draft** banner and Clear button; wiped immediately along with queued
+    items and monotonic generation bump on App Lock, logout, server switch, or server delete).
+  - **Per-host safety color badges (`HostColorTag.swift`, `HostColorBadgeView.swift`, `ServerProfile.swift`, `ICloudProfileSync.swift`):**
+    Closed 6-color `HostColorTag` (`blue`, `green`, `amber`, `red`, `purple`, `slate`) stored as optional non-secret
+    metadata on `ServerProfile` (`colorTag` and per-Hub-host `hostColorTags`, synced optionally in `PaidRelease` iCloud
+    KVS with strict `ICloudSyncSchemaGuard` validation), selectable in `ServerOnboardingView` and Hub host context menus,
+    and rendered as subtle light/dark-aware `HostColorBadgePill`s across navigation headers, return bar, inline & top
+    approval cards, `AttentionInboxView`, `NativeQuickCaptureView`, and `TerminalMacroBarView`.
+  - **Cross-device zero-secret route QR handoff (`RouteHandoffQR.swift`, `RouteHandoffQRView.swift`, `DeepLink.swift`):**
+    **Share View as QR** in `ServerSwitcherView`, `NativeChatView`, `NativeDiffViewerView`, and `nativeReturnHeaderBar`
+    generates a strictly zero-secret `pocketagent://handoff?url=<origin>&route=<#/...>` QR code validated by
+    `RouteHandoffQRBuilder` / `RouteHandoffQRParser` (rejecting tokens, cookies, credentials, prompts, `/code/`, path
+    traversal, outer fragments, and unknown route query params; denied and dismissed on App Lock). Opening a scanned
+    handoff link switches to a matching saved server origin and routes via `DeepLinkRouter`, or pre-fills onboarding for
+    explicit confirmation for unknown servers (never auto-connecting).
+  - **Opt-in on-device Apple Intelligence summaries (`OnDeviceSummaryPolicy.swift`, `OnDeviceSummaryService.swift`, `ServerSwitcherView.swift`):**
+    Default-OFF **On-Device Summaries (Apple Intelligence)** toggle compiled under `#if canImport(FoundationModels)` and
+    runtime-gated by `@available(iOS 26, macOS 26, *)` + `SystemLanguageModel.default.isAvailable` (hidden / strict
+    no-op on older OSes and simulators). Provides 1-tap, zero-tool, read-only on-device summarization of long terminal
+    error logs (ANSI-stripped, tail-preserving), multi-file Git diffs, and offline/voice notes — strictly memory-only,
+    gated by `AppLockPolicy.allowsOnDeviceSummary`, wiped on lock/logout/switch, and never auto-sending or executing
+    actions.
+- **Online + offline Native Fast-Path Notes Reader & 120 Hz Knowledge Studio Flashcards (PA-396, `FreeDev` / `FreeRelease` / `PaidRelease`, zero new backend endpoints):**
+  - **Native Notes Reader (`NativeNotesClient.swift`, `NativeNotesBrowserView.swift`, `NativeNoteReaderView.swift`):**
+    Accessible from `NativeHomeView`'s Notes Vaults section, Fast-Path bottom dock (`Home | Notes | Study`), and
+    `NativeBottomDockView`'s Notes tab in Fast-Path mode. Reuses existing cookie-authenticated standalone and Hub
+    endpoints (`GET [/h/<hostId>]/api/notes/vaults`, `GET .../tree`, `GET .../index/notes`, `GET .../note`,
+    `POST .../tasks/toggle`, `POST .../capture`, `POST .../search`) via `OriginGuard` + `SameOriginRedirectDelegate`
+    and falls back cleanly to PA-352's `OfflineNotesCache` when offline. Provides an adaptive folder tree (side-by-side
+    collapsible 264 pt tree on wide iPad layouts `>= 620 pt`; crisp single-pane tree ↔ reader switcher on compact iPhone
+    and narrow iPad portrait), instant local + online search, light-mode rich Markdown (`NativeNoteMarkdownView` shared
+    with upgraded `OfflineReaderView`: YAML frontmatter pills, headings with anchor slugs, aligned GFM pipe tables,
+    dark `#0B0E13` syntax-tinted code cards with 1-tap Copy, foldable Obsidian callouts, clickable wikilinks resolved
+    via `NativeWikilinkResolver` matching `wikilink-resolver.ts`, live tappable `- [ ]` checkboxes with `baseVersion`
+    HTTP `409` auto-reload & conflict banner), bottom Quick Append Bullet + dictation + voice memo bar (`POST .../capture`
+    online or `OfflineCaptureQueueStore` offline), and persistent 1-tap **Full Editor / Ink** handoff to the exact
+    `#/notes/<vaultId>/<path>` route in the pre-warmed `WKWebView`. Strictly enforces `NativeNotesPathPolicy`
+    (no reads or writes under `.obsidian/`, `.git/`, `.worktrees/`, `.annotations/`, `.pocketagent-notes/`, or traversal
+    paths) and writes to disk ONLY when PA-352's opt-in **Cache Recent Notes Offline** toggle is enabled.
+  - **120 Hz Swipeable Knowledge Studio Flashcard & Study Deck (`NativeStudyDeckStore.swift`, `NativeFlashcardStudyView.swift`, `AttentionInboxView.swift`, `OfflineReaderView.swift`):**
+    Launchable from `NativeNotesBrowserView`, `NativeNoteReaderView`, `NativeHomeView`'s Study dock button,
+    `AttentionInboxView` (*Due Reviews*), and `OfflineReaderView`. Fetches due lessons via
+    `GET [/h/<hostId>]/api/notes/vaults/:id/learning/status` (with lazy `GET .../note` body prefetch and `OfflineNotesCache`
+    fallback when offline), extracts front recall questions and back Markdown notes (`StudyFlashcardExtractor`), and
+    renders a 120 Hz swipeable 3D Y-axis flip card stack with depth preview, haptics, live progress bar, and explicit
+    **Again / Hard / Good / Easy** rating buttons (`StudyCardScheduler`, UTC Gregorian ISO intervals + `.again` session
+    requeue). Syncs mastery immediately via `PATCH [/h/<hostId>]/api/notes/vaults/:id/learning/mastery` when online,
+    queues into `OfflineStudySyncQueue` when offline (only when opt-in offline caching is enabled; zero disk writes when
+    OFF), and surfaces HTTP `409 version_conflict` with explicit user confirmation (**Reload Latest** or **Keep My Rating**).
+- **Native Workspace File Browser, syntax-highlighted Code Reader, CI Build Log Viewer & Cron/Webhook Ops Console (PA-395, `FreeDev` / `FreeRelease` / `PaidRelease`):**
+  - **Read-Only Contained Backend Endpoints (`apps/server/src/sessions/workspace-files.ts`, `routes/sessions.ts`, `routes/ci.ts`, `ci/index.ts`):**
+    `GET /api/sessions/:id/files` and `GET /api/workspaces/files` return bounded directory listings (default 500, max 2000 entries, optional `recursive=1` up to depth 8) skipping `.git/`, `node_modules/`, secret `.env`/key files, and symlinks escaping the workspace. `GET /api/sessions/:id/file` (preserving backward-compatible raw inline image streaming for image extensions unless `mode=text` is passed) and `GET /api/workspaces/file` return bounded `<= 256 KiB` UTF-8 text previews (`WorkspaceFilePreviewResponse`) via `workspaces.resolveWorkspacePath` + `fs.realpath` + `openNoFollowAsync`, rejecting `..` traversal, escaping symlinks, binary files (HTTP 415), and secret files (HTTP 403). `GET /api/ci/agent-builds/:id/logs` reuses `apps/server/src/ci/failure-logs.ts` (`fetchFailedBuildLogs` + `capCiLogTail`) for bounded ANSI-stripped failure tails without logging raw log text or PATs. All new routes send `Cache-Control: no-store`, refuse non-browser/non-Hub principals (`refuseDisallowedPrincipal`), and proxy cleanly through Hub `/h/<hostId>/api/...`.
+  - **Workspace File Browser & Syntax-Highlighted Code Reader (`NativeFileBrowserClient.swift`, `NativeCodeReaderView.swift`):**
+    Accessible from `NativeHomeView` projects, `NativeChatView`, `TerminalMacroBarView` (**Files** pill parsed from `#/s/<id>` / `#/h/<hostId>/s/<id>`), and `NativeDiffViewerView` (toolbar + per-file jump). Uses adaptive `NavigationSplitView` on iPad and push stack on iPhone, breadcrumbs, camelCase-aware fuzzy filename search (`WorkspaceFileFuzzyMatcher`), syntax-tinted `#0B0E13` code view (`CodeReaderSyntaxHighlighter`) with line numbers, wrap toggle, copy snippet, multi-line selection (`+5 L`), and tap-any-line **Ask Agent** (`CodeReaderAskAgentFormatter`) pre-filling `NativeChatView` / `PromptBox` / PTY terminal (never auto-sending).
+  - **CI Build Log Viewer & Cron/Webhook Ops Console (`NativeOpsClient.swift`, `NativeCiLogView.swift`, `NativeCronWebhooksView.swift`):**
+    `NativeCiLogView` renders a searchable build log stream (`CiLogAnalyzer`) with Jump-to-Error cycling, Copy Excerpt, and explicit 1-tap **Send Failure to Agent** (`POST [/h/<hostId>]/api/ci/agent-builds/:id/send-failure`), launchable from `NativeCronWebhooksView` and `AttentionInboxView` (*CI Build Failures* → **Logs**). `NativeCronWebhooksView` (accessible from `NativeHomeView` and `ServerSwitcherView`) manages Cron Jobs, read-only Webhooks, and CI Builds across standalone or Hub hosts: inspect schedules & recent runs/deliveries, pause/resume jobs via `PATCH /api/cron/jobs/:id` with strictly `{"enabled": ...}` (never modifying `skipPermissions`), and trigger manual runs (`POST /api/cron/jobs/:id/run`) only after an explicit confirmation dialog disclosing supervision/permissions. Zero webhook secrets are ever fetched or displayed. All file trees, previews, CI logs, cron runs, and webhook deliveries stay strictly in RAM and clear immediately on dismiss, App Lock (`AppLockPolicy.allowsFileBrowser*`, `allowsCiLogViewerPresentation`, `allowsOpsConsolePresentation`, `allowsOpsMutation`), logout, server switch, or deletion.
+- **Native 120 Hz SwiftUI/CoreText PTY terminal renderer (PA-394, `FreeDev` / `FreeRelease` / `PaidRelease`, zero new backend endpoints):**
+  - **VT100 / ANSI / xterm-256color / truecolor Screen Buffer & Direct PTY WebSocket Client (`TerminalBufferEngine.swift`, `NativeTerminalClient.swift` in Foundation-only `PocketAgentCore`):**
+    Speaks directly to existing cookie-authenticated `WS [/h/<hostId>]/api/ws?v=21` (`packages/protocol/src/ws.ts`: `attach`, `input`, `resize`, `signal`, `detach`, `ping`/`pong`) via `OriginGuard` + `SameOriginRedirectDelegate` (with `MTLSChallengeHandler` client-cert support and `72 MiB` frame headroom). Handles `afterSeq` + `epoch` replay, `seq <= lastSeq` dedup, truncated replay reset, adopted-pane size mirroring before replay (with explicit user takeover), and `NetworkPathObserver` recovery (2.5 s `ping` probe → immediate reconnect). `TerminalBufferEngine` implements an incremental VT100/ANSI/xterm state machine with exact GitHub-Dark `#0b0e13` palette matching `apps/web/src/terminal/create-terminal.ts`, SGR 16/256/24-bit colors (`;` and ITU `:` forms), `DECSTBM` scroll regions, alternate screen buffer (`?47`/`?1047`/`?1049` for `vim`/`tmux`/`htop`), `DECCKM` application cursor keys, bracketed paste (`?2004`, stripping `\x1b[201~` breakout attempts), East Asian wide/combining characters, OSC 0/2 title updates, DSR `CSI 6 n` reply strictly suppressed during `isReplay`, write-only OSC 52 clipboard decoding (`TerminalOSC52Parser`, refusing `?` read queries and never logging clipboard payloads), exact `cols × rows` grid clamping (`2...1000 × 2...500`), URL/commit-hash token detection, and a 5,000-line bounded O(1) strictly memory-only circular scrollback ring buffer wiped immediately on dismiss, App Lock, logout, server switch, or deletion.
+  - **120 Hz CoreText Terminal View & Touch Ergonomics (`NativeTerminalView.swift`, `FastPathRouter.swift`, `NativeHomeView.swift`, `ServerSwitcherView.swift`, `RootShellView.swift`):**
+    Opt-in **Native PTY Terminal** toggle in `ServerSwitcherView` (`FastPathRouter.isNativeTerminalEnabled`, default ON when Native Fast-Path is enabled, switchable anytime) opens PTY shell sessions in pure native `#0b0e13` dark chrome with automatic white status bar, `CADisplayLink` 60–120 Hz CoreText `CTLine` rendering inside a viewport-pinned `UIScrollView`, `9...28 pt` pinch-to-zoom (`TerminalPinchQuantizer`, persisting only numeric font size in `NativeTerminalFontPreferenceStore`), full hardware keyboard pass-through (`Esc`, `Ctrl+C/D/Z/L/R`, arrows honoring `DECCKM`, `Tab`, `Meta`), and a unified native `UIInputView` keyboard accessory hosting `TerminalMacroBarView` + 1-finger Touch Trackpad (`TerminalTrackpadQuantizer`) without WebView chrome overlap or duplicate docked bars. Long-press or tapping **Select** enters Native Touch Selection Mode (freezing scrollback into a real colorized `UITextView` with native iOS selection handles, loupe, link detection, and quick-copy URL/commit-hash chips). Adaptive width-aware top toolbar provides **Select**, **Pad**, **Diff** (`NativeDiffViewerView` + non-executing **Ask Agent** text insertion), **Wake** (`KeepAwakeManager`), **Web** (1-tap switch to `WKWebView` `xterm.js`), **QR** (`RouteHandoffQRView`), and **Stop** (explicit confirmation dialog calling `DELETE [/h/<hostId>]/api/sessions/:id`). Verified via `xctest_run` (`NativeTerminalTests.swift`) and `x86sim` on `iphone` and `ipad` (portrait + landscape) plus `x86sim-qa.mjs check-overlaps`.
+- **Native SwiftUI Agent Mission Control (Kanban), New Session/Chat Launcher & 120 Hz Usage & Quota Rings (PA-393, `FreeDev` / `FreeRelease` / `PaidRelease`, zero new backend endpoints):**
+  - **Native New Session / New Chat Launcher (`NativeSessionLauncher.swift`, `NativeNewSessionSheet.swift`):**
+    Launchable from `NativeHomeView` toolbar (`+ New Session` / `+ New Chat`) and project context menus (plus `NativeMissionControlView` toolbar). Loads Host (Hub), Workspace/Worktree (with optional git worktree creation via `POST [/h/<hostId>]/api/projects/worktree`), Agent (`claude`, `codex`, `gemini`, `agy`, `shell`, or Pocket Agent), Transport (`structured` vs `terminal`), and Model from existing cookie-authenticated `GET [/h/<hostId>]/api/{workspaces,capabilities,agents,planner/workspaces,planner/models,projects}` via `OriginGuard` + `SameOriginRedirectDelegate`, creating sessions via `POST .../api/sessions` and chats via `POST .../api/planner/chats`. `NativeSessionLauncherValidator` strictly enforces `skipPermissions == false` by default with explicit disclosure banners (never quietly enabled; refused on unsupported agents and `shell`; omitted on Pocket Agent chats). Optional initial prompts are queued strictly in memory via `NativeChatStore.queueInitialPromptForLaunch` (dropped on terminal transport, wiped on App Lock/logout/switch/delete) and routing opens `NativeChatView`, PA-394 `.terminalSession` (`NativeTerminalView`), or `WKWebView` immediately.
+  - **120 Hz Native Agent Mission Control / Kanban (`NativeMissionControlStore.swift`, `NativeMissionControlView.swift`, `FastPathRouter.swift`):**
+    Accessible from `NativeHomeView` and the Bottom Dock **Agents** tab (and `pocketagent://agents`) when Native Fast-Path is enabled, with a 1-tap **Full Web** toggle. Aggregates standalone and multi-host Hub sessions & Pocket Agent chats into **Needs You** (pending approvals, pinned at top), **Running** (live 1 s `TimelineView` elapsed timer + model badge), and **Idle / Recent** columns (segmented/swipeable on compact iPhone, 3-column board on regular iPad portrait & landscape, plus Hub host filter pills). Approval cards fail closed (Allow disabled until full non-truncated, non-question approval preview loads from `/api/sessions/:id/permissions` or `/api/planner/chats/:id/history`, zero timers, never auto-approving, HTTP `409` → Full View); **Stop** requires an explicit confirmation dialog; cards provide 1-tap Open (`NativeChatView` / `NativeTerminalView`), **Diff** (`NativeDiffViewerView`), and **Files** (`NativeCodeReaderView`).
+  - **120 Hz Usage & Quota Gauges (`NativeUsageClient.swift`, `NativeUsageView.swift`):**
+    Fetches existing `GET [/h/<hostId>]/api/usage` (aggregating across Hub hosts via `NativeUsageClient`), cleanly ignores unknown providers/fields (`NativeUsageParser`), and renders crisp 120 Hz concentric SwiftUI quota rings matching `UsageBar.tsx` (2-ring 5h/weekly for Claude/Codex; 4-ring model tiers for `agy`) in `NativeHomeView`'s header card, with tap-to-expand `NativeUsageDetailSheet` showing per-provider windows, live reset countdowns, and spend/token breakdown. Strictly memory-only and hidden/wiped immediately on App Lock, logout, server switch, or deletion.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -774,6 +857,21 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   strictly denied while locked (`AppLockPolicy.allowsFastPathPresentation` / `allowsFastPathNetworkActivity` /
   `allowsFastPathApprovalDecision`) with immediate in-memory wipe of `FastPathRouter.selectedTarget`, `NativeHomeStore`,
   and `NativeChatStore` on lock, logout, server switch, or server deletion;
+  Native Notes Reader & Flashcard Study presentation and network activity are strictly denied while locked
+  (`AppLockPolicy.allowsNativeNotesPresentation` / `allowsNativeNotesNetworkActivity` /
+  `allowsFlashcardStudyPresentation`) with immediate in-memory wipe of `NativeNotesBrowserStore` and
+  `NativeStudyDeckStore` (tree, open notes, search results, quick-append draft, cards, and conflict state) on App Lock,
+  logout, server switch, or server deletion;
+  Native PTY Terminal presentation, WebSocket I/O, keystroke/macro input, and OSC 52 clipboard writes are strictly
+  denied while locked (`AppLockPolicy.allowsNativeTerminalPresentation` / `allowsNativeTerminalNetworkActivity` /
+  `allowsNativeTerminalInput` / `allowsNativeTerminalClipboardWrite`), immediately disconnecting the socket and wiping
+  `NativeTerminalStore` (primary/alternate screen cells, 5,000-line scrollback, selection snapshot, and OSC title) with
+  a monotonic `stateGeneration` bump on App Lock, dismiss, logout, server switch, or server deletion;
+  Native Session Launcher, Agent Mission Control Kanban (including inline Allow/Deny approvals), and Usage & Quota
+  presentation and network activity are strictly denied while locked (`AppLockPolicy.allowsSessionLauncher*`,
+  `allowsMissionControl*`, `allowsUsage*`), dismissing open sheets and wiping `NativeSessionLauncherStore`,
+  `NativeMissionControlStore`, `NativeUsageStore`, `FastPathRouter.isShowingMissionControl`, and any queued initial
+  launch prompt in `NativeChatStore` immediately on App Lock, logout, server switch, or server deletion;
   non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
   unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `syncPiPStatus`, `setPiPMonitor(false)`,

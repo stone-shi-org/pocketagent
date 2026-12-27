@@ -870,6 +870,48 @@ public final class PocketWebViewController: UIViewController {
         updateTerminalTrackpadRecognizerState()
     }
 
+    /// Reads visible/recent PTY terminal text strictly in memory for opt-in
+    /// on-device Apple Intelligence error-log summarization (`PA-397`).
+    /// Denied while App Lock is active or off-origin; never logged or persisted.
+    public func readVisibleTerminalText(completion: @escaping @MainActor (String) -> Void) {
+        guard !isTornDown,
+              AppLockPolicy.allowsOnDeviceSummary(isLocked: isCurrentlyLocked),
+              let originGuard,
+              originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
+            completion("")
+            return
+        }
+        let maxChars = OnDeviceSummaryConfig.maxInputChars
+        let js = """
+        (function() {
+          try {
+            const pty = document.querySelector('.terminal-page--pty');
+            if (!pty) return '';
+            const el = pty.querySelector('.xterm-accessibility-tree')
+              || pty.querySelector('.xterm-rows')
+              || pty.querySelector('.xterm');
+            if (!el) return '';
+            const text = (el.innerText || el.textContent || '').trim();
+            if (!text) return '';
+            return text.length > \(maxChars) ? text.slice(text.length - \(maxChars)) : text;
+          } catch (e) {
+            return '';
+          }
+        })();
+        """
+        webView.evaluateJavaScript(js) { [weak self] value, _ in
+            Task { @MainActor in
+                guard let self,
+                      !self.isTornDown,
+                      AppLockPolicy.allowsOnDeviceSummary(isLocked: self.isCurrentlyLocked) else {
+                    completion("")
+                    return
+                }
+                completion((value as? String) ?? "")
+            }
+        }
+    }
+
     private func handleRemoteMediaCommand(_ command: NativeRemoteMediaCommand) {
         guard !isTornDown else { return }
         let action: NativeChromeActionPayload?
