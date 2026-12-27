@@ -95,6 +95,7 @@ class MainActivity : AppCompatActivity() {
                     quickLookTempStaging = app.quickLookTempStaging,
                     commandPaletteStore = app.commandPaletteStore,
                     offlineNotesCoordinator = app.offlineNotesCoordinator,
+                    watchDataLayerBridge = app.watchDataLayerBridge,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,

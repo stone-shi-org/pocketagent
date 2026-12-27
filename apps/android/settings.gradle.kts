@@ -34,3 +34,4 @@ rootProject.name = "PocketAgent"
 
 include(":core")
 include(":app")
+include(":wear")

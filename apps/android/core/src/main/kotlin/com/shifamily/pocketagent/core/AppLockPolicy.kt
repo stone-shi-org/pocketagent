@@ -325,4 +325,14 @@ object AppLockPolicy {
         isAppLockEnabled: Boolean,
         isAppLocked: Boolean,
     ): Boolean = !(isAppLockEnabled && isAppLocked)
+
+    /**
+     * Fail-closed App Lock gate for Wear OS companion sync, wrist Approve/Deny, and
+     * wrist voice capture: refuses all watch actions and forces an immediate wipe
+     * summary whenever App Lock is enabled and locked.
+     */
+    fun allowsWatchCompanionExecution(
+        isAppLockEnabled: Boolean,
+        isAppLocked: Boolean,
+    ): Boolean = allowsHeadlessExecution(isAppLockEnabled, isAppLocked)
 }

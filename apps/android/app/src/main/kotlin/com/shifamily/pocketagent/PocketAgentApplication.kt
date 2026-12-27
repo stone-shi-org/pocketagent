@@ -27,6 +27,7 @@ import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +103,9 @@ class PocketAgentApplication : Application() {
     lateinit var offlineNotesCoordinator: OfflineNotesCoordinator
         private set
 
+    lateinit var watchDataLayerBridge: WatchDataLayerBridge
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
@@ -168,6 +172,20 @@ class PocketAgentApplication : Application() {
             persistence = EncryptedPushStatePersistence(this),
             onLiveActivitySignal = { widgetCoordinator.onLiveActivitySignal() },
         )
+        watchDataLayerBridge = WatchDataLayerBridge(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            sessionCookieMirror = sessionCookieMirror,
+            nativePushCoordinator = nativePushCoordinator,
+            captureQueueCoordinator = captureQueueCoordinator,
+            widgetCoordinator = widgetCoordinator,
+        ).also {
+            it.syncInitialState(
+                activeProfile = serverStore.activeProfile,
+                isLocked = appLockManager.isLocked,
+            )
+        }
         lastRouteStore = LastRouteStore()
 
         // Sweep stale orphaned voice memo staging files, camera temp files, and Quick Look
@@ -199,6 +217,17 @@ class PocketAgentApplication : Application() {
                 appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
                 commandPaletteStore.setLocked(state.isLocked)
                 offlineNotesCoordinator.setLocked(state.isLocked, serverStore.activeProfile)
+                watchDataLayerBridge.handleAppLockChanged(state.isLocked, serverStore.activeProfile)
+            }
+        }
+
+        appScope.launch {
+            widgetCoordinator.effectiveSnapshotState.collect { snapshot ->
+                watchDataLayerBridge.handleSummarySnapshotUpdated(
+                    snapshot = snapshot,
+                    profile = serverStore.activeProfile,
+                    isLocked = appLockManager.isLocked,
+                )
             }
         }
 

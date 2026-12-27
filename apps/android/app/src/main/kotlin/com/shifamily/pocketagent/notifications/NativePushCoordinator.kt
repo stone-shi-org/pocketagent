@@ -137,6 +137,20 @@ class NativePushCoordinator(
         state.serverIdFor(serverUrl)
     }
 
+    /** Returns a point-in-time snapshot of known opaque server IDs keyed by normalized server URL. */
+    fun snapshotServerIdsByUrl(): Map<String, String> = synchronized(stateLock) {
+        state.serverIdsByUrl.toMap()
+    }
+
+    /** Returns a point-in-time snapshot of server URLs currently detaching or pending push unregister. */
+    fun snapshotDetachingServerUrls(): Set<String> {
+        val pending = synchronized(stateLock) { state.pendingUnregisterUrls() }
+        return LinkedHashSet<String>().apply {
+            addAll(pending)
+            synchronized(detachingServerUrls) { addAll(detachingServerUrls) }
+        }
+    }
+
     fun originForServerId(serverId: String?): Origin? {
         val ids = synchronized(stateLock) { state.serverIdsByUrl }
         return NativePushServerMatcher.profileForServerId(

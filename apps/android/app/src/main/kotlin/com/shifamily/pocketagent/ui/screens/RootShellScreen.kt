@@ -152,6 +152,7 @@ import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
+import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
@@ -199,6 +200,7 @@ fun RootShellScreen(
     offlineNotesCoordinator: OfflineNotesCoordinator = remember(activity, store) {
         OfflineNotesCoordinator(activity, store, sessionCookieMirror)
     },
+    watchDataLayerBridge: WatchDataLayerBridge? = null,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
     incomingEvent: DeferredUnlockEvent?,
@@ -781,6 +783,11 @@ fun RootShellScreen(
                             authenticated = message.authenticated,
                             profile = latestActiveProfile,
                         )
+                        watchDataLayerBridge?.handleAuthenticatedChanged(
+                            authenticated = message.authenticated,
+                            profile = latestActiveProfile,
+                            isLocked = appLockManager.isLocked,
+                        )
                         if (!message.authenticated) {
                             toastPresenter.dismiss()
                             webControllerRef?.clearPendingNetworkChange()
@@ -920,10 +927,19 @@ fun RootShellScreen(
 
                     is BridgeMessage.ShowApprovalBanner -> {
                         chromeStore.applyShowApprovalBanner(message.payload)
+                        watchDataLayerBridge?.handleApprovalBannerShown(
+                            banner = message.payload,
+                            profile = latestActiveProfile,
+                            isLocked = appLockManager.isLocked,
+                        )
                     }
 
                     is BridgeMessage.DismissApprovalBanner -> {
                         chromeStore.applyDismissApprovalBanner(message.payload)
+                        watchDataLayerBridge?.handleApprovalBannerDismissed(
+                            approvalId = message.payload.approvalId,
+                            isLocked = appLockManager.isLocked,
+                        )
                     }
 
                     is BridgeMessage.SyncVoiceState -> {
@@ -1172,6 +1188,10 @@ fun RootShellScreen(
             chromeStore.resetStateOnLogoutOrServerSwitch()
             liveUpdateNotificationManager.clearAll()
             widgetCoordinator.onServerSwitchedOrCleared()
+            watchDataLayerBridge?.handleServerSwitched(
+                toProfile = activeProfile,
+                isLocked = appLockManager.isLocked,
+            )
         }
         offlineNotesCoordinator.refreshForProfile(activeProfile, isLocked = appLockManager.isLocked)
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
@@ -1905,6 +1925,10 @@ fun RootShellScreen(
                             toastPresenter.dismiss()
                             liveUpdateNotificationManager.clearAll()
                             widgetCoordinator.onServerSwitchedOrCleared()
+                            watchDataLayerBridge?.handleServerSwitched(
+                                toProfile = saved,
+                                isLocked = appLockManager.isLocked,
+                            )
                             controller.clearSessionCookiesAndState()
                             lastRouteStore.clear(saved.id)
                             localNotificationManager.cancelAll()
@@ -1988,6 +2012,10 @@ fun RootShellScreen(
                     commandPaletteStore.handleServerDeleted(target)
                     offlineNotesCoordinator.handleServerDeleted(target)
                     store.delete(target.id)
+                    watchDataLayerBridge?.handleServerDeleted(
+                        deletedProfile = target,
+                        remainingActiveProfile = store.activeProfile,
+                    )
                     keepAwakeManager.handleServerDeleted(
                         profileId = target.id,
                         wasActiveProfile = wasActive,

@@ -115,6 +115,8 @@ dependencies {
   implementation(libs.androidx.input.motionprediction)
   implementation(libs.mlkit.document.scanner)
   implementation(libs.okhttp)
+  implementation(libs.play.services.wearable)
+  implementation(libs.kotlinx.coroutines.play.services)
   implementation(libs.tink.android)
 
   // Jetpack Compose + Material 3

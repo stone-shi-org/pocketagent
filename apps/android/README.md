@@ -28,7 +28,8 @@ This directory intentionally contains **zero `package.json` files** so `pnpm` wo
   - `PocketAgentDeepLink`, `DeepLinkRouter`, `LastRouteStore` — Zero-secret `pocketagent://` URI parser and safe `#/...` hash router (`agents`, `notes`, `daily-note`, `ink`, `native-capture`, `voice`, `inbox`).
   - `AudioFocusPolicy`, `DownloadPolicy` (`FilenameSanitizer`, `DownloadRequestValidator`), `NotificationPolicy` — Ref-counted audio lease tracker, download sanitization/origin checks, and Android notification channel specs (`Approvals`, `Agent Activity`, `CI Builds`, `Background Live Connection`).
   - `NativePush` (`NativePushSanitizer`, `ApprovalActionSpec`, `NativePushServerMatcher`, `ApprovalActionExecutor`, `PushEventsSseParser`, `LiveActivityStatusTracker`, `NativePushRegistrationState`) — Generic-only push sanitization, lock-screen `authenticationRequired` action specs, non-detaching server identity matching, `404`/`409`/`401`/`403` handling, SSE frame parsing, and never-auto-approve invariants (PA-371).
-  - `AppLockPolicy`, `DeferredUnlockBuffer` — Exhaustive App Lock gating rules for deep links, notification taps, background approval actions, live connection pausing, bridge messages, hardware shortcuts, downloads, toggles, and `FLAG_SECURE`.
+  - `AppLockPolicy`, `DeferredUnlockBuffer` — Exhaustive App Lock gating rules for deep links, notification taps, background approval actions, live connection pausing, watch companion execution, bridge messages, hardware shortcuts, downloads, toggles, and `FLAG_SECURE`.
+  - `WatchCompanion` & `WatchPhoneCoordinator` — Versioned (`v = 1`) Wearable Data Layer wire protocol (strict per-type key allowlists, 16 KiB / 12-card caps, per-item bad-card skipping, secret/command rejection, surrogate-safe 2,000-code-point cap, counts-only complication/tile snapshots) and fail-closed phone coordinator reusing `ApprovalActionExecutor`/`NativePushServerMatcher`, `OfflineCaptureQueueStore`, and `WidgetSummary` (PA-381).
 - **`:app`** (`apps/android/app/`) — Android application (`com.shifamily.pocketagent`):
   - `MainActivity.kt` & `BreakoutActivity.kt` + `multiwindow/MultiWindowLauncher.kt` — Adjacent Split-Screen breakout windows (`FLAG_ACTIVITY_LAUNCH_ADJACENT | FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_MULTIPLE_TASK`) on tablets and unfolded foldables, plus `InAppWebSheet` on phones / closed foldables.
   - `input/HardwareKeyRouter.kt` & `ui/screens/KeyboardShortcutHudOverlay.kt` — Activity (`dispatchKeyEvent`, `onKeyShortcut`, `onProvideKeyboardShortcuts`) + Compose (`onPreviewKeyEvent`) hardware keyboard capture dispatching `OriginGuard`-checked `pocketagent:native-key` (`cancelable: true`) plus the in-app `Ctrl+/` / `Meta+/` Keyboard Shortcut Discoverability HUD (`PocketAgent`, `Navigation`, `Session`, `Window`), blocked under App Lock (PA-369 / PA-376).
@@ -51,7 +52,12 @@ This directory intentionally contains **zero `package.json` files** so `pnpm` wo
   - `palette/` (`CommandPaletteStore.kt`, `CommandPaletteDialog.kt`), `drop/NativeDropTarget.kt`, & `offline/` (`TinkOfflineNotesCipher.kt`, `OfflineStudySyncWorker.kt`, `OfflineNotesCoordinator.kt`, `OfflineReaderScreen.kt`) — Compose `Ctrl+K` Command Palette (`↑`/`↓`/`Enter`/`Ctrl+Enter` adjacent multi-window/`Esc`, strictly in-memory), Compose `Modifier.dragAndDropTarget` split-screen drop handling (`pocketagent:native-drop`, denied while locked or on `/code/`), and default-OFF Tink AEAD encrypted Offline Notes & Knowledge Studio Reader in backup-excluded `noBackupFilesDir/offline-notes/` with WorkManager mastery sync, `409 version_conflict` confirmation, and `OfflineCaptureQueueStore` quick notes (PA-379).
   - `ui/chrome/` (`NativeChromeStore.kt`, `AdaptiveNavigationChrome.kt`, `ApprovalBanner.kt`, `VoiceHUD.kt`, `LiveStatusPill.kt`) — Native Compose Material 3 adaptive floating Bottom Dock (compact phone / closed fold) & persistent `NavigationRail` (tablet / unfolded fold), top `ApprovalBanner` (fixed generic copy, explicit Open/Deny/Allow, never auto-approving), reactive `VoiceHUD` (compact + expanded), and draggable 4-corner Breakout `LiveStatusPill` synced to `WindowInsets.ime`, `AppLockPolicy`, and `html.android-native[data-native-dock='visible']` (PA-375).
   - `ui/screens/` & `ui/theme/SystemBarSurfaceSync.kt` — Responsive Phone/Foldable/Tablet `ServerOnboardingScreen`, `ServerSwitcherSheet` (with **Clear Web Cache**), `LaunchSkeleton` crossfade overlay, `SystemBarSurfaceSyncEffect` (`WindowInsetsControllerCompat` light/dark system bar icons + `#ffffff`/`#0b0e13` edge-to-edge sync), `ConnectionBanner`, `DownloadBanner`, `InAppWebSheet`, `LockScreenOverlay`, and `RootShellScreen`.
+  - `watch/` (`WatchDataLayerBridge.kt`, `PhoneWearableListenerService.kt`) — Phone-side Wearable Data Layer bridge syncing counts-only summaries/minimal approval cards to `:wear`, proxying explicit wrist Approve/Deny and voice capture, and pushing immediate wipe summaries on App Lock, logout, server switch, or deletion (PA-381).
   - `ui/layout/DeviceFormFactor.kt` — Live Jetpack WindowManager `WindowInfoTracker` (`FoldingFeature`) & `WindowMetricsCalculator` posture and multi-window tracking.
+- **`:wear`** (`apps/android/wear/`) — Standalone Wear OS 4 companion application (`com.shifamily.pocketagent.wear` namespace, `com.shifamily.pocketagent` applicationId for Wearable Data Layer pairing, `minSdk 33`, zero WebView, zero `INTERNET` permission, zero credentials on watch) (PA-381):
+  - `datalayer/` (`WatchSessionManager.kt`, `WatchDataLayerListenerService.kt`) — Wearable Data Layer client (`DataClient` / `MessageClient` / `CapabilityClient`) validating all envelopes via `:core`'s `WatchMessageCodec` and persisting strictly counts-only complication/tile snapshots in `noBackupFilesDir`.
+  - `ui/` (`WatchMainActivity.kt`, `WatchStatusScreen.kt`, `WatchApprovalDetailScreen.kt`, `WatchVoiceCaptureScreen.kt`) — Compose for Wear OS status overview, explicit **Allow** / **Deny** detail confirmation (never auto-approving, never exposed on list cards/tiles/complications), and Wear OS dictation (`RecognizerIntent`) sending 2,000-code-point-bounded notes to the phone's `OfflineCaptureQueueStore` (Daily Note / Inbox).
+  - `complication/PocketAgentComplicationService.kt` & `tile/PocketAgentTileService.kt` — Counts-only Watch Face Complications (`SuspendingComplicationDataSourceService`: `SHORT_TEXT`, `RANGED_VALUE`, `LONG_TEXT`) and ProtoLayout Wear Tile (`TileService`), hiding counts and showing neutral Locked/Sign-in states whenever phone App Lock is active or signed out.
 
 ## Development Workflow on `homesrv`
 
@@ -64,12 +70,14 @@ cd apps/android
 android-gradle :core:test
 ```
 
-### Build Debug APK
+### Build Debug APKs (`:app` & `:wear`)
 
 ```bash
 cd apps/android
 android-gradle :app:assembleDebug
 # Output: apps/android/app/build/outputs/apk/debug/app-debug.apk
+android-gradle :wear:assembleDebug
+# Output: apps/android/wear/build/outputs/apk/debug/wear-debug.apk
 ```
 
 ### Signed Release APK / AAB & Device Install (`scripts/`)

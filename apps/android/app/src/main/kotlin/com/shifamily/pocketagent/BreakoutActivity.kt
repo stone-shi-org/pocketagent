@@ -748,10 +748,19 @@ private fun BreakoutShellScreen(
 
                     is BridgeMessage.ShowApprovalBanner -> {
                         chromeStore.applyShowApprovalBanner(message.payload)
+                        app.watchDataLayerBridge.handleApprovalBannerShown(
+                            banner = message.payload,
+                            profile = profile,
+                            isLocked = app.appLockManager.isLocked,
+                        )
                     }
 
                     is BridgeMessage.DismissApprovalBanner -> {
                         chromeStore.applyDismissApprovalBanner(message.payload)
+                        app.watchDataLayerBridge.handleApprovalBannerDismissed(
+                            approvalId = message.payload.approvalId,
+                            isLocked = app.appLockManager.isLocked,
+                        )
                     }
 
                     is BridgeMessage.SyncVoiceState -> {
