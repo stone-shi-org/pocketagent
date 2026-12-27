@@ -23,17 +23,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -77,6 +82,7 @@ import com.shifamily.pocketagent.display.KeepAwakeUiState
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.security.ExternalAutomationUiState
+import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
@@ -104,6 +110,8 @@ fun ServerSwitcherSheet(
     spokenCueState: SpokenCueUiState = SpokenCueUiState(),
     offlineNotesState: OfflineNotesUiState = OfflineNotesUiState(),
     externalAutomationState: ExternalAutomationUiState = ExternalAutomationUiState(),
+    profileBackupState: ProfileBackupUiState = ProfileBackupUiState(),
+    mtlsProfileIds: Set<String> = emptySet(),
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenCommandPalette: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
@@ -119,6 +127,10 @@ fun ServerSwitcherSheet(
     onToggleExternalAutomation: (Boolean) -> Unit = {},
     onCopyExternalAutomationKey: () -> String? = { null },
     onRotateExternalAutomationKey: () -> Unit = {},
+    onToggleProfileBackupSync: (Boolean) -> Unit = {},
+    onExportEncryptedBackup: () -> Unit = {},
+    onImportEncryptedBackup: () -> Unit = {},
+    onSyncProfilesNow: () -> Unit = {},
     onSelectServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onEditServer: (ServerProfile) -> Unit,
@@ -383,6 +395,7 @@ fun ServerSwitcherSheet(
                                 val metaParts = buildList {
                                     add(profile.kind.displayName)
                                     profile.lastVersion?.let { add("v$it") }
+                                    if (profile.id in mtlsProfileIds) add("mTLS")
                                 }
                                 Text(
                                     text = metaParts.joinToString(" · "),
@@ -1190,6 +1203,170 @@ fun ServerSwitcherSheet(
                             ) {
                                 Text("Rotate", color = PocketColors.Text)
                             }
+                        }
+                    }
+                }
+            }
+
+            SectionHeader("Backup & Sync")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Sync / Backup Server List & Macros",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Exports or syncs ONLY normalized server URLs, labels, and non-secret terminal command macros — never cookies, auth tokens, .p12 client certificates, notes, or transcripts. Paused while App Lock is active.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = profileBackupState.isEnabled,
+                            onCheckedChange = { requested -> onToggleProfileBackupSync(requested) },
+                            enabled = AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockState.isLocked) &&
+                                !profileBackupState.isBusy,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.profileSyncToggle")
+                                .semantics { contentDescription = "Sync / Backup Server List & Macros" },
+                        )
+                    }
+
+                    if (profileBackupState.isEnabled && !appLockState.isLocked) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onExportEncryptedBackup,
+                                enabled = !profileBackupState.isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("switcher.exportBackupButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Upload,
+                                    contentDescription = null,
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Export", color = PocketColors.Accent, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onImportEncryptedBackup,
+                                enabled = !profileBackupState.isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("switcher.importBackupButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    tint = PocketColors.Text,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Import", color = PocketColors.Text, maxLines = 1)
+                            }
+                        }
+
+                        if (profileBackupState.blockStoreAvailable) {
+                            OutlinedButton(
+                                onClick = onSyncProfilesNow,
+                                enabled = !profileBackupState.isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("switcher.syncNowButton"),
+                            ) {
+                                if (profileBackupState.isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = PocketColors.Accent,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudSync,
+                                        contentDescription = null,
+                                        tint = PocketColors.Text,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (profileBackupState.blockStoreE2eeAvailable) {
+                                        "Sync via Block Store (E2EE)"
+                                    } else {
+                                        "Sync via Block Store (Local Device)"
+                                    },
+                                    color = PocketColors.Text,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Encrypted file Export / Import works offline on all devices. Android Block Store cloud sync is unavailable on this device.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+
+                        profileBackupState.lastStatusMessage?.let { status ->
+                            Text(
+                                text = status,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.Ok,
+                                modifier = Modifier.testTag("switcher.profileSyncStatus"),
+                            )
+                        }
+                        profileBackupState.lastWarningMessage?.let { warn ->
+                            Text(
+                                text = warn,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.Warn,
+                                modifier = Modifier.testTag("switcher.profileSyncWarning"),
+                            )
+                        }
+                        profileBackupState.lastErrorMessage?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.Danger,
+                                modifier = Modifier.testTag("switcher.profileSyncError"),
+                            )
                         }
                     }
                 }

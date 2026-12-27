@@ -60,10 +60,14 @@ fun rememberDeviceLayoutProfile(): DeviceLayoutProfile {
                         FoldingFeature.Orientation.HORIZONTAL -> FoldingFeatureOrientation.HORIZONTAL
                         else -> FoldingFeatureOrientation.VERTICAL
                     }
+                    val hingeTopDp = (fold.bounds.top / density.density).toInt().coerceAtLeast(0)
+                    val hingeBottomDp = (fold.bounds.bottom / density.density).toInt().coerceAtLeast(hingeTopDp)
                     foldingFeature = FoldingFeatureSnapshot(
                         state = state,
                         orientation = orientation,
                         isSeparating = fold.isSeparating,
+                        hingeTopDp = hingeTopDp,
+                        hingeBottomDp = hingeBottomDp,
                     )
                 } else {
                     foldingFeature = null

@@ -134,6 +134,8 @@ class MainActivity : AppCompatActivity() {
                     watchDataLayerBridge = app.watchDataLayerBridge,
                     pipStatusCoordinator = app.pipStatusCoordinator,
                     diagnosticsHealthTracker = app.diagnosticsHealthTracker,
+                    clientIdentityStore = app.clientIdentityStore,
+                    profileBackupManager = app.profileBackupManager,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,

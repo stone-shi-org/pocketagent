@@ -38,11 +38,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -82,6 +89,7 @@ import com.shifamily.pocketagent.core.AttentionInboxSection
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.BridgeMessage
+import com.shifamily.pocketagent.core.ClientIdentityStore
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.DeepLinkAction
@@ -103,6 +111,7 @@ import com.shifamily.pocketagent.core.LiveTextScanCancelReason
 import com.shifamily.pocketagent.core.LiveTextScanRequest
 import com.shifamily.pocketagent.core.LiveTextScanResultPayload
 import com.shifamily.pocketagent.core.LiveTextScannerPolicy
+import com.shifamily.pocketagent.core.MTLSPassphraseZeroizer
 import com.shifamily.pocketagent.core.NativeApprovalBannerDecision
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
@@ -138,6 +147,7 @@ import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerLifecycleCleanupPolicy
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.ServerStoreMergeDiff
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.SpokenCuePolicy
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
@@ -163,6 +173,7 @@ import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
@@ -183,11 +194,14 @@ import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
 import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
+import com.shifamily.pocketagent.sync.ProfileBackupManager
+import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.NativeNavigationRail
+import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
@@ -204,6 +218,7 @@ import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
 
@@ -271,6 +286,8 @@ fun RootShellScreen(
         )
     },
     diagnosticsHealthTracker: DiagnosticsHealthTracker = remember { DiagnosticsHealthTracker() },
+    clientIdentityStore: ClientIdentityStore? = MTLSClientRegistry.store,
+    profileBackupManager: ProfileBackupManager? = null,
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
@@ -289,6 +306,8 @@ fun RootShellScreen(
     val spokenCueState by spokenCueService.uiState.collectAsState()
     val offlineNotesState by offlineNotesCoordinator.uiState.collectAsState()
     val externalAutomationState by externalAutomationManager.uiState.collectAsState()
+    val profileBackupState by (profileBackupManager?.uiState?.collectAsState()
+        ?: remember { mutableStateOf(ProfileBackupUiState()) })
     val pipState by pipStatusCoordinator.state.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val remotePushState by nativePushCoordinator.remotePushState.collectAsState()
@@ -343,6 +362,16 @@ fun RootShellScreen(
     var previousActiveProfileUrl by remember { mutableStateOf<String?>(null) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
+    var tabletopExpandedFullScreen by remember { mutableStateOf(false) }
+    var pendingBackupExportUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingBackupImportUri by remember { mutableStateOf<Uri?>(null) }
+    var backupPassphraseInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(layoutProfile.isTabletopPosture) {
+        if (!layoutProfile.isTabletopPosture) {
+            tabletopExpandedFullScreen = false
+        }
+    }
 
     val documentScannerLauncher = rememberDocumentScannerLauncher(
         activity = activity,
@@ -445,6 +474,26 @@ fun RootShellScreen(
                 filename = source.filename,
                 mimeType = source.mimeType,
             )
+        }
+    }
+
+    val backupExportLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.SAF_SAVE_AS,
+        contract = CreateDocumentWithMimeContract(),
+    ) { destUri ->
+        if (destUri != null && AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
+            backupPassphraseInput = ""
+            pendingBackupExportUri = destUri
+        }
+    }
+
+    val backupImportLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.SAF_OPEN_DOCUMENT,
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { srcUri ->
+        if (srcUri != null && AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
+            backupPassphraseInput = ""
+            pendingBackupImportUri = srcUri
         }
     }
 
@@ -1699,6 +1748,9 @@ fun RootShellScreen(
             onboardingMode = null
             inAppSheetUrl = null
             pendingSafSource = null
+            pendingBackupExportUri = null
+            pendingBackupImportUri = null
+            backupPassphraseInput = ""
             shellState.isTerminalFocused = false
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             audioFocusManager.releaseAll()
@@ -1935,6 +1987,26 @@ fun RootShellScreen(
                 }
             }
 
+            val isTabletopSplitActive = layoutProfile.isTabletopPosture &&
+                !tabletopExpandedFullScreen &&
+                !appLockState.isLocked &&
+                !hasNativeModal
+            val foldingFeature = layoutProfile.foldingFeature
+            val tabletopTopWeight = if (isTabletopSplitActive) {
+                if (foldingFeature != null &&
+                    foldingFeature.hasValidHorizontalHingeBounds &&
+                    layoutProfile.windowHeightDp > 0
+                ) {
+                    (foldingFeature.hingeTopDp.toFloat() / layoutProfile.windowHeightDp.toFloat())
+                        .coerceIn(0.38f, 0.62f)
+                } else {
+                    0.55f
+                }
+            } else {
+                1f
+            }
+            val tabletopBottomWeight = (1f - tabletopTopWeight).coerceIn(0.38f, 0.62f)
+
             Row(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1953,7 +2025,7 @@ fun RootShellScreen(
             ) {
                 // Expanded screens (tablet / unfolded fold): persistent Material 3 NavigationRail
                 AnimatedVisibility(
-                    visible = chromeStore.dock.isNavigationRailVisible && !hasNativeModal,
+                    visible = chromeStore.dock.isNavigationRailVisible && !hasNativeModal && !isTabletopSplitActive,
                     enter = if (reducedMotion) EnterTransition.None else expandHorizontally() + fadeIn(),
                     exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally() + fadeOut(),
                 ) {
@@ -1982,7 +2054,7 @@ fun RootShellScreen(
                         .weight(1f)
                         .fillMaxHeight(),
                 ) {
-                    if (chromeStore.dock.shouldShowTopServerBar) {
+                    if (chromeStore.dock.shouldShowTopServerBar && !isTabletopSplitActive) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2056,8 +2128,15 @@ fun RootShellScreen(
 
                     Box(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(tabletopTopWeight)
                             .fillMaxWidth()
+                            .then(
+                                if (isTabletopSplitActive) {
+                                    Modifier.testTag("shell.tabletopSplitTopPane")
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .pocketAgentDropTarget(
                                 activity = activity,
                                 coroutineScope = coroutineScope,
@@ -2267,7 +2346,7 @@ fun RootShellScreen(
 
                         // Compact floating Material 3 Bottom Dock (pixel / closed fold / narrow split-screen)
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = chromeStore.dock.isBottomDockVisible && !hasNativeModal,
+                            visible = chromeStore.dock.isBottomDockVisible && !hasNativeModal && !isTabletopSplitActive,
                             enter = if (reducedMotion) EnterTransition.None else slideInVertically { it } + fadeIn(),
                             exit = if (reducedMotion) ExitTransition.None else slideOutVertically { it } + fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter),
@@ -2293,6 +2372,37 @@ fun RootShellScreen(
                             )
                         }
                     }
+
+                    if (isTabletopSplitActive) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(tabletopBottomWeight),
+                        ) {
+                            TabletopControlDeck(
+                                serverName = activeProfile.name,
+                                dockState = chromeStore.dock,
+                                isDarkSurface = isDarkChrome,
+                                isVoiceActive = chromeStore.isVoiceHudVisible,
+                                onSelectTab = handleDockTabTap,
+                                onOpenInbox = handleDockInboxTap,
+                                onTriggerVoice = handleDockVoiceTap,
+                                onOpenCommandPalette = {
+                                    if (!appLockManager.isLocked) {
+                                        showingSwitcher = false
+                                        showingShortcutHud = false
+                                        showingCommandPalette = true
+                                    }
+                                },
+                                onOpenServerSwitcher = handleDockSwitcherTap,
+                                onQuickCapture = handleDockQuickCaptureTap,
+                                onOpenAdjacentWindow = { launchNewAdjacentWindowForCurrentPage() },
+                                onExpandFullScreen = { tabletopExpandedFullScreen = true },
+                                onHaptic = triggerChromeHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
                 }
             }
         } else if (!appLockState.isLocked) {
@@ -2300,6 +2410,8 @@ fun RootShellScreen(
                 mode = ServerOnboardingMode.Initial,
                 store = store,
                 sessionCookieMirror = sessionCookieMirror,
+                clientIdentityStore = clientIdentityStore,
+                isLocked = appLockState.isLocked,
                 onHaptic = { style ->
                     hapticsManager.trigger(
                         style = style,
@@ -2397,6 +2509,8 @@ fun RootShellScreen(
                 mode = activeOnboarding,
                 store = store,
                 sessionCookieMirror = sessionCookieMirror,
+                clientIdentityStore = clientIdentityStore,
+                isLocked = appLockState.isLocked,
                 onHaptic = { style ->
                     hapticsManager.trigger(
                         style = style,
@@ -2409,6 +2523,13 @@ fun RootShellScreen(
                     if (activeOnboarding is ServerOnboardingMode.Edit) {
                         val mutation = ServerLifecycleCleanupPolicy.classifyEdit(activeOnboarding.profile, saved)
                         val cleanupPlan = ServerLifecycleCleanupPolicy.plan(mutation)
+                        if (cleanupPlan.revokeMtlsIdentity) {
+                            clientIdentityStore?.handleServerOriginChanged(
+                                profileId = activeOnboarding.profile.id,
+                                oldOrigin = activeOnboarding.profile.origin,
+                                newOrigin = saved.origin,
+                            )
+                        }
                         if (cleanupPlan.clearWebCaches) {
                             webCacheManager.evictCacheForProfile(
                                 profile = activeOnboarding.profile,
@@ -2459,9 +2580,71 @@ fun RootShellScreen(
             )
         }
 
+        fun runCleanupForMergeDiff(diff: ServerStoreMergeDiff) {
+            for (removed in diff.removedProfiles) {
+                clientIdentityStore?.handleServerDeleted(removed)
+                diagnosticsHealthTracker.remove(removed.id)
+                nativePushCoordinator.onServerDetaching(removed)
+                captureQueueCoordinator.onServerDeleted(removed)
+                appSearchIndexManager.handleServerDeleted(removed)
+                commandPaletteStore.handleServerDeleted(removed)
+                offlineNotesCoordinator.handleServerDeleted(removed)
+                lastRouteStore.clear(removed.id)
+                val origin = removed.origin
+                if (origin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(origin, store.profiles)) {
+                    PocketWebViewController.expireCookiesForOrigin(origin = origin, profileUrlString = removed.urlString)
+                    sessionCookieMirror.clearOrigin(origin)
+                }
+                webCacheManager.evictCacheForProfile(
+                    profile = removed,
+                    remainingProfiles = store.profiles,
+                    clearWebViewCache = { controller.clearWebCachePreservingCookies() },
+                )
+            }
+            for ((previous, updated) in diff.originChangedProfiles) {
+                clientIdentityStore?.handleServerOriginChanged(
+                    profileId = previous.id,
+                    oldOrigin = previous.origin,
+                    newOrigin = updated.origin,
+                )
+                diagnosticsHealthTracker.remove(previous.id)
+                nativePushCoordinator.onServerDetaching(previous)
+                captureQueueCoordinator.onServerOriginChanged(previous)
+                appSearchIndexManager.handleServerDeleted(previous)
+                commandPaletteStore.handleServerDeleted(previous)
+                offlineNotesCoordinator.handleServerOriginChanged(previous, updated)
+                lastRouteStore.clear(previous.id)
+                val oldOrigin = previous.origin
+                if (oldOrigin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(oldOrigin, store.profiles)) {
+                    PocketWebViewController.expireCookiesForOrigin(origin = oldOrigin, profileUrlString = previous.urlString)
+                    sessionCookieMirror.clearOrigin(oldOrigin)
+                }
+                webCacheManager.evictCacheForProfile(
+                    profile = previous,
+                    remainingProfiles = store.profiles,
+                    clearWebViewCache = { controller.clearWebCachePreservingCookies() },
+                )
+            }
+            if (diff.activeProfileWasRemoved) {
+                attentionInboxStore.handleServerDeleted()
+                windowTitleMachine = windowTitleMachine.resetForServerSwitch()
+                toastPresenter.dismiss()
+                chromeStore.resetStateOnLogoutOrServerSwitch()
+                pipStatusCoordinator.resetOnServerSwitchOrDelete()
+                spokenCueService.handleServerSwitched()
+                liveUpdateNotificationManager.clearAll()
+                widgetCoordinator.onServerSwitchedOrCleared()
+                localNotificationManager.cancelAll()
+            }
+        }
+
         if (showingSwitcher && !appLockState.isLocked) {
             LaunchedEffect(Unit) {
                 nativePushCoordinator.refreshRemotePushStatus()
+                profileBackupManager?.refreshBackendAvailability()
+            }
+            val mtlsProfileIds = remember(storeSnapshot.profiles, clientIdentityStore, showingSwitcher) {
+                clientIdentityStore?.allMetadata()?.map { it.profileId }?.toSet().orEmpty()
             }
             ServerSwitcherSheet(
                 profiles = storeSnapshot.profiles,
@@ -2479,6 +2662,8 @@ fun RootShellScreen(
                 spokenCueState = spokenCueState,
                 offlineNotesState = offlineNotesState,
                 externalAutomationState = externalAutomationState,
+                profileBackupState = profileBackupState,
+                mtlsProfileIds = mtlsProfileIds,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
                 onOpenCommandPalette = {
                     if (!appLockManager.isLocked) {
@@ -2541,6 +2726,28 @@ fun RootShellScreen(
                 onRotateExternalAutomationKey = {
                     externalAutomationManager.rotateSecret(isLocked = appLockManager.isLocked)
                 },
+                onToggleProfileBackupSync = { requested ->
+                    profileBackupManager?.setEnabled(requested)
+                },
+                onExportEncryptedBackup = {
+                    if (AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
+                        backupExportLauncher.launch("pocketagent-profiles-backup.json" to "application/json")
+                    }
+                },
+                onImportEncryptedBackup = {
+                    if (AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
+                        backupImportLauncher.launch(arrayOf("application/json", "application/octet-stream"))
+                    }
+                },
+                onSyncProfilesNow = {
+                    if (profileBackupManager != null && AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
+                        coroutineScope.launch {
+                            profileBackupManager.syncWithBackendNow(onMergeCleanup = { diff ->
+                                runCleanupForMergeDiff(diff)
+                            })
+                        }
+                    }
+                },
                 onSelectServer = { selected ->
                     store.select(selected.id)
                 },
@@ -2554,6 +2761,8 @@ fun RootShellScreen(
                 },
                 onDeleteServer = { target ->
                     val wasActive = target.id == store.activeProfileId
+                    clientIdentityStore?.handleServerDeleted(target)
+                    profileBackupManager?.recordProfileDeleted(target.id)
                     diagnosticsHealthTracker.remove(target.id)
                     nativePushCoordinator.onServerDetaching(target)
                     captureQueueCoordinator.onServerDeleted(target)
@@ -2671,6 +2880,98 @@ fun RootShellScreen(
                     appLockManager.lockIfEnabled()
                 },
                 onDismiss = { showingSwitcher = false },
+            )
+        }
+
+        val exportUri = pendingBackupExportUri
+        val importUri = pendingBackupImportUri
+        if ((exportUri != null || importUri != null) &&
+            profileBackupManager != null &&
+            AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockState.isLocked)
+        ) {
+            val isExport = exportUri != null
+            AlertDialog(
+                onDismissRequest = {
+                    pendingBackupExportUri = null
+                    pendingBackupImportUri = null
+                    backupPassphraseInput = ""
+                },
+                title = {
+                    Text(if (isExport) "Encrypt Profile Backup" else "Decrypt Profile Backup")
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = if (isExport) {
+                                "Choose a passphrase (at least 8 characters) to encrypt ONLY normalized server URLs, labels, and non-secret terminal macros (AES-256-GCM). Zero cookies, tokens, or .p12 certs are included."
+                            } else {
+                                "Enter the backup passphrase to decrypt and merge server URLs, labels, and non-secret macros. Secret-tainted fields are rejected automatically."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.TextDim,
+                        )
+                        OutlinedTextField(
+                            value = backupPassphraseInput,
+                            onValueChange = { backupPassphraseInput = it },
+                            label = { Text("Backup Passphrase") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Done,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("backup.passphraseField"),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val passChars = backupPassphraseInput.toCharArray()
+                            backupPassphraseInput = ""
+                            val targetExport = exportUri
+                            val targetImport = importUri
+                            pendingBackupExportUri = null
+                            pendingBackupImportUri = null
+                            coroutineScope.launch {
+                                try {
+                                    if (targetExport != null) {
+                                        profileBackupManager.exportEncryptedBackupToUri(
+                                            destinationUri = targetExport,
+                                            passphrase = passChars,
+                                        )
+                                    } else if (targetImport != null) {
+                                        profileBackupManager.importEncryptedBackupFromUri(
+                                            sourceUri = targetImport,
+                                            passphrase = passChars,
+                                            onMergeCleanup = { diff -> runCleanupForMergeDiff(diff) },
+                                        )
+                                    }
+                                } finally {
+                                    MTLSPassphraseZeroizer.zeroize(passChars)
+                                }
+                            }
+                        },
+                        modifier = Modifier.testTag("backup.confirmButton"),
+                    ) {
+                        Text(if (isExport) "Encrypt & Export" else "Decrypt & Import", fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            pendingBackupExportUri = null
+                            pendingBackupImportUri = null
+                            backupPassphraseInput = ""
+                        },
+                        modifier = Modifier.testTag("backup.cancelButton"),
+                    ) {
+                        Text("Cancel")
+                    }
+                },
             )
         }
 

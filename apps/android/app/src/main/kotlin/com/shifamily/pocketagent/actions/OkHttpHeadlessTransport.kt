@@ -7,6 +7,7 @@ import com.shifamily.pocketagent.core.HttpResponse
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -257,13 +258,15 @@ class OkHttpHeadlessTransport(
     companion object {
         const val DEFAULT_MAX_RESPONSE_BYTES: Int = 512 * 1024
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .cookieJar(CookieJar.NO_COOKIES)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(22, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .build()
+        fun defaultClient(): OkHttpClient =
+            MTLSClientRegistry.applyMtls(
+                OkHttpClient.Builder()
+                    .cookieJar(CookieJar.NO_COOKIES)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(22, TimeUnit.SECONDS)
+                    .writeTimeout(30, TimeUnit.SECONDS),
+            ).build()
     }
 }

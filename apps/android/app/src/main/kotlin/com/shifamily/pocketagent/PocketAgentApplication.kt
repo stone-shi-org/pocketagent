@@ -10,17 +10,20 @@ import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.AttentionInboxClient
 import com.shifamily.pocketagent.core.AttentionInboxStore
+import com.shifamily.pocketagent.core.ClientIdentityStore
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.VoiceMemoLimits
 import com.shifamily.pocketagent.core.VoiceMemoStagingStore
 import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.notifications.FcmPushManager
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
@@ -30,12 +33,15 @@ import com.shifamily.pocketagent.offline.OfflineNotesCoordinator
 import com.shifamily.pocketagent.palette.CommandPaletteStore
 import com.shifamily.pocketagent.pip.PiPStatusCoordinator
 import com.shifamily.pocketagent.search.AppSearchIndexManager
+import com.shifamily.pocketagent.security.AndroidClientIdentityBackend
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
+import com.shifamily.pocketagent.sync.EncryptedTerminalMacroPersistence
+import com.shifamily.pocketagent.sync.ProfileBackupManager
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -132,6 +138,15 @@ class PocketAgentApplication : Application() {
     lateinit var diagnosticsHealthTracker: DiagnosticsHealthTracker
         private set
 
+    lateinit var clientIdentityStore: ClientIdentityStore
+        private set
+
+    lateinit var terminalMacroStore: TerminalMacroStore
+        private set
+
+    lateinit var profileBackupManager: ProfileBackupManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
@@ -142,12 +157,29 @@ class PocketAgentApplication : Application() {
         hapticsManager = HapticsManager(this)
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
+        appLockManager = AppLockManager(this)
+        clientIdentityStore = ClientIdentityStore(
+            backend = AndroidClientIdentityBackend(this),
+            onIdentitiesChanged = { MTLSClientRegistry.notifyIdentitiesChanged() },
+        )
+        MTLSClientRegistry.install(
+            store = clientIdentityStore,
+            isLockedProvider = { appLockManager.isLocked },
+        )
+        terminalMacroStore = TerminalMacroStore(
+            persistence = EncryptedTerminalMacroPersistence(this),
+        )
+        profileBackupManager = ProfileBackupManager(
+            context = this,
+            serverStore = serverStore,
+            macroStore = terminalMacroStore,
+            isLockedProvider = { appLockManager.isLocked },
+        )
         sessionCookieMirror = EncryptedSessionCookieMirror(this)
         externalAutomationManager = ExternalAutomationManager(this)
         quickLookTempStaging = QuickLookTempStaging(
             baseDirectory = File(cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME),
         )
-        appLockManager = AppLockManager(this)
         pipStatusCoordinator = PiPStatusCoordinator(
             context = this,
             initialLocked = appLockManager.isLocked,

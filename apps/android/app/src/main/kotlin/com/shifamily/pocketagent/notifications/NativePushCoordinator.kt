@@ -45,6 +45,7 @@ import com.shifamily.pocketagent.core.ServerURLValidationError
 import com.shifamily.pocketagent.core.SpokenCuePolicy
 import com.shifamily.pocketagent.core.SpokenCueRequest
 import com.shifamily.pocketagent.core.UnifiedPushTokenFactory
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.security.AppLockManager
 import kotlinx.coroutines.CoroutineScope
@@ -104,13 +105,14 @@ class NativePushCoordinator(
         encodeDefaults = true
     }
 
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient = MTLSClientRegistry.applyMtls(
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS),
+    ).build()
 
     private val transport: HttpTransport = customTransport ?: OkHttpSameOriginTransport(httpClient)
     private val approvalExecutor = ApprovalActionExecutor(transport)

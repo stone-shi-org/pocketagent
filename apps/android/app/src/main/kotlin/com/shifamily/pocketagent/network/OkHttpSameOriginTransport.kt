@@ -127,12 +127,14 @@ class OkHttpSameOriginTransport(
     companion object {
         const val DEFAULT_MAX_RESPONSE_BYTES: Int = 512 * 1024
 
-        fun defaultClient(readTimeoutSeconds: Long = 30): OkHttpClient = OkHttpClient.Builder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .build()
+        fun defaultClient(readTimeoutSeconds: Long = 30): OkHttpClient =
+            MTLSClientRegistry.applyMtls(
+                OkHttpClient.Builder()
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+                    .writeTimeout(60, TimeUnit.SECONDS),
+            ).build()
     }
 }

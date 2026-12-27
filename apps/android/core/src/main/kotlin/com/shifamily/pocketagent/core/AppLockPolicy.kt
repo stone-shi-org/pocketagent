@@ -45,6 +45,7 @@ enum class ExpectedExternalActivityKind {
     WEB_PERMISSION_PROMPT,
     DOCUMENT_SCANNER,
     SAF_SAVE_AS,
+    SAF_OPEN_DOCUMENT,
     QUICK_CAPTURE_CAMERA,
     QUICK_CAPTURE_PHOTO_PICKER,
     PERMISSION_PROMPT,
@@ -731,4 +732,16 @@ object AppLockPolicy {
         isAppLockEnabled = isAppLockEnabled,
         isAppLocked = isAppLocked,
     )
+
+    /**
+     * Opt-in encrypted non-secret profile & macro backup/sync (PA-391) is strictly denied
+     * while App Lock is active (toggling, SAF export/import, and Block Store/Hub sync).
+     */
+    fun allowsProfileBackupAndSync(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Importing or revoking per-profile mTLS `.p12`/`.pfx` client identities (PA-391)
+     * is strictly denied while App Lock is active.
+     */
+    fun allowsMtlsCertificateManagement(isLocked: Boolean): Boolean = !isLocked
 }

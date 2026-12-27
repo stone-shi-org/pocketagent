@@ -11,6 +11,7 @@ import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
 import com.shifamily.pocketagent.core.StagedQuickLookFile
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -218,12 +219,14 @@ class ArtifactFetcher(
         }
 
     companion object {
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .cookieJar(CookieJar.NO_COOKIES)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .build()
+        fun defaultClient(): OkHttpClient =
+            MTLSClientRegistry.applyMtls(
+                OkHttpClient.Builder()
+                    .cookieJar(CookieJar.NO_COOKIES)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(30, TimeUnit.SECONDS),
+            ).build()
     }
 }

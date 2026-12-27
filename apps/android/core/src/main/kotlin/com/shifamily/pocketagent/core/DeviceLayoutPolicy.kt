@@ -17,7 +17,14 @@ data class FoldingFeatureSnapshot(
     val state: FoldingFeatureState,
     val orientation: FoldingFeatureOrientation,
     val isSeparating: Boolean = state == FoldingFeatureState.HALF_OPENED,
-)
+    val hingeTopDp: Int = 0,
+    val hingeBottomDp: Int = 0,
+) {
+    val hasValidHorizontalHingeBounds: Boolean
+        get() = orientation == FoldingFeatureOrientation.HORIZONTAL &&
+            hingeTopDp > 0 &&
+            hingeBottomDp >= hingeTopDp
+}
 
 /**
  * Classifies the live Android device layout state across phones (`pixel`),

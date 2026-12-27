@@ -25,6 +25,7 @@ import com.shifamily.pocketagent.core.PushSseConnectionPolicy
 import com.shifamily.pocketagent.core.PushSseFrame
 import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.security.AppLockManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -407,13 +408,14 @@ class PushEventsForegroundService : Service() {
 
         internal fun buildSseHttpClient(readTimeoutOverrideMs: Long? = null): OkHttpClient {
             val readTimeoutMs = PushSseConnectionPolicy.effectiveReadTimeoutMs(readTimeoutOverrideMs)
-            return OkHttpClient.Builder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
-                .writeTimeout(15, TimeUnit.SECONDS)
-                .build()
+            return MTLSClientRegistry.applyMtls(
+                OkHttpClient.Builder()
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+                    .writeTimeout(15, TimeUnit.SECONDS),
+            ).build()
         }
 
         private const val MAX_BACKOFF_MS = PushSseConnectionPolicy.MAX_BACKOFF_MS

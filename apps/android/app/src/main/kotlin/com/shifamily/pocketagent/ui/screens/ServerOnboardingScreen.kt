@@ -41,6 +41,8 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GppBad
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -48,7 +50,9 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -82,12 +86,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.shifamily.pocketagent.BuildConfig
+import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.ClientIdentityStore
 import com.shifamily.pocketagent.core.DeviceAuthClient
 import com.shifamily.pocketagent.core.DeviceAuthPairingState
 import com.shifamily.pocketagent.core.DeviceAuthPairingStateMachine
@@ -97,9 +104,13 @@ import com.shifamily.pocketagent.core.HealthProbeClient
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.HealthProbeResult
 import com.shifamily.pocketagent.core.HealthProbeSuccess
+import com.shifamily.pocketagent.core.MTLSClientIdentityMetadata
+import com.shifamily.pocketagent.core.MTLSImportError
+import com.shifamily.pocketagent.core.MTLSPassphraseZeroizer
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NsdDiscoveredServer
 import com.shifamily.pocketagent.core.NsdDiscoveryConstants
+import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.PendingQRPairingTarget
 import com.shifamily.pocketagent.core.QRPairingPayload
 import com.shifamily.pocketagent.core.QRPairingProfileCommitter
@@ -111,6 +122,7 @@ import com.shifamily.pocketagent.core.ServerURLNormalizer
 import com.shifamily.pocketagent.core.ServerURLValidationError
 import com.shifamily.pocketagent.core.TransportNotice
 import com.shifamily.pocketagent.core.TransportNoticeSeverity
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.NsdBrowser
 import com.shifamily.pocketagent.network.NsdBrowserStatus
 import com.shifamily.pocketagent.network.NsdBrowserUiState
@@ -129,6 +141,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.UUID
 
 sealed class ServerOnboardingMode {
     data object Initial : ServerOnboardingMode()
@@ -157,6 +170,8 @@ fun ServerOnboardingScreen(
     probeClient: HealthProbeClient = remember { HealthProbeClient(OkHttpSameOriginTransport()) },
     deviceAuthClient: DeviceAuthClient = remember { DeviceAuthClient(OkHttpSameOriginTransport()) },
     sessionCookieMirror: EncryptedSessionCookieMirror? = null,
+    clientIdentityStore: ClientIdentityStore? = MTLSClientRegistry.store,
+    isLocked: Boolean = false,
     nsdStateOverride: StateFlow<NsdBrowserUiState>? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onPairingCookiesInjected: () -> Unit = {},
@@ -201,6 +216,87 @@ fun ServerOnboardingScreen(
     var probeState by remember(mode) { mutableStateOf<ProbeUiState>(ProbeUiState.Idle) }
     var probeJob by remember { mutableStateOf<Job?>(null) }
 
+    // PA-391: Per-profile mTLS .p12/.pfx client certificate import/revoke state.
+    val effectiveProfileId = remember(mode) {
+        when (mode) {
+            is ServerOnboardingMode.Edit -> mode.profile.id
+            else -> UUID.randomUUID().toString()
+        }
+    }
+    var mtlsImportedInDraft by remember(mode) { mutableStateOf(false) }
+    var mtlsMetadata by remember(mode, clientIdentityStore) {
+        mutableStateOf(clientIdentityStore?.metadataForProfile(effectiveProfileId))
+    }
+    var mtlsErrorMessage by remember(mode) { mutableStateOf<String?>(null) }
+    var pendingPkcs12Bytes by remember(mode) { mutableStateOf<ByteArray?>(null) }
+    var pendingPkcs12Origin by remember(mode) { mutableStateOf<Origin?>(null) }
+    var mtlsPassphraseInput by remember(mode) { mutableStateOf("") }
+    var mtlsCommitted by remember(mode) { mutableStateOf(false) }
+
+    fun clearPendingPkcs12Staging() {
+        pendingPkcs12Bytes?.let { MTLSPassphraseZeroizer.zeroize(it) }
+        pendingPkcs12Bytes = null
+        pendingPkcs12Origin = null
+        mtlsPassphraseInput = ""
+    }
+
+    val pkcs12DocumentLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.SAF_OPEN_DOCUMENT,
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || !AppLockPolicy.allowsMtlsCertificateManagement(isLocked = isLocked)) {
+            return@rememberAppLockAwareLauncherForActivityResult
+        }
+        mtlsErrorMessage = null
+        val normalized = try {
+            ServerURLNormalizer.normalize(urlInput)
+        } catch (_: ServerURLValidationError) {
+            mtlsErrorMessage = MTLSImportError.InvalidOrigin.userMessage
+            return@rememberAppLockAwareLauncherForActivityResult
+        }
+        val origin = Origin.fromUrlString(normalized)
+        if (origin == null) {
+            mtlsErrorMessage = MTLSImportError.InvalidOrigin.userMessage
+            return@rememberAppLockAwareLauncherForActivityResult
+        }
+        if (origin.scheme != "https") {
+            mtlsErrorMessage = MTLSImportError.HttpsRequired.userMessage
+            return@rememberAppLockAwareLauncherForActivityResult
+        }
+        try {
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                val maxAllowed = ClientIdentityStore.MAX_PKCS12_BYTES + 1
+                val buf = ByteArray(8192)
+                val out = java.io.ByteArrayOutputStream()
+                var total = 0
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxAllowed) {
+                        throw MTLSImportError.FileTooLarge(ClientIdentityStore.MAX_PKCS12_BYTES)
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            } ?: throw MTLSImportError.EmptyData
+
+            if (rawBytes.isEmpty()) throw MTLSImportError.EmptyData
+            if (rawBytes.size > ClientIdentityStore.MAX_PKCS12_BYTES) {
+                MTLSPassphraseZeroizer.zeroize(rawBytes)
+                throw MTLSImportError.FileTooLarge(ClientIdentityStore.MAX_PKCS12_BYTES)
+            }
+            clearPendingPkcs12Staging()
+            pendingPkcs12Bytes = rawBytes
+            pendingPkcs12Origin = origin
+            mtlsPassphraseInput = ""
+        } catch (e: MTLSImportError) {
+            mtlsErrorMessage = e.userMessage
+        } catch (_: Exception) {
+            mtlsErrorMessage = "Could not read the selected certificate file."
+        }
+    }
+
     // PA-384: Zero-secret QR pairing & PA-224 Device Auth state (deferred profile commit).
     var showingQRScanner by remember(mode) { mutableStateOf(false) }
     val pairingMachine = remember(mode) { DeviceAuthPairingStateMachine() }
@@ -222,6 +318,10 @@ fun ServerOnboardingScreen(
             probeJob?.cancel()
             pairingJob?.cancel()
             pairingMachine.reset()
+            clearPendingPkcs12Staging()
+            if (!isEditing && mtlsImportedInDraft && !mtlsCommitted) {
+                clientIdentityStore?.removeIdentity(effectiveProfileId)
+            }
         }
     }
 
@@ -539,6 +639,7 @@ fun ServerOnboardingScreen(
                 is ServerOnboardingMode.Add,
                 is ServerOnboardingMode.Pair,
                 -> store.add(
+                    id = effectiveProfileId,
                     name = nameInput,
                     urlString = normalized,
                     kind = resolvedKind,
@@ -546,6 +647,7 @@ fun ServerOnboardingScreen(
                     select = true,
                 )
             }
+            mtlsCommitted = true
             onComplete(saved)
         } catch (e: ServerStoreError) {
             validationError = e.userMessage
@@ -810,6 +912,34 @@ fun ServerOnboardingScreen(
                         TransportNoticeCard(notice = liveTransportNotice)
                     }
 
+                    if (clientIdentityStore != null) {
+                        val liveOrigin = liveNormalizedUrl?.let { Origin.fromUrlString(it) }
+                        val isHttpsOrigin = liveOrigin?.scheme == "https"
+                        MTLSClientCertificateCard(
+                            metadata = mtlsMetadata,
+                            isHttpsOrigin = isHttpsOrigin,
+                            errorMessage = mtlsErrorMessage,
+                            enabled = AppLockPolicy.allowsMtlsCertificateManagement(isLocked = isLocked),
+                            onImportClick = {
+                                mtlsErrorMessage = null
+                                pkcs12DocumentLauncher.launch(
+                                    arrayOf(
+                                        "application/x-pkcs12",
+                                        "application/pkcs12",
+                                        "application/octet-stream",
+                                    ),
+                                )
+                            },
+                            onRevokeClick = {
+                                clientIdentityStore.removeIdentity(effectiveProfileId)
+                                mtlsMetadata = null
+                                mtlsImportedInDraft = false
+                                mtlsErrorMessage = null
+                                onHaptic(NativeHapticStyle.WARNING)
+                            },
+                        )
+                    }
+
                     when (val state = probeState) {
                         ProbeUiState.Idle -> Unit
                         ProbeUiState.Probing -> {
@@ -913,6 +1043,220 @@ fun ServerOnboardingScreen(
                 onCancel = { showingQRScanner = false },
                 onHaptic = onHaptic,
             )
+        }
+
+        val stagedBytes = pendingPkcs12Bytes
+        val stagedOrigin = pendingPkcs12Origin
+        if (stagedBytes != null && stagedOrigin != null && clientIdentityStore != null) {
+            AlertDialog(
+                onDismissRequest = { clearPendingPkcs12Staging() },
+                title = { Text("Unlock Client Certificate") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Enter the passphrase for this .p12 / .pfx certificate (leave blank if unprotected). The private key is imported directly into device-only Android Keystore and the passphrase buffer is zeroed immediately.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.TextDim,
+                        )
+                        OutlinedTextField(
+                            value = mtlsPassphraseInput,
+                            onValueChange = { mtlsPassphraseInput = it },
+                            label = { Text("Passphrase") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Done,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("onboarding.mtlsPassphraseField"),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val passChars = mtlsPassphraseInput.toCharArray()
+                            val bytesCopy = stagedBytes.copyOf()
+                            mtlsPassphraseInput = ""
+                            try {
+                                val imported = clientIdentityStore.importPkcs12(
+                                    pkcs12Bytes = bytesCopy,
+                                    passphraseChars = passChars,
+                                    profileId = effectiveProfileId,
+                                    origin = stagedOrigin,
+                                )
+                                mtlsMetadata = imported
+                                mtlsImportedInDraft = true
+                                mtlsErrorMessage = null
+                                clearPendingPkcs12Staging()
+                                onHaptic(NativeHapticStyle.SUCCESS)
+                            } catch (e: MTLSImportError) {
+                                mtlsErrorMessage = e.userMessage
+                                if (e !is MTLSImportError.IncorrectPassphrase) {
+                                    clearPendingPkcs12Staging()
+                                }
+                                onHaptic(NativeHapticStyle.ERROR)
+                            } finally {
+                                MTLSPassphraseZeroizer.zeroize(passChars)
+                                MTLSPassphraseZeroizer.zeroize(bytesCopy)
+                            }
+                        },
+                        modifier = Modifier.testTag("onboarding.mtlsUnlockConfirmButton"),
+                    ) {
+                        Text("Import", fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { clearPendingPkcs12Staging() },
+                        modifier = Modifier.testTag("onboarding.mtlsUnlockCancelButton"),
+                    ) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MTLSClientCertificateCard(
+    metadata: MTLSClientIdentityMetadata?,
+    isHttpsOrigin: Boolean,
+    errorMessage: String?,
+    enabled: Boolean,
+    onImportClick: () -> Unit,
+    onRevokeClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("onboarding.mtlsCard"),
+        shape = RoundedCornerShape(12.dp),
+        color = PocketColors.Elevated,
+        border = BorderStroke(1.dp, PocketColors.Border),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Key,
+                    contentDescription = null,
+                    tint = if (metadata != null) PocketColors.Ok else PocketColors.Accent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Client Certificate (mTLS · Optional)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Text,
+                    )
+                    Text(
+                        text = "Device-only Android Keystore · non-exportable · never backed up or synced",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.TextDim,
+                    )
+                }
+            }
+
+            if (metadata != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PocketColors.Background, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = metadata.commonName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("onboarding.mtlsCommonName"),
+                    )
+                    Text(
+                        text = "SHA-256: ${metadata.sha256FingerprintPrefix}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = PocketColors.TextDim,
+                        modifier = Modifier.testTag("onboarding.mtlsFingerprint"),
+                    )
+                    Text(
+                        text = "Bound strictly to ${metadata.originSerialized}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = PocketColors.Ok,
+                    )
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PocketColors.Danger,
+                    modifier = Modifier.testTag("onboarding.mtlsError"),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onImportClick,
+                    enabled = enabled && isHttpsOrigin,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("onboarding.mtlsImportButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = if (enabled && isHttpsOrigin) PocketColors.Text else PocketColors.TextDim,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (metadata != null) "Replace .p12 / .pfx" else "Import .p12 / .pfx",
+                        color = if (enabled && isHttpsOrigin) PocketColors.Text else PocketColors.TextDim,
+                        maxLines = 1,
+                    )
+                }
+
+                if (metadata != null) {
+                    OutlinedButton(
+                        onClick = onRevokeClick,
+                        enabled = enabled,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, PocketColors.Danger),
+                        modifier = Modifier.testTag("onboarding.mtlsRevokeButton"),
+                    ) {
+                        Text("Revoke", color = PocketColors.Danger)
+                    }
+                }
+            }
+
+            if (!isHttpsOrigin && metadata == null) {
+                Text(
+                    text = "Enter an https:// URL above to import a client certificate.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PocketColors.TextDim,
+                )
+            }
         }
     }
 }

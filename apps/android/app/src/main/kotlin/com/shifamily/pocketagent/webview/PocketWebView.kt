@@ -18,6 +18,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ClientCertRequest
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
@@ -80,6 +81,9 @@ import com.shifamily.pocketagent.core.InPageDownloadFailureReason
 import com.shifamily.pocketagent.core.LiveTextScanCancelReason
 import com.shifamily.pocketagent.core.LiveTextScanResultPayload
 import com.shifamily.pocketagent.core.LocalNetworkClassifier
+import com.shifamily.pocketagent.core.MTLSChallengeDecision
+import com.shifamily.pocketagent.core.MTLSChallengeHandler
+import com.shifamily.pocketagent.core.MTLSChallengeRequest
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeChromeActionSource
@@ -108,6 +112,7 @@ import com.shifamily.pocketagent.core.WebMediaPermissionDecision
 import com.shifamily.pocketagent.core.WebMediaPermissionPolicy
 import com.shifamily.pocketagent.core.WebMediaResource
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -2085,6 +2090,44 @@ class PocketWebViewController(
                     message = "The PocketAgent server responded with HTTP $status.",
                     guidance = "Check the server or reverse proxy logs and retry.",
                 )
+            }
+        }
+
+        override fun onReceivedClientCertRequest(
+            view: WebView,
+            request: ClientCertRequest,
+        ) {
+            val guard = activeOriginGuard
+            val locked = isLockedProvider()
+            val challenge = MTLSChallengeRequest(
+                host = request.host.orEmpty(),
+                port = request.port,
+                scheme = "https",
+                keyTypes = request.keyTypes?.toList().orEmpty(),
+                isLocked = locked,
+            )
+            val lookup = MTLSClientRegistry.lookup
+            val decision = MTLSChallengeHandler.evaluateWithStore(
+                challenge = challenge,
+                originGuard = guard,
+                store = lookup,
+            )
+            when (decision) {
+                is MTLSChallengeDecision.UseClientIdentity -> {
+                    val credential = lookup.credentialForOrigin(decision.origin)
+                    if (credential != null && !isLockedProvider()) {
+                        request.proceed(credential.privateKey, credential.certificateChain)
+                    } else {
+                        request.ignore()
+                    }
+                }
+
+                MTLSChallengeDecision.CancelAfterPriorFailure -> request.cancel()
+
+                MTLSChallengeDecision.RejectWhileLocked,
+                MTLSChallengeDecision.RejectWrongOrigin,
+                MTLSChallengeDecision.NoIdentityConfigured,
+                -> request.ignore()
             }
         }
 
