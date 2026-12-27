@@ -27,8 +27,13 @@ public struct MacPreferencesView: View {
                 .tabItem {
                     Label("Servers", systemImage: "server.rack")
                 }
+
+            MacFleetAdminView(appState: appState)
+                .tabItem {
+                    Label("Fleet Admin", systemImage: "wrench.and.screwdriver")
+                }
         }
-        .frame(width: 500, height: 340)
+        .frame(width: 560, height: 420)
         .padding(12)
     }
 }

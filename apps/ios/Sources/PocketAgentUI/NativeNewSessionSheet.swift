@@ -26,6 +26,7 @@ public struct NativeNewSessionSheet: View {
     public let knownHosts: [FleetHostItem]
     public let onCreated: (NativeSessionLaunchResult) -> Void
     public let onOpenWebCompose: (String) -> Void
+    public let onOpenWorktreeManager: ((String?, String?) -> Void)?
     public let onDismiss: () -> Void
 
     public init(
@@ -38,6 +39,7 @@ public struct NativeNewSessionSheet: View {
         knownHosts: [FleetHostItem] = [],
         onCreated: @escaping (NativeSessionLaunchResult) -> Void,
         onOpenWebCompose: @escaping (String) -> Void,
+        onOpenWorktreeManager: ((String?, String?) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.store = store
@@ -49,6 +51,7 @@ public struct NativeNewSessionSheet: View {
         self.knownHosts = knownHosts
         self.onCreated = onCreated
         self.onOpenWebCompose = onOpenWebCompose
+        self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onDismiss = onDismiss
     }
 
@@ -343,6 +346,22 @@ public struct NativeNewSessionSheet: View {
                             .font(.caption)
                             .foregroundStyle(PocketTheme.textDim)
                     }
+                }
+
+                if let onOpenWorktreeManager {
+                    Button {
+                        guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        let host = store.selectedHostID
+                        let cwd = ws.path
+                        onOpenWorktreeManager(host, cwd)
+                    } label: {
+                        Label("Manage Git Worktrees…", systemImage: "arrow.triangle.branch")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PocketTheme.accent)
+                    }
+                    .disabled(store.isSubmitting || appLock.isLocked)
+                    .accessibilityIdentifier("newSession.manageWorktreesButton")
                 }
             }
         }

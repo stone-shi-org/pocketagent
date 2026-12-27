@@ -385,6 +385,7 @@ targets:
       - sdk: AppKit.framework
       - sdk: AVFoundation.framework
       - sdk: Carbon.framework
+      - sdk: LocalAuthentication.framework
       - sdk: Security.framework
       - sdk: ServiceManagement.framework
       - sdk: Speech.framework

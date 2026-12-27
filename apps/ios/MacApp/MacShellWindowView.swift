@@ -108,12 +108,26 @@ private enum MacBridgeScriptLoader {
 /// or `isKeyWindow` timing races, keeping `loadedProfileID` in lockstep with
 /// `WKWebView`'s configured `OriginGuard`.
 @MainActor
-final class MacShellWindowBridgeController: ObservableObject {
-    var loadedProfileID: UUID?
+public final class MacShellWindowBridgeController: ObservableObject {
+    public var loadedProfileID: UUID?
+    public weak var attachedWindow: NSWindow?
+    @Published public var currentURL: URL?
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
+    var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
 
-    func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
+    public init() {}
+
+    public var isKeyWindow: Bool {
+        attachedWindow?.isKeyWindow == true
+    }
+
+    public func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
         navigateHandler?(payload, fallbackURL, expectedProfileID)
+    }
+
+    @discardableResult
+    public func dispatchDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> Bool {
+        dispatchDiffAskAgentHandler?(payload) ?? false
     }
 }
 
@@ -245,6 +259,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             }
             removeObservers()
             attachedWindow = window
+            bridgeController.attachedWindow = window
             appState.registerShellWindow(
                 id: windowID,
                 window: window,
@@ -289,6 +304,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         func detach() {
             removeObservers()
             attachedWindow = nil
+            bridgeController.attachedWindow = nil
             appState.unregisterShellWindow(id: windowID)
         }
 
@@ -387,6 +403,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         var onLoadError: (String?) -> Void
 
         private weak var webView: WKWebView?
+        private var urlObservation: NSKeyValueObservation?
         private var originGuard: OriginGuard?
         private let downloadHandler = MacDownloadHandler()
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -427,11 +444,23 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             bridgeController.navigateHandler = { [weak self] payload, fallbackURL, expectedProfileID in
                 self?.navigate(payload: payload, fallbackURL: fallbackURL, expectedProfileID: expectedProfileID)
             }
+            bridgeController.dispatchDiffAskAgentHandler = { [weak self] payload in
+                guard let self, let webView = self.webView, let originGuard = self.originGuard,
+                      originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
+                    return false
+                }
+                self.dispatchEvent(name: "pocketagent:native-diff-ask-agent", payload: payload)
+                return true
+            }
         }
 
         func detachBridgeController() {
+            urlObservation?.invalidate()
+            urlObservation = nil
             bridgeController.navigateHandler = nil
+            bridgeController.dispatchDiffAskAgentHandler = nil
             bridgeController.loadedProfileID = nil
+            bridgeController.currentURL = nil
             appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
         }
 
@@ -454,6 +483,14 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
             bridgeController.loadedProfileID = profile.id
+            bridgeController.currentURL = webView.url
+            urlObservation?.invalidate()
+            urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, change in
+                let observedURL = change.newValue ?? nil
+                Task { @MainActor [weak self] in
+                    self?.bridgeController.currentURL = observedURL
+                }
+            }
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
         }
 
@@ -473,6 +510,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
             bridgeController.loadedProfileID = profile.id
+            bridgeController.currentURL = targetURL
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
 
             let ucc = webView.configuration.userContentController
@@ -713,6 +751,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            bridgeController.currentURL = webView.url
             onLoadError(nil)
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -874,10 +913,15 @@ public struct MacShellWindowView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var shellWindowID = UUID()
     @StateObject private var bridgeController = MacShellWindowBridgeController()
+    @StateObject private var inspectorStore = WorkspaceInspectorStore()
     @State private var showServerSwitcher = false
+    @State private var showWorktreeManager = false
+    @State private var worktreeManagerInitialHostID: String?
+    @State private var showGlobalSearch = false
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var dragStartRatio: Double?
 
     public init(appState: MacAppState, launchRequest: WindowLaunchRequest? = nil) {
         self.appState = appState
@@ -915,31 +959,106 @@ public struct MacShellWindowView: View {
     public var body: some View {
         ZStack(alignment: .top) {
             if let profile = activeProfile, let url = targetURL {
-                MacWebViewRepresentable(
-                    shellWindowID: shellWindowID,
-                    isBreakout: isBreakoutWindow,
-                    profile: profile,
-                    initialURL: url,
-                    appState: appState,
-                    bridgeController: bridgeController,
-                    onOpenNewWindow: { newURL in
-                        let req = WindowLaunchRequest(
-                            profileID: profile.id,
-                            urlString: newURL.absoluteString,
-                            isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                GeometryReader { proxy in
+                    let showDocked = inspectorStore.isInspectorOpen
+                        && WorkspaceSplitLayoutCalculator.presentationMode(
+                            isRegularWidth: true,
+                            containerWidth: Double(proxy.size.width),
+                            isMac: true
+                        ) == .dockedSideBySide
+                    let widths = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+                        totalWidth: Double(proxy.size.width),
+                        primaryRatio: inspectorStore.primaryRatio
+                    )
+                    HStack(spacing: 0) {
+                        MacWebViewRepresentable(
+                            shellWindowID: shellWindowID,
+                            isBreakout: isBreakoutWindow,
+                            profile: profile,
+                            initialURL: url,
+                            appState: appState,
+                            bridgeController: bridgeController,
+                            onOpenNewWindow: { newURL in
+                                let req = WindowLaunchRequest(
+                                    profileID: profile.id,
+                                    urlString: newURL.absoluteString,
+                                    isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                                )
+                                openWindow(id: WindowLaunchRequest.sceneID, value: req)
+                            },
+                            onShowServerSwitcher: {
+                                showServerSwitcher = true
+                            },
+                            onToast: { toast in
+                                showToast(toast)
+                            },
+                            onLoadError: { err in
+                                loadError = err
+                            }
                         )
-                        openWindow(id: WindowLaunchRequest.sceneID, value: req)
-                    },
-                    onShowServerSwitcher: {
-                        showServerSwitcher = true
-                    },
-                    onToast: { toast in
-                        showToast(toast)
-                    },
-                    onLoadError: { err in
-                        loadError = err
+                        .frame(
+                            width: showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width,
+                            height: proxy.size.height
+                        )
+
+                        if showDocked {
+                            Rectangle()
+                                .fill(Color(nsColor: .separatorColor))
+                                .frame(width: CGFloat(widths.dividerWidth), height: proxy.size.height)
+                                .gesture(
+                                    DragGesture(minimumDistance: 2)
+                                        .onChanged { value in
+                                            let start = dragStartRatio ?? inspectorStore.primaryRatio
+                                            if dragStartRatio == nil { dragStartRatio = start }
+                                            let next = WorkspaceSplitLayoutCalculator.updatedRatio(
+                                                startingRatio: start,
+                                                dragTranslationX: Double(value.translation.width),
+                                                totalWidth: Double(proxy.size.width)
+                                            )
+                                            inspectorStore.setPrimaryRatio(next, persist: false)
+                                        }
+                                        .onEnded { value in
+                                            let start = dragStartRatio ?? inspectorStore.primaryRatio
+                                            let finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
+                                                startingRatio: start,
+                                                dragTranslationX: Double(value.translation.width),
+                                                totalWidth: Double(proxy.size.width)
+                                            )
+                                            dragStartRatio = nil
+                                            inspectorStore.setPrimaryRatio(finalRatio, persist: true)
+                                        }
+                                )
+
+                            MacWorkspaceInspectorView(
+                                appState: appState,
+                                inspectorStore: inspectorStore,
+                                bridgeController: bridgeController,
+                                profile: profile,
+                                onOpenWorktreeManager: { hostID in
+                                    worktreeManagerInitialHostID = hostID
+                                    showWorktreeManager = true
+                                },
+                                onOpenRouteInWindow: { hashRoute in
+                                    let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
+                                    let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
+                                    bridgeController.navigate(
+                                        payload: payload,
+                                        fallbackURL: fallback,
+                                        expectedProfileID: profile.id
+                                    )
+                                },
+                                onToast: { toast in
+                                    showToast(toast)
+                                }
+                            )
+                            .id(profile.id)
+                            .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
+                        }
                     }
-                )
+                    .onAppear {
+                        inspectorStore.updateDeviceClass(.mac)
+                    }
+                }
             } else {
                 MacServerOnboardingView(appState: appState)
             }
@@ -1015,6 +1134,79 @@ public struct MacShellWindowView: View {
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
+        }
+        .sheet(isPresented: $showWorktreeManager) {
+            VStack(spacing: 0) {
+                MacWorktreeManagerView(
+                    appState: appState,
+                    initialHostID: worktreeManagerInitialHostID ?? MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID,
+                    onOpenLaunchedRoute: { hashRoute in
+                        showWorktreeManager = false
+                        if let profile = activeProfile {
+                            let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
+                            let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
+                            bridgeController.navigate(
+                                payload: payload,
+                                fallbackURL: fallback,
+                                expectedProfileID: profile.id
+                            )
+                        }
+                    }
+                )
+                .id(activeProfile?.id)
+                Divider()
+                HStack {
+                    Spacer()
+                    Button("Done") { showWorktreeManager = false }
+                        .keyboardShortcut(.escape, modifiers: [])
+                }
+                .padding(10)
+            }
+            .frame(width: 560, height: 460)
+        }
+        .sheet(isPresented: $showGlobalSearch) {
+            MacGlobalSearchView(
+                appState: appState,
+                onOpenRoute: { hashRoute in
+                    appState.openRouteInWindow(hashRoute, preferNewWindow: false)
+                },
+                onDismiss: {
+                    showGlobalSearch = false
+                }
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow else { return }
+            inspectorStore.toggleInspector(isLocked: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow else { return }
+            worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+            showWorktreeManager = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow else { return }
+            showGlobalSearch = true
+        }
+        .onChange(of: activeProfile?.id) { _, _ in
+            inspectorStore.clearTransientState()
+            showWorktreeManager = false
+            worktreeManagerInitialHostID = nil
+            showGlobalSearch = false
+        }
+        .onChange(of: appState.authLogoutSequence) { _, _ in
+            inspectorStore.clearTransientState()
+            showWorktreeManager = false
+            worktreeManagerInitialHostID = nil
+            showGlobalSearch = false
+        }
+        .onChange(of: appState.isAuthenticated) { _, authenticated in
+            if !authenticated {
+                inspectorStore.clearTransientState()
+                showWorktreeManager = false
+                worktreeManagerInitialHostID = nil
+                showGlobalSearch = false
+            }
         }
     }
 

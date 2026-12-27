@@ -27,8 +27,12 @@ public struct NativeChatView: View {
     public let onOpenFullWebView: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onOpenVoiceMode: () -> Void
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
+    public let isInspectorOpen: Bool
+    public let onToggleInspector: (() -> Void)?
+    public let onTurnCompleted: (() -> Void)?
 
     @State private var expandedToolIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
@@ -53,8 +57,12 @@ public struct NativeChatView: View {
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onOpenVoiceMode: @escaping () -> Void,
-        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
+        isInspectorOpen: Bool = false,
+        onToggleInspector: (() -> Void)? = nil,
+        onTurnCompleted: (() -> Void)? = nil
     ) {
         self.chatStore = chatStore
         self.appLock = appLock
@@ -63,8 +71,12 @@ public struct NativeChatView: View {
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenBrowser = onOpenBrowser
         self.onOpenVoiceMode = onOpenVoiceMode
         self.onShareRouteQR = onShareRouteQR
+        self.isInspectorOpen = isInspectorOpen
+        self.onToggleInspector = onToggleInspector
+        self.onTurnCompleted = onTurnCompleted
     }
 
     private var resolvedColorBadge: HostColorBadgeInfo? {
@@ -78,7 +90,7 @@ public struct NativeChatView: View {
         switch target {
         case .plannerChat(_, _, _, _, let skip): return skip
         case .codingSession(_, _, _, _, _, _, let skip): return skip
-        case .conversation, .notesVault, .terminalSession: return false
+        case .conversation, .notesVault, .docWorkspace, .terminalSession: return false
         }
     }
 
@@ -106,7 +118,7 @@ public struct NativeChatView: View {
                     askAgentTransport: nil
                 )
             )
-        case .plannerChat, .notesVault, .terminalSession:
+        case .plannerChat, .notesVault, .docWorkspace, .terminalSession:
             return nil
         }
     }
@@ -150,6 +162,10 @@ public struct NativeChatView: View {
             }
 
             transcriptScrollView
+
+            if !chatStore.pendingBrowserHelps.isEmpty {
+                pendingBrowserHelpsDock
+            }
 
             if !chatStore.pendingApprovals.isEmpty {
                 pendingApprovalsDock
@@ -241,6 +257,25 @@ public struct NativeChatView: View {
                     .accessibilityIdentifier("nativeChat.browseFilesButton")
                 }
 
+                if let onToggleInspector {
+                    Button {
+                        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        onToggleInspector()
+                    } label: {
+                        Label(
+                            isInspectorOpen ? "Hide Inspector" : "Show Inspector",
+                            systemImage: isInspectorOpen ? "sidebar.right" : "sidebar.trailing"
+                        )
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(isInspectorOpen ? PocketTheme.accent : PocketTheme.text)
+                    }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .disabled(!AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked))
+                    .accessibilityLabel(isInspectorOpen ? "Hide Inspector" : "Show Inspector")
+                    .accessibilityIdentifier("nativeChat.toggleInspectorButton")
+                }
+
                 if let diffRequest = target.diffViewerRequest {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -288,6 +323,11 @@ public struct NativeChatView: View {
                 onOpenFullWebView(route)
             }
             await chatStore.open(target: target, profile: profile)
+        }
+        .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
+            if wasStreaming && !isNowStreaming && !appLock.isLocked {
+                onTurnCompleted?()
+            }
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
@@ -466,8 +506,24 @@ public struct NativeChatView: View {
                         emptyChatPlaceholder
                     } else {
                         ForEach(chatStore.timeline) { item in
+                            let isJumpHighlighted = chatStore.highlightedTimelineItemID == item.id
                             timelineRow(item)
+                                .padding(isJumpHighlighted ? 6 : 0)
+                                .background {
+                                    if isJumpHighlighted {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(PocketTheme.accent.opacity(0.11))
+                                    }
+                                }
+                                .overlay {
+                                    if isJumpHighlighted {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(PocketTheme.accent.opacity(0.65), lineWidth: 1.5)
+                                    }
+                                }
+                                .animation(.easeInOut(duration: 0.25), value: isJumpHighlighted)
                                 .id(item.id)
+                                .accessibilityAddTraits(isJumpHighlighted ? [.isSelected] : [])
                         }
                     }
 
@@ -491,8 +547,27 @@ public struct NativeChatView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: chatStore.streamTick) { _, _ in
+                guard chatStore.highlightedTimelineItemID == nil else { return }
                 withAnimation(.easeOut(duration: 0.12)) {
                     proxy.scrollTo("nativeChat.bottomAnchor", anchor: .bottom)
+                }
+            }
+            .onAppear {
+                if let jumpID = chatStore.highlightedTimelineItemID {
+                    proxy.scrollTo(jumpID, anchor: .center)
+                }
+            }
+            .onChange(of: chatStore.jumpScrollTick) { _, _ in
+                guard let jumpID = chatStore.highlightedTimelineItemID else { return }
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    proxy.scrollTo(jumpID, anchor: .center)
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    if chatStore.highlightedTimelineItemID == jumpID {
+                        chatStore.clearJumpHighlight()
+                    }
                 }
             }
         }
@@ -543,6 +618,9 @@ public struct NativeChatView: View {
 
         case .toolCall(let tool):
             toolCallPill(tool)
+
+        case .browserHelp(let help):
+            browserHelpCard(help, isInlineTimeline: true)
 
         case .notice(_, let level, let text):
             noticeRow(level: level, text: text)
@@ -876,6 +954,133 @@ public struct NativeChatView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - Inline Shared Browser Human-Help Handoff Card (PA-400)
+
+    private var pendingBrowserHelpsDock: some View {
+        VStack(spacing: 8) {
+            ForEach(chatStore.pendingBrowserHelps) { help in
+                browserHelpCard(help, isInlineTimeline: false)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+    }
+
+    private func browserHelpOpenRequest(for help: NativeChatBrowserHelpRequest) -> NativeBrowserOpenRequest {
+        let chatID: String?
+        if case .plannerChat(let id, _, _, _, _) = target {
+            chatID = id
+        } else {
+            chatID = nil
+        }
+        return NativeBrowserOpenRequest(
+            browserID: help.browserID,
+            hostID: target.hostID,
+            hostLabel: resolvedColorBadge?.label,
+            label: target.displayTitle,
+            initialHelpID: help.id,
+            initialHelpReason: help.reason,
+            initialChatID: chatID,
+            initialChatTitle: target.displayTitle
+        )
+    }
+
+    @ViewBuilder
+    private func browserHelpCard(
+        _ help: NativeChatBrowserHelpRequest,
+        isInlineTimeline: Bool
+    ) -> some View {
+        if help.isResolved {
+            HStack(spacing: 8) {
+                Image(systemName: help.resolvedOutcome == "done" ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(help.resolvedOutcome == "done" ? PocketTheme.ok : PocketTheme.textDim)
+                Text(
+                    help.resolvedOutcome == "done"
+                        ? "Browser handoff completed — handed back to agent."
+                        : "Browser handoff cancelled."
+                )
+                .font(.caption)
+                .foregroundStyle(PocketTheme.textDim)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .accessibilityIdentifier("nativeChat.browserHelp.resolved.\(help.id)")
+        } else {
+            let openReq = browserHelpOpenRequest(for: help)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "globe.badge.chevron.backward")
+                        .font(.title3)
+                        .foregroundStyle(PocketTheme.warn)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Browser help needed")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PocketTheme.text)
+                            if let badge = resolvedColorBadge {
+                                HostColorBadgePill(badge: badge, compact: true)
+                            }
+                        }
+                        Text(help.reason)
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    if let onOpenBrowser, NativeBrowserIDValidator.isValid(help.browserID) {
+                        Button {
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenBrowser(openReq)
+                        } label: {
+                            Label("Take Over Browser", systemImage: "hand.tap.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(PocketTheme.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("nativeChat.browserHelp.takeOver.\(help.id)")
+                    }
+
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenFullWebView(openReq.fullWebHashRoute)
+                    } label: {
+                        Label("Full Web View", systemImage: "safari")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(PocketTheme.elevated, in: Capsule())
+                            .overlay(Capsule().stroke(PocketTheme.border, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("nativeChat.browserHelp.fullWeb.\(help.id)")
+
+                    Spacer()
+                }
+            }
+            .padding(11)
+            .background(PocketTheme.warn.opacity(isInlineTimeline ? 0.10 : 0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(PocketTheme.warn.opacity(0.45), lineWidth: 1)
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("nativeChat.browserHelp.card.\(help.id)")
+        }
     }
 
     // MARK: - Inline Native Approval Card (NEVER Auto-Approves)

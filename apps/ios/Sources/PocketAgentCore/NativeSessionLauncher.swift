@@ -1688,6 +1688,47 @@ public final class NativeSessionLauncherStore: ObservableObject {
         }
     }
 
+    /// Synthesizes a launchable workspace option for a valid subdirectory (such as a
+    /// freshly created sessionless `.worktrees/<slug>` checkout) contained inside one of
+    /// the host's registered workspace roots. Refuses traversal segments (`..`), NUL/control
+    /// characters, and paths outside every configured root so we never silently redirect to
+    /// a different repository.
+    public static func synthesizeContainedWorktreeOption(
+        for rawPath: String,
+        in workspaces: [NativeLaunchWorkspaceOption]
+    ) -> NativeLaunchWorkspaceOption? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= NativeSessionLauncherLimits.maxCwdLength,
+              !trimmed.contains("\u{0000}"),
+              trimmed.rangeOfCharacter(from: .controlCharacters) == nil else {
+            return nil
+        }
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.contains("..") else { return nil }
+
+        // Match longest containing workspace root to preserve exact parent repo metadata.
+        let matchingParent = workspaces
+            .sorted { $0.path.count > $1.path.count }
+            .first { ws in
+                let base = ws.path.hasSuffix("/") ? ws.path : "\(ws.path)/"
+                return trimmed.hasPrefix(base) && trimmed.count > base.count
+            }
+        guard let parent = matchingParent else { return nil }
+
+        let leaf = (trimmed as NSString).lastPathComponent
+        let isWorktree = trimmed.contains("/.worktrees/")
+        return NativeLaunchWorkspaceOption(
+            path: trimmed,
+            name: leaf.isEmpty ? trimmed : leaf,
+            isRoot: false,
+            isGitRepo: parent.isGitRepo || isWorktree,
+            gitBranch: nil,
+            isWorktree: isWorktree,
+            parentProjectName: parent.name
+        )
+    }
+
     // MARK: - Load & Submit
 
     public func loadOptions(
@@ -1736,8 +1777,25 @@ public final class NativeSessionLauncherStore: ObservableObject {
             pocketModels = snapshot.pocketModels
             partialWarnings = snapshot.partialWarnings
 
-            if let prefillCwd, snapshot.workspaces.contains(where: { $0.path == prefillCwd }) {
-                selectWorkspace(prefillCwd)
+            if let rawPrefill = prefillCwd?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawPrefill.isEmpty {
+                if snapshot.workspaces.contains(where: { $0.path == rawPrefill }) {
+                    selectWorkspace(rawPrefill)
+                } else if let synthesized = Self.synthesizeContainedWorktreeOption(
+                    for: rawPrefill,
+                    in: snapshot.workspaces
+                ) {
+                    workspaces.append(synthesized)
+                    selectWorkspace(synthesized.path)
+                } else {
+                    // Never silently launch into a different repository/tree when an explicit
+                    // directory was requested (PA-401 Round 1 fix).
+                    selectedWorkspacePath = ""
+                    worktreeMode = .main
+                    branchMode = .new
+                    branchName = ""
+                    errorMessage = "Directory \"\(rawPrefill)\" is not in this host's configured workspaces."
+                }
             } else if !snapshot.workspaces.contains(where: { $0.path == selectedWorkspacePath }) {
                 selectWorkspace(snapshot.workspaces.first?.path ?? "")
             }

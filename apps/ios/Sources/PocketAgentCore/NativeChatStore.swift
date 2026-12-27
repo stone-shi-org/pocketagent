@@ -84,6 +84,31 @@ public struct NativeChatTurnStats: Equatable, Hashable, Sendable {
     }
 }
 
+/// An inline `browser_help_request` card surfaced inside `NativeChatView` when a
+/// Pocket Agent pauses on a login wall, 2FA prompt, or CAPTCHA (PA-400).
+public struct NativeChatBrowserHelpRequest: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let browserID: String
+    public let reason: String
+    public var resolvedOutcome: String?
+
+    public init(
+        id: String,
+        browserID: String,
+        reason: String,
+        resolvedOutcome: String? = nil
+    ) {
+        self.id = id
+        self.browserID = browserID
+        self.reason = reason
+        self.resolvedOutcome = resolvedOutcome
+    }
+
+    public var isResolved: Bool {
+        resolvedOutcome != nil
+    }
+}
+
 /// One visual item rendered inside `NativeChatView`'s 120 Hz scrolling transcript.
 public enum NativeChatTimelineItem: Identifiable, Equatable, Sendable {
     case message(
@@ -96,6 +121,7 @@ public enum NativeChatTimelineItem: Identifiable, Equatable, Sendable {
     )
     case thinking(id: String, text: String, isStreaming: Bool)
     case toolCall(NativeChatToolCallItem)
+    case browserHelp(NativeChatBrowserHelpRequest)
     case notice(id: String, level: String, text: String)
     case turnFooter(id: String, stats: NativeChatTurnStats)
 
@@ -104,9 +130,46 @@ public enum NativeChatTimelineItem: Identifiable, Equatable, Sendable {
         case .message(let id, _, _, _, _, _): return "msg:\(id)"
         case .thinking(let id, _, _): return "think:\(id)"
         case .toolCall(let tool): return "tool:\(tool.id)"
+        case .browserHelp(let help): return "browserHelp:\(help.id)"
         case .notice(let id, _, _): return "notice:\(id)"
         case .turnFooter(let id, _): return "footer:\(id)"
         }
+    }
+
+    /// Raw underlying event/tool ID without the visual row prefix (used by jump-to-turn matching).
+    public var rawEventID: String {
+        switch self {
+        case .message(let id, _, _, _, _, _): return id
+        case .thinking(let id, _, _): return id
+        case .toolCall(let tool): return tool.id
+        case .browserHelp(let help): return help.id
+        case .notice(let id, _, _): return id
+        case .turnFooter(let id, _): return id
+        }
+    }
+}
+
+/// Strictly in-memory jump target passed from Global Search (`PA-399`) so
+/// `NativeChatView` scrolls to and highlights the matched session/chat turn.
+public struct NativeChatJumpTarget: Equatable, Hashable, Sendable {
+    public let profileID: UUID
+    public let targetID: String
+    public let turnIndex: Int?
+    public let eventID: String?
+    public let nonce: UInt64
+
+    public init(
+        profileID: UUID,
+        targetID: String,
+        turnIndex: Int? = nil,
+        eventID: String? = nil,
+        nonce: UInt64 = 0
+    ) {
+        self.profileID = profileID
+        self.targetID = targetID
+        self.turnIndex = turnIndex
+        self.eventID = eventID
+        self.nonce = nonce
     }
 }
 
@@ -419,6 +482,7 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var target: FastPathTargetSelection?
     @Published public private(set) var timeline: [NativeChatTimelineItem] = []
     @Published public private(set) var pendingApprovals: [NativeChatApprovalRequest] = []
+    @Published public private(set) var pendingBrowserHelps: [NativeChatBrowserHelpRequest] = []
     @Published public private(set) var isLoadingHistory: Bool = false
     @Published public private(set) var isStreaming: Bool = false
     @Published public private(set) var isSending: Bool = false
@@ -444,6 +508,11 @@ public final class NativeChatStore: ObservableObject {
 
     /// Monotonic revision counter bumped whenever tokens stream so scroll-to-bottom stays silky at 120 Hz.
     @Published public private(set) var streamTick: UInt64 = 0
+    /// Currently highlighted timeline item ID when jumping from Global Search (`PA-399`).
+    /// Strictly memory-only; cleared on dismiss, App Lock, logout, server switch, or deletion.
+    @Published public private(set) var highlightedTimelineItemID: String?
+    /// Monotonic tick bumped whenever `highlightedTimelineItemID` should scroll into view.
+    @Published public private(set) var jumpScrollTick: UInt64 = 0
 
     /// Strictly memory-only per-session draft & prompt queue store (PA-397).
     public let promptQueueStore: NativePromptQueueStore
@@ -486,6 +555,12 @@ public final class NativeChatStore: ObservableObject {
     /// (PA-393) when the user explicitly enters an opening prompt during session creation.
     /// Wiped immediately on App Lock, logout, server switch, or deletion.
     private var pendingLaunchInitialPrompt: (profileID: UUID, targetID: String, text: String)?
+    /// Strictly memory-only pending jump target from Global Search (`PA-399`).
+    private var pendingJumpTarget: NativeChatJumpTarget?
+    private var jumpNonceCounter: UInt64 = 0
+    /// True strictly while a live `NativeChatView` is attached to this store (set in
+    /// `open(target:profile:)` and cleared in `disconnectStreamsForDisappear` / `clearLocalState`).
+    private var isViewAttached: Bool = false
 
     private var effectiveNetworkOnline: Bool {
         networkOnlineProvider?() ?? isNetworkOnline
@@ -565,7 +640,7 @@ public final class NativeChatStore: ObservableObject {
             return true
         case .codingSession:
             return sessionIsLive && structuredSocket != nil
-        case .conversation, .notesVault, .terminalSession:
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
             return false
         }
     }
@@ -624,6 +699,132 @@ public final class NativeChatStore: ObservableObject {
         pendingLaunchInitialPrompt = (profileID: profileID, targetID: targetID, text: trimmed)
     }
 
+    /// Requests scrolling to and highlighting a matched session/chat turn when jumping
+    /// from Global Search (`PA-399`). Strictly memory-only; wiped on App Lock/logout/switch/delete.
+    public func requestJumpToTurn(
+        profileID: UUID,
+        targetID: String,
+        turnIndex: Int?,
+        eventID: String?
+    ) {
+        guard !isLocked, AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked) else {
+            pendingJumpTarget = nil
+            highlightedTimelineItemID = nil
+            return
+        }
+        jumpNonceCounter &+= 1
+        let jump = NativeChatJumpTarget(
+            profileID: profileID,
+            targetID: targetID,
+            turnIndex: turnIndex,
+            eventID: eventID?.trimmingCharacters(in: .whitespacesAndNewlines),
+            nonce: jumpNonceCounter
+        )
+        pendingJumpTarget = jump
+        // Only consume immediately when a live `NativeChatView` is currently attached
+        // to this exact target and history has already loaded; otherwise retain
+        // `pendingJumpTarget` so the upcoming `open(target:profile:)` resolves and
+        // highlights it once the reopened view mounts.
+        if isViewAttached,
+           activeProfile?.id == profileID,
+           target?.id == targetID,
+           !isLoadingHistory,
+           !timeline.isEmpty {
+            applyPendingJumpTargetIfMatching(profileID: profileID, targetID: targetID)
+        }
+    }
+
+    public func clearJumpHighlight() {
+        highlightedTimelineItemID = nil
+    }
+
+    private func applyPendingJumpTargetIfMatching(profileID: UUID, targetID: String) {
+        guard !isLocked,
+              let pending = pendingJumpTarget,
+              pending.profileID == profileID,
+              pending.targetID == targetID else {
+            return
+        }
+        pendingJumpTarget = nil
+        if let matchedID = Self.resolveJumpTargetTimelineItemID(in: timeline, target: pending) {
+            highlightedTimelineItemID = matchedID
+            jumpScrollTick &+= 1
+        }
+    }
+
+    /// Resolves a Global Search hit's `eventID` / `turnIndex` to a concrete
+    /// `NativeChatTimelineItem.id` inside `timeline` (matching `eventID` first,
+    /// mirroring `Transcript.tsx`'s `findJumpTargetTurnIndex`, then falling back to
+    /// searchable turn index).
+    public nonisolated static func resolveJumpTargetTimelineItemID(
+        in timeline: [NativeChatTimelineItem],
+        target: NativeChatJumpTarget
+    ) -> String? {
+        guard !timeline.isEmpty else { return nil }
+
+        if let rawEvent = target.eventID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawEvent.isEmpty {
+            let candidates: Set<String> = [
+                rawEvent,
+                "u_\(rawEvent)",
+                "t_\(rawEvent)",
+                "x_\(rawEvent)",
+                "k_\(rawEvent)",
+                "cc_\(rawEvent)",
+                "co_\(rawEvent)",
+            ]
+            if let match = timeline.first(where: { item in
+                let raw = item.rawEventID
+                if candidates.contains(raw) || item.id == rawEvent {
+                    return true
+                }
+                for prefix in ["u_", "t_", "x_", "k_", "cc_", "co_"] where raw.hasPrefix(prefix) {
+                    if String(raw.dropFirst(prefix.count)) == rawEvent {
+                        return true
+                    }
+                }
+                return false
+            }) {
+                return match.id
+            }
+        }
+
+        if let turnIndex = target.turnIndex, turnIndex >= 0 {
+            // Partition timeline into searchable turns (each `.user` prompt starts a new turn;
+            // leading assistant/tool items before the first user prompt also count as turn 0).
+            var turnStartIDs: [String] = []
+            var inTurn = false
+            for item in timeline {
+                switch item {
+                case .message(_, .user, _, _, _, _):
+                    turnStartIDs.append(item.id)
+                    inTurn = true
+                case .message(_, .assistant, let text, _, _, _):
+                    if !inTurn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        turnStartIDs.append(item.id)
+                        inTurn = true
+                    }
+                case .toolCall:
+                    if !inTurn {
+                        turnStartIDs.append(item.id)
+                        inTurn = true
+                    }
+                case .message(_, .system, _, _, _, _), .thinking, .browserHelp, .notice, .turnFooter:
+                    break
+                }
+            }
+            if turnIndex < turnStartIDs.count {
+                return turnStartIDs[turnIndex]
+            }
+            if let lastTurn = turnStartIDs.last {
+                return lastTurn
+            }
+            return timeline.first?.id
+        }
+
+        return nil
+    }
+
     // MARK: - Lifecycle & Memory-Only Wipes
 
     public func clearAll() {
@@ -641,10 +842,14 @@ public final class NativeChatStore: ObservableObject {
             promptQueueStore.clearAll()
         }
         pendingLaunchInitialPrompt = nil
+        pendingJumpTarget = nil
+        highlightedTimelineItemID = nil
+        isViewAttached = false
         activeProfile = nil
         target = nil
         timeline = []
         pendingApprovals = []
+        pendingBrowserHelps = []
         seenEventKeys = []
         activePlannerPostStreams = 0
         isLoadingHistory = false
@@ -686,6 +891,23 @@ public final class NativeChatStore: ObservableObject {
         }
     }
 
+    /// Optimistically marks a `browser_help_request` resolved in this chat timeline
+    /// right after the user taps "Done — Hand Back to Agent" (or Cancel) in `NativeBrowserView`.
+    public func markBrowserHelpResolvedLocally(
+        helpID: String,
+        outcome: NativeBrowserHelpOutcome
+    ) {
+        guard !isLocked else { return }
+        pendingBrowserHelps.removeAll { $0.id == helpID }
+        for idx in timeline.indices {
+            if case .browserHelp(var existing) = timeline[idx], existing.id == helpID {
+                existing.resolvedOutcome = outcome.rawValue
+                timeline[idx] = .browserHelp(existing)
+            }
+        }
+        streamTick &+= 1
+    }
+
     public func setAuthenticated(_ authenticated: Bool) {
         promptQueueStore.setAuthenticated(authenticated)
         if !authenticated {
@@ -714,6 +936,8 @@ public final class NativeChatStore: ObservableObject {
         if !isLocked {
             persistActiveDraftInMemory()
         }
+        isViewAttached = false
+        highlightedTimelineItemID = nil
         activeConnectionID &+= 1
         attachedStructuredConnectionID = nil
         pendingIdleFlushConnectionID = nil
@@ -758,7 +982,7 @@ public final class NativeChatStore: ObservableObject {
             needsReconnect = wasBackgrounded || !isConnectedStream || isReconnecting || observerTask == nil
         case .codingSession:
             needsReconnect = sessionIsLive && (wasBackgrounded || !isConnectedStream || isReconnecting || structuredSocket == nil)
-        case .conversation, .notesVault, .terminalSession:
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
             needsReconnect = false
         }
         if needsReconnect {
@@ -843,6 +1067,7 @@ public final class NativeChatStore: ObservableObject {
 
         activeProfile = profile
         target = newTarget
+        isViewAttached = true
         let sessionKey = NativePromptSessionKey(profileID: profile.id, targetID: newTarget.id)
         let restoredDraft = promptQueueStore.draft(for: sessionKey)
         setDraftTextWithoutPersisting(restoredDraft)
@@ -851,6 +1076,7 @@ public final class NativeChatStore: ObservableObject {
         lastSubmittedCodingPromptText = nil
         timeline = []
         pendingApprovals = []
+        pendingBrowserHelps = []
         seenEventKeys = []
         activePlannerPostStreams = 0
         isLoadingHistory = true
@@ -876,7 +1102,7 @@ public final class NativeChatStore: ObservableObject {
             sessionIsLive = true
         case .codingSession(_, _, _, _, _, let isLive, _):
             sessionIsLive = isLive
-        case .conversation, .notesVault, .terminalSession:
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
             sessionIsLive = false
         }
 
@@ -897,6 +1123,8 @@ public final class NativeChatStore: ObservableObject {
                 syncPublishedQueueFromStore()
             }
             isLoadingHistory = false
+            highlightedTimelineItemID = nil
+            applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
             Task { [service] in
                 await service.markRead(profile: profile, target: newTarget)
             }
@@ -1363,7 +1591,7 @@ public final class NativeChatStore: ObservableObject {
                 errorMessage = error.localizedDescription
             }
 
-        case .conversation, .notesVault, .terminalSession:
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
             isSending = false
             restoreFailedDraftInMemory(
                 text: text,
@@ -1500,7 +1728,7 @@ public final class NativeChatStore: ObservableObject {
                         return []
                     }
                 )
-            case .conversation, .notesVault, .terminalSession:
+            case .conversation, .notesVault, .docWorkspace, .terminalSession:
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
@@ -1567,7 +1795,7 @@ public final class NativeChatStore: ObservableObject {
                     direction: direction,
                     for: key
                 )
-            case .conversation, .notesVault, .terminalSession:
+            case .conversation, .notesVault, .docWorkspace, .terminalSession:
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
@@ -1634,7 +1862,7 @@ public final class NativeChatStore: ObservableObject {
                         }
                     }
                 )
-            case .conversation, .notesVault, .terminalSession:
+            case .conversation, .notesVault, .docWorkspace, .terminalSession:
                 break
             }
         } catch let err as NativeChatError where err == .unauthorized {
@@ -1728,7 +1956,7 @@ public final class NativeChatStore: ObservableObject {
             }
         case .codingSession:
             try? await structuredSocket?.sendInterrupt()
-        case .conversation, .notesVault, .terminalSession:
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
             break
         }
     }
@@ -1854,7 +2082,7 @@ public final class NativeChatStore: ObservableObject {
                 return false
             }
 
-        case .conversation, .notesVault, .terminalSession:
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
             return false
         }
     }
@@ -2073,16 +2301,38 @@ public final class NativeChatStore: ObservableObject {
             ))
             streamTick &+= 1
 
-        case .browserHelpRequest(let id, _, let reason):
-            timeline.append(.notice(
+        case .browserHelpRequest(let id, let browserID, let reason):
+            let request = NativeChatBrowserHelpRequest(
                 id: id,
-                level: "warn",
-                text: "Browser input needed: \(reason) (Open Full View)"
-            ))
+                browserID: browserID,
+                reason: reason,
+                resolvedOutcome: nil
+            )
+            if !pendingBrowserHelps.contains(where: { $0.id == id }) {
+                pendingBrowserHelps.append(request)
+            }
+            if let existingIdx = timeline.firstIndex(where: {
+                if case .browserHelp(let existing) = $0 { return existing.id == id }
+                return false
+            }) {
+                timeline[existingIdx] = .browserHelp(request)
+            } else {
+                timeline.append(.browserHelp(request))
+            }
+            if !isReplayOrHistory {
+                onApprovalHaptic?(.warning)
+            }
             streamTick &+= 1
 
-        case .browserHelpResolved:
-            break
+        case .browserHelpResolved(let id, let outcome):
+            pendingBrowserHelps.removeAll { $0.id == id }
+            for idx in timeline.indices {
+                if case .browserHelp(var existing) = timeline[idx], existing.id == id {
+                    existing.resolvedOutcome = outcome
+                    timeline[idx] = .browserHelp(existing)
+                }
+            }
+            streamTick &+= 1
 
         case .promptQueue(let prompts):
             if let key = activeSessionKey {
@@ -2532,7 +2782,7 @@ public final class NativeChatStore: ObservableObject {
             return
         }
         switch currentTarget {
-        case .conversation, .notesVault, .terminalSession:
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
             return
         case .codingSession where !sessionIsLive:
             return

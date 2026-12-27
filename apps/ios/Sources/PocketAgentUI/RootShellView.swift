@@ -65,6 +65,47 @@ public struct RootShellView: View {
     @StateObject private var usageStore = NativeUsageStore(
         service: NativeUsageClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var deviceApprovalStore = NativeDeviceApprovalStore(
+        service: NativeDeviceApprovalClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var fleetAdminStore = NativeFleetAdminStore(
+        service: NativeFleetAdminClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var noteEditorStore = NativeNoteEditorStore(
+        service: NativeNoteEditorClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var annotationsStore = NativeAnnotationsStore(
+        service: NativeAnnotationsClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var importTriageStore = NativeImportTriageStore(
+        service: NativeImportTriageClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var docWorkspacesStore = NativeDocWorkspacesStore(
+        service: NativeDocWorkspacesClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var workspaceInspectorStore = WorkspaceInspectorStore()
+    @StateObject private var inspectorDiffStore = NativeDiffViewerStore(
+        service: SessionDiffAPIClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var inspectorFileBrowserStore = NativeFileBrowserStore(
+        service: NativeFileBrowserClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var pairedTerminalStore = NativeTerminalStore(
+        service: NativeTerminalClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var worktreeManagerStore = NativeWorktreeManagerStore(
+        service: NativeWorktreeClient(cookieProvider: ZeroLoadSessionCookieProvider()),
+        launcherService: NativeSessionLauncherClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var browserStore = NativeBrowserStore(
+        service: NativeBrowserClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var globalSearchStore = NativeGlobalSearchStore(
+        service: NativeGlobalSearchClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    private let workspaceLauncherService = NativeSessionLauncherClient(
+        cookieProvider: ZeroLoadSessionCookieProvider()
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -110,6 +151,25 @@ public struct RootShellView: View {
         let prefillCwd: String?
     }
 
+    private struct FleetAdminRequest: Identifiable, Equatable {
+        let id = UUID()
+        let tab: NativeFleetAdminTab
+        let hostID: String?
+    }
+
+    private struct ImportTriageRequest: Identifiable, Equatable {
+        let id = UUID()
+        let vaultID: String
+        let vaultName: String
+        let hostID: String?
+    }
+
+    private struct WorktreeManagerRequest: Identifiable, Equatable {
+        let id = UUID()
+        let hostID: String?
+        let focusedProjectCwd: String?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -128,6 +188,13 @@ public struct RootShellView: View {
         case flashcardStudy(FlashcardStudyRequest)
         case newSession(NewSessionSheetRequest)
         case usageDetail
+        case deviceApproval
+        case fleetAdmin(FleetAdminRequest)
+        case importTriage(ImportTriageRequest)
+        case worktreeManager(WorktreeManagerRequest)
+        case browserViewer(NativeBrowserOpenRequest)
+        case globalSearch(initialQuery: String?)
+        case globalSearchTarget(FastPathTargetSelection)
     }
 
     @State private var showingSwitcher = false
@@ -151,6 +218,13 @@ public struct RootShellView: View {
     @State private var activeFlashcardStudyRequest: FlashcardStudyRequest?
     @State private var activeNewSessionRequest: NewSessionSheetRequest?
     @State private var showingUsageDetail = false
+    @State private var showingDeviceApproval = false
+    @State private var activeFleetAdminRequest: FleetAdminRequest?
+    @State private var activeImportTriageRequest: ImportTriageRequest?
+    @State private var activeWorktreeManagerRequest: WorktreeManagerRequest?
+    @State private var activeBrowserRequest: NativeBrowserOpenRequest?
+    @State private var showingGlobalSearch = false
+    @State private var activeGlobalSearchTarget: FastPathTargetSelection?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -452,6 +526,128 @@ public struct RootShellView: View {
         )
     }
 
+    private var deviceApprovalBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingDeviceApproval && AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked)
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked) || !newValue {
+                    showingDeviceApproval = false
+                    deviceApprovalStore.clearAll()
+                } else {
+                    showingDeviceApproval = true
+                }
+            }
+        )
+    }
+
+    private var fleetAdminBinding: Binding<FleetAdminRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked)
+                    ? activeFleetAdminRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeFleetAdminRequest = nil
+                    fleetAdminStore.clearAll()
+                } else {
+                    activeFleetAdminRequest = newValue
+                }
+            }
+        )
+    }
+
+    private var importTriageBinding: Binding<ImportTriageRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked)
+                    ? activeImportTriageRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeImportTriageRequest = nil
+                    importTriageStore.clearAll()
+                } else {
+                    activeImportTriageRequest = newValue
+                }
+            }
+        )
+    }
+
+    private var worktreeManagerBinding: Binding<WorktreeManagerRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked)
+                    ? activeWorktreeManagerRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeWorktreeManagerRequest = nil
+                    worktreeManagerStore.clearAll()
+                } else {
+                    activeWorktreeManagerRequest = newValue
+                }
+            }
+        )
+    }
+
+    private var browserViewerBinding: Binding<NativeBrowserOpenRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked)
+                    ? activeBrowserRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeBrowserRequest = nil
+                    browserStore.disconnectAndWipe()
+                } else {
+                    activeBrowserRequest = newValue
+                }
+            }
+        )
+    }
+
+    private var globalSearchBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingGlobalSearch
+                    && AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked)
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) || !newValue {
+                    showingGlobalSearch = false
+                    globalSearchStore.clearAll()
+                } else {
+                    showingGlobalSearch = true
+                }
+            }
+        )
+    }
+
+    private var globalSearchTargetBinding: Binding<FastPathTargetSelection?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked)
+                    ? activeGlobalSearchTarget
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeGlobalSearchTarget = nil
+                } else {
+                    activeGlobalSearchTarget = newValue
+                }
+            }
+        )
+    }
+
     private var showReturnToNativeHomeBar: Bool {
         !isShowingNativeFastPath
             && !appLock.isLocked
@@ -529,6 +725,9 @@ public struct RootShellView: View {
                                     onOpenCommandPalette: {
                                         toggleCommandPaletteIfUnlocked()
                                     },
+                                    onOpenGlobalSearch: {
+                                        openGlobalSearchIfUnlocked(initialQuery: nil)
+                                    },
                                     onOpenAttentionInbox: { section in
                                         openAttentionInboxIfUnlocked(section: section)
                                     },
@@ -565,6 +764,15 @@ public struct RootShellView: View {
                                         sessionLauncherStore.setAuthenticated(authenticated)
                                         missionControlStore.setAuthenticated(authenticated)
                                         usageStore.setAuthenticated(authenticated)
+                                        deviceApprovalStore.setAuthenticated(authenticated)
+                                        fleetAdminStore.setAuthenticated(authenticated)
+                                        noteEditorStore.setAuthenticated(authenticated)
+                                        annotationsStore.setAuthenticated(authenticated)
+                                        importTriageStore.setAuthenticated(authenticated)
+                                        docWorkspacesStore.setAuthenticated(authenticated)
+                                        worktreeManagerStore.setAuthenticated(authenticated)
+                                        browserStore.setAuthenticated(authenticated)
+                                        globalSearchStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -580,18 +788,43 @@ public struct RootShellView: View {
                                             activeFlashcardStudyRequest = nil
                                             activeNewSessionRequest = nil
                                             showingUsageDetail = false
+                                            showingDeviceApproval = false
+                                            activeFleetAdminRequest = nil
+                                            activeImportTriageRequest = nil
+                                            activeWorktreeManagerRequest = nil
+                                            activeBrowserRequest = nil
+                                            showingGlobalSearch = false
+                                            activeGlobalSearchTarget = nil
+                                            browserStore.disconnectAndWipe()
+                                            globalSearchStore.clearAll()
                                             diffViewerStore.clearAll()
+                                            inspectorDiffStore.clearAll()
                                             fileBrowserStore.clearAll()
+                                            inspectorFileBrowserStore.clearAll()
+                                            pairedTerminalStore.disconnectAndWipe()
+                                            workspaceInspectorStore.clearTransientState()
+                                            worktreeManagerStore.clearAll()
                                             ciLogStore.clearAll()
                                             opsConsoleStore.clearAll()
                                             sessionLauncherStore.clearAll()
                                             missionControlStore.clearAll()
                                             usageStore.clearAll()
+                                            deviceApprovalStore.clearAll()
+                                            fleetAdminStore.clearAll()
+                                            noteEditorStore.clearAll()
+                                            annotationsStore.clearAll()
+                                            importTriageStore.clearAll()
+                                            docWorkspacesStore.clearAll()
                                         } else if fastPathRouter.shouldShowNativeSurface {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
                                                 await nativeHomeStore.refresh(for: activeProfile)
                                                 await usageStore.refresh(for: activeProfile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                                await docWorkspacesStore.refreshWorkspaces(
+                                                    profile: activeProfile,
+                                                    hostID: activeProfile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                                                    hostLabel: nativeHomeStore.selectedHostLabel
+                                                )
                                             }
                                         }
                                     },
@@ -719,11 +952,19 @@ public struct RootShellView: View {
                             homeStore: nativeHomeStore,
                             chatStore: nativeChatStore,
                             notesStore: nativeNotesStore,
+                            noteEditorStore: noteEditorStore,
+                            annotationsStore: annotationsStore,
+                            docWorkspacesStore: docWorkspacesStore,
                             terminalStore: nativeTerminalStore,
+                            pairedTerminalStore: pairedTerminalStore,
+                            inspectorStore: workspaceInspectorStore,
+                            inspectorDiffStore: inspectorDiffStore,
+                            inspectorFileBrowserStore: inspectorFileBrowserStore,
                             missionControlStore: missionControlStore,
                             usageStore: usageStore,
                             macroStore: terminalMacroStore,
                             profile: activeProfile,
+                            launcherService: workspaceLauncherService,
                             isMultiWindowSupported: isMultiWindowSupported,
                             onOpenWebRoute: { hashRoute, reason in
                                 handoffFromFastPathToWebView(
@@ -740,6 +981,15 @@ public struct RootShellView: View {
                             },
                             onOpenFileBrowser: { request in
                                 openFileBrowserIfUnlocked(request)
+                            },
+                            onOpenBrowser: { request in
+                                openNativeBrowserIfUnlocked(request)
+                            },
+                            onAskAgentFromInspector: { payload in
+                                handleDiffAskAgent(payload)
+                            },
+                            onOpenWorktreeManager: { hostID, cwd in
+                                openWorktreeManagerIfUnlocked(hostID: hostID, focusedProjectCwd: cwd)
                             },
                             onOpenOpsConsole: { tab, hostID in
                                 openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
@@ -789,6 +1039,9 @@ public struct RootShellView: View {
                             onOpenCommandPalette: {
                                 toggleCommandPaletteIfUnlocked()
                             },
+                            onOpenGlobalSearch: { initialQuery in
+                                openGlobalSearchIfUnlocked(initialQuery: initialQuery)
+                            },
                             onOpenVoiceMode: {
                                 openVoiceModeOverlay(for: activeProfile, triggerWebStart: !chromeStore.voice.voice.active)
                             },
@@ -798,6 +1051,21 @@ public struct RootShellView: View {
                                     vaultName: vaultName,
                                     hostID: hostID,
                                     focusPath: focusPath
+                                )
+                            },
+                            onOpenImportTriage: { vaultID, vaultName, hostID in
+                                openImportTriageIfUnlocked(
+                                    vaultID: vaultID,
+                                    vaultName: vaultName,
+                                    hostID: hostID
+                                )
+                            },
+                            onAskVaultAI: { vaultID, promptText, hostID in
+                                handleAskVaultAI(
+                                    vaultID: vaultID,
+                                    promptText: promptText,
+                                    hostID: hostID,
+                                    profile: activeProfile
                                 )
                             },
                             onShareRouteQR: { payload, serverName, badge in
@@ -999,6 +1267,14 @@ public struct RootShellView: View {
                         ?? nativeHomeStore.selectedHostID
                     openOpsConsoleIfUnlocked(tab: .cron, hostID: hostID)
                 },
+                onOpenFleetAdmin: {
+                    let hostID = activeProfile.flatMap { lastRouteStore.lastHostID(for: $0.id) }
+                        ?? nativeHomeStore.selectedHostID
+                    openFleetAdminIfUnlocked(tab: .hosts, hostID: hostID)
+                },
+                onOpenDeviceApproval: {
+                    openDeviceApprovalIfUnlocked()
+                },
                 onShareRouteQR: { payload, serverName, badge in
                     openRouteHandoffQRIfUnlocked(
                         payload: payload,
@@ -1161,6 +1437,12 @@ public struct RootShellView: View {
                 onOpenOpsConsole: { tab, hostID in
                     openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
                 },
+                onOpenDeviceApproval: {
+                    openDeviceApprovalIfUnlocked()
+                },
+                onOpenBrowser: { browserReq in
+                    openNativeBrowserIfUnlocked(browserReq)
+                },
                 onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
                     openFlashcardStudyIfUnlocked(
                         vaultID: vaultID,
@@ -1169,6 +1451,14 @@ public struct RootShellView: View {
                         focusPath: focusPath
                     )
                 },
+                onOpenImportTriage: { vaultID, vaultName, hostID in
+                    openImportTriageIfUnlocked(
+                        vaultID: vaultID,
+                        vaultName: vaultName,
+                        hostID: hostID
+                    )
+                },
+                defaultImportVault: nativeHomeStore.vaults.first.map { ($0.vaultID, $0.name, $0.hostID) },
                 onInboxWebEvent: { payload in
                     inboxEventCommand = WebAttentionInboxEventCommand(payload: payload)
                     if let approvalID = payload.approvalId, payload.kind == .approvalResolved {
@@ -1413,6 +1703,9 @@ public struct RootShellView: View {
                             profile: profile
                         )
                     },
+                    onOpenWorktreeManager: { hostID, cwd in
+                        openWorktreeManagerIfUnlocked(hostID: hostID, focusedProjectCwd: cwd)
+                    },
                     onDismiss: {
                         activeNewSessionRequest = nil
                         sessionLauncherStore.clearAll()
@@ -1439,6 +1732,79 @@ public struct RootShellView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
             }
+        }
+        .sheet(isPresented: deviceApprovalBinding, onDismiss: {
+            deviceApprovalStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) {
+            NativeDeviceApprovalView(
+                approvalStore: deviceApprovalStore,
+                appLock: appLock,
+                profile: activeProfile,
+                onDismiss: {
+                    showingDeviceApproval = false
+                    deviceApprovalStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: fleetAdminBinding, onDismiss: {
+            fleetAdminStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { adminRequest in
+            NativeFleetAdminView(
+                adminStore: fleetAdminStore,
+                appLock: appLock,
+                profile: activeProfile,
+                initialHostID: adminRequest.hostID,
+                initialTab: adminRequest.tab,
+                onOpenDeviceApproval: {
+                    openDeviceApprovalIfUnlocked()
+                },
+                onDismiss: {
+                    activeFleetAdminRequest = nil
+                    fleetAdminStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: importTriageBinding, onDismiss: {
+            importTriageStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { triageReq in
+            NativeImportTriageView(
+                triageStore: importTriageStore,
+                appLock: appLock,
+                profile: activeProfile,
+                vaultID: triageReq.vaultID,
+                vaultName: triageReq.vaultName,
+                hostID: triageReq.hostID,
+                onOpenLandedNote: { landedPath in
+                    if fastPathRouter.isFastPathEnabled {
+                        fastPathRouter.selectNativeTarget(.notesVault(
+                            vaultID: triageReq.vaultID,
+                            hostID: triageReq.hostID,
+                            name: triageReq.vaultName,
+                            initialNotePath: landedPath
+                        ))
+                    } else if let profile = activeProfile {
+                        let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
+                            vaultID: triageReq.vaultID,
+                            notePath: landedPath,
+                            hostID: triageReq.hostID
+                        )
+                        handoffFromFastPathToWebView(hashRoute: route, reason: .notes, profile: profile)
+                    }
+                },
+                onDismiss: {
+                    activeImportTriageRequest = nil
+                    importTriageStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
         }
         .onOpenURL { url in
             handleDeepLink(url)
@@ -1469,6 +1835,213 @@ public struct RootShellView: View {
                     }
                 )
         )
+        .sheet(item: worktreeManagerBinding, onDismiss: {
+            worktreeManagerStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { wtReq in
+            if let profile = activeProfile {
+                NativeWorktreeManagerView(
+                    store: worktreeManagerStore,
+                    appLock: appLock,
+                    profile: profile,
+                    hostID: wtReq.hostID,
+                    focusedProjectCwd: wtReq.focusedProjectCwd,
+                    availableAgents: sessionLauncherStore.agents,
+                    onOpenSession: { target in
+                        activeWorktreeManagerRequest = nil
+                        fastPathRouter.selectNativeTarget(target)
+                    },
+                    onCreatedAndLaunched: { result in
+                        activeWorktreeManagerRequest = nil
+                        handleSessionLaunchCreated(result, profile: profile)
+                    },
+                    onLaunchNewSessionInWorktree: { cwd, hostID in
+                        openNewSessionLauncherIfUnlocked(
+                            kind: .codingSession,
+                            hostID: hostID,
+                            prefillCwd: cwd
+                        )
+                    },
+                    onDismiss: {
+                        activeWorktreeManagerRequest = nil
+                        worktreeManagerStore.clearAll()
+                    }
+                )
+                .modifier(DiffViewerSheetSizingModifier())
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: globalSearchBinding, onDismiss: {
+            globalSearchStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) {
+            if let profile = activeProfile {
+                NativeGlobalSearchView(
+                    searchStore: globalSearchStore,
+                    appLock: appLock,
+                    profile: profile,
+                    knownHosts: nativeHomeStore.hosts,
+                    knownVaultNames: nativeHomeStore.vaults.map(\.name),
+                    onSelectTranscriptHit: { hit in
+                        openGlobalSearchTranscriptHit(hit, profile: profile)
+                    },
+                    onSelectNoteHit: { hit in
+                        openGlobalSearchNoteHit(hit, profile: profile)
+                    },
+                    onOpenFullWebView: { hashRoute, reason in
+                        showingGlobalSearch = false
+                        globalSearchStore.clearAll()
+                        handoffFromFastPathToWebView(
+                            hashRoute: hashRoute,
+                            reason: reason,
+                            profile: profile
+                        )
+                    },
+                    onDismiss: {
+                        showingGlobalSearch = false
+                        globalSearchStore.clearAll()
+                    }
+                )
+                .modifier(DiffViewerSheetSizingModifier())
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(item: globalSearchTargetBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) { target in
+            if let profile = activeProfile {
+                NavigationStack {
+                    switch target {
+                    case .plannerChat, .codingSession, .conversation:
+                        NativeChatView(
+                            chatStore: nativeChatStore,
+                            appLock: appLock,
+                            profile: profile,
+                            target: target,
+                            onOpenFullWebView: { hashRoute in
+                                activeGlobalSearchTarget = nil
+                                handoffFromFastPathToWebView(
+                                    hashRoute: hashRoute,
+                                    reason: .fullWebView,
+                                    profile: profile
+                                )
+                            },
+                            onOpenDiffViewer: { diffReq in
+                                openDiffViewerIfUnlocked(diffReq)
+                            },
+                            onOpenFileBrowser: { fileReq in
+                                openFileBrowserIfUnlocked(fileReq)
+                            },
+                            onOpenBrowser: { browserReq in
+                                openNativeBrowserIfUnlocked(browserReq)
+                            },
+                            onOpenVoiceMode: {
+                                activeGlobalSearchTarget = nil
+                                openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
+                            }
+                        )
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Done") {
+                                    activeGlobalSearchTarget = nil
+                                }
+                            }
+                        }
+                    case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
+                        NativeNotesBrowserView(
+                            notesStore: nativeNotesStore,
+                            editorStore: noteEditorStore,
+                            annotationsStore: annotationsStore,
+                            appLock: appLock,
+                            profile: profile,
+                            vaultID: vaultID,
+                            vaultName: name,
+                            hostID: hostID,
+                            initialNotePath: initialNotePath,
+                            onOpenFullWebView: { hashRoute in
+                                activeGlobalSearchTarget = nil
+                                handoffFromFastPathToWebView(
+                                    hashRoute: hashRoute,
+                                    reason: .notes,
+                                    profile: profile
+                                )
+                            },
+                            onStartFlashcardStudy: { vid, vname, hid, focusPath in
+                                openFlashcardStudyIfUnlocked(
+                                    vaultID: vid,
+                                    vaultName: vname,
+                                    hostID: hid,
+                                    focusPath: focusPath
+                                )
+                            },
+                            onOpenImportTriage: { vid, vname, hid in
+                                openImportTriageIfUnlocked(vaultID: vid, vaultName: vname, hostID: hid)
+                            },
+                            onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
+                                nativeNotesStore.bumpOpenNoteRequestNonce()
+                                activeGlobalSearchTarget = .notesVault(
+                                    vaultID: draftVaultID,
+                                    hostID: draftHostID,
+                                    name: draftVaultName,
+                                    initialNotePath: draftNotePath
+                                )
+                            }
+                        )
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Done") {
+                                    activeGlobalSearchTarget = nil
+                                }
+                            }
+                        }
+                    case .terminalSession, .docWorkspace:
+                        EmptyView()
+                    }
+                }
+                .modifier(DiffViewerSheetSizingModifier())
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .fullScreenCover(item: browserViewerBinding, onDismiss: {
+            browserStore.disconnectAndWipe()
+            promotePendingNextSheetIfAllowed()
+        }) { browserReq in
+            if let profile = activeProfile {
+                NativeBrowserView(
+                    browserStore: browserStore,
+                    appLock: appLock,
+                    profile: profile,
+                    request: browserReq,
+                    onOpenFullWebView: { hashRoute in
+                        activeBrowserRequest = nil
+                        browserStore.disconnectAndWipe()
+                        handoffFromFastPathToWebView(
+                            hashRoute: hashRoute,
+                            reason: .fullWebView,
+                            profile: profile
+                        )
+                    },
+                    onHelpResolved: { helpID, outcome in
+                        nativeChatStore.markBrowserHelpResolvedLocally(helpID: helpID, outcome: outcome)
+                        attentionInboxStore.removeBrowserHelp(helpID: helpID, browserID: browserReq.browserID)
+                        Task { @MainActor in
+                            await nativeHomeStore.refresh(for: profile)
+                            if fastPathRouter.isShowingMissionControl {
+                                await missionControlStore.refresh(
+                                    for: profile,
+                                    knownHosts: nativeHomeStore.hosts,
+                                    silent: true
+                                )
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        activeBrowserRequest = nil
+                        browserStore.disconnectAndWipe()
+                    }
+                )
+            }
+        }
         .onChange(of: appLock.isLocked) { _, newLocked in
             chromeStore.setLocked(newLocked)
             attentionInboxStore.setLocked(newLocked)
@@ -1484,6 +2057,18 @@ public struct RootShellView: View {
             sessionLauncherStore.setLocked(newLocked)
             missionControlStore.setLocked(newLocked)
             usageStore.setLocked(newLocked)
+            deviceApprovalStore.setLocked(newLocked)
+            fleetAdminStore.setLocked(newLocked)
+            noteEditorStore.setLocked(newLocked)
+            annotationsStore.setLocked(newLocked)
+            importTriageStore.setLocked(newLocked)
+            docWorkspacesStore.setLocked(newLocked)
+            workspaceInspectorStore.setLocked(newLocked)
+            worktreeManagerStore.setLocked(newLocked)
+            browserStore.setLocked(newLocked)
+            globalSearchStore.setLocked(newLocked)
+            pairedTerminalStore.setLocked(newLocked)
+            inspectorFileBrowserStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1498,6 +2083,11 @@ public struct RootShellView: View {
             if newLocked {
                 toastPresenter.dismiss()
                 diffViewerStore.clearAll()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.disconnectAndWipe()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
                 SharedContainerCoordinator.shared.markWidgetLocked(for: activeProfile)
@@ -1530,6 +2120,11 @@ public struct RootShellView: View {
                             if fastPathRouter.shouldShowNativeSurface {
                                 await nativeHomeStore.refresh(for: profile)
                                 await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                await docWorkspacesStore.refreshWorkspaces(
+                                    profile: profile,
+                                    hostID: profile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                                    hostLabel: nativeHomeStore.selectedHostLabel
+                                )
                             }
                         }
                     }
@@ -1549,6 +2144,15 @@ public struct RootShellView: View {
                 nativeHomeStore.clearAll()
                 nativeChatStore.clearAll()
                 nativeNotesStore.clearAll()
+                noteEditorStore.clearAll()
+                annotationsStore.clearAll()
+                importTriageStore.clearAll()
+                docWorkspacesStore.clearAll()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.disconnectAndWipe()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
                 nativeTerminalStore.disconnectAndWipe()
                 sessionLauncherStore.clearAll()
                 missionControlStore.clearAll()
@@ -1557,6 +2161,11 @@ public struct RootShellView: View {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
                     await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    await docWorkspacesStore.refreshWorkspaces(
+                        profile: profile,
+                        hostID: profile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                        hostLabel: nativeHomeStore.selectedHostLabel
+                    )
                 }
             }
         }
@@ -1587,6 +2196,19 @@ public struct RootShellView: View {
                 sessionLauncherStore.handleServerSwitched()
                 missionControlStore.handleServerSwitched()
                 usageStore.handleServerSwitched()
+                deviceApprovalStore.handleServerSwitched()
+                fleetAdminStore.handleServerSwitched()
+                noteEditorStore.handleServerSwitched()
+                annotationsStore.handleServerSwitched()
+                importTriageStore.handleServerSwitched()
+                docWorkspacesStore.handleServerSwitched()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.handleServerSwitched()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
+                browserStore.disconnectAndWipe()
+                globalSearchStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1637,6 +2259,19 @@ public struct RootShellView: View {
                 sessionLauncherStore.handleServerDeleted()
                 missionControlStore.handleServerDeleted()
                 usageStore.handleServerDeleted()
+                deviceApprovalStore.handleServerDeleted()
+                fleetAdminStore.handleServerDeleted()
+                noteEditorStore.handleServerDeleted()
+                annotationsStore.handleServerDeleted()
+                importTriageStore.handleServerDeleted()
+                docWorkspacesStore.handleServerDeleted()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.handleServerDeleted()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
+                browserStore.handleServerDeleted()
+                globalSearchStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -1736,6 +2371,7 @@ public struct RootShellView: View {
             nativeChatStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
             nativeTerminalStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
             if isOnline, let profile = activeProfile {
+                browserStore.handleNetworkPathRecovered()
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
                 }
@@ -1766,6 +2402,31 @@ public struct RootShellView: View {
             sessionLauncherStore.setLocked(appLock.isLocked)
             missionControlStore.setLocked(appLock.isLocked)
             usageStore.setLocked(appLock.isLocked)
+            deviceApprovalStore.setLocked(appLock.isLocked)
+            fleetAdminStore.setLocked(appLock.isLocked)
+            noteEditorStore.setLocked(appLock.isLocked)
+            annotationsStore.setLocked(appLock.isLocked)
+            importTriageStore.setLocked(appLock.isLocked)
+            docWorkspacesStore.setLocked(appLock.isLocked)
+            workspaceInspectorStore.setLocked(appLock.isLocked)
+            worktreeManagerStore.setLocked(appLock.isLocked)
+            browserStore.setLocked(appLock.isLocked)
+            globalSearchStore.setLocked(appLock.isLocked)
+            pairedTerminalStore.setLocked(appLock.isLocked)
+            inspectorFileBrowserStore.setLocked(appLock.isLocked)
+            noteEditorStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            annotationsStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            importTriageStore.onUnauthorized = {
+                activeImportTriageRequest = nil
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            docWorkspacesStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
             nativeHomeStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
@@ -1783,6 +2444,15 @@ public struct RootShellView: View {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             missionControlStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            browserStore.onUnauthorized = {
+                activeBrowserRequest = nil
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            globalSearchStore.onUnauthorized = {
+                showingGlobalSearch = false
+                activeGlobalSearchTarget = nil
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             usageStore.onUnauthorized = {
@@ -2146,6 +2816,13 @@ public struct RootShellView: View {
             || activeFlashcardStudyRequest != nil
             || activeNewSessionRequest != nil
             || showingUsageDetail
+            || showingDeviceApproval
+            || activeFleetAdminRequest != nil
+            || activeImportTriageRequest != nil
+            || activeWorktreeManagerRequest != nil
+            || activeBrowserRequest != nil
+            || showingGlobalSearch
+            || activeGlobalSearchTarget != nil
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -2176,12 +2853,27 @@ public struct RootShellView: View {
         activeFlashcardStudyRequest = nil
         activeNewSessionRequest = nil
         showingUsageDetail = false
+        showingDeviceApproval = false
+        activeFleetAdminRequest = nil
+        activeImportTriageRequest = nil
+        activeWorktreeManagerRequest = nil
+        activeBrowserRequest = nil
+        showingGlobalSearch = false
+        activeGlobalSearchTarget = nil
         diffViewerStore.clearAll()
+        inspectorDiffStore.clearAll()
         fileBrowserStore.clearAll()
+        inspectorFileBrowserStore.clearAll()
         ciLogStore.clearAll()
         opsConsoleStore.clearAll()
         studyDeckStore.clearAll()
         sessionLauncherStore.clearAll()
+        deviceApprovalStore.clearAll()
+        fleetAdminStore.clearAll()
+        importTriageStore.clearAll()
+        worktreeManagerStore.clearAll()
+        browserStore.disconnectAndWipe()
+        globalSearchStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -2238,6 +2930,20 @@ public struct RootShellView: View {
         case .newSession(let req) where activeNewSessionRequest?.kind == req.kind && activeNewSessionRequest?.prefillCwd == req.prefillCwd:
             return
         case .usageDetail where showingUsageDetail:
+            return
+        case .deviceApproval where showingDeviceApproval:
+            return
+        case .fleetAdmin(let req) where activeFleetAdminRequest?.tab == req.tab && activeFleetAdminRequest?.hostID == req.hostID:
+            return
+        case .importTriage(let req) where activeImportTriageRequest?.vaultID == req.vaultID && activeImportTriageRequest?.hostID == req.hostID:
+            return
+        case .worktreeManager(let req) where activeWorktreeManagerRequest?.hostID == req.hostID && activeWorktreeManagerRequest?.focusedProjectCwd == req.focusedProjectCwd:
+            return
+        case .browserViewer(let req) where activeBrowserRequest?.browserID == req.browserID && activeBrowserRequest?.hostID == req.hostID:
+            return
+        case .globalSearch where showingGlobalSearch:
+            return
+        case .globalSearchTarget(let target) where activeGlobalSearchTarget == target:
             return
         default:
             break
@@ -2335,7 +3041,179 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             showingUsageDetail = true
+        case .deviceApproval:
+            guard AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            showingDeviceApproval = true
+        case .fleetAdmin(let req):
+            guard AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeFleetAdminRequest = req
+        case .importTriage(let req):
+            guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeImportTriageRequest = req
+        case .worktreeManager(let req):
+            guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeWorktreeManagerRequest = req
+        case .browserViewer(let req):
+            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeBrowserRequest = req
+        case .globalSearch(let initialQuery):
+            guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            if let initialQuery {
+                let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    globalSearchStore.query = trimmed
+                }
+            }
+            showingGlobalSearch = true
+        case .globalSearchTarget(let target):
+            guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeGlobalSearchTarget = target
         }
+    }
+
+    private func openGlobalSearchIfUnlocked(initialQuery: String? = nil) {
+        guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.globalSearch(initialQuery: initialQuery))
+    }
+
+    private func openGlobalSearchTranscriptHit(
+        _ hit: NativeGlobalSearchTranscriptHit,
+        profile: ServerProfile
+    ) {
+        guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            return
+        }
+        guard let target = hit.resolveNativeTarget() else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            handoffFromFastPathToWebView(
+                hashRoute: hit.fullWebHashRoute(),
+                reason: .fullWebView,
+                profile: profile
+            )
+            return
+        }
+        nativeChatStore.requestJumpToTurn(
+            profileID: profile.id,
+            targetID: target.id,
+            turnIndex: hit.turnIndex,
+            eventID: hit.eventID
+        )
+        if fastPathRouter.isFastPathEnabled {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            fastPathRouter.returnToNativeHome()
+            fastPathRouter.selectNativeTarget(target)
+        } else {
+            presentNativeSheet(.globalSearchTarget(target))
+        }
+    }
+
+    private func openGlobalSearchNoteHit(
+        _ hit: NativeGlobalSearchNoteHit,
+        profile: ServerProfile
+    ) {
+        guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appLock.isLocked) else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            return
+        }
+        guard let target = hit.resolveNativeTarget() else {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            handoffFromFastPathToWebView(
+                hashRoute: hit.fullWebHashRoute(),
+                reason: .notes,
+                profile: profile
+            )
+            return
+        }
+        nativeNotesStore.bumpOpenNoteRequestNonce()
+        if fastPathRouter.isFastPathEnabled {
+            showingGlobalSearch = false
+            globalSearchStore.clearAll()
+            fastPathRouter.returnToNativeHome()
+            fastPathRouter.selectNativeTarget(target)
+        } else {
+            presentNativeSheet(.globalSearchTarget(target))
+        }
+    }
+
+    private func openNativeBrowserIfUnlocked(_ request: NativeBrowserOpenRequest) {
+        guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.browserViewer(request))
+    }
+
+    private func openImportTriageIfUnlocked(vaultID: String, vaultName: String, hostID: String?) {
+        guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.importTriage(ImportTriageRequest(
+            vaultID: vaultID,
+            vaultName: vaultName,
+            hostID: hostID
+        )))
+    }
+
+    /// Pre-fills a Vault AI / Pocket Agent chat composer with a quoted annotation anchor
+    /// (strictly memory-only, NEVER auto-sending).
+    private func handleAskVaultAI(
+        vaultID: String,
+        promptText: String,
+        hostID: String?,
+        profile: ServerProfile
+    ) {
+        guard AppLockPolicy.allowsAnnotationsPresentation(isLocked: appLock.isLocked),
+              AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
+            return
+        }
+        let matchingPlanner = nativeHomeStore.plannerChats.first(where: {
+            $0.hostID == hostID && $0.workspaceID == vaultID
+        }) ?? nativeHomeStore.plannerChats.first(where: { $0.hostID == hostID })
+            ?? nativeHomeStore.plannerChats.first
+
+        if let planner = matchingPlanner {
+            let target = planner.nativeChatTarget
+            nativeChatStore.prefillDraftInMemory(
+                promptText,
+                profileID: profile.id,
+                targetID: target.id
+            )
+            fastPathRouter.selectNativeTarget(target)
+            toastPresenter.show(
+                NativeToastPayload(kind: .success, message: "Pre-filled Vault AI composer (not sent)"),
+                isLocked: appLock.isLocked
+            )
+        } else {
+            UIPasteboard.general.string = promptText
+            openNewSessionLauncherIfUnlocked(kind: .pocketAgent, hostID: hostID, prefillCwd: nil)
+            toastPresenter.show(
+                NativeToastPayload(kind: .info, message: "Copied quoted anchor — start a Pocket Agent chat"),
+                isLocked: appLock.isLocked
+            )
+        }
+    }
+
+    private func openDeviceApprovalIfUnlocked() {
+        guard AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.deviceApproval)
+    }
+
+    private func openFleetAdminIfUnlocked(tab: NativeFleetAdminTab = .hosts, hostID: String? = nil) {
+        guard AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.fleetAdmin(FleetAdminRequest(tab: tab, hostID: hostID)))
     }
 
     private func openNewSessionLauncherIfUnlocked(
@@ -2349,6 +3227,18 @@ public struct RootShellView: View {
             kind: kind,
             hostID: hostID,
             prefillCwd: prefillCwd
+        )))
+    }
+
+    private func openWorktreeManagerIfUnlocked(
+        hostID: String?,
+        focusedProjectCwd: String?
+    ) {
+        guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.worktreeManager(WorktreeManagerRequest(
+            hostID: hostID,
+            focusedProjectCwd: focusedProjectCwd
         )))
     }
 
@@ -2470,6 +3360,8 @@ public struct RootShellView: View {
 
         if let builtIn = item.builtInAction {
             switch builtIn {
+            case .globalSearch:
+                openGlobalSearchIfUnlocked(initialQuery: nil)
             case .quickCapture:
                 openNativeQuickCaptureIfUnlocked(hostID: nil)
             case .switchServer:
@@ -2656,7 +3548,7 @@ public struct RootShellView: View {
                 matchesTarget = false
             case .plannerChat(let cid, let hid, _, _, _):
                 matchesTarget = payload.kind == .plannerChat && cid == payload.sessionId && hid == payload.hostId
-            case .conversation, .notesVault:
+            case .conversation, .notesVault, .docWorkspace:
                 matchesTarget = false
             }
             if matchesTarget {
@@ -2878,6 +3770,8 @@ public struct RootShellView: View {
         switch action {
         case .openCommandPalette:
             toggleCommandPaletteIfUnlocked()
+        case .openGlobalSearch:
+            openGlobalSearchIfUnlocked(initialQuery: nil)
         case .reload:
             reloadToken &+= 1
         case .openServerSwitcher:
@@ -2886,6 +3780,11 @@ public struct RootShellView: View {
             guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
                   let profile = activeProfile else { return }
             openNewWindow(for: profile)
+        case .toggleWorkspaceInspector:
+            guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked),
+                  isShowingNativeFastPath,
+                  fastPathRouter.selectedTarget != nil else { return }
+            workspaceInspectorStore.toggleInspector(isLocked: appLock.isLocked)
         case .lockApp:
             appLock.lockIfEnabled()
         case .forwardToWeb(let payload):

@@ -1235,6 +1235,9 @@ private struct MacCommandPaletteView: View {
         }
         if let builtIn = item.builtInAction {
             switch builtIn {
+            case .globalSearch:
+                appState.openMainWindow()
+                NotificationCenter.default.post(name: .pocketAgentMacOpenGlobalSearchActiveWindow, object: nil)
             case .quickCapture:
                 appState.openQuickCaptureAction?()
             case .switchServer:

@@ -27,6 +27,7 @@ public struct NativeMissionControlView: View {
     public let onOpenNativeTarget: (FastPathTargetSelection) -> Void
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onOpenNewSession: (NativeSessionLaunchKind, String?) -> Void
 
     @State private var selectedColumn: MissionControlColumn = .needsYou
@@ -46,6 +47,7 @@ public struct NativeMissionControlView: View {
         onOpenNativeTarget: @escaping (FastPathTargetSelection) -> Void,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onOpenNewSession: @escaping (NativeSessionLaunchKind, String?) -> Void
     ) {
         self.missionStore = missionStore
@@ -57,6 +59,7 @@ public struct NativeMissionControlView: View {
         self.onOpenNativeTarget = onOpenNativeTarget
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenBrowser = onOpenBrowser
         self.onOpenNewSession = onOpenNewSession
     }
 
@@ -751,6 +754,60 @@ public struct NativeMissionControlView: View {
 
     @ViewBuilder
     private func approvalControlsSection(_ card: MissionControlCard, isBusyAction: Bool) -> some View {
+        if let browserReq = card.browserHelpOpenRequest {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "globe.badge.chevron.backward")
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.warn)
+                    Text("Browser help needed")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(PocketTheme.text)
+                }
+                if let reason = card.pendingBrowserHelpReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundStyle(PocketTheme.textDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if let onOpenBrowser {
+                        Button {
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenBrowser(browserReq)
+                        } label: {
+                            Label("Take Over Browser", systemImage: "hand.tap.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(PocketTheme.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("missionControl.browserHelp.takeOver.\(card.itemID)")
+                    }
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
+                    } label: {
+                        Label("Full Web View", systemImage: "safari")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(PocketTheme.elevated, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("missionControl.browserHelp.fullWeb.\(card.itemID)")
+                }
+            }
+            .padding(8)
+            .background(PocketTheme.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .accessibilityIdentifier("missionControl.browserHelp.card.\(card.itemID)")
+        } else {
         let renderedApprovalID = card.pendingApprovalID
         let bindingKey = card.approvalBindingKey
         let isExpanded = bindingKey.map { expandedApprovalKeys.contains($0) } ?? false
@@ -985,6 +1042,7 @@ public struct NativeMissionControlView: View {
         }
         .padding(8)
         .background(PocketTheme.warn.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
     }
 
     // MARK: - Helpers

@@ -23,6 +23,7 @@ public final class NativeHomeStore: ObservableObject {
     @Published public private(set) var plannerChats: [FleetPlannerChatItem] = []
     @Published public private(set) var projects: [FleetProjectItem] = []
     @Published public private(set) var vaults: [FleetVaultItem] = []
+    @Published public private(set) var browsers: [NativeBrowserTreeEntry] = []
 
     @Published public var searchQuery: String = ""
     @Published public private(set) var isLoading: Bool = false
@@ -124,6 +125,15 @@ public final class NativeHomeStore: ObservableObject {
         return vaults.filter { $0.name.lowercased().contains(q) }
     }
 
+    public var filteredBrowsers: [NativeBrowserTreeEntry] {
+        guard !isLocked else { return [] }
+        let q = normalizedQuery
+        guard !q.isEmpty else { return browsers }
+        return browsers.filter {
+            $0.label.lowercased().contains(q) || $0.id.lowercased().contains(q)
+        }
+    }
+
     public var isEffectivelyEmpty: Bool {
         filteredPendingApprovals.isEmpty
             && filteredHosts.isEmpty
@@ -132,6 +142,7 @@ public final class NativeHomeStore: ObservableObject {
             && filteredPlannerChats.isEmpty
             && filteredProjects.isEmpty
             && filteredVaults.isEmpty
+            && filteredBrowsers.isEmpty
     }
 
     public var selectedHostLabel: String? {
@@ -153,6 +164,7 @@ public final class NativeHomeStore: ObservableObject {
         plannerChats = []
         projects = []
         vaults = []
+        browsers = []
         searchQuery = ""
         isLoading = false
         hasLoadedOnce = false
@@ -235,6 +247,7 @@ public final class NativeHomeStore: ObservableObject {
             plannerChats = snapshot.plannerChats
             projects = snapshot.projects
             vaults = snapshot.vaults
+            browsers = snapshot.browsers
             partialWarnings = snapshot.partialWarnings
             hasLoadedOnce = true
             lastRefreshedAt = now

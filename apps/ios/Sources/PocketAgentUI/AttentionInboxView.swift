@@ -27,7 +27,11 @@ public struct AttentionInboxView: View {
     public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public let onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)?
     public let onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)?
+    public let onOpenDeviceApproval: (() -> Void)?
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onStartFlashcardStudy: ((String, String, String?, String?) -> Void)?
+    public let onOpenImportTriage: ((String, String, String?) -> Void)?
+    public let defaultImportVault: (vaultID: String, vaultName: String, hostID: String?)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
 
@@ -44,7 +48,11 @@ public struct AttentionInboxView: View {
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)? = nil,
         onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)? = nil,
+        onOpenDeviceApproval: (() -> Void)? = nil,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onStartFlashcardStudy: ((String, String, String?, String?) -> Void)? = nil,
+        onOpenImportTriage: ((String, String, String?) -> Void)? = nil,
+        defaultImportVault: (vaultID: String, vaultName: String, hostID: String?)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
     ) {
@@ -57,7 +65,11 @@ public struct AttentionInboxView: View {
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenCiLogViewer = onOpenCiLogViewer
         self.onOpenOpsConsole = onOpenOpsConsole
+        self.onOpenDeviceApproval = onOpenDeviceApproval
+        self.onOpenBrowser = onOpenBrowser
         self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenImportTriage = onOpenImportTriage
+        self.defaultImportVault = defaultImportVault
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
     }
@@ -97,6 +109,35 @@ public struct AttentionInboxView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onOpenDeviceApproval {
+                        Button {
+                            guard AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenDeviceApproval()
+                        } label: {
+                            Image(systemName: "person.badge.key")
+                        }
+                        .disabled(appLock.isLocked || profile == nil)
+                        .accessibilityLabel("Approve Device (PA-224)")
+                        .accessibilityIdentifier("inbox.approveDeviceButton")
+                    }
+
+                    if let onOpenImportTriage,
+                       let firstVault = (inboxStore.dueReviews.first.map { ($0.vaultID, $0.vaultName, $0.hostID) }
+                           ?? inboxStore.digest.map { ($0.vaultID, $0.vaultName, $0.hostID) }
+                           ?? defaultImportVault.map { ($0.vaultID, $0.vaultName, $0.hostID) }) {
+                        Button {
+                            guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenImportTriage(firstVault.0, firstVault.1, firstVault.2)
+                        } label: {
+                            Image(systemName: "tray.and.arrow.down")
+                        }
+                        .disabled(appLock.isLocked || profile == nil)
+                        .accessibilityLabel("Knowledge Studio Import Triage")
+                        .accessibilityIdentifier("inbox.importTriageButton")
+                    }
+
                     if let onOpenOpsConsole {
                         Button {
                             guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked) else { return }
@@ -233,6 +274,10 @@ public struct AttentionInboxView: View {
                 }
             }
 
+            if !inboxStore.browserHelps.isEmpty {
+                browserHelpsSection
+            }
+
             if !inboxStore.approvals.isEmpty {
                 approvalsSection
             }
@@ -274,6 +319,96 @@ public struct AttentionInboxView: View {
             guard !appLock.isLocked else { return }
             await inboxStore.refresh(for: profile, activeHostID: activeHostID)
         }
+    }
+
+    // MARK: - Section 0: Shared Browser Human-Help Handoffs (PA-400)
+
+    private var browserHelpsSection: some View {
+        Section {
+            ForEach(inboxStore.browserHelps) { item in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "globe.badge.chevron.backward")
+                            .font(.title3)
+                            .foregroundStyle(PocketTheme.warn)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(item.chatTitle)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(PocketTheme.text)
+                                    .lineLimit(1)
+                                if let profile,
+                                   let badge = HostColorTagResolver.resolveBadge(
+                                       for: profile,
+                                       hostID: item.hostID,
+                                       hostLabel: item.hostLabel
+                                   ) {
+                                    HostColorBadgePill(badge: badge, compact: true)
+                                } else if let hostLabel = item.hostLabel, !hostLabel.isEmpty {
+                                    Text(hostLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            Text(item.reason)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.textDim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                    }
+
+                    HStack(spacing: 8) {
+                        if let onOpenBrowser {
+                            Button {
+                                guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                onOpenBrowser(item.openRequest)
+                            } label: {
+                                Label("Take Over Browser", systemImage: "hand.tap.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(PocketTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(appLock.isLocked)
+                            .accessibilityIdentifier("inbox.browserHelp.takeOver.\(item.browserID)")
+                        }
+
+                        Button {
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onDismiss()
+                            onOpenRoute(item.route)
+                        } label: {
+                            Label("Full Web View", systemImage: "safari")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PocketTheme.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(PocketTheme.elevated, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("inbox.browserHelp.fullWeb.\(item.browserID)")
+                    }
+                }
+                .padding(.vertical, 4)
+                .accessibilityIdentifier("inbox.browserHelp.row.\(item.browserID)")
+            }
+        } header: {
+            HStack {
+                Label("Shared Browser Help Needed", systemImage: "globe")
+                    .foregroundStyle(PocketTheme.warn)
+                Spacer()
+                Text("\(inboxStore.browserHelps.count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(PocketTheme.warn)
+            }
+        }
+        .accessibilityIdentifier("inbox.browserHelpsSection")
     }
 
     // MARK: - Section 1: Pending Tool Approvals

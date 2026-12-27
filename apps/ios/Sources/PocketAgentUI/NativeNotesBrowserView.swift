@@ -16,6 +16,8 @@ import SwiftUI
 public struct NativeNotesBrowserView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject public var editorStore: NativeNoteEditorStore
+    @ObservedObject public var annotationsStore: NativeAnnotationsStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var networkObserver = NetworkPathObserver.shared
 
@@ -26,14 +28,21 @@ public struct NativeNotesBrowserView: View {
     public let initialNotePath: String?
     public let onOpenFullWebView: (String) -> Void
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
+    public let onOpenImportTriage: ((String, String, String?) -> Void)?
+    public let onAskVaultAI: ((String, String, String?) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
+    public let onResumeUnsavedDraft: ((String, String?, String, String) -> Void)?
 
     @State private var expandedFolderPaths: Set<String> = []
     @State private var showTreeSidebarOnWide: Bool = true
     @State private var showingReaderInSinglePane: Bool = false
+    @State private var pendingOpenFilePath: String?
+    @State private var showingDiscardExternalDraftAlert: Bool = false
 
     public init(
         notesStore: NativeNotesBrowserStore,
+        editorStore: NativeNoteEditorStore,
+        annotationsStore: NativeAnnotationsStore,
         appLock: AppLockManager,
         profile: ServerProfile,
         vaultID: String,
@@ -42,9 +51,14 @@ public struct NativeNotesBrowserView: View {
         initialNotePath: String? = nil,
         onOpenFullWebView: @escaping (String) -> Void,
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void,
-        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
+        onOpenImportTriage: ((String, String, String?) -> Void)? = nil,
+        onAskVaultAI: ((String, String, String?) -> Void)? = nil,
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
+        onResumeUnsavedDraft: ((String, String?, String, String) -> Void)? = nil
     ) {
         self.notesStore = notesStore
+        self.editorStore = editorStore
+        self.annotationsStore = annotationsStore
         self.appLock = appLock
         self.profile = profile
         self.vaultID = vaultID
@@ -53,7 +67,10 @@ public struct NativeNotesBrowserView: View {
         self.initialNotePath = initialNotePath
         self.onOpenFullWebView = onOpenFullWebView
         self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenImportTriage = onOpenImportTriage
+        self.onAskVaultAI = onAskVaultAI
         self.onShareRouteQR = onShareRouteQR
+        self.onResumeUnsavedDraft = onResumeUnsavedDraft
     }
 
     private var currentWebRoute: String {
@@ -63,19 +80,33 @@ public struct NativeNotesBrowserView: View {
         return FastPathRouteBuilder.notesVaultHash(vaultID: vaultID, hostID: hostID)
     }
 
+    private var shouldShowHiddenUnsavedDraftBanner: Bool {
+        guard !appLock.isLocked, editorStore.hasUnsavedChanges else { return false }
+        if let doc = notesStore.activeDocument, editorStore.matches(document: doc) {
+            return false
+        }
+        return true
+    }
+
     public var body: some View {
-        GeometryReader { proxy in
-            let isSideBySide = horizontalSizeClass == .regular && proxy.size.width >= 620
-            Group {
-                if appLock.isLocked {
-                    Color.clear
-                } else if isSideBySide {
-                    wideTwoPaneLayout
-                } else {
-                    singlePaneLayout
-                }
+        VStack(spacing: 0) {
+            if shouldShowHiddenUnsavedDraftBanner {
+                hiddenUnsavedDraftBanner
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            GeometryReader { proxy in
+                let isSideBySide = horizontalSizeClass == .regular && proxy.size.width >= 620
+                Group {
+                    if appLock.isLocked {
+                        Color.clear
+                    } else if isSideBySide {
+                        wideTwoPaneLayout
+                    } else {
+                        singlePaneLayout
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .background(PocketTheme.elevated)
         .navigationTitle(
@@ -104,6 +135,17 @@ public struct NativeNotesBrowserView: View {
                 .accessibilityLabel(showingReaderInSinglePane ? "Show folder tree" : "Toggle folder tree")
                 .accessibilityIdentifier("nativeNotes.toggleTreeButton")
 
+                if let onOpenImportTriage {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenImportTriage(vaultID, notesStore.activeVault?.name ?? vaultName, hostID)
+                    } label: {
+                        Label("Imports", systemImage: "tray.and.arrow.down")
+                    }
+                    .accessibilityLabel("Knowledge Studio Import Triage")
+                    .accessibilityIdentifier("nativeNotes.toolbarImportsButton")
+                }
+
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     onStartFlashcardStudy(vaultID, notesStore.activeVault?.name ?? vaultName, hostID, notesStore.activeDocument?.path)
@@ -125,8 +167,9 @@ public struct NativeNotesBrowserView: View {
         }
         .preferredColorScheme(.light)
         .accessibilityIdentifier("nativeNotes.browserView")
-        .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? "")") {
+        .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? ""):\(notesStore.openNoteRequestNonce)") {
             guard !appLock.isLocked else { return }
+            editorStore.handleVaultScopeChanged(vaultID: vaultID, hostID: hostID)
             await notesStore.openVault(
                 profile: profile,
                 vaultID: vaultID,
@@ -146,8 +189,109 @@ public struct NativeNotesBrowserView: View {
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 showingReaderInSinglePane = false
+                pendingOpenFilePath = nil
+                showingDiscardExternalDraftAlert = false
             }
         }
+        .alert(
+            "Discard Unsaved Edits?",
+            isPresented: Binding(
+                get: { pendingOpenFilePath != nil && !appLock.isLocked },
+                set: { if !$0 { pendingOpenFilePath = nil } }
+            )
+        ) {
+            Button("Discard & Open", role: .destructive) {
+                if let nextPath = pendingOpenFilePath {
+                    pendingOpenFilePath = nil
+                    editorStore.exitEditMode()
+                    performOpenFile(path: nextPath)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingOpenFilePath = nil
+            }
+        } message: {
+            let existing = editorStore.unsavedDraftSummary
+                ?? editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:))
+                ?? "this note"
+            Text("You have unsaved edits in \"\(existing)\". Discard them and open another note?")
+        }
+        .alert(
+            "Discard Unsaved Edits?",
+            isPresented: Binding(
+                get: { showingDiscardExternalDraftAlert && !appLock.isLocked },
+                set: { if !$0 { showingDiscardExternalDraftAlert = false } }
+            )
+        ) {
+            Button("Discard Draft", role: .destructive) {
+                showingDiscardExternalDraftAlert = false
+                editorStore.exitEditMode()
+            }
+            Button("Cancel", role: .cancel) {
+                showingDiscardExternalDraftAlert = false
+            }
+        } message: {
+            let existing = editorStore.unsavedDraftSummary ?? "your open draft"
+            Text("Discard unsaved edits in \"\(existing)\"?")
+        }
+    }
+
+    private var hiddenUnsavedDraftBanner: some View {
+        let draftSummary = editorStore.unsavedDraftSummary ?? "another note"
+        let hasConflict = editorStore.parkedConflict != nil
+        let draftVaultID = editorStore.vaultID
+        let draftHostID = editorStore.hostID
+        let draftVaultName = editorStore.vaultName ?? draftVaultID ?? "Notes"
+        let draftPath = editorStore.notePath
+        let canResume = draftPath != nil
+            && (
+                (draftVaultID == vaultID && draftHostID == hostID)
+                || (draftVaultID != nil && onResumeUnsavedDraft != nil)
+            )
+
+        return HStack(spacing: 8) {
+            Image(systemName: hasConflict ? "exclamationmark.triangle.fill" : "pencil.and.ellipsis.rectangle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PocketTheme.warn)
+
+            Text(hasConflict ? "Conflict in \(draftSummary)" : "Unsaved draft in \(draftSummary)")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(PocketTheme.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
+
+            if canResume, let draftPath, let draftVaultID {
+                Button("Resume") {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    if draftVaultID == vaultID && draftHostID == hostID {
+                        performOpenFile(path: draftPath)
+                    } else {
+                        onResumeUnsavedDraft?(draftVaultID, draftHostID, draftVaultName, draftPath)
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .tint(PocketTheme.accent)
+                .accessibilityIdentifier("nativeNotes.resumeUnsavedDraftButton")
+            }
+
+            Button("Discard", role: .destructive) {
+                HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                showingDiscardExternalDraftAlert = true
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .accessibilityIdentifier("nativeNotes.discardUnsavedDraftButton")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(PocketTheme.warn.opacity(0.12))
+        .overlay(Divider(), alignment: .bottom)
+        .accessibilityIdentifier("nativeNotes.hiddenUnsavedDraftBanner")
     }
 
     // MARK: - Wide Two-Pane Layout (iPad Landscape or Full-Width Portrait)
@@ -216,6 +360,8 @@ public struct NativeNotesBrowserView: View {
 
             NativeNoteReaderView(
                 notesStore: notesStore,
+                editorStore: editorStore,
+                annotationsStore: annotationsStore,
                 appLock: appLock,
                 profile: profile,
                 isOnline: networkObserver.isOnline,
@@ -233,7 +379,8 @@ public struct NativeNotesBrowserView: View {
                     notesStore.searchQuery = "#\(tag)"
                     showingReaderInSinglePane = false
                     showTreeSidebarOnWide = true
-                }
+                },
+                onAskVaultAI: onAskVaultAI
             )
         }
     }
@@ -297,6 +444,26 @@ public struct NativeNotesBrowserView: View {
                 .buttonStyle(.plain)
                 .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .accessibilityIdentifier("nativeNotes.launchStudyButton")
+
+                if let onOpenImportTriage {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenImportTriage(vaultID, notesStore.activeVault?.name ?? vaultName, hostID)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "tray.and.arrow.down")
+                                .font(.caption.weight(.semibold))
+                            Text("Imports")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(PocketTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(PocketTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nativeNotes.importTriageButton")
+                }
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -540,6 +707,17 @@ public struct NativeNotesBrowserView: View {
     private func openFile(path: String) {
         guard !appLock.isLocked else { return }
         HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+        if editorStore.isEditing && !editorStore.matches(vaultID: vaultID, hostID: hostID, path: path) {
+            if editorStore.hasUnsavedChanges {
+                pendingOpenFilePath = path
+                return
+            }
+            editorStore.exitEditMode()
+        }
+        performOpenFile(path: path)
+    }
+
+    private func performOpenFile(path: String) {
         if NativeNotesPathPolicy.prefersFullWebEditor(path) {
             let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
                 vaultID: vaultID,

@@ -289,9 +289,63 @@ public struct AttentionDigestDocument: Equatable, Hashable, Sendable {
     }
 }
 
+/// A pending `browser_help_request` surfaced inside `AttentionInboxView` (PA-400)
+/// so the user can jump straight into `NativeBrowserView` (or Full Web View).
+public struct AttentionBrowserHelpItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let browserID: String
+    public let helpID: String?
+    public let chatID: String?
+    public let chatTitle: String
+    public let reason: String
+    public let label: String
+    public let hostID: String?
+    public let hostLabel: String?
+    public let pendingCount: Int
+    public let route: String
+
+    public init(
+        browserID: String,
+        helpID: String? = nil,
+        chatID: String? = nil,
+        chatTitle: String,
+        reason: String,
+        label: String,
+        hostID: String? = nil,
+        hostLabel: String? = nil,
+        pendingCount: Int = 1
+    ) {
+        self.id = "\(hostID ?? "local"):\(browserID):\(helpID ?? "pending")"
+        self.browserID = browserID
+        self.helpID = helpID
+        self.chatID = chatID
+        self.chatTitle = chatTitle
+        self.reason = reason
+        self.label = label
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.pendingCount = max(1, pendingCount)
+        self.route = FastPathRouteBuilder.browserHash(browserID: browserID, hostID: hostID)
+    }
+
+    public var openRequest: NativeBrowserOpenRequest {
+        NativeBrowserOpenRequest(
+            browserID: browserID,
+            hostID: hostID,
+            hostLabel: hostLabel,
+            label: label,
+            initialHelpID: helpID,
+            initialHelpReason: reason,
+            initialChatID: chatID,
+            initialChatTitle: chatTitle
+        )
+    }
+}
+
 /// Aggregated strictly in-memory snapshot returned by `AttentionInboxClient`.
 public struct AttentionInboxSnapshot: Equatable, Sendable {
     public let approvals: [AttentionApprovalItem]
+    public let browserHelps: [AttentionBrowserHelpItem]
     public let ciFailures: [AttentionCIFailureItem]
     public let dueReviews: [AttentionDueReviewItem]
     public let digest: AttentionDigestDocument?
@@ -299,12 +353,14 @@ public struct AttentionInboxSnapshot: Equatable, Sendable {
 
     public init(
         approvals: [AttentionApprovalItem] = [],
+        browserHelps: [AttentionBrowserHelpItem] = [],
         ciFailures: [AttentionCIFailureItem] = [],
         dueReviews: [AttentionDueReviewItem] = [],
         digest: AttentionDigestDocument? = nil,
         partialErrors: [String] = []
     ) {
         self.approvals = approvals
+        self.browserHelps = browserHelps
         self.ciFailures = ciFailures
         self.dueReviews = dueReviews
         self.digest = digest
@@ -935,7 +991,7 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
             asOfDate: asOfDate
         )
 
-        let (approvals, approvalsErr) = try await approvalsResult
+        let (approvals, browserHelps, approvalsErr) = try await approvalsResult
         let (ciFailures, ciErr) = try await ciResult
         let (dueReviews, digest, knowledgeWarnings) = try await knowledgeResult
 
@@ -945,6 +1001,7 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
 
         return AttentionInboxSnapshot(
             approvals: approvals,
+            browserHelps: browserHelps,
             ciFailures: ciFailures,
             dueReviews: dueReviews,
             digest: digest,
@@ -1125,7 +1182,7 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
         originGuard: OriginGuard,
         cookieHeader: String,
         hubHosts: [InboxHubSummaryDTO.HostEntry]
-    ) async throws -> ([AttentionApprovalItem], String?) {
+    ) async throws -> ([AttentionApprovalItem], [AttentionBrowserHelpItem], String?) {
         var targets: [(hostID: String?, hostLabel: String?, fetchCoding: Bool, fetchPocket: Bool)] = []
         if profile.kind == .hub {
             for host in hubHosts where host.status == "ok" && host.online {
@@ -1140,6 +1197,8 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
         }
 
         var items: [AttentionApprovalItem] = []
+        var browserHelps: [AttentionBrowserHelpItem] = []
+        var seenBrowserIDs: Set<String> = []
         var firstError: String?
 
         for target in targets {
@@ -1207,18 +1266,49 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
                                 chat.title ?? "Pocket Agent",
                                 maxCodePoints: 100
                             )
+                            let displayTitle = label.isEmpty ? "Pocket Agent" : label
                             let route = AttentionInboxRequestBuilder.buildSessionHashRoute(
                                 agentKind: .pocket,
                                 sessionID: chat.id,
                                 hostID: target.hostID
                             )
+                            // Pocket Agent `browser_help_request` sets `awaitingApproval == true`
+                            // with `pendingApprovalId == nil`. Inspect `/history` to surface an
+                            // actionable native browser takeover card (PA-400).
+                            if chat.pendingApprovalId == nil,
+                               let histReq = NativeChatRequestBuilder.plannerHistoryRequest(
+                                   baseURLString: profile.urlString,
+                                   hostID: target.hostID,
+                                   chatID: chat.id,
+                                   cookieHeader: cookieHeader
+                               ),
+                               let (histData, histHTTP) = try? await transport.data(for: histReq, originGuard: originGuard),
+                               (200...299).contains(histHTTP.statusCode),
+                               let events = try? NativeChatEventParser.parseHistoryResponse(data: histData),
+                               let help = Self.findPendingBrowserHelp(in: events) {
+                                let key = "\(target.hostID ?? "local"):\(help.browserID)"
+                                seenBrowserIDs.insert(key)
+                                browserHelps.append(AttentionBrowserHelpItem(
+                                    browserID: help.browserID,
+                                    helpID: help.id,
+                                    chatID: chat.id,
+                                    chatTitle: displayTitle,
+                                    reason: help.reason,
+                                    label: displayTitle,
+                                    hostID: target.hostID,
+                                    hostLabel: target.hostLabel,
+                                    pendingCount: 1
+                                ))
+                                continue
+                            }
+
                             items.append(AttentionApprovalItem(
                                 approvalID: chat.pendingApprovalId,
                                 sessionID: chat.id,
                                 hostID: target.hostID,
                                 hostLabel: target.hostLabel,
                                 agentKind: .pocket,
-                                title: label.isEmpty ? "Pocket Agent" : label,
+                                title: displayTitle,
                                 route: route,
                                 pendingCount: 1
                             ))
@@ -1232,9 +1322,54 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
                     firstError = firstError ?? "Could not load Pocket Agent approvals."
                 }
             }
+
+            if target.fetchPocket,
+               let browsersReq = NativeBrowserRequestBuilder.listBrowsersRequest(
+                   baseURLString: profile.urlString,
+                   hostID: target.hostID,
+                   cookieHeader: cookieHeader
+               ),
+               let (bData, bHTTP) = try? await transport.data(for: browsersReq, originGuard: originGuard),
+               (200...299).contains(bHTTP.statusCode),
+               let bList = try? JSONDecoder().decode(NativeBrowserListResponse.self, from: bData) {
+                for browser in bList.browsers where browser.pendingHelp > 0 {
+                    let key = "\(target.hostID ?? "local"):\(browser.id)"
+                    guard !seenBrowserIDs.contains(key) else { continue }
+                    seenBrowserIDs.insert(key)
+                    browserHelps.append(AttentionBrowserHelpItem(
+                        browserID: browser.id,
+                        helpID: nil,
+                        chatID: nil,
+                        chatTitle: browser.label,
+                        reason: "An agent is waiting for you to complete an action in this shared browser.",
+                        label: browser.label,
+                        hostID: target.hostID,
+                        hostLabel: target.hostLabel,
+                        pendingCount: browser.pendingHelp
+                    ))
+                }
+            }
         }
 
-        return (items, firstError)
+        return (items, browserHelps, firstError)
+    }
+
+    private static func findPendingBrowserHelp(
+        in events: [NativeChatEvent]
+    ) -> (id: String, browserID: String, reason: String)? {
+        var resolved: Set<String> = []
+        var requests: [(id: String, browserID: String, reason: String)] = []
+        for event in events {
+            switch event {
+            case .browserHelpRequest(let id, let browserID, let reason) where NativeBrowserIDValidator.isValid(browserID):
+                requests.append((id, browserID, reason))
+            case .browserHelpResolved(let id, _):
+                resolved.insert(id)
+            default:
+                break
+            }
+        }
+        return requests.last(where: { !resolved.contains($0.id) })
     }
 
     private func fetchCIFailures(

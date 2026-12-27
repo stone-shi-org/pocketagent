@@ -140,6 +140,11 @@ struct MacMenuCommands: Commands {
             }
             .keyboardShortcut("k", modifiers: [.command])
 
+            Button("Global Search") {
+                NotificationCenter.default.post(name: .pocketAgentMacOpenGlobalSearchActiveWindow, object: nil)
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+
             Button("Reload") {
                 NotificationCenter.default.post(name: .pocketAgentMacReloadActiveWindow, object: nil)
             }
@@ -160,6 +165,17 @@ struct MacMenuCommands: Commands {
             Button("Agents & Approvals") {
                 let route = appState.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
                 appState.openRouteInWindow(route, preferNewWindow: false)
+            }
+
+            Divider()
+
+            Button("Toggle Inspector") {
+                NotificationCenter.default.post(name: .pocketAgentMacToggleInspectorActiveWindow, object: nil)
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+
+            Button("Git Worktrees…") {
+                NotificationCenter.default.post(name: .pocketAgentMacOpenWorktreesActiveWindow, object: nil)
             }
         }
     }

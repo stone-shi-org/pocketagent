@@ -16,6 +16,7 @@ import Foundation
 @MainActor
 public final class AttentionInboxStore: ObservableObject {
     @Published public private(set) var approvals: [AttentionApprovalItem] = []
+    @Published public private(set) var browserHelps: [AttentionBrowserHelpItem] = []
     @Published public private(set) var ciFailures: [AttentionCIFailureItem] = []
     @Published public private(set) var dueReviews: [AttentionDueReviewItem] = []
     @Published public private(set) var digest: AttentionDigestDocument?
@@ -39,11 +40,11 @@ public final class AttentionInboxStore: ObservableObject {
 
     public var totalBadgeCount: Int {
         guard !isLocked else { return 0 }
-        return approvals.count + ciFailures.count + dueReviews.count + (digest?.uncheckedCount ?? 0)
+        return approvals.count + browserHelps.count + ciFailures.count + dueReviews.count + (digest?.uncheckedCount ?? 0)
     }
 
     public var isEmpty: Bool {
-        approvals.isEmpty && ciFailures.isEmpty && dueReviews.isEmpty && (digest?.items.isEmpty ?? true)
+        approvals.isEmpty && browserHelps.isEmpty && ciFailures.isEmpty && dueReviews.isEmpty && (digest?.items.isEmpty ?? true)
     }
 
     // MARK: - Lifecycle & Privacy Wipes
@@ -53,6 +54,7 @@ public final class AttentionInboxStore: ObservableObject {
         activeRefreshToken &+= 1
         mutationVersion &+= 1
         approvals = []
+        browserHelps = []
         ciFailures = []
         dueReviews = []
         digest = nil
@@ -135,6 +137,7 @@ public final class AttentionInboxStore: ObservableObject {
                 return
             }
             approvals = snapshot.approvals
+            browserHelps = snapshot.browserHelps
             ciFailures = snapshot.ciFailures
             dueReviews = snapshot.dueReviews
             digest = snapshot.digest
@@ -320,6 +323,16 @@ public final class AttentionInboxStore: ObservableObject {
         }
 
         return outcome
+    }
+
+    public func removeBrowserHelp(helpID: String?, browserID: String) {
+        mutationVersion &+= 1
+        browserHelps.removeAll { item in
+            if let helpID, let itemHelpID = item.helpID {
+                return itemHelpID == helpID
+            }
+            return item.browserID == browserID
+        }
     }
 
     // MARK: - Helpers

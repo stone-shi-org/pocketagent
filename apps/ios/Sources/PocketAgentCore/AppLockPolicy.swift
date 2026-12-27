@@ -364,6 +364,144 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Native PA-224 Pending Device Approval sheet (`PA-403`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsDeviceApprovalPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// PA-224 device lookup, approval, denial, and session revocation are strictly
+    /// refused while App Lock is active (`PA-403`).
+    public static func allowsDeviceApprovalAction(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Fleet Admin Console (`PA-403`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsFleetAdminPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Fleet Admin host health, drain state, CLI catalog, and provider/MCP
+    /// fetches are strictly refused while App Lock is active (`PA-403`).
+    public static func allowsFleetAdminNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Fleet Admin destructive/state-changing actions (drain/restart, CLI
+    /// install/update) are strictly refused while App Lock is active (`PA-403`).
+    public static func allowsFleetAdminMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Zero-Secret Providers, Models & MCP Health Inspector (`PA-403`) must stay
+    /// hidden and strictly wiped from memory while App Lock is active.
+    public static func allowsProvidersHealthPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Markdown Quick-Editor (`PA-402`) must stay hidden and strictly clear
+    /// unsaved drafts & conflict buffers from memory while App Lock is active.
+    public static func allowsNoteEditorPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Markdown Quick-Editor saves (`PUT .../note`) are strictly refused
+    /// while App Lock is active (`PA-402`).
+    public static func allowsNoteEditorMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Personal Note Annotations (`PA-402`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsAnnotationsPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Personal Note Annotation mutations (`POST`/`PATCH`/`DELETE .../annotations`)
+    /// are strictly refused while App Lock is active (`PA-402`).
+    public static func allowsAnnotationsMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Knowledge Studio Import Triage Queue (`PA-402`) must stay hidden and wiped
+    /// from memory while App Lock is active.
+    public static func allowsImportTriagePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Import Triage sync, batch updates, AI classify, and materialization calls
+    /// are strictly refused while App Lock is active (`PA-402`).
+    public static func allowsImportTriageMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Document Workspaces Browser & Quick Look preview (`PA-402`) must stay
+    /// hidden, dismiss any active Quick Look temp dir, and wipe memory on App Lock.
+    public static func allowsDocWorkspacesPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Document Workspaces listing, search, preview, and download requests are
+    /// strictly refused while App Lock is active (`PA-402`).
+    public static func allowsDocWorkspacesNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Docked side-by-side Workspace Inspector split pane (`PA-401`) must stay hidden
+    /// and clear transient session/terminal state from memory while App Lock is active.
+    public static func allowsWorkspaceInspectorPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Git Worktree Manager (`PA-401`) must stay hidden and strictly wipe
+    /// worktree/repository lists and pending confirmations from memory while App Lock is active.
+    public static func allowsWorktreeManagerPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Git Worktree create/delete/delete-remote mutations and fetches are
+    /// strictly refused while App Lock is active (`PA-401`).
+    public static func allowsWorktreeMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native 60 fps Shared Browser Live Viewer (`PA-400`) must stay hidden and
+    /// immediately wipe its strictly in-memory frame buffer while App Lock is active.
+    public static func allowsNativeBrowserPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Shared Browser REST & WebSocket network activity (list, start/stop,
+    /// screencast WS, reconnect) is strictly refused while App Lock is active (`PA-400`).
+    public static func allowsNativeBrowserNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Explicit manual user input forwarding (taps, drags, scrolling, typing,
+    /// navigation) to the shared browser is strictly refused while App Lock is active (`PA-400`).
+    public static func allowsNativeBrowserInput(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
+    /// Resolving a `browser_help_request` ("Done — Hand Back to Agent" / Cancel)
+    /// requires explicit human confirmation and is strictly refused while App Lock is active (`PA-400`).
+    public static func allowsNativeBrowserHelpResolution(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
+    /// Unified 120 Hz Native Global Search (`PA-399`) must stay hidden and
+    /// immediately wipe all queries and result snippets from memory while App Lock is active.
+    public static func allowsGlobalSearchPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Global Search network requests (`/api/transcripts/search*`, `/api/notes/search`,
+    /// `/api/hub/{transcripts,notes}/search`) are strictly refused while App Lock is active (`PA-399`).
+    public static func allowsGlobalSearchNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

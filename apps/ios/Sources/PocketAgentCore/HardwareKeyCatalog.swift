@@ -43,9 +43,11 @@ public enum HardwareKeyInput: Equatable, Hashable, Sendable {
 public enum HardwareKeyAction: Equatable, Hashable, Sendable {
     case forwardToWeb(NativeKeyEventPayload)
     case openCommandPalette
+    case openGlobalSearch
     case reload
     case navigateBack
     case newWindow
+    case toggleWorkspaceInspector
     case openServerSwitcher
     case lockApp
 }
@@ -109,6 +111,14 @@ public enum HardwareKeyCatalog {
             action: .openCommandPalette
         ),
         HardwareKeyCommandSpec(
+            id: "cmd-shift-f",
+            input: .character("f"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "Global Search",
+            menuGroup: .navigation,
+            action: .openGlobalSearch
+        ),
+        HardwareKeyCommandSpec(
             id: "cmd-r",
             input: .character("r"),
             modifiers: [.command],
@@ -141,6 +151,15 @@ public enum HardwareKeyCatalog {
             discoverabilityTitle: "New Window",
             menuGroup: .window,
             action: .newWindow,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-i",
+            input: .character("i"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "Toggle Inspector",
+            menuGroup: .window,
+            action: .toggleWorkspaceInspector,
             iPadOnly: true
         ),
 

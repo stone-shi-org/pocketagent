@@ -212,6 +212,7 @@ public final class PocketWebViewController: UIViewController {
     private var onDidFinishLoad: ((UUID, Date) -> Void)?
     private var onOpenServerSwitcher: (() -> Void)?
     private var onOpenCommandPalette: (() -> Void)?
+    private var onOpenGlobalSearch: (() -> Void)?
     private var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
     private var onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     private var onAuthenticatedChanged: ((Bool) -> Void)?
@@ -278,6 +279,7 @@ public final class PocketWebViewController: UIViewController {
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenCommandPalette: (() -> Void)? = nil,
+        onOpenGlobalSearch: (() -> Void)? = nil,
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
@@ -292,6 +294,7 @@ public final class PocketWebViewController: UIViewController {
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenGlobalSearch = onOpenGlobalSearch
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onAuthenticatedChanged = onAuthenticatedChanged
@@ -486,6 +489,7 @@ public final class PocketWebViewController: UIViewController {
         onDidFinishLoad: ((UUID, Date) -> Void)?,
         onOpenServerSwitcher: (() -> Void)?,
         onOpenCommandPalette: (() -> Void)? = nil,
+        onOpenGlobalSearch: (() -> Void)? = nil,
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
@@ -498,6 +502,7 @@ public final class PocketWebViewController: UIViewController {
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenGlobalSearch = onOpenGlobalSearch
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onAuthenticatedChanged = onAuthenticatedChanged
@@ -786,12 +791,18 @@ public final class PocketWebViewController: UIViewController {
                     originGuard: originGuard
                 )
             }
+        case .openGlobalSearch:
+            if !isPresentedAsSheet, let onOpenGlobalSearch {
+                onOpenGlobalSearch()
+            }
         case .reload:
             reload()
         case .navigateBack:
             navigateBackSafely()
         case .newWindow:
             onRequestNewWindow?()
+        case .toggleWorkspaceInspector:
+            break
         case .openServerSwitcher:
             onOpenServerSwitcher?()
         case .lockApp:
