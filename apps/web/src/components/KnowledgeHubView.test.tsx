@@ -635,6 +635,86 @@ describe('KnowledgeHubView (PA-332)', () => {
     expect(html).toContain('Ingest Checked (1)');
   });
 
+  it('clears ingested items from the digest backlog via Mark ingested and shows caught-up state when all are ingested', async () => {
+    const props: KnowledgeHubViewProps = {
+      vaultId: 'vault-k1',
+      vault: makeVault(),
+      entries: SAMPLE_ENTRIES,
+      vaultConfig: makeConfig(true),
+      refreshNonce: 0,
+      onNavigateNote: vi.fn(),
+      onApiError: vi.fn(),
+    };
+
+    renderTree(props);
+    flushEffects();
+    await flushMicrotasks();
+
+    const today = formatLocalIsoDate();
+    let tree = renderTree(props);
+    const markBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-digest-mark-ingested-btn',
+    );
+    expect(markBtn).toBeTruthy();
+
+    // 1) Partial mark-ingested: only the 1 checked item is stamped and moved into the collapsed drawer
+    mockApi.saveNote.mockResolvedValueOnce({
+      path: 'inbox/digest-2026-12-22.md',
+      version: 'digest-v2-partial-ingested',
+    });
+    await (markBtn!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    expect(mockApi.saveNote).toHaveBeenCalledWith('vault-k1', {
+      path: 'inbox/digest-2026-12-22.md',
+      content: `${DIGEST_CONTENT} [ingested:: ${today}]`,
+      baseVersion: 'digest-v1-sha256',
+    });
+
+    tree = renderTree(props);
+    let html = renderToStaticMarkup(tree);
+    expect(html).toContain('Ingest Checked (0)');
+    expect(html).toContain('FlashAttention-3 Deep Dive');
+    expect(html).toContain('data-testid="knowledge-digest-ingested-drawer"');
+    expect(html).toContain('Already ingested (1)');
+    expect(html).toContain(`Ingested ${today}`);
+    expect(html).not.toContain('data-testid="knowledge-digest-all-ingested-badge"');
+
+    // 2) Select remaining item and mark ingested -> backlog clears completely
+    mockApi.saveNote.mockResolvedValueOnce({
+      path: 'inbox/digest-2026-12-22.md',
+      version: 'digest-v3-all-checked',
+    });
+    const selectAllBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-digest-select-all-btn',
+    );
+    await (selectAllBtn!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    tree = renderTree(props);
+    mockApi.saveNote.mockResolvedValueOnce({
+      path: 'inbox/digest-2026-12-22.md',
+      version: 'digest-v4-all-ingested',
+    });
+    const markAllBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-digest-mark-ingested-btn',
+    );
+    await (markAllBtn!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    tree = renderTree(props);
+    html = renderToStaticMarkup(tree);
+    expect(html).toContain('data-testid="knowledge-digest-all-ingested-badge"');
+    expect(html).toContain('All 2 ingested');
+    expect(html).toContain('data-testid="knowledge-digest-all-ingested"');
+    expect(html).toContain('Already ingested (2)');
+    expect(html).not.toContain('data-testid="knowledge-ingest-checked-btn"');
+    expect(html).not.toContain('data-testid="knowledge-digest-checklist"');
+  });
+
   it('renders Learning Path tab with tracks, mastery badges, lock states, and All/Due/Unlocked filters', async () => {
     const props: KnowledgeHubViewProps = {
       vaultId: 'vault-k1',

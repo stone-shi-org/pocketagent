@@ -37636,6 +37636,32 @@ input.ink-nb-page-input {
   background: color-mix(in srgb, var(--accent) 5%, var(--bg));
 }
 
+.knowledge-digest-item.is-ingested {
+  opacity: 0.72;
+}
+
+.knowledge-digest-ingested-drawer {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.knowledge-digest-ingested-summary {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+
+.knowledge-digest-ingested-summary:hover {
+  color: var(--text);
+}
+
+.knowledge-digest-ingested-list {
+  margin-top: 8px;
+}
+
 .knowledge-digest-checkbox-label {
   display: flex;
   align-items: flex-start;

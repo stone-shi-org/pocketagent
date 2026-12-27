@@ -1222,8 +1222,10 @@ systematic ML learning curriculum (\`curriculum/\`, \`learner/profile.md\`,
 
 ## 1. Ingest (Compile \`raw/\` or checked \`inbox/\` digests into \`wiki/\`)
 
-1. Inspect checked \`- [x]\` items in the latest \`inbox/digest-*.md\` and/or
-   uningested files under \`raw/\` (\`ingested: false\`).
+1. Inspect checked \`- [x]\` items in the latest \`inbox/digest-*.md\` that are
+   not already tagged \`[ingested:: YYYY-MM-DD]\` (and not under an
+   \`## Ingested\` heading) and/or uningested files under \`raw/\`
+   (\`ingested: false\`).
 2. Read the \`raw/\` source carefully and check its frontmatter \`source_tier\`:
    - \`primary\`: original papers, benchmarks, release notes, or engineering
      postmortems — authoritative evidence for facts and numbers.
@@ -1245,8 +1247,10 @@ systematic ML learning curriculum (\`curriculum/\`, \`learner/profile.md\`,
    updated pages are discoverable at a glance.
 6. Append a chronological entry to \`wiki/log.md\`
    (\`## [YYYY-MM-DD] ingest | <short title>\`) summarizing touched pages.
-7. Flip \`ingested: true\` in the \`raw/\` source's YAML frontmatter only after
-   the wiki pages, index, and log are updated.
+7. Flip \`ingested: true\` in each compiled \`raw/\` source's YAML frontmatter
+   and append \`[ingested:: YYYY-MM-DD]\` to each ingested \`- [x]\` line in
+   \`inbox/digest-*.md\` only after the wiki pages, index, and log are updated,
+   so ingested items clear from the Today digest triage backlog.
 
 ## 2. Query & File Back
 

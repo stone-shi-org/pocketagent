@@ -22,6 +22,7 @@ import {
   buildWorktreeLintPrompt,
   chunkMarkFeedSeenItems,
   findDigestEntries,
+  markCheckedDigestItemsIngested,
   masteryMeta,
   parseDigestChecklistItems,
   prereqIndicator,
@@ -294,12 +295,20 @@ export function KnowledgeHubView({
     () => (digestDoc ? parseDigestChecklistItems(digestDoc.content) : []),
     [digestDoc],
   );
-  const checkedDigestItems = useMemo(
-    () => digestItems.filter((item) => item.checked),
+  const pendingDigestItems = useMemo(
+    () => digestItems.filter((item) => !item.ingested),
     [digestItems],
   );
+  const ingestedDigestItems = useMemo(
+    () => digestItems.filter((item) => item.ingested),
+    [digestItems],
+  );
+  const checkedDigestItems = useMemo(
+    () => pendingDigestItems.filter((item) => item.checked),
+    [pendingDigestItems],
+  );
   const allDigestItemsChecked =
-    digestItems.length > 0 && checkedDigestItems.length === digestItems.length;
+    pendingDigestItems.length > 0 && checkedDigestItems.length === pendingDigestItems.length;
 
   const handleToggleDigestItem = useCallback(
     async (line: number): Promise<void> => {
@@ -370,6 +379,40 @@ export function KnowledgeHubView({
     },
     [api, vaultId, digestDoc, togglingLine, bulkToggling, loadDigest, onApiError],
   );
+
+  const handleMarkCheckedIngested = useCallback(async (): Promise<void> => {
+    if (!digestDoc || togglingLine !== null || bulkToggling) return;
+    const updated = markCheckedDigestItemsIngested(digestDoc.content);
+    if (updated.changedCount === 0) return;
+    setBulkToggling(true);
+    setDigestError(null);
+    try {
+      const res = await api.saveNote(vaultId, {
+        path: digestDoc.path,
+        content: updated.content,
+        baseVersion: digestDoc.version,
+      });
+      setDigestDoc({
+        path: digestDoc.path,
+        version: res.version,
+        content: updated.content,
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setDigestError('Digest changed on disk — reloaded latest version. Please click again.');
+        await loadDigest(digestDoc.path, { preserveError: true });
+      } else {
+        onApiError(err);
+        setDigestError(
+          err instanceof ApiError
+            ? err.message
+            : 'Could not mark checked digest items as ingested.',
+        );
+      }
+    } finally {
+      setBulkToggling(false);
+    }
+  }, [api, vaultId, digestDoc, togglingLine, bulkToggling, loadDigest, onApiError]);
 
   const handleIngestChecked = useCallback(() => {
     if (!digestDoc || checkedDigestItems.length === 0) return;
@@ -876,39 +919,62 @@ export function KnowledgeHubView({
                   )}
                 </div>
                 <div className="knowledge-card-actions">
-                  {digestDoc && digestItems.length > 0 && !allDigestItemsChecked && (
-                    <button
-                      type="button"
-                      className="notes-btn small"
-                      data-testid="knowledge-digest-select-all-btn"
-                      disabled={togglingLine !== null || bulkToggling}
-                      onClick={() => void handleToggleAllDigestItems(true)}
+                  {digestDoc && pendingDigestItems.length === 0 && ingestedDigestItems.length > 0 ? (
+                    <span
+                      className="knowledge-pill tone-ok"
+                      data-testid="knowledge-digest-all-ingested-badge"
                     >
-                      Select all
-                    </button>
-                  )}
-                  {digestDoc && checkedDigestItems.length > 0 && (
-                    <button
-                      type="button"
-                      className="notes-btn small"
-                      data-testid="knowledge-digest-deselect-all-btn"
-                      disabled={togglingLine !== null || bulkToggling}
-                      onClick={() => void handleToggleAllDigestItems(false)}
-                    >
-                      Deselect all
-                    </button>
-                  )}
-                  {digestDoc && (
-                    <button
-                      type="button"
-                      className="notes-btn small primary"
-                      data-testid="knowledge-ingest-checked-btn"
-                      disabled={checkedDigestItems.length === 0 || togglingLine !== null || bulkToggling}
-                      onClick={handleIngestChecked}
-                    >
-                      <Icon name="sparkles" size={13} />
-                      <span>Ingest Checked ({checkedDigestItems.length})</span>
-                    </button>
+                      All {ingestedDigestItems.length} ingested
+                    </span>
+                  ) : (
+                    <>
+                      {digestDoc && pendingDigestItems.length > 0 && !allDigestItemsChecked && (
+                        <button
+                          type="button"
+                          className="notes-btn small"
+                          data-testid="knowledge-digest-select-all-btn"
+                          disabled={togglingLine !== null || bulkToggling}
+                          onClick={() => void handleToggleAllDigestItems(true)}
+                        >
+                          Select all
+                        </button>
+                      )}
+                      {digestDoc && checkedDigestItems.length > 0 && (
+                        <button
+                          type="button"
+                          className="notes-btn small"
+                          data-testid="knowledge-digest-deselect-all-btn"
+                          disabled={togglingLine !== null || bulkToggling}
+                          onClick={() => void handleToggleAllDigestItems(false)}
+                        >
+                          Deselect all
+                        </button>
+                      )}
+                      {digestDoc && checkedDigestItems.length > 0 && (
+                        <button
+                          type="button"
+                          className="notes-btn small"
+                          data-testid="knowledge-digest-mark-ingested-btn"
+                          title="Mark checked items as already ingested to clear them from the triage queue"
+                          disabled={togglingLine !== null || bulkToggling}
+                          onClick={() => void handleMarkCheckedIngested()}
+                        >
+                          Mark ingested
+                        </button>
+                      )}
+                      {digestDoc && (
+                        <button
+                          type="button"
+                          className="notes-btn small primary"
+                          data-testid="knowledge-ingest-checked-btn"
+                          disabled={checkedDigestItems.length === 0 || togglingLine !== null || bulkToggling}
+                          onClick={handleIngestChecked}
+                        >
+                          <Icon name="sparkles" size={13} />
+                          <span>Ingest Checked ({checkedDigestItems.length})</span>
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -939,9 +1005,26 @@ export function KnowledgeHubView({
                 <div className="knowledge-empty-muted">
                   No <code>- [ ]</code> checklist items found in <code>{digestDoc.path}</code>.
                 </div>
+              ) : pendingDigestItems.length === 0 ? (
+                <div className="knowledge-empty-state" data-testid="knowledge-digest-all-ingested">
+                  <p>
+                    All {ingestedDigestItems.length}{' '}
+                    {ingestedDigestItems.length === 1 ? 'item' : 'items'} from{' '}
+                    <code>{digestDoc.path}</code>{' '}
+                    {ingestedDigestItems.length === 1 ? 'has' : 'have'} been ingested into{' '}
+                    <code>{knowledge.folders.wiki}/</code>.
+                  </p>
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    onClick={() => setActiveTab('feeds')}
+                  >
+                    Run Feed Scout
+                  </button>
+                </div>
               ) : (
                 <ul className="knowledge-digest-checklist" data-testid="knowledge-digest-checklist">
-                  {digestItems.map((item) => (
+                  {pendingDigestItems.map((item) => (
                     <li
                       key={`${digestDoc.path}:${item.line}`}
                       className={`knowledge-digest-item${item.checked ? ' is-checked' : ''}`}
@@ -976,6 +1059,46 @@ export function KnowledgeHubView({
                     </li>
                   ))}
                 </ul>
+              )}
+
+              {digestDoc && ingestedDigestItems.length > 0 && (
+                <details
+                  className="knowledge-digest-ingested-drawer"
+                  data-testid="knowledge-digest-ingested-drawer"
+                >
+                  <summary className="knowledge-digest-ingested-summary">
+                    Already ingested ({ingestedDigestItems.length})
+                  </summary>
+                  <ul className="knowledge-digest-checklist knowledge-digest-ingested-list">
+                    {ingestedDigestItems.map((item) => (
+                      <li
+                        key={`${digestDoc.path}:ingested:${item.line}`}
+                        className="knowledge-digest-item is-ingested"
+                      >
+                        <span className="knowledge-digest-item-body">
+                          <span className="knowledge-digest-item-text">{item.label}</span>
+                          {item.ingestedAt && (
+                            <span className="knowledge-pill tone-ok">
+                              Ingested {item.ingestedAt}
+                            </span>
+                          )}
+                        </span>
+                        {item.url && (
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="knowledge-external-link"
+                            title={item.url}
+                            aria-label={`Open ${item.label}`}
+                          >
+                            <Icon name="external-link" size={13} />
+                          </a>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
               )}
             </section>
           </div>

@@ -917,6 +917,7 @@ describe('PA-327 Server: vault.json knowledge config, scaffold route & playbook'
     expect(bySlug).toContain('wiki/index.md');
     expect(bySlug).toContain('wiki/log.md');
     expect(bySlug).toContain('ingested: true');
+    expect(bySlug).toContain('[ingested:: YYYY-MM-DD]');
     expect(bySlug).toContain('wiki/comparisons/');
     expect(bySlug).toContain('worktree');
     expect(bySlug).toContain('learner/profile.md');

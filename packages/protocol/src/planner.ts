@@ -69,8 +69,9 @@ export const KNOWLEDGE_STUDIO_STARTER_PROMPTS: readonly PlannerStarterPrompt[] =
     label: 'Ingest checked digest',
     prompt:
       'Use the knowledge-wiki-mentor skill to inspect the latest inbox/digest-*.md for checked [x] items ' +
-      '(and any uningested raw/ notes), compile them into wiki/ with citations and curriculum bridges, ' +
-      'update wiki/index.md and wiki/log.md, and flip ingested: true.',
+      '(skipping lines already tagged [ingested:: ...]) and any uningested raw/ notes, compile them into wiki/ ' +
+      'with citations and curriculum bridges, update wiki/index.md and wiki/log.md, flip ingested: true on raw/ notes, ' +
+      'and append [ingested:: YYYY-MM-DD] to each ingested digest line.',
   },
   {
     label: 'Start 20m study session',
