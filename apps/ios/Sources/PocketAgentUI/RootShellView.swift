@@ -44,6 +44,15 @@ public struct RootShellView: View {
         offlineCache: OfflineNotesStore.shared.cache,
         studyQueue: OfflineNotesStore.shared.studyQueue
     )
+    @StateObject private var fileBrowserStore = NativeFileBrowserStore(
+        service: NativeFileBrowserClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var ciLogStore = NativeCiLogStore(
+        service: NativeOpsClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var opsConsoleStore = NativeOpsConsoleStore(
+        service: NativeOpsClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -76,6 +85,12 @@ public struct RootShellView: View {
         let focusPath: String?
     }
 
+    private struct OpsConsoleRequest: Identifiable, Equatable {
+        let id = UUID()
+        let tab: NativeOpsConsoleTab
+        let hostID: String?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -86,6 +101,9 @@ public struct RootShellView: View {
         case meetingRecorder(hostID: String?)
         case macroEditor
         case diffViewer(DiffViewerOpenRequest)
+        case fileBrowser(FileBrowserOpenRequest)
+        case ciLogViewer(CiLogViewerRequest)
+        case opsConsole(OpsConsoleRequest)
         case routeHandoffQR(RouteHandoffQRRequest)
         case onDeviceSummary
         case flashcardStudy(FlashcardStudyRequest)
@@ -104,6 +122,9 @@ public struct RootShellView: View {
     @State private var meetingRecorderHostID: String?
     @State private var showingMacroEditor = false
     @State private var activeDiffViewerRequest: DiffViewerOpenRequest?
+    @State private var activeFileBrowserRequest: FileBrowserOpenRequest?
+    @State private var activeCiLogRequest: CiLogViewerRequest?
+    @State private var activeOpsConsoleRequest: OpsConsoleRequest?
     @State private var activeRouteHandoffQR: RouteHandoffQRRequest?
     @State private var showingOnDeviceSummary = false
     @State private var activeFlashcardStudyRequest: FlashcardStudyRequest?
@@ -262,6 +283,60 @@ public struct RootShellView: View {
         )
     }
 
+    private var fileBrowserBinding: Binding<FileBrowserOpenRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked)
+                    ? activeFileBrowserRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeFileBrowserRequest = nil
+                    fileBrowserStore.clearAll()
+                } else {
+                    activeFileBrowserRequest = newValue
+                }
+            }
+        )
+    }
+
+    private var ciLogViewerBinding: Binding<CiLogViewerRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appLock.isLocked)
+                    ? activeCiLogRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeCiLogRequest = nil
+                    ciLogStore.clearAll()
+                } else {
+                    activeCiLogRequest = newValue
+                }
+            }
+        )
+    }
+
+    private var opsConsoleBinding: Binding<OpsConsoleRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked)
+                    ? activeOpsConsoleRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeOpsConsoleRequest = nil
+                    opsConsoleStore.clearAll()
+                } else {
+                    activeOpsConsoleRequest = newValue
+                }
+            }
+        )
+    }
+
     private var routeHandoffQRBinding: Binding<RouteHandoffQRRequest?> {
         Binding(
             get: {
@@ -415,6 +490,9 @@ public struct RootShellView: View {
                                         nativeChatStore.setAuthenticated(authenticated)
                                         nativeNotesStore.setAuthenticated(authenticated)
                                         studyDeckStore.setAuthenticated(authenticated)
+                                        fileBrowserStore.setAuthenticated(authenticated)
+                                        ciLogStore.setAuthenticated(authenticated)
+                                        opsConsoleStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -422,10 +500,16 @@ public struct RootShellView: View {
                                             showingMeetingRecorder = false
                                             showingMacroEditor = false
                                             activeDiffViewerRequest = nil
+                                            activeFileBrowserRequest = nil
+                                            activeCiLogRequest = nil
+                                            activeOpsConsoleRequest = nil
                                             activeRouteHandoffQR = nil
                                             showingOnDeviceSummary = false
                                             activeFlashcardStudyRequest = nil
                                             diffViewerStore.clearAll()
+                                            fileBrowserStore.clearAll()
+                                            ciLogStore.clearAll()
+                                            opsConsoleStore.clearAll()
                                         } else if fastPathRouter.shouldShowNativeSurface {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
@@ -509,6 +593,24 @@ public struct RootShellView: View {
                                                 onOpenEditor: {
                                                     openMacroEditorIfUnlocked()
                                                 },
+                                                onOpenFileBrowser: {
+                                                    if let parsed = FileBrowserRouteParser.parseSession(from: shellState.currentURL) {
+                                                        openFileBrowserIfUnlocked(FileBrowserOpenRequest(
+                                                            source: .session(
+                                                                sessionID: parsed.sessionID,
+                                                                hostID: parsed.hostID,
+                                                                title: "Terminal Files",
+                                                                cwd: nil,
+                                                                transport: .terminal
+                                                            )
+                                                        ))
+                                                    } else {
+                                                        toastPresenter.show(
+                                                            NativeToastPayload(kind: .info, message: "Open a session terminal to browse files"),
+                                                            isLocked: appLock.isLocked
+                                                        )
+                                                    }
+                                                },
                                                 onSummarizeTerminalLog: {
                                                     summarizeTerminalToken &+= 1
                                                 }
@@ -553,6 +655,12 @@ public struct RootShellView: View {
                             },
                             onOpenDiffViewer: { request in
                                 openDiffViewerIfUnlocked(request)
+                            },
+                            onOpenFileBrowser: { request in
+                                openFileBrowserIfUnlocked(request)
+                            },
+                            onOpenOpsConsole: { tab, hostID in
+                                openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
                             },
                             onOpenServerSwitcher: {
                                 openServerSwitcherIfUnlocked()
@@ -771,6 +879,10 @@ public struct RootShellView: View {
                 onOpenMeetingRecorder: {
                     openMeetingRecorderIfUnlocked(hostID: nil)
                 },
+                onOpenOpsConsole: {
+                    let hostID = activeProfile.flatMap { lastRouteStore.lastHostID(for: $0.id) }
+                    openOpsConsoleIfUnlocked(tab: .cron, hostID: hostID)
+                },
                 onShareRouteQR: { payload, serverName, badge in
                     openRouteHandoffQRIfUnlocked(
                         payload: payload,
@@ -927,6 +1039,12 @@ public struct RootShellView: View {
                 onOpenDiffViewer: { diffReq in
                     openDiffViewerIfUnlocked(diffReq)
                 },
+                onOpenCiLogViewer: { logReq in
+                    openCiLogViewerIfUnlocked(logReq)
+                },
+                onOpenOpsConsole: { tab, hostID in
+                    openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
+                },
                 onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
                     openFlashcardStudyIfUnlocked(
                         vaultID: vaultID,
@@ -975,6 +1093,9 @@ public struct RootShellView: View {
                 onAskAgent: { payload in
                     handleDiffAskAgent(payload)
                 },
+                onOpenFileBrowser: { fileRequest in
+                    openFileBrowserIfUnlocked(fileRequest)
+                },
                 onShareRouteQR: { payload, serverName, badge in
                     openRouteHandoffQRIfUnlocked(
                         payload: payload,
@@ -985,6 +1106,98 @@ public struct RootShellView: View {
                 onDismiss: {
                     activeDiffViewerRequest = nil
                     diffViewerStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: fileBrowserBinding, onDismiss: {
+            fileBrowserStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { fileRequest in
+            NativeFileBrowserView(
+                browserStore: fileBrowserStore,
+                appLock: appLock,
+                profile: activeProfile,
+                request: fileRequest,
+                onAskAgent: { payload in
+                    handleDiffAskAgent(payload)
+                },
+                onDismiss: {
+                    activeFileBrowserRequest = nil
+                    fileBrowserStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: ciLogViewerBinding, onDismiss: {
+            ciLogStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { logRequest in
+            NativeCiLogView(
+                logStore: ciLogStore,
+                appLock: appLock,
+                profile: activeProfile,
+                request: logRequest,
+                onOpenRoute: { rawRoute in
+                    guard let profile = activeProfile else { return }
+                    let context = deepLinkContext(for: profile)
+                    if let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: context) {
+                        dispatchResolvedRoute(
+                            resolved,
+                            profile: profile,
+                            actionOverride: nil,
+                            notificationTag: nil
+                        )
+                    }
+                },
+                onFailureSent: { watchID, hostID in
+                    inboxEventCommand = WebAttentionInboxEventCommand(
+                        payload: AttentionInboxWebEventPayload(
+                            kind: .ciFailureSent,
+                            watchId: watchID,
+                            hostId: hostID
+                        )
+                    )
+                },
+                onDismiss: {
+                    activeCiLogRequest = nil
+                    ciLogStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: opsConsoleBinding, onDismiss: {
+            opsConsoleStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { opsRequest in
+            NativeCronWebhooksView(
+                opsStore: opsConsoleStore,
+                appLock: appLock,
+                profile: activeProfile,
+                availableHosts: nativeHomeStore.hosts,
+                initialHostID: opsRequest.hostID,
+                initialTab: opsRequest.tab,
+                onOpenCiLogViewer: { logReq in
+                    openCiLogViewerIfUnlocked(logReq)
+                },
+                onOpenRoute: { rawRoute in
+                    guard let profile = activeProfile else { return }
+                    let context = deepLinkContext(for: profile)
+                    if let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: context) {
+                        dispatchResolvedRoute(
+                            resolved,
+                            profile: profile,
+                            actionOverride: nil,
+                            notificationTag: nil
+                        )
+                    }
+                },
+                onDismiss: {
+                    activeOpsConsoleRequest = nil
+                    opsConsoleStore.clearAll()
                 }
             )
             .modifier(DiffViewerSheetSizingModifier())
@@ -1098,6 +1311,9 @@ public struct RootShellView: View {
             nativeChatStore.setLocked(newLocked)
             nativeNotesStore.setLocked(newLocked)
             studyDeckStore.setLocked(newLocked)
+            fileBrowserStore.setLocked(newLocked)
+            ciLogStore.setLocked(newLocked)
+            opsConsoleStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1172,6 +1388,9 @@ public struct RootShellView: View {
                 nativeChatStore.handleServerSwitched()
                 nativeNotesStore.handleServerSwitched()
                 studyDeckStore.handleServerSwitched()
+                fileBrowserStore.handleServerSwitched()
+                ciLogStore.handleServerSwitched()
+                opsConsoleStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1215,6 +1434,9 @@ public struct RootShellView: View {
                 nativeChatStore.handleServerDeleted()
                 nativeNotesStore.handleServerDeleted()
                 studyDeckStore.handleServerDeleted()
+                fileBrowserStore.handleServerDeleted()
+                ciLogStore.handleServerDeleted()
+                opsConsoleStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -1678,6 +1900,9 @@ public struct RootShellView: View {
             || showingMeetingRecorder
             || showingMacroEditor
             || activeDiffViewerRequest != nil
+            || activeFileBrowserRequest != nil
+            || activeCiLogRequest != nil
+            || activeOpsConsoleRequest != nil
             || activeRouteHandoffQR != nil
             || showingOnDeviceSummary
             || activeFlashcardStudyRequest != nil
@@ -1703,10 +1928,16 @@ public struct RootShellView: View {
         meetingRecorderHostID = nil
         showingMacroEditor = false
         activeDiffViewerRequest = nil
+        activeFileBrowserRequest = nil
+        activeCiLogRequest = nil
+        activeOpsConsoleRequest = nil
         activeRouteHandoffQR = nil
         showingOnDeviceSummary = false
         activeFlashcardStudyRequest = nil
         diffViewerStore.clearAll()
+        fileBrowserStore.clearAll()
+        ciLogStore.clearAll()
+        opsConsoleStore.clearAll()
         studyDeckStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
@@ -1748,6 +1979,12 @@ public struct RootShellView: View {
         case .macroEditor where showingMacroEditor:
             return
         case .diffViewer(let request) where activeDiffViewerRequest == request:
+            return
+        case .fileBrowser(let request) where activeFileBrowserRequest == request:
+            return
+        case .ciLogViewer(let request) where activeCiLogRequest == request:
+            return
+        case .opsConsole(let req) where activeOpsConsoleRequest?.tab == req.tab && activeOpsConsoleRequest?.hostID == req.hostID:
             return
         case .routeHandoffQR(let req) where activeRouteHandoffQR?.payload == req.payload:
             return
@@ -1820,6 +2057,18 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             activeDiffViewerRequest = request
+        case .fileBrowser(let request):
+            guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeFileBrowserRequest = request
+        case .ciLogViewer(let request):
+            guard AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeCiLogRequest = request
+        case .opsConsole(let req):
+            guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeOpsConsoleRequest = req
         case .routeHandoffQR(let req):
             guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
@@ -2051,6 +2300,24 @@ public struct RootShellView: View {
         presentNativeSheet(.diffViewer(request))
     }
 
+    public func openFileBrowserIfUnlocked(_ request: FileBrowserOpenRequest) {
+        guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.fileBrowser(request))
+    }
+
+    public func openCiLogViewerIfUnlocked(_ request: CiLogViewerRequest) {
+        guard AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.ciLogViewer(request))
+    }
+
+    public func openOpsConsoleIfUnlocked(tab: NativeOpsConsoleTab, hostID: String?) {
+        guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.opsConsole(OpsConsoleRequest(tab: tab, hostID: hostID)))
+    }
+
     private func handleDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome {
         guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else {
             return .unavailable("Unlock PocketAgent before sending a diff reference.")
@@ -2077,6 +2344,23 @@ public struct RootShellView: View {
                 )
                 return .deliveredToNativeComposer
             }
+        }
+        if isShowingNativeFastPath, payload.kind == .session,
+           let matchedSession = nativeHomeStore.sessions.first(where: {
+               $0.sessionID == payload.sessionId && $0.hostID == payload.hostId && !$0.isTerminal
+           }),
+           let nativeTarget = matchedSession.nativeChatTarget {
+            nativeChatStore.prefillDraftInMemory(
+                payload.promptText,
+                profileID: profile.id,
+                targetID: nativeTarget.id
+            )
+            fastPathRouter.selectNativeTarget(nativeTarget)
+            toastPresenter.show(
+                NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"),
+                isLocked: appLock.isLocked
+            )
+            return .deliveredToNativeComposer
         }
         guard OriginGuard(allowedURLString: profile.urlString) != nil else {
             return .unavailable("Server origin is invalid. Use Copy instead.")

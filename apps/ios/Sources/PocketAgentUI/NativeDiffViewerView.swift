@@ -191,6 +191,7 @@ public struct NativeDiffViewerView: View {
     public let profile: ServerProfile?
     public let request: DiffViewerOpenRequest
     public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
+    public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onDismiss: () -> Void
 
@@ -211,6 +212,7 @@ public struct NativeDiffViewerView: View {
         profile: ServerProfile?,
         request: DiffViewerOpenRequest,
         onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
+        onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
@@ -219,6 +221,7 @@ public struct NativeDiffViewerView: View {
         self.profile = profile
         self.request = request
         self.onAskAgent = onAskAgent
+        self.onOpenFileBrowser = onOpenFileBrowser
         self.onShareRouteQR = onShareRouteQR
         self.onDismiss = onDismiss
         _activeTab = State(initialValue: request.initialTab)
@@ -294,6 +297,28 @@ public struct NativeDiffViewerView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if request.kind == .session, let onOpenFileBrowser {
+                        Button {
+                            guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenFileBrowser(FileBrowserOpenRequest(
+                                source: .session(
+                                    sessionID: request.sessionId,
+                                    hostID: request.hostId,
+                                    title: "Workspace Files",
+                                    cwd: diffStore.cwd.isEmpty ? nil : diffStore.cwd,
+                                    transport: request.transport
+                                )
+                            ))
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .disabled(!AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked))
+                        .pocketPointerEffect(.highlight, in: Circle())
+                        .accessibilityLabel("Browse workspace files")
+                        .accessibilityIdentifier("diffViewer.browseFilesButton")
+                    }
+
                     if let onShareRouteQR,
                        let profile,
                        case .success(let qrPayload) = RouteHandoffQRBuilder.buildForDiff(
@@ -615,6 +640,37 @@ public struct NativeDiffViewerView: View {
                     .textSelection(.enabled)
 
                 Spacer(minLength: 4)
+
+                if request.kind == .session,
+                   !file.isBinary,
+                   file.kind != .deleted,
+                   let onOpenFileBrowser {
+                    Button {
+                        guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenFileBrowser(FileBrowserOpenRequest(
+                            source: .session(
+                                sessionID: request.sessionId,
+                                hostID: request.hostId,
+                                title: "Workspace Files",
+                                cwd: diffStore.cwd.isEmpty ? nil : diffStore.cwd,
+                                transport: request.transport
+                            ),
+                            initialPath: file.newPath
+                        ))
+                    } label: {
+                        Image(systemName: "doc.text")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(PocketTheme.accent.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appLock.isLocked)
+                    .accessibilityLabel("Open \(file.newPath) in Code Reader")
+                    .accessibilityIdentifier("diffViewer.openFile.\(file.newPath)")
+                }
 
                 if !file.isBinary && file.kind != .untracked {
                     HStack(spacing: 5) {

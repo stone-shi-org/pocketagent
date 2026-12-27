@@ -171,6 +171,62 @@ export const ciRoutes: FastifyPluginAsync = async (app) => {
   });
 
   /**
+   * PA-395: Read-only bounded CI build log tail for a watched agent build.
+   *
+   * Reuses `apps/server/src/ci/failure-logs.ts` bounded tail fetch & sanitization.
+   * Strictly browser cookie session or bound Hub credential (`pah_`) only;
+   * `Cache-Control: no-store`; never logs raw log text.
+   */
+  app.get<{
+    Params: { id: string };
+    Querystring: { buildKey?: string; maxLines?: string };
+  }>('/api/ci/agent-builds/:id/logs', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply)) return reply;
+
+    let buildKey: string | undefined;
+    if (typeof request.query.buildKey === 'string') {
+      const trimmed = request.query.buildKey.trim();
+      if (trimmed.length > 256) {
+        return reply
+          .code(400)
+          .header('cache-control', 'no-store')
+          .send({ error: { code: 'bad_request', message: 'buildKey is too long.' } });
+      }
+      if (trimmed.length > 0) buildKey = trimmed;
+    }
+
+    let maxLines: number | undefined;
+    if (request.query.maxLines !== undefined) {
+      const raw = request.query.maxLines.trim();
+      if (raw.length > 0) {
+        if (!/^-?\d+$/.test(raw)) {
+          return reply
+            .code(400)
+            .header('cache-control', 'no-store')
+            .send({ error: { code: 'bad_request', message: 'maxLines must be an integer.' } });
+        }
+        maxLines = Number.parseInt(raw, 10);
+      }
+    }
+
+    try {
+      const result = await ci.readBuildLogs(request.params.id, {
+        ...(buildKey ? { buildKey } : {}),
+        ...(maxLines !== undefined ? { maxLines } : {}),
+      });
+      return reply.header('cache-control', 'no-store').send(result);
+    } catch (err) {
+      if (err instanceof CiFailureSendError) {
+        return reply
+          .code(err.statusCode)
+          .header('cache-control', 'no-store')
+          .send({ error: { code: err.code, message: err.message } });
+      }
+      return mapConnectionError(reply.header('cache-control', 'no-store'), err);
+    }
+  });
+
+  /**
    * PA-262: Human-triggered "Send failure to agent".
    *
    * Strictly browser cookie session or bound Hub credential (`pah_`) only;

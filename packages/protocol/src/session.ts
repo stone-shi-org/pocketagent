@@ -1315,3 +1315,72 @@ export const SessionPendingPermissionsResponse = z.object({
   permissions: z.array(PermissionRequestEvent),
 });
 export type SessionPendingPermissionsResponse = z.infer<typeof SessionPendingPermissionsResponse>;
+
+/** PA-395: Bounds for read-only workspace directory listing & text file previews. */
+export const WORKSPACE_FILES_DEFAULT_LIMIT = 500;
+export const WORKSPACE_FILES_MAX_LIMIT = 2_000;
+export const WORKSPACE_FILES_MAX_DEPTH = 8;
+export const WORKSPACE_FILE_MIN_BYTES = 1_024;
+export const WORKSPACE_FILE_MAX_BYTES = 256 * 1024;
+export const WORKSPACE_FILE_DEFAULT_MAX_BYTES = WORKSPACE_FILE_MAX_BYTES;
+
+export function clampWorkspaceFilesLimit(value?: number): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return WORKSPACE_FILES_DEFAULT_LIMIT;
+  }
+  const truncated = Math.trunc(value);
+  return Math.max(1, Math.min(WORKSPACE_FILES_MAX_LIMIT, truncated));
+}
+
+export function clampWorkspaceFileMaxBytes(value?: number): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return WORKSPACE_FILE_DEFAULT_MAX_BYTES;
+  }
+  const truncated = Math.trunc(value);
+  return Math.max(WORKSPACE_FILE_MIN_BYTES, Math.min(WORKSPACE_FILE_MAX_BYTES, truncated));
+}
+
+export const WorkspaceFileEntryKind = z.enum(['file', 'dir']);
+export type WorkspaceFileEntryKind = z.infer<typeof WorkspaceFileEntryKind>;
+
+export const WorkspaceFileEntry = z.object({
+  /** POSIX-style relative path from the workspace/session root. */
+  path: z.string().min(1),
+  name: z.string().min(1),
+  kind: WorkspaceFileEntryKind,
+  size: z.number().int().nonnegative().nullable(),
+  mtimeMs: z.number().int().nonnegative().nullable(),
+  extension: z.string().nullable(),
+});
+export type WorkspaceFileEntry = z.infer<typeof WorkspaceFileEntry>;
+
+/**
+ * PA-395: Read-only directory listing for a workspace-contained session or
+ * project folder (`GET /api/sessions/:id/files` and `GET /api/workspaces/files`).
+ */
+export const WorkspaceFileListResponse = z.object({
+  cwd: z.string().min(1),
+  /** Normalized POSIX relative directory path (`""` for workspace root). */
+  path: z.string(),
+  entries: z.array(WorkspaceFileEntry),
+  truncated: z.boolean(),
+});
+export type WorkspaceFileListResponse = z.infer<typeof WorkspaceFileListResponse>;
+
+/**
+ * PA-395: Read-only bounded UTF-8 text preview (<= 256 KiB) for a
+ * workspace-contained source file (`GET /api/sessions/:id/file?path=...`
+ * and `GET /api/workspaces/file?cwd=...&path=...`).
+ */
+export const WorkspaceFilePreviewResponse = z.object({
+  cwd: z.string().min(1),
+  path: z.string().min(1),
+  name: z.string().min(1),
+  size: z.number().int().nonnegative(),
+  language: z.string().nullable(),
+  content: z.string(),
+  truncated: z.boolean(),
+  lineCount: z.number().int().nonnegative(),
+  mtimeMs: z.number().int().nonnegative(),
+});
+export type WorkspaceFilePreviewResponse = z.infer<typeof WorkspaceFilePreviewResponse>;

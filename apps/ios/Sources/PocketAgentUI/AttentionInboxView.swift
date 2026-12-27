@@ -25,6 +25,8 @@ public struct AttentionInboxView: View {
     public let initialSection: AttentionInboxSection?
     public let onOpenRoute: (String) -> Void
     public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
+    public let onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)?
+    public let onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)?
     public let onStartFlashcardStudy: ((String, String, String?, String?) -> Void)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
@@ -40,6 +42,8 @@ public struct AttentionInboxView: View {
         initialSection: AttentionInboxSection? = nil,
         onOpenRoute: @escaping (String) -> Void,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
+        onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)? = nil,
+        onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)? = nil,
         onStartFlashcardStudy: ((String, String, String?, String?) -> Void)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
@@ -51,6 +55,8 @@ public struct AttentionInboxView: View {
         self.initialSection = initialSection
         self.onOpenRoute = onOpenRoute
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenCiLogViewer = onOpenCiLogViewer
+        self.onOpenOpsConsole = onOpenOpsConsole
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
@@ -90,7 +96,20 @@ public struct AttentionInboxView: View {
                     .accessibilityIdentifier("inbox.refreshButton")
                 }
 
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onOpenOpsConsole {
+                        Button {
+                            guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenOpsConsole(.cron, activeHostID)
+                        } label: {
+                            Image(systemName: "clock.badge.checkmark")
+                        }
+                        .disabled(appLock.isLocked || profile == nil)
+                        .accessibilityLabel("Open Cron and Webhook Ops Console")
+                        .accessibilityIdentifier("inbox.opsConsoleButton")
+                    }
+
                     Button("Done", action: onDismiss)
                         .fontWeight(.semibold)
                         .pocketPointerEffect(.highlight, in: Capsule())
@@ -513,6 +532,34 @@ public struct AttentionInboxView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if let onOpenCiLogViewer {
+                    Button {
+                        guard AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenCiLogViewer(CiLogViewerRequest(
+                            watchID: item.watchID,
+                            hostID: item.hostID,
+                            hostLabel: item.hostLabel,
+                            repoName: item.repoName,
+                            branch: item.branch,
+                            buildKey: item.buildKey,
+                            state: .failed,
+                            chatRoute: item.chatRoute,
+                            sessionID: item.sessionID,
+                            chatID: item.chatID
+                        ))
+                    } label: {
+                        Label("Logs", systemImage: "doc.plaintext")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(PocketTheme.danger)
+                    .pocketPointerEffect(.highlight, in: Capsule())
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("inbox.ci.viewLogs.\(item.watchID)")
+                }
 
                 if let sessionID = item.sessionID, !sessionID.isEmpty, let onOpenDiffViewer {
                     Button {

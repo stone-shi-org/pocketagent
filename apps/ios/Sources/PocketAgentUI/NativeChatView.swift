@@ -26,6 +26,7 @@ public struct NativeChatView: View {
     public let target: FastPathTargetSelection
     public let onOpenFullWebView: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
     public let onOpenVoiceMode: () -> Void
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
 
@@ -51,6 +52,7 @@ public struct NativeChatView: View {
         target: FastPathTargetSelection,
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
         onOpenVoiceMode: @escaping () -> Void,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
     ) {
@@ -60,6 +62,7 @@ public struct NativeChatView: View {
         self.target = target
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenFileBrowser = onOpenFileBrowser
         self.onOpenVoiceMode = onOpenVoiceMode
         self.onShareRouteQR = onShareRouteQR
     }
@@ -76,6 +79,35 @@ public struct NativeChatView: View {
         case .plannerChat(_, _, _, _, let skip): return skip
         case .codingSession(_, _, _, _, _, _, let skip): return skip
         case .conversation, .notesVault: return false
+        }
+    }
+
+    private var fileBrowserRequestForTarget: FileBrowserOpenRequest? {
+        switch target {
+        case .codingSession(let sid, let hid, let title, _, let cwd, _, _):
+            guard NativeChromeValidator.isValidOpaqueID(sid) else { return nil }
+            return FileBrowserOpenRequest(
+                source: .session(
+                    sessionID: sid,
+                    hostID: hid,
+                    title: title,
+                    cwd: cwd,
+                    transport: .structured
+                )
+            )
+        case .conversation(_, let hid, let title, _, let cwd):
+            guard let cwd, !cwd.isEmpty else { return nil }
+            return FileBrowserOpenRequest(
+                source: .workspace(
+                    cwd: cwd,
+                    hostID: hid,
+                    name: title,
+                    askAgentSessionID: nil,
+                    askAgentTransport: nil
+                )
+            )
+        case .plannerChat, .notesVault:
+            return nil
         }
     }
 
@@ -195,6 +227,18 @@ public struct NativeChatView: View {
                     .disabled(!AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked))
                     .accessibilityLabel("Share View as QR")
                     .accessibilityIdentifier("nativeChat.shareRouteQRButton")
+                }
+
+                if let onOpenFileBrowser, let fileRequest = fileBrowserRequestForTarget {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenFileBrowser(fileRequest)
+                    } label: {
+                        Label("Browse Files", systemImage: "folder")
+                            .labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel("Browse Workspace Files")
+                    .accessibilityIdentifier("nativeChat.browseFilesButton")
                 }
 
                 if let diffRequest = target.diffViewerRequest {

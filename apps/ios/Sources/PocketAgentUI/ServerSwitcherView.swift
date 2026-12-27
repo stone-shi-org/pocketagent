@@ -29,6 +29,7 @@ public struct ServerSwitcherView: View {
     public let onOpenOfflineReader: (() -> Void)?
     public let onOpenDiagnostics: (() -> Void)?
     public let onOpenMeetingRecorder: (() -> Void)?
+    public let onOpenOpsConsole: (() -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let fastPathRouter: FastPathRouter?
 
@@ -52,6 +53,7 @@ public struct ServerSwitcherView: View {
         onOpenOfflineReader: (() -> Void)? = nil,
         onOpenDiagnostics: (() -> Void)? = nil,
         onOpenMeetingRecorder: (() -> Void)? = nil,
+        onOpenOpsConsole: (() -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         fastPathRouter: FastPathRouter? = nil
     ) {
@@ -67,6 +69,7 @@ public struct ServerSwitcherView: View {
         self.onOpenOfflineReader = onOpenOfflineReader
         self.onOpenDiagnostics = onOpenDiagnostics
         self.onOpenMeetingRecorder = onOpenMeetingRecorder
+        self.onOpenOpsConsole = onOpenOpsConsole
         self.onShareRouteQR = onShareRouteQR
         self.fastPathRouter = fastPathRouter
     }
@@ -204,6 +207,26 @@ public struct ServerSwitcherView: View {
                             }
                             .disabled(!AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appLock.isLocked))
                             .accessibilityIdentifier("switcher.meetingRecorderButton")
+                        }
+
+                        if let onOpenOpsConsole {
+                            Button {
+                                guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked) else {
+                                    return
+                                }
+                                onOpenOpsConsole()
+                            } label: {
+                                HStack {
+                                    Label("Cron, Webhooks & CI", systemImage: "clock.badge.checkmark")
+                                        .foregroundStyle(PocketTheme.text)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.opsConsoleButton")
                         }
 
                         if let onOpenDiagnostics {

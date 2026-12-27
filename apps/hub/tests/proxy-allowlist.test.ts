@@ -454,4 +454,49 @@ describe('the proxy refuses without dialing the backend', () => {
     expect(backend.requests).toHaveLength(1);
     expect(backend.requests[0]?.url).toBe('/api/sessions/sess-1/permissions');
   });
+
+  it('proxies PA-395 session/workspace file browser and CI build log endpoints transparently for default and named hosts', async () => {
+    const paths = [
+      '/api/sessions/sess-1/files?path=src&recursive=1&limit=200',
+      '/api/sessions/sess-1/file?path=src%2Findex.ts&mode=text',
+      '/api/workspaces/files?cwd=%2Frepo&path=src',
+      '/api/workspaces/file?cwd=%2Frepo&path=README.md',
+      '/api/ci/agent-builds/watch-1/logs?maxLines=200',
+      '/api/cron/jobs',
+      '/api/cron/jobs/job-1/runs?limit=25',
+      '/api/cron/jobs/job-1/run',
+      '/api/webhooks',
+    ];
+
+    for (const upstream of paths) {
+      expect(resolveProxyTarget(upstream), upstream).toEqual({
+        kind: 'proxy',
+        hostId: null,
+        upstreamPath: upstream,
+      });
+      expect(resolveProxyTarget(`/h/dev01${upstream}`), `/h/dev01${upstream}`).toEqual({
+        kind: 'proxy',
+        hostId: 'dev01',
+        upstreamPath: upstream,
+      });
+    }
+
+    // Traversal segments in the URL pathname are rejected before dialing any backend.
+    expect(resolveProxyTarget('/h/dev01/api/sessions/sess-1/../files').kind).toBe('reject');
+    expect(resolveProxyTarget('/h/dev01/api/ci/agent-builds/..%2Fsecret/logs').kind).toBe('reject');
+
+    // End-to-end Hub proxy forward check for session file preview & CI logs.
+    const fileRes = await fetch(
+      `${hub.baseUrl}/h/dev01/api/sessions/sess-1/file?path=src%2Findex.ts&mode=text`,
+      { headers: { cookie: hub.cookie } },
+    );
+    expect(fileRes.status).toBe(200);
+    expect(backend.requests.at(-1)?.url).toBe('/api/sessions/sess-1/file?path=src%2Findex.ts&mode=text');
+
+    const logsRes = await fetch(`${hub.baseUrl}/h/dev01/api/ci/agent-builds/watch-1/logs`, {
+      headers: { cookie: hub.cookie },
+    });
+    expect(logsRes.status).toBe(200);
+    expect(backend.requests.at(-1)?.url).toBe('/api/ci/agent-builds/watch-1/logs');
+  });
 });

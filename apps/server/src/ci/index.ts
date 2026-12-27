@@ -4,6 +4,7 @@ import {
   clampTitle,
   type AgentBuildWatch,
   type AgentEvent,
+  type CiBuildLogsResponse,
   type CiBuildRun,
   type CiBuildState,
   type SendCiFailureResponse,
@@ -21,6 +22,9 @@ import { BuildTracker } from './build-tracker.js';
 import { CiConnectionError, CiConnectionStore, type CiConnectionWithCredential } from './connections-store.js';
 import {
   CiFailureSendError,
+  MAX_CI_LOG_BYTES,
+  MAX_CI_LOG_LINES,
+  capCiLogTail,
   formatCiFailureLogAttachment,
   formatCiFailurePrompt,
   type FormattedCiFailureLogAttachment,
@@ -198,6 +202,68 @@ export class CiBuildWatchService {
       message: result.message,
       serverVersion: result.serverVersion,
       testedAt,
+    };
+  }
+
+  /**
+   * PA-395: Read-only bounded CI build log fetch for the native CI Build Log
+   * Viewer (`GET /api/ci/agent-builds/:id/logs`).
+   *
+   * Reuses the exact same Bamboo / Forgejo bounded tail fetcher and
+   * `capCiLogTail` (`sanitizeUntrustedText`, strict line & byte caps) from
+   * `failure-logs.ts`. Never logs fetched CI log text or tokens.
+   */
+  async readBuildLogs(
+    watchId: string,
+    opts: { buildKey?: string; maxLines?: number; maxBytes?: number } = {},
+  ): Promise<CiBuildLogsResponse> {
+    const watch = this.tracker.get(watchId);
+    if (!watch) {
+      throw new CiFailureSendError('No such CI build watch.', 'not_found', 404);
+    }
+
+    const targetBuild = selectBuildForLogs(watch, opts.buildKey);
+    const conn = this.requireConnection(targetBuild.connectionId);
+    const token = this.connections.decryptToken(conn.id);
+    if (token === null) {
+      throw new CiFailureSendError(
+        'This CI server token could not be decrypted. Re-enter it in Settings → CI servers.',
+        'token_undecryptable',
+        409,
+      );
+    }
+
+    const maxLines =
+      opts.maxLines !== undefined && Number.isFinite(opts.maxLines)
+        ? Math.max(1, Math.min(500, Math.trunc(opts.maxLines)))
+        : MAX_CI_LOG_LINES;
+    const maxBytes =
+      opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes)
+        ? Math.max(1024, Math.min(64 * 1024, Math.trunc(opts.maxBytes)))
+        : MAX_CI_LOG_BYTES;
+
+    const fetched = await this.fetchFailedBuildLogs(watch, targetBuild, conn, token);
+    const capped = capCiLogTail(fetched.text, {
+      maxLines,
+      maxBytes,
+      upstreamTruncated: fetched.upstreamTruncated,
+    });
+
+    return {
+      watchId: watch.id,
+      buildKey: targetBuild.buildKey,
+      kind: targetBuild.kind,
+      state: targetBuild.state,
+      repoName: watch.repoName,
+      branch: watch.branch,
+      sha: watch.sha,
+      ciUrl: targetBuild.ciUrl ?? watch.primaryCiUrl,
+      jobs: fetched.jobs,
+      logs: capped.text,
+      truncated: capped.truncated,
+      lineCount: capped.lineCount,
+      byteCount: capped.byteCount,
+      fetchedAt: Date.now(),
     };
   }
 
@@ -870,6 +936,38 @@ export class CiBuildWatchService {
       jobs: formatted.jobs,
     };
   }
+}
+
+function selectBuildForLogs(watch: AgentBuildWatch, requestedBuildKey?: string): CiBuildRun {
+  if (requestedBuildKey) {
+    const exact = watch.builds.find((b) => b.buildKey === requestedBuildKey);
+    if (!exact) {
+      throw new CiFailureSendError(
+        'The requested CI build was not found on this watch item.',
+        'not_found',
+        404,
+      );
+    }
+    return exact;
+  }
+
+  const failed = watch.builds.find((b) => b.state === 'failed');
+  if (failed) return failed;
+
+  if (watch.primaryBuildKey) {
+    const primary = watch.builds.find((b) => b.buildKey === watch.primaryBuildKey);
+    if (primary) return primary;
+  }
+
+  const first = watch.builds[0];
+  if (!first) {
+    throw new CiFailureSendError(
+      'No CI build runs have been reported for this watch yet.',
+      'ci_logs_unavailable',
+      409,
+    );
+  }
+  return first;
 }
 
 function selectFailedBuild(watch: AgentBuildWatch, requestedBuildKey?: string): CiBuildRun {

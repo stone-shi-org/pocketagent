@@ -26,6 +26,8 @@ public struct NativeHomeView: View {
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
+    public let onOpenOpsConsole: (NativeOpsConsoleTab, String?) -> Void
     public let onOpenServerSwitcher: () -> Void
     public let onOpenQuickCapture: (String?) -> Void
     public let onOpenAttentionInbox: () -> Void
@@ -51,6 +53,8 @@ public struct NativeHomeView: View {
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void = { _ in },
+        onOpenOpsConsole: @escaping (NativeOpsConsoleTab, String?) -> Void = { _, _ in },
         onOpenServerSwitcher: @escaping () -> Void,
         onOpenQuickCapture: @escaping (String?) -> Void,
         onOpenAttentionInbox: @escaping () -> Void,
@@ -70,6 +74,8 @@ public struct NativeHomeView: View {
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenQuickCapture = onOpenQuickCapture
         self.onOpenAttentionInbox = onOpenAttentionInbox
@@ -271,6 +277,15 @@ public struct NativeHomeView: View {
                 }
                 .accessibilityLabel("Quick Capture")
                 .accessibilityIdentifier("nativeHome.quickCaptureButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenOpsConsole(.cron, homeStore.selectedHostID)
+                } label: {
+                    Image(systemName: "clock.badge.checkmark")
+                }
+                .accessibilityLabel("Cron, Webhooks and CI Ops Console")
+                .accessibilityIdentifier("nativeHome.opsConsoleButton")
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -785,6 +800,19 @@ public struct NativeHomeView: View {
                         Label("View Diff", systemImage: "doc.text.magnifyingglass")
                     }
                 }
+                Button {
+                    onOpenFileBrowser(FileBrowserOpenRequest(
+                        source: .session(
+                            sessionID: session.sessionID,
+                            hostID: session.hostID,
+                            title: session.displayTitle,
+                            cwd: session.cwd.isEmpty ? nil : session.cwd,
+                            transport: .structured
+                        )
+                    ))
+                } label: {
+                    Label("Browse Files", systemImage: "folder")
+                }
                 Divider()
                 Button {
                     Task { await homeStore.togglePinSession(session, profile: profile) }
@@ -885,6 +913,19 @@ public struct NativeHomeView: View {
                 } label: {
                     Label("View Diff", systemImage: "doc.text.magnifyingglass")
                 }
+            }
+            Button {
+                onOpenFileBrowser(FileBrowserOpenRequest(
+                    source: .session(
+                        sessionID: shell.sessionID,
+                        hostID: shell.hostID,
+                        title: shell.displayTitle,
+                        cwd: shell.cwd.isEmpty ? nil : shell.cwd,
+                        transport: .terminal
+                    )
+                ))
+            } label: {
+                Label("Browse Files", systemImage: "folder")
             }
             if shell.isLive {
                 Button(role: .destructive) {
@@ -1170,62 +1211,101 @@ public struct NativeHomeView: View {
         }
     }
 
+    private func projectFileBrowserRequest(for project: FleetProjectItem) -> FileBrowserOpenRequest {
+        let activeRef = project.chats.first(where: { $0.isLive && $0.sessionID != nil })
+            ?? project.chats.first(where: { $0.sessionID != nil })
+        let transport: DiffViewerSessionTransport? = activeRef.map {
+            $0.isTerminal ? .terminal : .structured
+        }
+        return FileBrowserOpenRequest(
+            source: .workspace(
+                cwd: project.cwd,
+                hostID: project.hostID ?? homeStore.selectedHostID,
+                name: project.name,
+                askAgentSessionID: activeRef?.sessionID,
+                askAgentTransport: transport
+            )
+        )
+    }
+
     private func projectRow(_ project: FleetProjectItem) -> some View {
         let isExpanded = expandedProjectIDs.contains(project.id)
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                if project.chats.isEmpty {
-                    onOpenWebRoute(project.composeHashRoute, .compose)
-                } else if isExpanded {
-                    expandedProjectIDs.remove(project.id)
-                } else {
-                    expandedProjectIDs.insert(project.id)
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: project.isGitRepo ? "folder.badge.gearshape" : "folder.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(PocketTheme.accent)
-                        .frame(width: 18)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(project.name)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PocketTheme.text)
-                            .lineLimit(1)
-                        HStack(spacing: 6) {
-                            if let branch = project.gitBranch, !branch.isEmpty {
-                                Label(branch, systemImage: "arrow.triangle.branch")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(gitStatusColor(project.gitStatus))
-                                    .lineLimit(1)
-                            } else {
-                                Text(project.workspaceLabel)
-                                    .font(.caption2)
-                                    .foregroundStyle(PocketTheme.textDim)
-                                    .lineLimit(1)
-                            }
-                            if project.liveChatCount > 0 {
-                                Text("· \(project.liveChatCount) live")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(PocketTheme.ok)
+            HStack(spacing: 8) {
+                Button {
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    if project.chats.isEmpty {
+                        onOpenFileBrowser(projectFileBrowserRequest(for: project))
+                    } else if isExpanded {
+                        expandedProjectIDs.remove(project.id)
+                    } else {
+                        expandedProjectIDs.insert(project.id)
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: project.isGitRepo ? "folder.badge.gearshape" : "folder.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(PocketTheme.accent)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(project.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(PocketTheme.text)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if let branch = project.gitBranch, !branch.isEmpty {
+                                    Label(branch, systemImage: "arrow.triangle.branch")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(gitStatusColor(project.gitStatus))
+                                        .lineLimit(1)
+                                } else {
+                                    Text(project.workspaceLabel)
+                                        .font(.caption2)
+                                        .foregroundStyle(PocketTheme.textDim)
+                                        .lineLimit(1)
+                                }
+                                if project.liveChatCount > 0 {
+                                    Text("· \(project.liveChatCount) live")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.ok)
+                                }
                             }
                         }
+                        Spacer()
+                        if !project.chats.isEmpty {
+                            Text("\(project.chats.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(PocketTheme.textDim)
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
                     }
-                    Spacer()
-                    if !project.chats.isEmpty {
-                        Text("\(project.chats.count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(PocketTheme.textDim)
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(PocketTheme.textDim)
-                    }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenFileBrowser(projectFileBrowserRequest(for: project))
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PocketTheme.accent)
+                        .padding(6)
+                        .background(PocketTheme.accent.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appLock.isLocked)
+                .accessibilityLabel("Browse files in \(project.name)")
+                .accessibilityIdentifier("nativeHome.project.browseFiles.\(project.name)")
             }
-            .buttonStyle(.plain)
             .contextMenu {
+                Button {
+                    onOpenFileBrowser(projectFileBrowserRequest(for: project))
+                } label: {
+                    Label("Browse Workspace Files", systemImage: "folder")
+                }
                 Button {
                     onOpenWebRoute(project.composeHashRoute, .compose)
                 } label: {
@@ -1319,6 +1399,9 @@ public struct NativeHomeView: View {
                     onOpenDiffViewer: { diffReq in
                         onOpenDiffViewer(diffReq)
                     },
+                    onOpenFileBrowser: { fileReq in
+                        onOpenFileBrowser(fileReq)
+                    },
                     onOpenVoiceMode: onOpenVoiceMode,
                     onShareRouteQR: onShareRouteQR
                 )
@@ -1353,6 +1436,15 @@ public struct NativeHomeView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(PocketTheme.accent)
+
+                Button {
+                    onOpenOpsConsole(.cron, homeStore.selectedHostID)
+                } label: {
+                    Label("Ops Console", systemImage: "clock.badge.checkmark")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("nativeHome.detailOpsConsoleButton")
 
                 Button {
                     onOpenWebRoute(

@@ -18,6 +18,7 @@ public struct TerminalMacroBarView: View {
     public let onToggleTrackpadMode: () -> Void
     public let onTriggerMacro: (TerminalMacro) -> Void
     public let onOpenEditor: () -> Void
+    public let onOpenFileBrowser: (() -> Void)?
     public let onSummarizeTerminalLog: (() -> Void)?
 
     public init(
@@ -30,6 +31,7 @@ public struct TerminalMacroBarView: View {
         onToggleTrackpadMode: @escaping () -> Void,
         onTriggerMacro: @escaping (TerminalMacro) -> Void,
         onOpenEditor: @escaping () -> Void,
+        onOpenFileBrowser: (() -> Void)? = nil,
         onSummarizeTerminalLog: (() -> Void)? = nil
     ) {
         self.macroStore = macroStore
@@ -41,6 +43,7 @@ public struct TerminalMacroBarView: View {
         self.onToggleTrackpadMode = onToggleTrackpadMode
         self.onTriggerMacro = onTriggerMacro
         self.onOpenEditor = onOpenEditor
+        self.onOpenFileBrowser = onOpenFileBrowser
         self.onSummarizeTerminalLog = onSummarizeTerminalLog
     }
 
@@ -144,6 +147,33 @@ public struct TerminalMacroBarView: View {
                     .pocketPointerEffect(.highlight, in: Capsule())
                     .accessibilityLabel("Run macro \(macro.label)")
                     .accessibilityIdentifier("terminalMacroBar.macro.\(macro.id)")
+                }
+
+                if let onOpenFileBrowser {
+                    Button {
+                        guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: isLocked)
+                        onOpenFileBrowser()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Files")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .overlay(
+                            Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLocked)
+                    .pocketPointerEffect(.highlight, in: Capsule())
+                    .accessibilityLabel("Browse workspace files")
+                    .accessibilityIdentifier("terminalMacroBar.filesButton")
                 }
 
                 if let onSummarizeTerminalLog,

@@ -878,6 +878,29 @@ public final class NativeChatStore: ObservableObject {
         }
     }
 
+    /// Pre-fills an unsent draft strictly in memory for a specific session target
+    /// (PA-395 Ask Agent from Code Reader / File Browser). Never auto-sends and
+    /// immediately wiped on App Lock, logout, server switch, or delete.
+    public func prefillDraftInMemory(
+        _ text: String,
+        profileID: UUID,
+        targetID: String
+    ) {
+        guard !isLocked, AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
+        if activeSessionKey == key {
+            appendCapturedText(trimmed)
+            return
+        }
+        let existing = promptQueueStore.draft(for: key)
+        let merged = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? trimmed
+            : "\(existing)\n\(trimmed)"
+        promptQueueStore.saveDraft(merged, for: key)
+    }
+
     // MARK: - Send Message / Prompt
 
     public func sendDraft(profile: ServerProfile?) async {

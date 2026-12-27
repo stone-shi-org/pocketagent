@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AgentBuildsListResponse,
+  CiBuildLogsResponse,
   CiConnectionListResponse,
   MCP_SCOPES,
 } from '@pocketagent/protocol';
@@ -612,5 +613,202 @@ describe('PA-259: /api/ci/* routes, encryption posture, auth refusals, and secre
     expect(updated.state).toBe('failed');
     expect(updated.primaryBuildKey).toBe('interview-question-bank · build-image.yml #42');
     expect(JSON.stringify(updated)).not.toContain('UNTRUSTED_');
+  });
+
+  it('PA-395: GET /api/ci/agent-builds/:id/logs returns bounded sanitized logs with no-store, enforces cookie/pah_ auth, and never logs raw log text or tokens', async () => {
+    const sha = 'abcdef0123456789abcdef0123456789abcdef01';
+    const logChunks: string[] = [];
+    const logStream = new PassThrough();
+    logStream.on('data', (chunk) => logChunks.push(String(chunk)));
+
+    const SECRET_LOG_SENTINEL = 'FAIL src/auth.test.ts: AssertionError expected 200 to be 403';
+    const fakeCiFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/rest/api/latest/result/byChangeset/')) {
+        return new Response(
+          JSON.stringify({
+            results: {
+              result: [
+                {
+                  buildResultKey: 'PA-TEST-99',
+                  plan: { key: 'PA-TEST', shortName: 'Tests' },
+                  buildNumber: 99,
+                  lifeCycleState: 'Finished',
+                  buildState: 'Failed',
+                  buildStartedTime: '2026-12-10T20:00:00.000Z',
+                  buildCompletedTime: '2026-12-10T20:01:00.000Z',
+                  buildDuration: 60000,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/api/latest/result/PA-TEST-99?expand=stages.stage.results.result')) {
+        return new Response(
+          JSON.stringify({
+            stages: {
+              stage: [
+                {
+                  results: {
+                    result: [
+                      {
+                        buildResultKey: 'PA-TEST-JOB1-99',
+                        buildState: 'Failed',
+                        planName: 'Unit Tests',
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/api/latest/result/PA-TEST-JOB1-99?expand=logEntries')) {
+        return new Response(
+          JSON.stringify({
+            logEntries: {
+              size: 400,
+              logEntry: [
+                { unstyledLog: 'Running vitest suite...' },
+                { unstyledLog: '\u001b[31m' + SECRET_LOG_SENTINEL + '\u001b[0m' },
+                { unstyledLog: 'Command exited with code 1' },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ results: { result: [] } }), { status: 200 });
+    };
+
+    t = await createTestApp(
+      { POCKETAGENT_SETTINGS_ENC_KEY: TEST_ENC_KEY_B64, LOG_LEVEL: 'info' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      logStream,
+      undefined,
+      undefined,
+      undefined,
+      { ciFetch: fakeCiFetch },
+    );
+
+    t.context.ci.connections.create({
+      kind: 'bamboo',
+      label: 'Bamboo',
+      baseUrl: 'https://bamboo.local.shifamily.com',
+      token: SECRET_BAMBOO_TOKEN,
+    });
+
+    const watch = t.context.ci.tracker.recordPush({
+      push: {
+        gitdir: '/repo/app/.git',
+        repoPath: '/repo/app',
+        remote: 'origin',
+        remoteUrl: 'https://bamboo.local.shifamily.com/repo/app.git',
+        branch: 'epic/pa-392',
+        oldSha: '0'.repeat(40),
+        newSha: sha,
+        pushedAt: Date.now(),
+      },
+      attribution: {
+        chatKind: 'session',
+        sessionId: 'sess-ci-1',
+        conversationId: null,
+        chatId: null,
+        chatTitle: 'Fix CI failure',
+      },
+    })!;
+
+    await t.context.ci.tracker.pollOnce();
+
+    const logsUrl = `/api/ci/agent-builds/${encodeURIComponent(watch.id)}/logs`;
+
+    // 1. Cookie session -> 200, Cache-Control: no-store, ANSI stripped via sanitizeUntrustedText
+    const cookieRes = await t.app.inject({
+      method: 'GET',
+      url: logsUrl,
+      headers: authHeaders(t.cookie),
+    });
+    expect(cookieRes.statusCode, cookieRes.body).toBe(200);
+    expect(cookieRes.headers['cache-control']).toBe('no-store');
+    const parsed = CiBuildLogsResponse.parse(cookieRes.json());
+    expect(parsed.watchId).toBe(watch.id);
+    expect(parsed.buildKey).toBe('PA-TEST-99');
+    expect(parsed.jobs).toEqual(['PA-TEST-JOB1-99 (Unit Tests)']);
+    expect(parsed.logs).toContain(SECRET_LOG_SENTINEL);
+    expect(parsed.logs).not.toContain('\u001b');
+    expect(parsed.truncated).toBe(true);
+    expect(parsed.lineCount).toBe(3);
+
+    // 2. Bound Hub `pah_` credential -> 200 with Cache-Control: no-store
+    const hub = t.context.hubCredentials.mint('Test Hub');
+    const hubRes = await t.app.inject({
+      method: 'GET',
+      url: `${logsUrl}?maxLines=2`,
+      headers: { authorization: `Bearer ${hub.token}` },
+    });
+    expect(hubRes.statusCode).toBe(200);
+    expect(hubRes.headers['cache-control']).toBe('no-store');
+    const hubParsed = CiBuildLogsResponse.parse(hubRes.json());
+    expect(hubParsed.lineCount).toBe(2);
+    expect(hubParsed.truncated).toBe(true);
+
+    // 3. Unauthenticated & external tokens -> 401
+    const unauth = await t.app.inject({ method: 'GET', url: logsUrl });
+    expect(unauth.statusCode).toBe(401);
+
+    const pam = t.context.mcpTokens.mint('MCP Client', [...MCP_SCOPES]);
+    const pan = t.context.notesMcpAttach.issue('sess-ci-1', 'Vault');
+    const pax = t.context.pageWatchTokens.mint('Extension');
+    for (const tok of [pam.token, pan.token, pax.token, 'phm_0123456789abcdef', TEST_TOKEN]) {
+      const res = await t.app.inject({
+        method: 'GET',
+        url: logsUrl,
+        headers: { authorization: `Bearer ${tok}` },
+      });
+      expect(res.statusCode).toBe(401);
+    }
+
+    // 4. In-process MCP principal (`InternalApiClient`) -> 403
+    const internalApi = (
+      t.context.mcpServer as unknown as { opts: { deps: { api: InternalApiClient } } }
+    ).opts.deps.api;
+    const mcpRes = await internalApi.request<{ error: { code: string } }>(
+      { id: 'mcp-1', label: 'MCP Client', scopes: [...MCP_SCOPES] },
+      'GET',
+      logsUrl,
+    );
+    expect(mcpRes.status).toBe(403);
+    expect(isAllowedProvisionRoute('GET', logsUrl)).toBe(false);
+
+    // 5. Invalid maxLines -> 400; missing watch -> 404
+    const badMax = await t.app.inject({
+      method: 'GET',
+      url: `${logsUrl}?maxLines=abc`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(badMax.statusCode).toBe(400);
+    expect(badMax.headers['cache-control']).toBe('no-store');
+
+    const missing = await t.app.inject({
+      method: 'GET',
+      url: '/api/ci/agent-builds/no-such-watch/logs',
+      headers: authHeaders(t.cookie),
+    });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.headers['cache-control']).toBe('no-store');
+
+    // 6. Neither raw log text nor Bamboo PAT ever appear in server logs
+    const allLogs = logChunks.join('');
+    expect(allLogs).not.toContain(SECRET_LOG_SENTINEL);
+    expect(allLogs).not.toContain(SECRET_BAMBOO_TOKEN);
   });
 });

@@ -207,6 +207,29 @@ export const SendCiFailureResponse = z.object({
 export type SendCiFailureResponse = z.infer<typeof SendCiFailureResponse>;
 
 /**
+ * PA-395: Read-only bounded CI build log tail returned by
+ * `GET /api/ci/agent-builds/:id/logs` (cookie / bound Hub `pah_` only,
+ * `Cache-Control: no-store`, reusing `apps/server/src/ci/failure-logs.ts`).
+ */
+export const CiBuildLogsResponse = z.object({
+  watchId: z.string().min(1),
+  buildKey: z.string().min(1),
+  kind: CiConnectionKind,
+  state: CiBuildState,
+  repoName: z.string(),
+  branch: z.string(),
+  sha: z.string(),
+  ciUrl: z.string().nullable(),
+  jobs: z.array(z.string()),
+  logs: z.string(),
+  truncated: z.boolean(),
+  lineCount: z.number().int().nonnegative(),
+  byteCount: z.number().int().nonnegative(),
+  fetchedAt: z.number().int().nonnegative(),
+});
+export type CiBuildLogsResponse = z.infer<typeof CiBuildLogsResponse>;
+
+/**
  * PA-261: Cached per-host outcome of probing `GET /api/ci/agent-builds` from
  * the Hub's `HealthPoller` with that host's scoped `pah_` credential.
  *

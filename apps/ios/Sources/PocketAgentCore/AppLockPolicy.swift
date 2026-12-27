@@ -269,6 +269,36 @@ public enum AppLockPolicy {
         allows(.modalPresentation, isLocked: isLocked)
     }
 
+    /// Native Workspace File Browser & syntax-highlighted Code Reader (`PA-395`) must
+    /// stay hidden and strictly wiped from memory while App Lock is active.
+    public static func allowsFileBrowserPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Workspace File Browser directory/preview fetches are strictly refused
+    /// while App Lock is active (`PA-395`).
+    public static func allowsFileBrowserNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native CI Build Log Viewer (`PA-395`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsCiLogViewerPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Cron & Webhook Ops Console (`PA-395`) must stay hidden and strictly
+    /// wiped from memory while App Lock is active.
+    public static func allowsOpsConsolePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Ops Console network reads and mutations (pause/resume, manual run,
+    /// send CI failure) are strictly refused while App Lock is active (`PA-395`).
+    public static func allowsOpsMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {
