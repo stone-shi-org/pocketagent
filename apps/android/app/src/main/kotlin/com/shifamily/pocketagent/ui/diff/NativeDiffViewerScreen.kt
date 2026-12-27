@@ -93,6 +93,7 @@ import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DiffViewerTab
 import com.shifamily.pocketagent.core.DiffViewerTargetKind
+import com.shifamily.pocketagent.core.GitDiffDocument
 import com.shifamily.pocketagent.core.GitDiffFile
 import com.shifamily.pocketagent.core.GitDiffFileChangeKind
 import com.shifamily.pocketagent.core.GitDiffHunk
@@ -157,18 +158,25 @@ fun NativeDiffViewerScreen(
     var activeArtifactPreview by remember(request.id) { mutableStateOf<QuickLookRequest?>(null) }
 
     val effectiveSideBySide = supportsSplitDiff && useSideBySide
-    val hunkAnchors = remember(uiState.document) { uiState.document.hunkAnchors }
+    val matchesCurrentRequest = uiState.matchesRequest(profile?.id, request)
+    val displayedDocument = if (matchesCurrentRequest) uiState.document else GitDiffDocument.EMPTY
+    val displayedArtifacts = if (matchesCurrentRequest) uiState.artifacts else emptyList()
+    val displayedCwd = if (matchesCurrentRequest) uiState.cwd else ""
+    val displayedArtifactsSupported = matchesCurrentRequest && uiState.artifactsSupported
+    val displayedDiffError = if (matchesCurrentRequest || uiState.loadedRequest == request) uiState.diffError else null
+    val displayedArtifactsError = if (matchesCurrentRequest || uiState.loadedRequest == request) uiState.artifactsError else null
+    val hunkAnchors = remember(displayedDocument) { displayedDocument.hunkAnchors }
 
     // Map file IDs & hunk IDs to flat LazyColumn item indices for instant jump navigation.
-    val indexByKey = remember(uiState.document, uiState.diffError, uiState.isLoadingDiff) {
+    val indexByKey = remember(displayedDocument, displayedDiffError, uiState.isLoadingDiff) {
         val map = LinkedHashMap<String, Int>()
         var idx = 0
-        if (uiState.diffError == null && uiState.document.files.isNotEmpty()) {
+        if (displayedDiffError == null && displayedDocument.files.isNotEmpty()) {
             idx += 1 // summary bar
-            if (uiState.document.isTruncated && uiState.document.truncationReason != null) {
+            if (displayedDocument.isTruncated && displayedDocument.truncationReason != null) {
                 idx += 1 // truncation banner
             }
-            for (file in uiState.document.files) {
+            for (file in displayedDocument.files) {
                 map[file.id] = idx
                 idx += 1 // file header card
                 if (file.hunks.isEmpty()) {
@@ -208,6 +216,13 @@ fun NativeDiffViewerScreen(
         }
     }
 
+    LaunchedEffect(uiState.wipedBySecurityBoundary) {
+        if (uiState.wipedBySecurityBoundary) {
+            activeArtifactPreview = null
+            onDismiss()
+        }
+    }
+
     LaunchedEffect(request.id, profile?.id) {
         if (!AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLocked)) {
             cleanupAndDismiss()
@@ -222,10 +237,10 @@ fun NativeDiffViewerScreen(
     }
 
     // Jump to initialPath when provided.
-    LaunchedEffect(request.initialPath, uiState.document.files) {
+    LaunchedEffect(request.initialPath, displayedDocument.files) {
         val wanted = request.initialPath?.trim()
         if (!wanted.isNullOrEmpty() && activeTab == DiffViewerTab.DIFF) {
-            val match = uiState.document.files.firstOrNull {
+            val match = displayedDocument.files.firstOrNull {
                 it.newPath == wanted || it.oldPath == wanted || it.newPath.endsWith("/$wanted")
             }
             val targetIdx = match?.let { indexByKey[it.id] }
@@ -258,20 +273,12 @@ fun NativeDiffViewerScreen(
 
     fun triggerAskAgentForLine(file: GitDiffFile, line: GitDiffLine) {
         if (!AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLocked)) return
-        val anchorLine = line.anchorLineNumber
-        val promptText = GitDiffPromptFormatter.askAgentPrompt(
-            filePath = file.newPath,
-            lineNumber = anchorLine,
-            snippet = line.text,
-        )
-        val payload = DiffViewerAskAgentPayload(
-            sessionId = request.sessionId,
-            hostId = request.hostId,
-            kind = request.kind,
-            filePath = file.newPath,
-            lineNumber = anchorLine,
-            promptText = promptText,
-        )
+        val payload = diffStore.buildAskAgentPayload(
+            file = file,
+            line = line,
+            expectedRequest = request,
+            expectedProfileId = profile?.id,
+        ) ?: return
         when (val outcome = onAskAgent(payload)) {
             DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer,
             DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView,
@@ -410,9 +417,9 @@ fun NativeDiffViewerScreen(
                                             fontWeight = FontWeight.SemiBold,
                                             color = PocketColors.Text,
                                         )
-                                        if (uiState.cwd.isNotEmpty()) {
+                                        if (displayedCwd.isNotEmpty()) {
                                             Text(
-                                                text = uiState.cwd,
+                                                text = displayedCwd,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontFamily = FontFamily.Monospace,
                                                 color = PocketColors.TextDim,
@@ -453,7 +460,7 @@ fun NativeDiffViewerScreen(
                                         shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                                         modifier = Modifier.testTag("diffViewer.tab.diff"),
                                     ) {
-                                        Text("Diff (${uiState.document.files.size})")
+                                        Text("Diff (${displayedDocument.files.size})")
                                     }
                                     SegmentedButton(
                                         selected = activeTab == DiffViewerTab.ARTIFACTS,
@@ -464,7 +471,7 @@ fun NativeDiffViewerScreen(
                                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                                         modifier = Modifier.testTag("diffViewer.tab.artifacts"),
                                     ) {
-                                        Text("Artifacts (${uiState.artifacts.size})")
+                                        Text("Artifacts (${displayedArtifacts.size})")
                                     }
                                 }
                             }
@@ -474,9 +481,9 @@ fun NativeDiffViewerScreen(
 
                     when (activeTab) {
                         DiffViewerTab.DIFF -> {
-                            if (uiState.document.files.isNotEmpty()) {
+                            if (displayedDocument.files.isNotEmpty()) {
                                 DiffNavigationToolbar(
-                                    files = uiState.document.files,
+                                    files = displayedDocument.files,
                                     hunkCount = hunkAnchors.size,
                                     currentHunkIndex = currentHunkIndex,
                                     showFileJumper = showFileJumper,
@@ -547,7 +554,7 @@ fun NativeDiffViewerScreen(
                                 contentPadding = PaddingValues(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                val diffError = uiState.diffError
+                                val diffError = displayedDiffError
                                 if (diffError != null) {
                                     item(key = "error") {
                                         DiffBannerCard(
@@ -557,7 +564,7 @@ fun NativeDiffViewerScreen(
                                             testTag = "diffViewer.errorBanner",
                                         )
                                     }
-                                } else if (uiState.isLoadingDiff && uiState.document.files.isEmpty()) {
+                                } else if (uiState.isLoadingDiff && displayedDocument.files.isEmpty()) {
                                     item(key = "loading") {
                                         Row(
                                             modifier = Modifier
@@ -579,7 +586,7 @@ fun NativeDiffViewerScreen(
                                             )
                                         }
                                     }
-                                } else if (uiState.document.files.isEmpty()) {
+                                } else if (displayedDocument.files.isEmpty()) {
                                     item(key = "empty") {
                                         Surface(
                                             shape = RoundedCornerShape(14.dp),
@@ -631,20 +638,20 @@ fun NativeDiffViewerScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 Text(
-                                                    text = "${uiState.document.files.size} file${if (uiState.document.files.size == 1) "" else "s"}",
+                                                    text = "${displayedDocument.files.size} file${if (displayedDocument.files.size == 1) "" else "s"}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = PocketColors.Text,
                                                 )
                                                 Text(
-                                                    text = "+${uiState.document.totalAdditions}",
+                                                    text = "+${displayedDocument.totalAdditions}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontFamily = FontFamily.Monospace,
                                                     fontWeight = FontWeight.Bold,
                                                     color = PocketColors.Ok,
                                                 )
                                                 Text(
-                                                    text = "-${uiState.document.totalDeletions}",
+                                                    text = "-${displayedDocument.totalDeletions}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontFamily = FontFamily.Monospace,
                                                     fontWeight = FontWeight.Bold,
@@ -659,8 +666,8 @@ fun NativeDiffViewerScreen(
                                         }
                                     }
 
-                                    val truncationReason = uiState.document.truncationReason
-                                    if (uiState.document.isTruncated && truncationReason != null) {
+                                    val truncationReason = displayedDocument.truncationReason
+                                    if (displayedDocument.isTruncated && truncationReason != null) {
                                         item(key = "truncation") {
                                             DiffBannerCard(
                                                 icon = Icons.Rounded.ContentCut,
@@ -671,7 +678,7 @@ fun NativeDiffViewerScreen(
                                         }
                                     }
 
-                                    for (file in uiState.document.files) {
+                                    for (file in displayedDocument.files) {
                                         item(key = file.id) {
                                             DiffFileHeaderCard(file = file)
                                         }
@@ -714,10 +721,10 @@ fun NativeDiffViewerScreen(
 
                         DiffViewerTab.ARTIFACTS -> {
                             ArtifactsTabContent(
-                                artifacts = uiState.artifacts,
-                                artifactsSupported = uiState.artifactsSupported,
+                                artifacts = displayedArtifacts,
+                                artifactsSupported = displayedArtifactsSupported,
                                 isLoading = uiState.isLoadingArtifacts,
-                                errorMessage = artifactViewerError ?: uiState.artifactsError,
+                                errorMessage = artifactViewerError ?: displayedArtifactsError,
                                 onOpenArtifact = { item -> openArtifactInViewer(item) },
                                 modifier = Modifier
                                     .weight(1f)

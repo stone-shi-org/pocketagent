@@ -818,7 +818,7 @@ private fun BreakoutShellScreen(
                             app.appSearchIndexManager.handleLogout(profile)
                             app.commandPaletteStore.handleLogout(profile)
                             app.attentionInboxStore.setAuthenticated(false)
-                            app.diffViewerStore.handleLogout()
+                            app.diffViewerStoreRegistry.handleLogout()
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
@@ -1307,7 +1307,7 @@ private fun BreakoutShellScreen(
             activeDiffViewerRequest = null
             showingMacroEditor = false
             isTrackpadEnabled = false
-            app.diffViewerStore.setLocked(true)
+            app.diffViewerStoreRegistry.setLocked(true)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
@@ -2235,8 +2235,19 @@ private fun BreakoutShellScreen(
 
         val breakoutDiffReq = activeDiffViewerRequest
         if (breakoutDiffReq != null && !appLockState.isLocked) {
+            val breakoutViewerStoreOwnerId = remember(windowInstanceId, breakoutDiffReq.id) {
+                "breakout-$windowInstanceId-${UUID.randomUUID()}"
+            }
+            val breakoutViewerStore = remember(app.diffViewerStoreRegistry, breakoutViewerStoreOwnerId) {
+                app.diffViewerStoreRegistry.acquireStore(breakoutViewerStoreOwnerId)
+            }
+            DisposableEffect(app.diffViewerStoreRegistry, breakoutViewerStoreOwnerId) {
+                onDispose {
+                    app.diffViewerStoreRegistry.releaseStore(breakoutViewerStoreOwnerId)
+                }
+            }
             NativeDiffViewerScreen(
-                diffStore = app.diffViewerStore,
+                diffStore = breakoutViewerStore,
                 profile = profile,
                 request = breakoutDiffReq,
                 isLocked = appLockState.isLocked,
@@ -2264,7 +2275,7 @@ private fun BreakoutShellScreen(
                 },
                 onDismiss = {
                     activeDiffViewerRequest = null
-                    app.diffViewerStore.clearAll()
+                    app.diffViewerStoreRegistry.releaseStore(breakoutViewerStoreOwnerId)
                 },
             )
         }

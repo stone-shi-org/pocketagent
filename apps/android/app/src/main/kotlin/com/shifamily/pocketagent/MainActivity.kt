@@ -141,7 +141,7 @@ class MainActivity : AppCompatActivity() {
                     meetingRecorderCoordinator = app.meetingRecorderCoordinator,
                     entityCoordinator = app.entityCoordinator,
                     terminalMacroStore = app.terminalMacroStore,
-                    diffViewerStore = app.diffViewerStore,
+                    diffViewerStoreRegistry = app.diffViewerStoreRegistry,
                     fastPathRouter = app.fastPathRouter,
                     nativeHomeStore = app.nativeHomeStore,
                     nativeChatStore = app.nativeChatStore,

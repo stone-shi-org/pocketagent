@@ -16,6 +16,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.net.URLDecoder
+import java.util.UUID
 
 // ---- Native Diff & Artifact Reviewer Models (PA-388, mirroring iOS DiffViewerModels.swift) ----
 
@@ -700,6 +701,8 @@ class SessionDiffApiClient(
 // ---- Strictly In-Memory Store Backing NativeDiffViewerScreen ----
 
 data class DiffViewerUiState(
+    val loadedProfileId: String? = null,
+    val loadedRequest: DiffViewerOpenRequest? = null,
     val document: GitDiffDocument = GitDiffDocument.EMPTY,
     val cwd: String = "",
     val statusText: String = "",
@@ -709,10 +712,26 @@ data class DiffViewerUiState(
     val isLoadingArtifacts: Boolean = false,
     val diffError: String? = null,
     val artifactsError: String? = null,
-)
+    val wipedBySecurityBoundary: Boolean = false,
+) {
+    /**
+     * Returns true strictly when this state corresponds to the requested server profile and
+     * session/host/kind identity, preventing cross-session diff display or Ask Agent confusion.
+     */
+    fun matchesRequest(profileId: String?, request: DiffViewerOpenRequest): Boolean {
+        val loaded = loadedRequest ?: return false
+        if (profileId != null && loadedProfileId != profileId) return false
+        return loaded.sessionId == request.sessionId &&
+            loaded.hostId == request.hostId &&
+            loaded.kind == request.kind
+    }
+}
 
 /**
- * Pure-JVM, strictly memory-only store backing `NativeDiffViewerScreen` (PA-388).
+ * Pure-JVM, strictly memory-only store backing a single `NativeDiffViewerScreen` instance (PA-388).
+ *
+ * Each window/viewer obtains its own isolated store via [DiffViewerStoreRegistry] so two open
+ * viewers never overwrite each other's files, Ask Agent payloads, or dismiss states.
  *
  * Never persists diff text, file paths, or artifact lists to disk, SharedPreferences,
  * AppSearch, or logs. Clears immediately on dismiss, App Lock, logout, server switch,
@@ -738,31 +757,87 @@ class DiffViewerStore(
     val cachedEntryCount: Int
         get() = cache.count
 
+    val locked: Boolean
+        get() = isLocked
+
     fun setLocked(locked: Boolean) {
-        isLocked = locked
-        if (locked) {
-            clearAll()
+        synchronized(lock) {
+            isLocked = locked
+            if (locked) {
+                wipeLocked(securityBoundary = true)
+            }
         }
     }
 
     fun handleLogout() {
-        clearAll()
+        synchronized(lock) {
+            wipeLocked(securityBoundary = true)
+        }
     }
 
     fun handleServerSwitched() {
-        clearAll()
+        synchronized(lock) {
+            wipeLocked(securityBoundary = true)
+        }
     }
 
     fun handleServerDeleted() {
-        clearAll()
+        synchronized(lock) {
+            wipeLocked(securityBoundary = true)
+        }
     }
 
     fun clearAll() {
         synchronized(lock) {
-            generation += 1L
-            cache.clearAll()
-            _state.value = DiffViewerUiState()
+            wipeLocked(securityBoundary = false)
         }
+    }
+
+    private fun wipeLocked(securityBoundary: Boolean) {
+        generation += 1L
+        cache.clearAll()
+        _state.value = DiffViewerUiState(wipedBySecurityBoundary = securityBoundary)
+    }
+
+    /**
+     * Builds a validated [DiffViewerAskAgentPayload] strictly bound to the currently loaded
+     * request's `sessionId`/`hostId`/`kind` and verifying that [file] and [line] actually belong
+     * to the currently displayed diff for [expectedRequest]. Returns `null` if locked, wiped,
+     * mismatched, or stale — preventing any cross-session Ask Agent mismatch.
+     */
+    fun buildAskAgentPayload(
+        file: GitDiffFile,
+        line: GitDiffLine,
+        expectedRequest: DiffViewerOpenRequest,
+        expectedProfileId: String? = null,
+        limits: GitDiffLimits = GitDiffLimits.DEFAULT,
+    ): DiffViewerAskAgentPayload? {
+        if (!AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLocked)) return null
+        val snapshot = _state.value
+        if (snapshot.wipedBySecurityBoundary) return null
+        if (!snapshot.matchesRequest(expectedProfileId, expectedRequest)) return null
+        val loadedReq = snapshot.loadedRequest ?: return null
+        val matchedFile = snapshot.document.files.firstOrNull { it.id == file.id && it.newPath == file.newPath }
+            ?: return null
+        val matchedLine = matchedFile.hunks.asSequence()
+            .flatMap { it.lines.asSequence() }
+            .firstOrNull { it.id == line.id }
+            ?: return null
+        val anchorLine = matchedLine.anchorLineNumber
+        val promptText = GitDiffPromptFormatter.askAgentPrompt(
+            filePath = matchedFile.newPath,
+            lineNumber = anchorLine,
+            snippet = matchedLine.text,
+            limits = limits,
+        )
+        return DiffViewerAskAgentPayload(
+            sessionId = loadedReq.sessionId,
+            hostId = loadedReq.hostId,
+            kind = loadedReq.kind,
+            filePath = matchedFile.newPath,
+            lineNumber = anchorLine,
+            promptText = promptText,
+        )
     }
 
     suspend fun load(
@@ -773,12 +848,19 @@ class DiffViewerStore(
     ) {
         val lockedNow = isLockedOverride ?: isLocked
         if (!AppLockPolicy.allowsDiffViewerPresentation(isLocked = lockedNow)) {
-            clearAll()
+            synchronized(lock) {
+                wipeLocked(securityBoundary = true)
+            }
             return
         }
         if (profile == null) {
-            clearAll()
-            _state.value = DiffViewerUiState(diffError = DiffViewerClientError.NotConfigured.userMessage)
+            synchronized(lock) {
+                wipeLocked(securityBoundary = false)
+                _state.value = DiffViewerUiState(
+                    loadedRequest = request,
+                    diffError = DiffViewerClientError.NotConfigured.userMessage,
+                )
+            }
             return
         }
 
@@ -786,28 +868,50 @@ class DiffViewerStore(
         if (!forceRefresh) {
             val cached = cache.get(cacheKey)
             if (cached != null) {
-                _state.value = DiffViewerUiState(
-                    document = cached.document,
-                    cwd = cached.cwd,
-                    statusText = cached.statusText,
-                    artifacts = cached.artifacts,
-                    artifactsSupported = cached.artifactsSupported,
-                )
+                synchronized(lock) {
+                    if (isLocked) return
+                    _state.value = DiffViewerUiState(
+                        loadedProfileId = profile.id,
+                        loadedRequest = request,
+                        document = cached.document,
+                        cwd = cached.cwd,
+                        statusText = cached.statusText,
+                        artifacts = cached.artifacts,
+                        artifactsSupported = cached.artifactsSupported,
+                        wipedBySecurityBoundary = false,
+                    )
+                }
                 return
             }
         }
 
+        val shouldLoadDiff = request.kind == DiffViewerTargetKind.SESSION
         val capturedGen = synchronized(lock) {
+            if (isLocked) return
             generation += 1L
+            val previous = _state.value
+            val sameTarget = previous.matchesRequest(profile.id, request) && !previous.wipedBySecurityBoundary
+            _state.value = if (sameTarget) {
+                previous.copy(
+                    loadedProfileId = profile.id,
+                    loadedRequest = request,
+                    isLoadingDiff = shouldLoadDiff,
+                    isLoadingArtifacts = true,
+                    diffError = null,
+                    artifactsError = null,
+                    wipedBySecurityBoundary = false,
+                )
+            } else {
+                DiffViewerUiState(
+                    loadedProfileId = profile.id,
+                    loadedRequest = request,
+                    isLoadingDiff = shouldLoadDiff,
+                    isLoadingArtifacts = true,
+                    wipedBySecurityBoundary = false,
+                )
+            }
             generation
         }
-        val shouldLoadDiff = request.kind == DiffViewerTargetKind.SESSION
-        _state.value = _state.value.copy(
-            isLoadingDiff = shouldLoadDiff,
-            isLoadingArtifacts = true,
-            diffError = null,
-            artifactsError = null,
-        )
 
         val (diffOutcome, artifactsOutcome) = coroutineScope {
             val diffDeferred = if (shouldLoadDiff) {
@@ -872,6 +976,8 @@ class DiffViewerStore(
             )
 
             _state.value = DiffViewerUiState(
+                loadedProfileId = profile.id,
+                loadedRequest = request,
                 document = parsedDoc,
                 cwd = resolvedCwd,
                 statusText = resolvedStatus,
@@ -881,6 +987,7 @@ class DiffViewerStore(
                 isLoadingArtifacts = false,
                 diffError = diffErr,
                 artifactsError = artifactsErr,
+                wipedBySecurityBoundary = false,
             )
 
             if (diffSucceeded || artifactsSucceeded) {
@@ -896,6 +1003,115 @@ class DiffViewerStore(
                     ),
                 )
             }
+        }
+    }
+}
+
+/**
+ * Process-scoped registry issuing isolated per-window / per-viewer [DiffViewerStore] instances
+ * and fanning out security-boundary wipes (App Lock, logout, server switch, server deletion)
+ * to every active store simultaneously (PA-388).
+ *
+ * Callers release their store via [releaseStore] on viewer dismiss or activity teardown so
+ * dismissed viewers are immediately wiped and unregistered with zero leaks and zero impact on
+ * other open windows.
+ */
+class DiffViewerStoreRegistry(
+    private val service: DiffViewerService,
+    initialLocked: Boolean = false,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val lock = Any()
+    private val stores = LinkedHashMap<String, DiffViewerStore>()
+
+    @Volatile
+    private var isLocked: Boolean = initialLocked
+
+    val activeStoreCount: Int
+        get() = synchronized(lock) { stores.size }
+
+    val locked: Boolean
+        get() = isLocked
+
+    /**
+     * Creates and registers an isolated [DiffViewerStore] owned by [ownerId].
+     * If an older store was still registered under the same [ownerId], wipes and replaces it.
+     */
+    fun acquireStore(ownerId: String = "diff-${UUID.randomUUID()}"): DiffViewerStore {
+        val replaced: DiffViewerStore?
+        val created = synchronized(lock) {
+            val fresh = DiffViewerStore(
+                service = service,
+                initialLocked = isLocked,
+                cache = DiffViewerMemoryCache(),
+                clockMs = clockMs,
+            )
+            replaced = stores.put(ownerId, fresh)
+            fresh
+        }
+        replaced?.clearAll()
+        return created
+    }
+
+    /** Registers an externally constructed [DiffViewerStore] under [ownerId] and syncs lock state. */
+    fun registerExternalStore(ownerId: String, store: DiffViewerStore) {
+        val replaced: DiffViewerStore?
+        val lockedNow: Boolean
+        synchronized(lock) {
+            lockedNow = isLocked
+            replaced = stores.put(ownerId, store)
+        }
+        if (replaced != null && replaced !== store) {
+            replaced.clearAll()
+        }
+        store.setLocked(lockedNow)
+    }
+
+    /**
+     * Unregisters and wipes ONLY the store identified by [ownerId], leaving all other live
+     * window/viewer stores untouched.
+     */
+    fun releaseStore(ownerId: String): Boolean {
+        val removed = synchronized(lock) { stores.remove(ownerId) } ?: return false
+        removed.clearAll()
+        return true
+    }
+
+    fun setLocked(locked: Boolean) {
+        val snapshot = synchronized(lock) {
+            isLocked = locked
+            stores.values.toList()
+        }
+        for (store in snapshot) {
+            store.setLocked(locked)
+        }
+    }
+
+    fun handleLogout() {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.handleLogout()
+        }
+    }
+
+    fun handleServerSwitched() {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.handleServerSwitched()
+        }
+    }
+
+    fun handleServerDeleted() {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.handleServerDeleted()
+        }
+    }
+
+    fun clearAll() {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.clearAll()
         }
     }
 }

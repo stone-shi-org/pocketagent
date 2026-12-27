@@ -111,7 +111,7 @@ import com.shifamily.pocketagent.core.DesktopWindowRole
 import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
-import com.shifamily.pocketagent.core.DiffViewerStore
+import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
 import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
@@ -330,8 +330,8 @@ fun RootShellScreen(
     meetingRecorderCoordinator: MeetingRecorderCoordinator? = null,
     entityCoordinator: PocketAgentEntityCoordinator? = null,
     terminalMacroStore: TerminalMacroStore = remember { TerminalMacroStore() },
-    diffViewerStore: DiffViewerStore = remember(sessionCookieMirror) {
-        DiffViewerStore(
+    diffViewerStoreRegistry: DiffViewerStoreRegistry = remember(sessionCookieMirror) {
+        DiffViewerStoreRegistry(
             service = SessionDiffApiClient(
                 transport = OkHttpSameOriginTransport(),
                 cookieHeaderProvider = { origin ->
@@ -1326,7 +1326,7 @@ fun RootShellScreen(
                             attentionInboxStore.setAuthenticated(false)
                             offlineNotesCoordinator.handleLogout(latestActiveProfile)
                             externalAutomationManager.handleLogout()
-                            diffViewerStore.handleLogout()
+                            diffViewerStoreRegistry.handleLogout()
                             fastPathRouter.handleAuthenticatedChanged(false)
                             nativeHomeStore.setAuthenticated(false)
                             nativeChatStore.setAuthenticated(false)
@@ -1966,7 +1966,7 @@ fun RootShellScreen(
             inAppSheetUrl = null
             appLockManager.clearExpectedExternalActivityLease()
             attentionInboxStore.handleServerSwitched()
-            diffViewerStore.handleServerSwitched()
+            diffViewerStoreRegistry.handleServerSwitched()
             fastPathRouter.handleServerSwitched()
             nativeHomeStore.handleServerSwitched()
             nativeChatStore.handleServerSwitched()
@@ -2090,7 +2090,7 @@ fun RootShellScreen(
             activeDiffViewerRequest = null
             showingMacroEditor = false
             isTrackpadEnabled = false
-            diffViewerStore.setLocked(true)
+            diffViewerStoreRegistry.setLocked(true)
             fastPathRouter.setLocked(true)
             nativeHomeStore.setLocked(true)
             nativeChatStore.setLocked(true)
@@ -2494,10 +2494,17 @@ fun RootShellScreen(
                             },
                             onOpenDiff = {
                                 if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = appLockManager.isLocked)) {
-                                    val currentHash = (webControllerRef?.currentLiveUrl ?: shellState.currentUrl)?.let {
-                                        DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
+                                    val nativeDiffReq = if (fastPathState.shouldShowNativeSurface) {
+                                        nativeChatStore.currentState.target?.diffViewerRequest
+                                    } else {
+                                        null
                                     }
-                                    val sessionDiffReq = SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
+                                    val sessionDiffReq = nativeDiffReq ?: run {
+                                        val currentHash = (webControllerRef?.currentLiveUrl ?: shellState.currentUrl)?.let {
+                                            DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
+                                        }
+                                        SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
+                                    }
                                     if (sessionDiffReq != null) {
                                         activeDiffViewerRequest = sessionDiffReq
                                     } else {
@@ -3306,6 +3313,8 @@ fun RootShellScreen(
                             appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
                             commandPaletteStore.handleServerDeleted(activeOnboarding.profile)
                             attentionInboxStore.handleServerDeleted()
+                            diffViewerStoreRegistry.handleServerDeleted()
+                            activeDiffViewerRequest = null
                             offlineNotesCoordinator.handleServerOriginChanged(activeOnboarding.profile, saved)
                             keepAwakeManager.handleServerDeleted(
                                 profileId = activeOnboarding.profile.id,
@@ -3398,6 +3407,8 @@ fun RootShellScreen(
             }
             if (diff.activeProfileWasRemoved) {
                 attentionInboxStore.handleServerDeleted()
+                diffViewerStoreRegistry.handleServerDeleted()
+                activeDiffViewerRequest = null
                 windowTitleMachine = windowTitleMachine.resetForServerSwitch()
                 toastPresenter.dismiss()
                 chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -3605,7 +3616,7 @@ fun RootShellScreen(
                     appSearchIndexManager.handleServerDeleted(target)
                     commandPaletteStore.handleServerDeleted(target)
                     attentionInboxStore.handleServerDeleted()
-                    diffViewerStore.handleServerDeleted()
+                    diffViewerStoreRegistry.handleServerDeleted()
                     fastPathRouter.handleServerDeleted(remainingEmpty = store.profiles.size <= 1)
                     nativeHomeStore.handleServerDeleted()
                     nativeChatStore.handleServerDeleted()
@@ -4036,8 +4047,19 @@ fun RootShellScreen(
 
         val diffReq = activeDiffViewerRequest
         if (diffReq != null && activeProfile != null && !appLockState.isLocked) {
+            val viewerStoreOwnerId = remember(windowInstanceId, diffReq.id) {
+                "main-$windowInstanceId-${UUID.randomUUID()}"
+            }
+            val viewerStore = remember(diffViewerStoreRegistry, viewerStoreOwnerId) {
+                diffViewerStoreRegistry.acquireStore(viewerStoreOwnerId)
+            }
+            DisposableEffect(diffViewerStoreRegistry, viewerStoreOwnerId) {
+                onDispose {
+                    diffViewerStoreRegistry.releaseStore(viewerStoreOwnerId)
+                }
+            }
             NativeDiffViewerScreen(
-                diffStore = diffViewerStore,
+                diffStore = viewerStore,
                 profile = activeProfile,
                 request = diffReq,
                 isLocked = appLockState.isLocked,
@@ -4048,7 +4070,12 @@ fun RootShellScreen(
                 },
                 onAskAgent = { payload ->
                     val nativeTarget = nativeChatStore.currentState.target
-                    if (fastPathState.shouldShowNativeSurface && nativeTarget != null && !appLockManager.isLocked) {
+                    val matchesNativeTarget = nativeTarget?.diffViewerRequest?.let { req ->
+                        req.sessionId == payload.sessionId &&
+                            req.hostId == payload.hostId &&
+                            req.kind == payload.kind
+                    } == true
+                    if (fastPathState.shouldShowNativeSurface && matchesNativeTarget && !appLockManager.isLocked) {
                         nativeChatStore.appendCapturedText(payload.promptText)
                         DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer
                     } else {
@@ -4071,7 +4098,7 @@ fun RootShellScreen(
                 },
                 onDismiss = {
                     activeDiffViewerRequest = null
-                    diffViewerStore.clearAll()
+                    diffViewerStoreRegistry.releaseStore(viewerStoreOwnerId)
                 },
             )
         }

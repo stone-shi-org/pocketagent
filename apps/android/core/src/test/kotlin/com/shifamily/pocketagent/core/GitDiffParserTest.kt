@@ -435,4 +435,240 @@ class GitDiffParserTest {
             artifacts.items.first().fileUrlString,
         )
     }
+
+    @Test
+    fun `two DiffViewerStore instances stay isolated across load, Ask Agent, and dismiss`() = runBlocking {
+        val profile = ServerProfile(
+            id = "srv-multi",
+            name = "Hub",
+            urlString = "https://hub.example.com",
+            kind = ServerKind.HUB,
+            createdAtEpochMs = 1L,
+        )
+        val reqA = DiffViewerOpenRequest(sessionId = "sess-A", hostId = "host-alpha", kind = DiffViewerTargetKind.SESSION)
+        val reqB = DiffViewerOpenRequest(sessionId = "sess-B", hostId = "host-beta", kind = DiffViewerTargetKind.SESSION)
+
+        val multiService = object : DiffViewerService {
+            override suspend fun fetchDiff(
+                profile: ServerProfile,
+                request: DiffViewerOpenRequest,
+                maxChars: Int,
+            ): SessionDiffResponseDto = when (request.sessionId) {
+                "sess-A" -> SessionDiffResponseDto(
+                    cwd = "/repo/alpha",
+                    status = " M alpha.kt",
+                    diff = "diff --git a/alpha.kt b/alpha.kt\n--- a/alpha.kt\n+++ b/alpha.kt\n@@ -1 +1 @@\n-val aOld = 1\n+val aNew = 2\n",
+                    truncated = false,
+                )
+
+                "sess-B" -> SessionDiffResponseDto(
+                    cwd = "/repo/beta",
+                    status = " M beta.kt",
+                    diff = "diff --git a/beta.kt b/beta.kt\n--- a/beta.kt\n+++ b/beta.kt\n@@ -5 +5 @@\n-val bOld = 10\n+val bNew = 20\n",
+                    truncated = false,
+                )
+
+                else -> error("Unexpected sessionId: ${request.sessionId}")
+            }
+
+            override suspend fun fetchArtifacts(
+                profile: ServerProfile,
+                request: DiffViewerOpenRequest,
+            ): DiffViewerArtifactsResult = DiffViewerArtifactsResult(
+                supported = true,
+                items = listOf(
+                    DiffViewerArtifactItem(
+                        name = "${request.sessionId}.md",
+                        size = 42,
+                        modifiedAtMs = 100L,
+                        kind = "markdown",
+                        mimeType = "text/markdown",
+                        fileUrlString = "https://hub.example.com/api/sessions/${request.sessionId}/artifacts/file?name=${request.sessionId}.md",
+                    ),
+                ),
+            )
+        }
+
+        val registry = DiffViewerStoreRegistry(service = multiService, initialLocked = false)
+        val storeA = registry.acquireStore("window-main")
+        val storeB = registry.acquireStore("window-breakout-1")
+        assertEquals(2, registry.activeStoreCount)
+
+        // Load A in window 1, then load B in window 2
+        storeA.load(profile = profile, request = reqA)
+        storeB.load(profile = profile, request = reqB)
+
+        // Store A must still show alpha.kt and NOT be replaced by beta.kt
+        assertEquals("/repo/alpha", storeA.state.value.cwd)
+        assertEquals(listOf("alpha.kt"), storeA.state.value.document.files.map { it.newPath })
+        assertEquals(listOf("sess-A.md"), storeA.state.value.artifacts.map { it.name })
+        assertTrue(storeA.state.value.matchesRequest(profile.id, reqA))
+        assertFalse(storeA.state.value.matchesRequest(profile.id, reqB))
+
+        // Store B must show beta.kt independently
+        assertEquals("/repo/beta", storeB.state.value.cwd)
+        assertEquals(listOf("beta.kt"), storeB.state.value.document.files.map { it.newPath })
+        assertEquals(listOf("sess-B.md"), storeB.state.value.artifacts.map { it.name })
+        assertTrue(storeB.state.value.matchesRequest(profile.id, reqB))
+
+        // Ask Agent in Store A always produces Store A's session/host + Store A's file/snippet
+        val fileA = storeA.state.value.document.files.first()
+        val lineA = fileA.hunks.first().lines.first { it.kind == GitDiffLineKind.ADDITION }
+        val fileB = storeB.state.value.document.files.first()
+        val lineB = fileB.hunks.first().lines.first { it.kind == GitDiffLineKind.ADDITION }
+
+        val askA = storeA.buildAskAgentPayload(
+            file = fileA,
+            line = lineA,
+            expectedRequest = reqA,
+            expectedProfileId = profile.id,
+        )
+        assertNotNull(askA)
+        assertEquals("sess-A", askA!!.sessionId)
+        assertEquals("host-alpha", askA.hostId)
+        assertEquals("alpha.kt", askA.filePath)
+        assertEquals(1, askA.lineNumber)
+        assertTrue(askA.promptText.contains("alpha.kt:1"))
+        assertTrue(askA.promptText.contains("val aNew = 2"))
+
+        // Cross-session Ask Agent attempts must be refused (return null)
+        assertNull(
+            storeA.buildAskAgentPayload(
+                file = fileB,
+                line = lineB,
+                expectedRequest = reqA,
+                expectedProfileId = profile.id,
+            ),
+        )
+        assertNull(
+            storeA.buildAskAgentPayload(
+                file = fileA,
+                line = lineA,
+                expectedRequest = reqB,
+                expectedProfileId = profile.id,
+            ),
+        )
+
+        // Dismissing/releasing Store B wipes ONLY Store B and leaves Store A untouched
+        assertTrue(registry.releaseStore("window-breakout-1"))
+        assertEquals(1, registry.activeStoreCount)
+        assertTrue(storeB.state.value.document.files.isEmpty())
+        assertEquals(0, storeB.cachedEntryCount)
+
+        // Store A remains intact and Ask Agent still works for A
+        assertEquals(listOf("alpha.kt"), storeA.state.value.document.files.map { it.newPath })
+        assertEquals(1, storeA.cachedEntryCount)
+        assertNotNull(storeA.buildAskAgentPayload(fileA, lineA, reqA, profile.id))
+
+        assertTrue(registry.releaseStore("window-main"))
+        assertEquals(0, registry.activeStoreCount)
+    }
+
+    @Test
+    fun `DiffViewerStoreRegistry fan-out wipes clear ALL live stores on lock, logout, server switch, and delete`() =
+        runBlocking {
+            val profile = ServerProfile(
+                id = "srv-fanout",
+                name = "Dev",
+                urlString = "https://dev.example.com",
+                kind = ServerKind.STANDALONE,
+                createdAtEpochMs = 1L,
+            )
+            val reqA = DiffViewerOpenRequest(sessionId = "s1")
+            val reqB = DiffViewerOpenRequest(sessionId = "s2")
+            var gate: CompletableDeferred<Unit>? = null
+            val started = mutableMapOf<String, CompletableDeferred<Unit>>()
+
+            val service = object : DiffViewerService {
+                override suspend fun fetchDiff(
+                    profile: ServerProfile,
+                    request: DiffViewerOpenRequest,
+                    maxChars: Int,
+                ): SessionDiffResponseDto {
+                    started[request.sessionId]?.complete(Unit)
+                    gate?.await()
+                    return SessionDiffResponseDto(
+                        cwd = "/repo/${request.sessionId}",
+                        status = " M ${request.sessionId}.kt",
+                        diff = "diff --git a/${request.sessionId}.kt b/${request.sessionId}.kt\n--- a/${request.sessionId}.kt\n+++ b/${request.sessionId}.kt\n@@ -1 +1 @@\n-old\n+new\n",
+                        truncated = false,
+                    )
+                }
+
+                override suspend fun fetchArtifacts(
+                    profile: ServerProfile,
+                    request: DiffViewerOpenRequest,
+                ): DiffViewerArtifactsResult {
+                    gate?.await()
+                    return DiffViewerArtifactsResult(supported = false, items = emptyList())
+                }
+            }
+
+            val registry = DiffViewerStoreRegistry(service = service, initialLocked = false)
+            val store1 = registry.acquireStore("win-1")
+            val store2 = registry.acquireStore("win-2")
+
+            suspend fun loadBoth() {
+                store1.load(profile, reqA, forceRefresh = true)
+                store2.load(profile, reqB, forceRefresh = true)
+                assertEquals(1, store1.state.value.document.files.size)
+                assertEquals(1, store2.state.value.document.files.size)
+                assertEquals(1, store1.cachedEntryCount)
+                assertEquals(1, store2.cachedEntryCount)
+            }
+
+            // 1. App Lock fan-out wipe
+            loadBoth()
+            registry.setLocked(true)
+            assertTrue(store1.state.value.document.files.isEmpty())
+            assertTrue(store2.state.value.document.files.isEmpty())
+            assertEquals(0, store1.cachedEntryCount)
+            assertEquals(0, store2.cachedEntryCount)
+            assertTrue(store1.state.value.wipedBySecurityBoundary)
+            assertTrue(store2.state.value.wipedBySecurityBoundary)
+
+            // Newly acquired store while locked must start locked and refuse loading
+            val store3 = registry.acquireStore("win-3")
+            assertTrue(store3.locked)
+            store3.load(profile, reqA)
+            assertTrue(store3.state.value.document.files.isEmpty())
+            assertEquals(0, store3.cachedEntryCount)
+            registry.releaseStore("win-3")
+
+            // Unlock and verify logout fan-out wipe
+            registry.setLocked(false)
+            loadBoth()
+            registry.handleLogout()
+            assertTrue(store1.state.value.document.files.isEmpty())
+            assertTrue(store2.state.value.document.files.isEmpty())
+            assertEquals(0, store1.cachedEntryCount)
+            assertEquals(0, store2.cachedEntryCount)
+            assertTrue(store1.state.value.wipedBySecurityBoundary)
+            assertTrue(store2.state.value.wipedBySecurityBoundary)
+
+            // Server switch fan-out wipe
+            loadBoth()
+            registry.handleServerSwitched()
+            assertTrue(store1.state.value.document.files.isEmpty())
+            assertTrue(store2.state.value.document.files.isEmpty())
+            assertEquals(0, store1.cachedEntryCount)
+            assertEquals(0, store2.cachedEntryCount)
+
+            // Server delete fan-out wipe + blocks stale in-flight responses on all stores
+            gate = CompletableDeferred()
+            started["s1"] = CompletableDeferred()
+            started["s2"] = CompletableDeferred()
+            val j1 = async { store1.load(profile, reqA, forceRefresh = true) }
+            val j2 = async { store2.load(profile, reqB, forceRefresh = true) }
+            started["s1"]!!.await()
+            started["s2"]!!.await()
+            registry.handleServerDeleted()
+            gate.complete(Unit)
+            j1.await()
+            j2.await()
+            assertTrue(store1.state.value.document.files.isEmpty())
+            assertTrue(store2.state.value.document.files.isEmpty())
+            assertEquals(0, store1.cachedEntryCount)
+            assertEquals(0, store2.cachedEntryCount)
+        }
 }
