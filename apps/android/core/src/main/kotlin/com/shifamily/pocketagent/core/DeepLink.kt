@@ -46,7 +46,11 @@ sealed class PocketAgentDeepLink {
     data object OpenSwitcher : PocketAgentDeepLink()
     data class OpenRoute(val rawRoute: String, val hostId: String?) : PocketAgentDeepLink()
     data class OpenSpotlightTarget(val target: AppSearchLaunchTarget) : PocketAgentDeepLink()
-    data class RunQuickAction(val action: QuickAction, val hostId: String?) : PocketAgentDeepLink()
+    data class RunQuickAction(
+        val action: QuickAction,
+        val hostId: String?,
+        val vaultId: String? = null,
+    ) : PocketAgentDeepLink()
 
     companion object {
         private val opaqueIdRegex = Regex("^[A-Za-z0-9_.:-]{1,128}$")
@@ -76,6 +80,7 @@ sealed class PocketAgentDeepLink {
             val host = (uri.host ?: "").lowercase()
             val queryParams = parseQueryParams(uri.rawQuery)
             val hostParam = queryParams["host"]?.takeIf { opaqueIdRegex.matches(it) }
+            val vaultParam = queryParams["vault"]?.takeIf { opaqueIdRegex.matches(it) }
 
             return when (host) {
                 "switch", "servers" -> OpenSwitcher
@@ -83,22 +88,22 @@ sealed class PocketAgentDeepLink {
                 "notes" -> {
                     val rawPath = uri.rawPath.orEmpty().trim('/')
                     if (rawPath.isEmpty()) {
-                        RunQuickAction(QuickAction.OPEN_NOTES, hostParam)
+                        RunQuickAction(QuickAction.OPEN_NOTES, hostParam, vaultParam)
                     } else {
                         val safeRoute = DeepLinkRouter.normalizeHashRoute("#/notes/$rawPath") ?: return null
                         OpenRoute(rawRoute = safeRoute, hostId = hostParam)
                     }
                 }
-                "quick-capture", "capture" -> RunQuickAction(QuickAction.QUICK_CAPTURE, hostParam)
-                "native-capture", "nativecapture" -> RunQuickAction(QuickAction.NATIVE_CAPTURE, hostParam)
-                "ink", "notebook" -> RunQuickAction(QuickAction.OPEN_INK_NOTEBOOK, hostParam)
+                "quick-capture", "capture" -> RunQuickAction(QuickAction.QUICK_CAPTURE, hostParam, vaultParam)
+                "native-capture", "nativecapture" -> RunQuickAction(QuickAction.NATIVE_CAPTURE, hostParam, vaultParam)
+                "ink", "notebook" -> RunQuickAction(QuickAction.OPEN_INK_NOTEBOOK, hostParam, vaultParam)
                 "voice", "voice-assist" -> RunQuickAction(QuickAction.VOICE_ASSIST, hostParam)
                 "voice-mode", "voicemode" -> RunQuickAction(QuickAction.VOICE_MODE, hostParam)
-                "daily-note", "daily" -> RunQuickAction(QuickAction.OPEN_DAILY_NOTE, hostParam)
+                "daily-note", "daily" -> RunQuickAction(QuickAction.OPEN_DAILY_NOTE, hostParam, vaultParam)
                 "inbox", "attention", "attention-inbox" -> RunQuickAction(QuickAction.OPEN_INBOX, hostParam)
-                "scan-document", "scandocument", "scan" -> RunQuickAction(QuickAction.SCAN_DOCUMENT, hostParam)
+                "scan-document", "scandocument", "scan" -> RunQuickAction(QuickAction.SCAN_DOCUMENT, hostParam, vaultParam)
                 "meeting-recorder", "meetingrecorder", "record-meeting", "meeting" ->
-                    RunQuickAction(QuickAction.MEETING_RECORDER, hostParam)
+                    RunQuickAction(QuickAction.MEETING_RECORDER, hostParam, vaultParam)
                 AppSearchConstants.DEEP_LINK_HOST -> {
                     val target = AppSearchDomain.parseDeepLinkUri(rawUri) ?: return null
                     OpenSpotlightTarget(target)

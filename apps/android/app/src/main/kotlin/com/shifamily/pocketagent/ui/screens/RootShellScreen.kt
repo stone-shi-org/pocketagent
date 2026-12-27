@@ -177,6 +177,9 @@ import com.shifamily.pocketagent.drop.DropZoneOverlay
 import com.shifamily.pocketagent.drop.NativeDropOverlayState
 import com.shifamily.pocketagent.drop.pocketAgentDropTarget
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.meeting.MeetingRecorderCoordinator
+import com.shifamily.pocketagent.meeting.MeetingRecorderScreen
+import com.shifamily.pocketagent.meeting.MeetingRecorderUiState
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
@@ -203,6 +206,7 @@ import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
 import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
+import com.shifamily.pocketagent.shortcuts.PocketAgentEntityCoordinator
 import com.shifamily.pocketagent.sync.ProfileBackupManager
 import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
@@ -300,6 +304,8 @@ fun RootShellScreen(
     profileBackupManager: ProfileBackupManager? = null,
     bubbleNotificationManager: BubbleNotificationManager? = null,
     desktopWindowRegistry: DesktopWindowRegistry? = null,
+    meetingRecorderCoordinator: MeetingRecorderCoordinator? = null,
+    entityCoordinator: PocketAgentEntityCoordinator? = null,
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
@@ -322,6 +328,8 @@ fun RootShellScreen(
         ?: remember { mutableStateOf(ProfileBackupUiState()) })
     val bubbleState by (bubbleNotificationManager?.state?.collectAsState()
         ?: remember { mutableStateOf(BubbleStateMachine()) })
+    val meetingRecorderState by (meetingRecorderCoordinator?.uiState?.collectAsState()
+        ?: remember { mutableStateOf(MeetingRecorderUiState()) })
     val pipState by pipStatusCoordinator.state.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val remotePushState by nativePushCoordinator.remotePushState.collectAsState()
@@ -353,6 +361,9 @@ fun RootShellScreen(
     var showingOfflineReader by remember { mutableStateOf(false) }
     var showingQuickCapture by remember { mutableStateOf(false) }
     var quickCaptureAutoScan by remember { mutableStateOf(false) }
+    var showingMeetingRecorder by remember { mutableStateOf(false) }
+    var meetingRecorderInitialHostId by remember { mutableStateOf<String?>(null) }
+    var meetingRecorderInitialVaultId by remember { mutableStateOf<String?>(null) }
     var showingAttentionInbox by remember { mutableStateOf(false) }
     var attentionInboxSection by remember { mutableStateOf<AttentionInboxSection?>(null) }
     var pendingInboxOpenForProfileId by remember { mutableStateOf<String?>(null) }
@@ -455,6 +466,7 @@ fun RootShellScreen(
         showingCommandPalette ||
         showingOfflineReader ||
         showingQuickCapture ||
+        showingMeetingRecorder ||
         showingAttentionInbox ||
         chromeStore.isVoiceModePresented ||
         inAppSheetUrl != null ||
@@ -665,6 +677,22 @@ fun RootShellScreen(
             return
         }
 
+        if (action == DeepLinkAction.MEETING_RECORDER) {
+            if (AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockManager.isLocked)) {
+                showingSwitcher = false
+                showingDiagnostics = false
+                showingShortcutHud = false
+                showingCommandPalette = false
+                showingOfflineReader = false
+                showingQuickCapture = false
+                showingAttentionInbox = false
+                meetingRecorderInitialHostId = DeepLinkRouter.extractHostId(hashRoute)
+                meetingRecorderInitialVaultId = null
+                showingMeetingRecorder = true
+            }
+            return
+        }
+
         if (action == DeepLinkAction.OPEN_INBOX) {
             if (AppLockPolicy.allowsAttentionInboxPresentation(isLocked = appLockManager.isLocked)) {
                 showingSwitcher = false
@@ -839,6 +867,21 @@ fun RootShellScreen(
                         quickCaptureInitialHostId = link.hostId
                         quickCaptureAutoScan = true
                         showingQuickCapture = true
+                    }
+                    return
+                }
+                if (link is PocketAgentDeepLink.RunQuickAction && link.action == QuickAction.MEETING_RECORDER) {
+                    if (AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockManager.isLocked)) {
+                        showingSwitcher = false
+                        showingDiagnostics = false
+                        showingShortcutHud = false
+                        showingCommandPalette = false
+                        showingOfflineReader = false
+                        showingQuickCapture = false
+                        showingAttentionInbox = false
+                        meetingRecorderInitialHostId = link.hostId
+                        meetingRecorderInitialVaultId = link.vaultId
+                        showingMeetingRecorder = true
                     }
                     return
                 }
@@ -1160,6 +1203,10 @@ fun RootShellScreen(
                             profile = latestActiveProfile,
                         )
                         bubbleNotificationManager?.onAuthenticatedChanged(
+                            authenticated = message.authenticated,
+                            profile = latestActiveProfile,
+                        )
+                        entityCoordinator?.onAuthenticatedChanged(
                             authenticated = message.authenticated,
                             profile = latestActiveProfile,
                         )
@@ -1606,6 +1653,7 @@ fun RootShellScreen(
                         showingCommandPalette ||
                         showingOfflineReader ||
                         showingQuickCapture ||
+                        showingMeetingRecorder ||
                         showingAttentionInbox ||
                         chromeStore.isVoiceModePresented ||
                         inAppSheetUrl != null ||
@@ -1860,6 +1908,7 @@ fun RootShellScreen(
             }
             showingQuickCapture = false
             quickCaptureAutoScan = false
+            showingMeetingRecorder = false
             showingAttentionInbox = false
             attentionInboxSection = null
             pendingInboxOpenForProfileId = null
@@ -1877,7 +1926,9 @@ fun RootShellScreen(
             backupPassphraseInput = ""
             shellState.isTerminalFocused = false
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
-            audioFocusManager.releaseAll()
+            audioFocusManager.releaseAll(
+                preserveMeetingRecorder = meetingRecorderCoordinator?.hasActiveRecording == true,
+            )
             chromeStore.applyAudioLease(false)
             downloadManager.cancelAllAndClear()
             if (!didAutoPromptUnlock) {
@@ -1904,6 +1955,7 @@ fun RootShellScreen(
         showingCommandPalette ||
         showingOfflineReader ||
         showingQuickCapture ||
+        showingMeetingRecorder ||
         showingAttentionInbox ||
         chromeStore.isVoiceModePresented ||
         inAppSheetUrl != null ||
@@ -2027,6 +2079,7 @@ fun RootShellScreen(
                     showingCommandPalette ||
                     showingOfflineReader ||
                     showingQuickCapture ||
+                    showingMeetingRecorder ||
                     showingAttentionInbox ||
                     activeInkRequest != null ||
                     activeQuickLookRequest != null ||
@@ -2754,6 +2807,8 @@ fun RootShellScreen(
                             diagnosticsHealthTracker.remove(activeOnboarding.profile.id)
                             nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
                             captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
+                            meetingRecorderCoordinator?.handleServerOriginChanged(activeOnboarding.profile, saved)
+                            entityCoordinator?.onServerDeletedOrOriginChanged(activeOnboarding.profile.id)
                             appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
                             commandPaletteStore.handleServerDeleted(activeOnboarding.profile)
                             attentionInboxStore.handleServerDeleted()
@@ -2802,6 +2857,8 @@ fun RootShellScreen(
                 bubbleNotificationManager?.onServerDeleted(removed.id)
                 desktopWindowRegistry?.detachWindowsForDeletedProfile(removed.id)
                 captureQueueCoordinator.onServerDeleted(removed)
+                meetingRecorderCoordinator?.handleServerDeleted(removed)
+                entityCoordinator?.onServerDeletedOrOriginChanged(removed.id)
                 appSearchIndexManager.handleServerDeleted(removed)
                 commandPaletteStore.handleServerDeleted(removed)
                 offlineNotesCoordinator.handleServerDeleted(removed)
@@ -2828,6 +2885,8 @@ fun RootShellScreen(
                 bubbleNotificationManager?.onServerDeleted(previous.id)
                 desktopWindowRegistry?.detachWindowsForDeletedProfile(previous.id)
                 captureQueueCoordinator.onServerOriginChanged(previous)
+                meetingRecorderCoordinator?.handleServerOriginChanged(previous, updated)
+                entityCoordinator?.onServerDeletedOrOriginChanged(previous.id)
                 appSearchIndexManager.handleServerDeleted(previous)
                 commandPaletteStore.handleServerDeleted(previous)
                 offlineNotesCoordinator.handleServerOriginChanged(previous, updated)
@@ -2926,6 +2985,19 @@ fun RootShellScreen(
                         showingCommandPalette = true
                     }
                 },
+                onOpenMeetingRecorder = if (meetingRecorderCoordinator != null && entityCoordinator != null) {
+                    {
+                        if (AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockManager.isLocked)) {
+                            meetingRecorderInitialHostId = activeProfile?.let { lastRouteStore.snapshot(it.id).lastHostId }
+                            meetingRecorderInitialVaultId = null
+                            showingMeetingRecorder = true
+                        }
+                    }
+                } else {
+                    null
+                },
+                meetingRecorderActive = meetingRecorderState.isRecording || meetingRecorderState.isPaused,
+                meetingRecorderPendingCount = meetingRecorderState.pendingUploadCountFor(activeProfile?.id),
                 onOpenKeyboardShortcuts = {
                     if (!appLockManager.isLocked) {
                         showingShortcutHud = true
@@ -3024,6 +3096,8 @@ fun RootShellScreen(
                     bubbleNotificationManager?.onServerDeleted(target.id)
                     desktopWindowRegistry?.detachWindowsForDeletedProfile(target.id)
                     captureQueueCoordinator.onServerDeleted(target)
+                    meetingRecorderCoordinator?.handleServerDeleted(target)
+                    entityCoordinator?.onServerDeletedOrOriginChanged(target.id)
                     appSearchIndexManager.handleServerDeleted(target)
                     commandPaletteStore.handleServerDeleted(target)
                     attentionInboxStore.handleServerDeleted()
@@ -3324,6 +3398,24 @@ fun RootShellScreen(
                         isLocked = appLockManager.isLocked,
                     )
                 },
+            )
+        }
+
+        if (showingMeetingRecorder &&
+            meetingRecorderCoordinator != null &&
+            entityCoordinator != null &&
+            !appLockState.isLocked
+        ) {
+            MeetingRecorderScreen(
+                coordinator = meetingRecorderCoordinator,
+                entityCoordinator = entityCoordinator,
+                captureQueueCoordinator = captureQueueCoordinator,
+                appLockManager = appLockManager,
+                hapticsManager = hapticsManager,
+                profile = activeProfile,
+                initialHostId = meetingRecorderInitialHostId,
+                initialVaultId = meetingRecorderInitialVaultId,
+                onDismiss = { showingMeetingRecorder = false },
             )
         }
 

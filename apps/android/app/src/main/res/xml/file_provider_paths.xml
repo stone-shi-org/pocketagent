@@ -8,4 +8,8 @@
     <cache-path
         name="quick_capture_camera"
         path="quick-capture-camera/" />
+    <!-- PA-389: Transient decrypted audio export files for Meeting Recorder (wiped on lock/dismiss/startup). -->
+    <cache-path
+        name="meeting_export"
+        path="meeting-export/" />
 </paths>

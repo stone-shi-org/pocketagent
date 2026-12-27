@@ -9,7 +9,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CAMERA" />
@@ -150,6 +152,12 @@
             android:name=".notifications.PushEventsForegroundService"
             android:exported="false"
             android:foregroundServiceType="remoteMessaging" />
+
+        <!-- PA-389: Crash-safe multi-hour background Meeting & Lecture audio recorder service. -->
+        <service
+            android:name=".meeting.MeetingRecorderService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- PA-371: UnifiedPush 3.x PushService receiving distributor endpoints & generic push payloads. -->
         <service

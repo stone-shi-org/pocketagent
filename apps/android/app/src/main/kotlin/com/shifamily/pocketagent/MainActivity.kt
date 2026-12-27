@@ -138,6 +138,8 @@ class MainActivity : AppCompatActivity() {
                     profileBackupManager = app.profileBackupManager,
                     bubbleNotificationManager = app.bubbleNotificationManager,
                     desktopWindowRegistry = app.desktopWindowRegistry,
+                    meetingRecorderCoordinator = app.meetingRecorderCoordinator,
+                    entityCoordinator = app.entityCoordinator,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,

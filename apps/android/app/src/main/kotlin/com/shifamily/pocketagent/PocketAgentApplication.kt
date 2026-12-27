@@ -26,6 +26,7 @@ import com.shifamily.pocketagent.core.VoiceMemoStagingStore
 import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.meeting.MeetingRecorderCoordinator
 import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
@@ -44,6 +45,7 @@ import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
+import com.shifamily.pocketagent.shortcuts.PocketAgentEntityCoordinator
 import com.shifamily.pocketagent.sync.EncryptedTerminalMacroPersistence
 import com.shifamily.pocketagent.sync.ProfileBackupManager
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
@@ -157,6 +159,12 @@ class PocketAgentApplication : Application() {
     lateinit var desktopWindowRegistry: DesktopWindowRegistry
         private set
 
+    lateinit var meetingRecorderCoordinator: MeetingRecorderCoordinator
+        private set
+
+    lateinit var entityCoordinator: PocketAgentEntityCoordinator
+        private set
+
     override fun onCreate() {
         super.onCreate()
         // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
@@ -217,6 +225,9 @@ class PocketAgentApplication : Application() {
                         if (active != null && ::offlineNotesCoordinator.isInitialized && offlineNotesCoordinator.studyQueue.pendingCount(active.id) > 0) {
                             offlineNotesCoordinator.flushActiveProfileNow(active, isLocked = appLockManager.isLocked)
                         }
+                        if (::meetingRecorderCoordinator.isInitialized) {
+                            meetingRecorderCoordinator.onNetworkReconnected()
+                        }
                     }
                 }
             },
@@ -255,6 +266,19 @@ class PocketAgentApplication : Application() {
         captureQueueCoordinator = CaptureQueueCoordinator(
             context = this,
             serverStore = serverStore,
+            cookieMirror = sessionCookieMirror,
+        )
+        meetingRecorderCoordinator = MeetingRecorderCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
+            cookieMirror = sessionCookieMirror,
+            captureQueueCoordinator = captureQueueCoordinator,
+        )
+        entityCoordinator = PocketAgentEntityCoordinator(
+            context = this,
+            serverStore = serverStore,
+            appLockManager = appLockManager,
             cookieMirror = sessionCookieMirror,
         )
         nativePushCoordinator = NativePushCoordinator(
@@ -332,7 +356,9 @@ class PocketAgentApplication : Application() {
                 .distinctUntilChanged { a, b -> a.isEnabled == b.isEnabled && a.isLocked == b.isLocked }
                 .collect { state ->
                     if (state.isLocked) {
-                        audioFocusManager.releaseAll()
+                        audioFocusManager.releaseAll(
+                            preserveMeetingRecorder = meetingRecorderCoordinator.hasActiveRecording,
+                        )
                         liveUpdateNotificationManager.clearAll()
                         desktopWindowRegistry.redactAllForAppLock()
                         appScope.launch(Dispatchers.IO) {
@@ -340,6 +366,8 @@ class PocketAgentApplication : Application() {
                             File(cacheDir, "quick-capture-camera").deleteRecursively()
                         }
                     }
+                    meetingRecorderCoordinator.onAppLockChanged(state.isLocked)
+                    entityCoordinator.onAppLockChanged(state.isLocked)
                     bubbleNotificationManager.onAppLockChanged(
                         isAppLockEnabled = state.isEnabled,
                         isLocked = state.isLocked,
@@ -370,6 +398,7 @@ class PocketAgentApplication : Application() {
             offlineNotes = offlineNotesCoordinator,
             watchBridge = watchDataLayerBridge,
             bubbleManager = bubbleNotificationManager,
+            entityCoordinator = entityCoordinator,
         )
 
         appScope.launch {
@@ -400,6 +429,9 @@ class PocketAgentApplication : Application() {
                 val deleted = previousProfileIds.any { it !in currentProfileIds }
                 if (switched || deleted) {
                     appLockManager.clearExpectedExternalActivityLease()
+                    if (switched) {
+                        entityCoordinator.onServerSwitched()
+                    }
                 }
                 previousActiveId = snapshot.activeProfileId
                 previousProfileIds = currentProfileIds
@@ -419,6 +451,7 @@ class PocketAgentApplication : Application() {
                     appLockManager.onAppForegrounded()
                     captureQueueCoordinator.onAppForeground()
                     offlineNotesCoordinator.onAppForeground(isLocked = appLockManager.isLocked)
+                    entityCoordinator.refreshForActiveProfile()
                     if (!appLockManager.isLocked) {
                         appScope.launch {
                             widgetCoordinator.refreshNow(force = false)
@@ -446,11 +479,13 @@ class PocketAgentApplication : Application() {
             offlineNotes: OfflineNotesCoordinator? = null,
             watchBridge: WatchDataLayerBridge? = null,
             bubbleManager: BubbleNotificationManager? = null,
+            entityCoordinator: PocketAgentEntityCoordinator? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
                     liveUpdateManager?.clearAll()
                 }
+                entityCoordinator?.onAppLockChanged(effectivelyLocked)
                 bubbleManager?.onAppLockChanged(
                     isAppLockEnabled = lockManager.isEnabled,
                     isLocked = effectivelyLocked,

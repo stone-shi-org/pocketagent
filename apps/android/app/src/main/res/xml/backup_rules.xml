@@ -10,6 +10,7 @@
     <exclude domain="sharedpref" path="pocketagent_mtls_tink_keyset_prefs.xml" />
     <exclude domain="sharedpref" path="pocketagent_profile_sync_tink_keyset_prefs.xml" />
     <exclude domain="sharedpref" path="pocketagent_terminal_macros_tink_keyset_prefs.xml" />
+    <exclude domain="sharedpref" path="pocketagent_meeting_recorder_tink_keyset_prefs.xml" />
     <exclude domain="sharedpref" path="pocketagent_offline_notes_prefs.xml" />
     <exclude domain="sharedpref" path="pocketagent_applock_prefs.xml" />
     <exclude domain="sharedpref" path="pocketagent_appsearch_prefs.xml" />

@@ -49,6 +49,12 @@ enum class NotificationChannelSpec(
         displayName = "Floating Bubbles",
         description = "Opt-in floating approval and Pocket Agent chat bubbles over other apps",
         importance = NotificationChannelImportance.HIGH,
+    ),
+    MEETING_RECORDER(
+        channelId = "pocketagent_meeting_recorder",
+        displayName = "Meeting Recorder",
+        description = "Ongoing background audio recording status with Pause, Resume, and Stop controls",
+        importance = NotificationChannelImportance.LOW,
     );
 
     val highImportance: Boolean

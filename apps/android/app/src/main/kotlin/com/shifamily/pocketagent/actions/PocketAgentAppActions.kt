@@ -263,13 +263,20 @@ object PocketAgentAppActions {
         return try {
             when (request) {
                 is HeadlessActionRequest.CheckStatus -> {
+                    val resolvedHost = if (request.hostId == null && !request.hostDisplayName.isNullOrBlank()) {
+                        app.entityCoordinator.queryEngine.matchingHosts(request.hostDisplayName!!).firstOrNull()
+                    } else {
+                        null
+                    }
+                    val targetHostId = request.hostId ?: resolvedHost?.id
+                    val targetHostName = request.hostDisplayName ?: resolvedHost?.displayName
                     val summary = client.checkStatus(
                         profile = activeProfile,
-                        hostId = request.hostId,
-                        hostDisplayName = request.hostDisplayName,
+                        hostId = targetHostId,
+                        hostDisplayName = targetHostName,
                     )
-                    val dialog = if (!request.hostDisplayName.isNullOrBlank()) {
-                        "${request.hostDisplayName}: ${summary.spokenSummary}"
+                    val dialog = if (!targetHostName.isNullOrBlank()) {
+                        "$targetHostName: ${summary.spokenSummary}"
                     } else {
                         summary.spokenSummary
                     }
@@ -282,13 +289,23 @@ object PocketAgentAppActions {
                 }
 
                 is HeadlessActionRequest.Capture -> {
+                    val resolvedHost = if (request.hostId == null && !request.hostName.isNullOrBlank()) {
+                        app.entityCoordinator.queryEngine.matchingHosts(request.hostName!!).firstOrNull()
+                    } else {
+                        null
+                    }
+                    val resolvedVault = if (request.vaultId == null && !request.vaultName.isNullOrBlank()) {
+                        app.entityCoordinator.queryEngine.matchingVaults(request.vaultName!!).firstOrNull()
+                    } else {
+                        null
+                    }
                     val result = client.capture(
                         profile = activeProfile,
                         text = request.text,
                         urlString = request.urlString,
                         destination = request.destination,
-                        hostId = request.hostId,
-                        vaultId = request.vaultId,
+                        hostId = request.hostId ?: resolvedHost?.id ?: resolvedVault?.hostId,
+                        vaultId = request.vaultId ?: resolvedVault?.vaultId,
                     )
                     when (result) {
                         is HeadlessCaptureResult.Sent -> HeadlessActionOutcome(
@@ -313,12 +330,22 @@ object PocketAgentAppActions {
                 }
 
                 is HeadlessActionRequest.AskPocketAgent -> {
+                    val resolvedHost = if (request.hostId == null && !request.hostName.isNullOrBlank()) {
+                        app.entityCoordinator.queryEngine.matchingHosts(request.hostName!!).firstOrNull()
+                    } else {
+                        null
+                    }
+                    val resolvedBot = if (request.workspaceId == null && !request.agentName.isNullOrBlank()) {
+                        app.entityCoordinator.queryEngine.matchingBots(request.agentName!!).firstOrNull()
+                    } else {
+                        null
+                    }
                     val answer = client.askPocketAgent(
                         profile = activeProfile,
                         prompt = request.prompt,
-                        agentName = request.agentName,
-                        workspaceId = request.workspaceId,
-                        hostId = request.hostId,
+                        agentName = request.agentName ?: resolvedBot?.displayName,
+                        workspaceId = request.workspaceId ?: resolvedBot?.workspaceId,
+                        hostId = request.hostId ?: resolvedHost?.id ?: resolvedBot?.hostId,
                     )
                     HeadlessActionOutcome(
                         ok = true,

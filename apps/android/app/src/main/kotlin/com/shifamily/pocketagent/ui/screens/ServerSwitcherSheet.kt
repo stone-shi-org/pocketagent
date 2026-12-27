@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -119,6 +120,9 @@ fun ServerSwitcherSheet(
     onOpenBubbleSettings: (() -> Unit)? = null,
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenCommandPalette: (() -> Unit)? = null,
+    onOpenMeetingRecorder: (() -> Unit)? = null,
+    meetingRecorderActive: Boolean = false,
+    meetingRecorderPendingCount: Int = 0,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onOpenDiagnostics: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
@@ -211,6 +215,28 @@ fun ServerSwitcherSheet(
                                 onClick = {
                                     onOpenNewWindow()
                                     onDismiss()
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenMeetingRecorder != null) {
+                            val meetingLabel = when {
+                                meetingRecorderActive -> "Meeting Recorder · Recording"
+                                meetingRecorderPendingCount > 0 ->
+                                    "Meeting Recorder ($meetingRecorderPendingCount pending)"
+                                else -> "Meeting Recorder"
+                            }
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Mic,
+                                label = meetingLabel,
+                                tint = if (meetingRecorderActive) PocketColors.Danger else PocketColors.Text,
+                                enabled = AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.meetingRecorderButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenMeetingRecorder()
+                                    }
                                 },
                             )
                             HorizontalDivider(color = PocketColors.Border)

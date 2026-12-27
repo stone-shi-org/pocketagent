@@ -144,13 +144,23 @@ class AudioFocusLeaseTracker {
         transition(wasActive, totalActiveLeasesLocked() > 0)
     }
 
-    /** Releases every active lease immediately (called on App Lock or global teardown). */
-    fun releaseAll(): AudioFocusTransition = synchronized(lock) {
+    /**
+     * Releases every active lease immediately (called on App Lock or global teardown).
+     *
+     * When [preserveMeetingRecorder] is `true`, an already-running [AudioMicOwnerKind.MEETING_RECORDER]
+     * foreground recording lease is preserved safely across App Lock while web voice, voice memo,
+     * and on-device dictation leases are still cleared immediately (`PA-389`).
+     */
+    fun releaseAll(preserveMeetingRecorder: Boolean = false): AudioFocusTransition = synchronized(lock) {
         val wasActive = totalActiveLeasesLocked() > 0
         webVoiceInstances.clear()
         refCountedLeases.clear()
-        micOwnership = micOwnership.releaseAll()
-        transition(wasActive, false)
+        val keepMeetingLease = preserveMeetingRecorder &&
+            micOwnership.activeLease?.kind == AudioMicOwnerKind.MEETING_RECORDER
+        if (!keepMeetingLease) {
+            micOwnership = micOwnership.releaseAll()
+        }
+        transition(wasActive, totalActiveLeasesLocked() > 0)
     }
 
     private fun totalActiveLeasesLocked(): Int {

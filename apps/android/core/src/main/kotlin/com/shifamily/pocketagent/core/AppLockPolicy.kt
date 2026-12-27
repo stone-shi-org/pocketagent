@@ -773,4 +773,39 @@ object AppLockPolicy {
      */
     fun allowsDesktopWindowCreation(isLocked: Boolean): Boolean =
         allows(AppLockGatedEvent.WINDOW_CREATION, isLocked = isLocked)
+
+    /**
+     * Meeting & Lecture Recorder UI (`PA-389`) is strictly hidden and denied (including export
+     * and session management) while App Lock is active.
+     */
+    fun allowsMeetingRecorderPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Starting or resuming a Meeting & Lecture recording (`PA-389`) requires both modal
+     * presentation and media capture permissions and is strictly denied while App Lock is active.
+     */
+    fun allowsMeetingRecordingStart(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked) &&
+            allows(AppLockGatedEvent.MEDIA_CAPTURE, isLocked = isLocked)
+
+    /**
+     * An ALREADY-RUNNING ForegroundService meeting recording may continue writing bounded
+     * chunks safely in the background while App Lock is active without exposing UI or
+     * transcripts (`PA-389`).
+     */
+    fun allowsMeetingRecordingContinuationWhileLocked(hasActiveSession: Boolean): Boolean =
+        hasActiveSession
+
+    /**
+     * Transcoding, uploading, Notes ingest, and follow-up agent triggers for pending meeting
+     * recordings (`PA-389`) are strictly refused while App Lock is active.
+     */
+    fun allowsMeetingRecordingUpload(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Dynamic entity lookups (Hosts, Pocket Agents, Notes Vaults) for App Shortcuts & App
+     * Actions (`PA-389`) are strictly refused while App Lock is active.
+     */
+    fun allowsEntityQuery(isLocked: Boolean): Boolean = !isLocked
 }

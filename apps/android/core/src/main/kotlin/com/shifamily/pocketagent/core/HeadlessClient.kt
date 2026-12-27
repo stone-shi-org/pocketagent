@@ -1123,6 +1123,8 @@ sealed class HeadlessActionRequest {
         val destination: HeadlessCaptureDestination,
         val hostId: String?,
         val vaultId: String?,
+        val vaultName: String? = null,
+        val hostName: String? = null,
     ) : HeadlessActionRequest()
 
     data class CheckStatus(
@@ -1135,6 +1137,7 @@ sealed class HeadlessActionRequest {
         val agentName: String?,
         val workspaceId: String?,
         val hostId: String?,
+        val hostName: String? = null,
     ) : HeadlessActionRequest()
 
     data class OpenQuickCapture(
@@ -1165,6 +1168,7 @@ object HeadlessActionRequestValidator {
     const val EXTRA_HOST_ID = "host_id"
     const val EXTRA_HOST_NAME = "host_name"
     const val EXTRA_VAULT_ID = "vault_id"
+    const val EXTRA_VAULT_NAME = "vault_name"
 
     val FORBIDDEN_EXTRA_KEYS: Set<String> = setOf(
         "command",
@@ -1235,6 +1239,8 @@ object HeadlessActionRequestValidator {
                     .take(SharePayloadExtractor.MAX_TEXT_LENGTH)
                 val url = extras[EXTRA_URL]?.trim()?.ifEmpty { null }
                 val vaultId = HeadlessRequestBuilder.sanitizeId(extras[EXTRA_VAULT_ID] ?: extras["vaultId"])
+                val vaultName = (extras[EXTRA_VAULT_NAME] ?: extras["vaultName"])?.trim()?.take(120)?.ifEmpty { null }
+                val hostName = (extras[EXTRA_HOST_NAME] ?: extras["hostName"])?.trim()?.take(80)?.ifEmpty { null }
                 if (text.isEmpty() && url == null) {
                     return HeadlessActionValidationResult.Rejected("Provide text or a URL to capture.")
                 }
@@ -1245,6 +1251,8 @@ object HeadlessActionRequestValidator {
                         destination = destination,
                         hostId = hostId,
                         vaultId = vaultId,
+                        vaultName = vaultName,
+                        hostName = hostName,
                     ),
                 )
             }
@@ -1257,12 +1265,14 @@ object HeadlessActionRequestValidator {
                 }
                 val agentName = (extras[EXTRA_AGENT_NAME] ?: extras["agentName"])?.trim()?.take(80)?.ifEmpty { null }
                 val workspaceId = HeadlessRequestBuilder.sanitizeId(extras[EXTRA_WORKSPACE_ID] ?: extras["workspaceId"])
+                val hostName = (extras[EXTRA_HOST_NAME] ?: extras["hostName"])?.trim()?.take(80)?.ifEmpty { null }
                 HeadlessActionValidationResult.Valid(
                     HeadlessActionRequest.AskPocketAgent(
                         prompt = prompt,
                         agentName = agentName,
                         workspaceId = workspaceId,
                         hostId = hostId,
+                        hostName = hostName,
                     ),
                 )
             }
