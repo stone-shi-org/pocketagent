@@ -108,7 +108,13 @@ fun InAppWebSheet(
     keepAwakeManager: KeepAwakeManager? = null,
     supportsNativeInk: Boolean = false,
     isLockedProvider: () -> Boolean,
-    onDownloadRequest: (url: String, userAgent: String, contentDisposition: String, mimeType: String) -> Unit,
+    onDownloadRequest: (
+        url: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimeType: String,
+        sourceController: PocketWebViewController?,
+    ) -> Unit,
     onBridgeMessage: (BridgeMessage) -> Unit,
     onOpenVoiceMode: (VoiceModeOpenRequest) -> Unit = {},
     onAnnounceStatusCue: (SpokenCueRequest) -> Unit = {},
@@ -324,7 +330,9 @@ fun InAppWebSheet(
             },
             onDeepLink = onDeepLink,
             onNewWindowUrl = { _ -> },
-            onDownloadRequest = onDownloadRequest,
+            onDownloadRequest = { url, userAgent, disposition, mime ->
+                onDownloadRequest(url, userAgent, disposition, mime, sheetControllerRef)
+            },
             onVisitedUrl = { _, _ -> },
         )
     }

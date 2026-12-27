@@ -241,4 +241,115 @@ class HardwareKeyCatalogTest {
             ).isEmpty(),
         )
     }
+
+    @Test
+    fun ctrlCDZLAreNotConsumedOutsideTerminalAndAreMatchedOnlyWhenTerminalFocused() {
+        val terminalChords = listOf(
+            Triple("c", "\u0003", "KeyC"),
+            Triple("d", "\u0004", "KeyD"),
+            Triple("z", "\u001a", "KeyZ"),
+            Triple("l", "\u000c", "KeyL"),
+        )
+
+        for ((ch, seq, code) in terminalChords) {
+            val ctrlEvent = HardwareKeyEventInput(HardwareKeyInput.Character(ch), ctrlPressed = true)
+            val metaEvent = HardwareKeyEventInput(HardwareKeyInput.Character(ch), metaPressed = true)
+
+            // Unfocused (transcript / prompt input / notes): MUST NOT be consumed so browser copy/undo/defaults work.
+            assertNull(
+                "Ctrl+${ch.uppercase()} must NOT be consumed when terminal is unfocused",
+                HardwareKeyCatalog.match(
+                    ctrlEvent,
+                    supportsMultiWindow = true,
+                    isTerminalFocused = false,
+                    isLocked = false,
+                    isAppLockEnabled = true,
+                ),
+            )
+            assertNull(
+                "Meta+${ch.uppercase()} must never be consumed",
+                HardwareKeyCatalog.match(
+                    metaEvent,
+                    supportsMultiWindow = true,
+                    isTerminalFocused = false,
+                ),
+            )
+            assertNull(
+                "Meta+${ch.uppercase()} must never be consumed even in terminal",
+                HardwareKeyCatalog.match(
+                    metaEvent,
+                    supportsMultiWindow = true,
+                    isTerminalFocused = true,
+                ),
+            )
+
+            // Focused (xterm terminal): MUST match and forward control byte.
+            val matched = HardwareKeyCatalog.match(
+                ctrlEvent,
+                supportsMultiWindow = false,
+                isTerminalFocused = true,
+                isLocked = false,
+                isAppLockEnabled = true,
+            )
+            assertNotNull("Ctrl+${ch.uppercase()} must match when terminal is focused", matched)
+            assertTrue(matched!!.terminalFocusedOnly)
+            assertEquals(
+                HardwareKeyAction.ForwardToWeb(
+                    NativeKeyEventPayload(key = ch, code = code, ctrlKey = true, sequence = seq),
+                ),
+                matched.action,
+            )
+
+            // App Lock still blocks even when terminal is focused.
+            assertNull(
+                "Ctrl+${ch.uppercase()} must be blocked while locked",
+                HardwareKeyCatalog.match(
+                    ctrlEvent,
+                    supportsMultiWindow = true,
+                    isTerminalFocused = true,
+                    isLocked = true,
+                    isAppLockEnabled = true,
+                ),
+            )
+        }
+
+        // Non-terminal chords continue matching unchanged when terminal is unfocused.
+        assertEquals(
+            HardwareKeyAction.ForwardToWeb(NativeKeyEventPayload(key = "Escape", code = "Escape", sequence = "\u001b")),
+            HardwareKeyCatalog.match(HardwareKeyEventInput(HardwareKeyInput.Escape), supportsMultiWindow = false, isTerminalFocused = false)?.action,
+        )
+        assertEquals(
+            HardwareKeyAction.OpenCommandPalette,
+            HardwareKeyCatalog.match(HardwareKeyEventInput(HardwareKeyInput.Character("k"), ctrlPressed = true), supportsMultiWindow = false, isTerminalFocused = false)?.action,
+        )
+        assertEquals(
+            HardwareKeyAction.Reload,
+            HardwareKeyCatalog.match(HardwareKeyEventInput(HardwareKeyInput.Character("r"), ctrlPressed = true), supportsMultiWindow = false, isTerminalFocused = false)?.action,
+        )
+        assertEquals(
+            HardwareKeyAction.OpenServerSwitcher,
+            HardwareKeyCatalog.match(HardwareKeyEventInput(HardwareKeyInput.Character("s"), ctrlPressed = true, shiftPressed = true), supportsMultiWindow = false, isTerminalFocused = false)?.action,
+        )
+        assertEquals(
+            HardwareKeyAction.NavigateBack,
+            HardwareKeyCatalog.match(HardwareKeyEventInput(HardwareKeyInput.Character("["), ctrlPressed = true), supportsMultiWindow = false, isTerminalFocused = false)?.action,
+        )
+        assertEquals(
+            HardwareKeyAction.NewWindow,
+            HardwareKeyCatalog.match(HardwareKeyEventInput(HardwareKeyInput.Character("n"), ctrlPressed = true), supportsMultiWindow = true, isTerminalFocused = false)?.action,
+        )
+        assertEquals(
+            HardwareKeyAction.ToggleShortcutHud,
+            HardwareKeyCatalog.match(HardwareKeyEventInput(HardwareKeyInput.Character("/"), ctrlPressed = true), supportsMultiWindow = true, isTerminalFocused = false)?.action,
+        )
+        assertEquals(
+            HardwareKeyAction.LockApp,
+            HardwareKeyCatalog.match(
+                HardwareKeyEventInput(HardwareKeyInput.Character("l"), ctrlPressed = true, shiftPressed = true),
+                supportsMultiWindow = true,
+                isTerminalFocused = false,
+                isAppLockEnabled = true,
+            )?.action,
+        )
+    }
 }

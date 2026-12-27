@@ -55,6 +55,8 @@ import com.shifamily.pocketagent.core.AppSearchResyncEventPayload
 import com.shifamily.pocketagent.core.AppSearchResyncReason
 import com.shifamily.pocketagent.core.AssetPrefetcher
 import com.shifamily.pocketagent.core.AttentionInboxWebEventPayload
+import com.shifamily.pocketagent.core.BlobTransferAssembler
+import com.shifamily.pocketagent.core.BlobTransferStep
 import com.shifamily.pocketagent.core.BridgeBootstrapConfig
 import com.shifamily.pocketagent.core.BridgeCapabilities
 import com.shifamily.pocketagent.core.BridgeDecodeResult
@@ -67,10 +69,13 @@ import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
+import com.shifamily.pocketagent.core.DownloadRequestValidator
+import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.DropPayloadValidator
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
+import com.shifamily.pocketagent.core.InPageDownloadFailureReason
 import com.shifamily.pocketagent.core.LiveTextScanCancelReason
 import com.shifamily.pocketagent.core.LiveTextScanResultPayload
 import com.shifamily.pocketagent.core.LocalNetworkClassifier
@@ -108,6 +113,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.net.URI
+import java.util.UUID
 
 @Stable
 class WebShellState {
@@ -179,6 +185,8 @@ class PocketWebViewController(
     private var activeSupportsNativeInk: Boolean = false
     private var scriptHandler: ScriptHandler? = null
     private var webMessageListenerRegistered: Boolean = false
+    private var blobMessageListenerRegistered: Boolean = false
+    private var activeBlobTransfer: ActiveBlobTransfer? = null
     private var installedBridgeProfileId: String? = null
     private var installedBridgeOrigin: String? = null
     private var lastLoadedProfileId: String? = null
@@ -383,6 +391,8 @@ class PocketWebViewController(
             if (profileChanged) {
                 cancelInitialPaintTimers()
                 cancelActiveTerminalPinch()
+                cancelActiveBlobTransfer(notifyError = false)
+                clearPendingNavigateUnlessFor(profile.id)
                 pendingNetworkChange = null
                 shellState.hasLoadedOnce = false
                 shellState.hasFinishedInitialPaint = false
@@ -578,7 +588,8 @@ class PocketWebViewController(
         if (isDestroyed || isLockedProvider()) return false
         val guard = activeOriginGuard
         val currentUrl = webView.url
-        if (!shellState.hasLoadedOnce || guard == null || currentUrl == null) {
+        val isTargetProfileBound = expectedProfileId == null || expectedProfileId == activeProfile?.id
+        if (!shellState.hasLoadedOnce || !isTargetProfileBound || guard == null || currentUrl == null) {
             pendingNavigateRequest = PendingNavigateRequest(
                 expectedProfileId = expectedProfileId ?: activeProfile?.id,
                 route = route,
@@ -619,6 +630,17 @@ class PocketWebViewController(
 
     fun clearPendingNavigate() {
         pendingNavigateRequest = null
+    }
+
+    /**
+     * Clears any buffered navigation unless it was explicitly queued for [profileId]
+     * (e.g. a cross-server notification tap or Spotlight target switching to [profileId]).
+     */
+    fun clearPendingNavigateUnlessFor(profileId: String?) {
+        val pending = pendingNavigateRequest ?: return
+        if (profileId == null || pending.expectedProfileId != profileId) {
+            pendingNavigateRequest = null
+        }
     }
 
     fun flushPendingNavigateIfNeeded(): Boolean {
@@ -1233,6 +1255,7 @@ class PocketWebViewController(
         if (locked) {
             shellState.isTerminalFocused = false
             pendingNavigateRequest = null
+            cancelActiveBlobTransfer(notifyError = false)
             cancelActiveTerminalPinch()
             completePendingFileChooser(null)
             cancelPendingWebPermissionRequest()
@@ -1261,6 +1284,7 @@ class PocketWebViewController(
         cancelPendingWebPermissionRequest()
         cancelInitialPaintTimers()
         cancelActiveTerminalPinch()
+        cancelActiveBlobTransfer(notifyError = false)
         pendingNetworkChange = null
         pendingNavigateRequest = null
         flushCookies()
@@ -1271,6 +1295,198 @@ class PocketWebViewController(
         webView.setDownloadListener(null)
         webView.stopLoading()
         webView.destroy()
+    }
+
+    /**
+     * Fetches a validated same-origin `blob:` URL in-page over the origin-scoped
+     * [BLOB_DOWNLOAD_CHANNEL_NAME] `WebMessageListener`, streaming bounded chunks through
+     * [BlobTransferAssembler]. Strictly refused while locked, destroyed, or off-origin.
+     */
+    fun fetchSameOriginBlob(
+        blobUrl: String,
+        contentDisposition: String?,
+        mimeType: String?,
+        onStarted: (filename: String) -> Unit,
+        onCompleted: (bytes: ByteArray, filename: String, mimeType: String) -> Unit,
+        onFailed: (InPageDownloadFailureReason) -> Unit,
+    ) {
+        if (isDestroyed || isLockedProvider()) return
+        val guard = activeOriginGuard
+        val currentUrl = webView.url
+        val validation = DownloadRequestValidator.validate(
+            urlString = blobUrl,
+            originGuard = guard,
+            isLocked = isLockedProvider(),
+            pageUrl = currentUrl,
+        )
+        if (validation !is DownloadValidationResult.AllowedSameOriginBlob || guard == null) {
+            val reason = when (validation) {
+                DownloadValidationResult.OffOriginPageDenied -> InPageDownloadFailureReason.OFF_ORIGIN
+                DownloadValidationResult.InvalidUrl -> InPageDownloadFailureReason.INVALID_URL
+                else -> InPageDownloadFailureReason.FETCH_FAILED
+            }
+            onFailed(reason)
+            return
+        }
+        if (!blobMessageListenerRegistered) {
+            onFailed(InPageDownloadFailureReason.FETCH_FAILED)
+            return
+        }
+
+        cancelActiveBlobTransfer(notifyError = false)
+        val requestId = UUID.randomUUID().toString()
+        val assembler = BlobTransferAssembler(
+            expectedRequestId = requestId,
+            maxBytes = DownloadRequestValidator.MAX_IN_PAGE_DOWNLOAD_BYTES,
+            fallbackContentDisposition = contentDisposition,
+            fallbackMimeType = mimeType,
+        )
+        val timeoutRunnable = Runnable {
+            val current = activeBlobTransfer
+            if (current != null && current.requestId == requestId) {
+                activeBlobTransfer = null
+                if (!isDestroyed && !isLockedProvider()) {
+                    current.onFailed(InPageDownloadFailureReason.TIMEOUT)
+                }
+            }
+        }
+        activeBlobTransfer = ActiveBlobTransfer(
+            requestId = requestId,
+            assembler = assembler,
+            timeoutRunnable = timeoutRunnable,
+            onStarted = onStarted,
+            onCompleted = onCompleted,
+            onFailed = onFailed,
+        )
+        mainHandler.postDelayed(timeoutRunnable, BLOB_DOWNLOAD_TIMEOUT_MS)
+
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val reqIdJson = Json.encodeToString(requestId)
+        val blobUrlJson = Json.encodeToString(validation.blobUrl)
+        val maxBytes = DownloadRequestValidator.MAX_IN_PAGE_DOWNLOAD_BYTES
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top || window.location.origin !== $expectedOrigin) return;
+                var ch = window.$BLOB_DOWNLOAD_CHANNEL_NAME;
+                if (!ch || typeof ch.postMessage !== 'function') return;
+                var reqId = $reqIdJson;
+                var blobUrl = $blobUrlJson;
+                var maxBytes = $maxBytes;
+                var helper = window.__paAndroidDownloadHelper;
+                var meta = helper && typeof helper.consumeBlob === 'function'
+                  ? helper.consumeBlob(blobUrl)
+                  : { filename: null, release: function() {} };
+                function send(obj) {
+                  try { ch.postMessage(JSON.stringify(obj)); } catch (_) {}
+                }
+                function bytesToBase64(bytes) {
+                  var parts = [];
+                  var step = 32768;
+                  for (var i = 0; i < bytes.length; i += step) {
+                    var sub = bytes.subarray(i, Math.min(i + step, bytes.length));
+                    parts.push(String.fromCharCode.apply(null, sub));
+                  }
+                  return btoa(parts.join(''));
+                }
+                (async function() {
+                  try {
+                    var resp = await fetch(blobUrl);
+                    if (!resp || !resp.ok) {
+                      send({ requestId: reqId, type: 'error', reason: 'fetch_failed' });
+                      return;
+                    }
+                    var blob = await resp.blob();
+                    if (blob.size > maxBytes) {
+                      send({ requestId: reqId, type: 'error', reason: 'too_large' });
+                      return;
+                    }
+                    var ab = await blob.arrayBuffer();
+                    if (ab.byteLength > maxBytes) {
+                      send({ requestId: reqId, type: 'error', reason: 'too_large' });
+                      return;
+                    }
+                    var bytes = new Uint8Array(ab);
+                    send({
+                      requestId: reqId,
+                      type: 'start',
+                      totalBytes: bytes.byteLength,
+                      mimeType: blob.type || '',
+                      filename: (meta && typeof meta.filename === 'string') ? meta.filename : ''
+                    });
+                    var chunkSize = 262144;
+                    var idx = 0;
+                    for (var off = 0; off < bytes.byteLength; off += chunkSize) {
+                      var slice = bytes.subarray(off, Math.min(off + chunkSize, bytes.byteLength));
+                      send({
+                        requestId: reqId,
+                        type: 'chunk',
+                        index: idx,
+                        dataBase64: bytesToBase64(slice)
+                      });
+                      idx += 1;
+                    }
+                    send({ requestId: reqId, type: 'end' });
+                  } catch (_) {
+                    send({ requestId: reqId, type: 'error', reason: 'fetch_failed' });
+                  } finally {
+                    try { if (meta && typeof meta.release === 'function') meta.release(); } catch (_) {}
+                  }
+                })();
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    /**
+     * Reads any `<a download="...">` filename captured by `BridgeScript.js` for a `data:`
+     * download click on the allowed main frame, then invokes [callback] with the optional name.
+     */
+    fun peekDataDownloadFilename(dataUrl: String, callback: (String?) -> Unit) {
+        if (isDestroyed || isLockedProvider()) {
+            callback(null)
+            return
+        }
+        val guard = activeOriginGuard
+        val currentUrl = webView.url
+        if (guard == null || currentUrl == null || !guard.isAllowed(currentUrl, isMainFrame = true)) {
+            callback(null)
+            return
+        }
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val prefixJson = Json.encodeToString(dataUrl.take(128))
+        val length = dataUrl.length
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top || window.location.origin !== $expectedOrigin) return null;
+                var helper = window.__paAndroidDownloadHelper;
+                if (!helper || typeof helper.consumeDataFilename !== 'function') return null;
+                return helper.consumeDataFilename($prefixJson, $length);
+              } catch (_) {
+                return null;
+              }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { rawJson ->
+            if (isDestroyed || isLockedProvider()) return@evaluateJavascript
+            val name = try {
+                if (rawJson.isNullOrBlank() || rawJson == "null") null else Json.decodeFromString<String>(rawJson)
+            } catch (_: Exception) {
+                null
+            }
+            callback(name?.takeIf { it.isNotBlank() })
+        }
+    }
+
+    private fun cancelActiveBlobTransfer(notifyError: Boolean) {
+        val current = activeBlobTransfer ?: return
+        activeBlobTransfer = null
+        mainHandler.removeCallbacks(current.timeoutRunnable)
+        if (notifyError && !isDestroyed && !isLockedProvider()) {
+            current.onFailed(InPageDownloadFailureReason.FETCH_FAILED)
+        }
     }
 
     private fun completePendingFileChooser(uris: Array<Uri>?) {
@@ -1413,6 +1629,7 @@ class PocketWebViewController(
     }
 
     private fun removeOriginScopedBridge() {
+        cancelActiveBlobTransfer(notifyError = false)
         try {
             scriptHandler?.remove()
         } catch (_: Exception) {
@@ -1425,7 +1642,14 @@ class PocketWebViewController(
             } catch (_: Exception) {
             }
         }
+        if (blobMessageListenerRegistered && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            try {
+                WebViewCompat.removeWebMessageListener(webView, BLOB_DOWNLOAD_CHANNEL_NAME)
+            } catch (_: Exception) {
+            }
+        }
         webMessageListenerRegistered = false
+        blobMessageListenerRegistered = false
         installedBridgeProfileId = null
         installedBridgeOrigin = null
     }
@@ -1572,6 +1796,44 @@ class PocketWebViewController(
                 }
             }
             webMessageListenerRegistered = true
+
+            WebViewCompat.addWebMessageListener(
+                webView,
+                BLOB_DOWNLOAD_CHANNEL_NAME,
+                allowedOrigins,
+            ) { view: WebView, message: WebMessageCompat, sourceOrigin: Uri, isMainFrame: Boolean, _ ->
+                if (isDestroyed || isLockedProvider() || !isMainFrame) return@addWebMessageListener
+                val guard = activeOriginGuard ?: return@addWebMessageListener
+                if (!guard.isAllowed(sourceOrigin.toString(), isMainFrame = true)) return@addWebMessageListener
+                val liveUrl = view.url ?: return@addWebMessageListener
+                if (!guard.isAllowed(liveUrl, isMainFrame = true)) return@addWebMessageListener
+                val transfer = activeBlobTransfer ?: return@addWebMessageListener
+
+                when (val step = transfer.assembler.acceptMessage(message.data)) {
+                    BlobTransferStep.Ignored -> Unit
+                    BlobTransferStep.Continue -> Unit
+                    is BlobTransferStep.Started -> {
+                        transfer.onStarted(step.filename)
+                    }
+
+                    is BlobTransferStep.Completed -> {
+                        if (activeBlobTransfer === transfer) {
+                            activeBlobTransfer = null
+                            mainHandler.removeCallbacks(transfer.timeoutRunnable)
+                            transfer.onCompleted(step.bytes, step.filename, step.mimeType)
+                        }
+                    }
+
+                    is BlobTransferStep.Failed -> {
+                        if (activeBlobTransfer === transfer) {
+                            activeBlobTransfer = null
+                            mainHandler.removeCallbacks(transfer.timeoutRunnable)
+                            transfer.onFailed(step.reason)
+                        }
+                    }
+                }
+            }
+            blobMessageListenerRegistered = true
         }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -1668,6 +1930,7 @@ class PocketWebViewController(
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
             cancelActiveTerminalPinch()
+            cancelActiveBlobTransfer(notifyError = false)
             shellState.isLoading = true
             shellState.currentUrl = url
             shellState.canGoBack = view.canGoBack()
@@ -2094,9 +2357,20 @@ class PocketWebViewController(
         val notificationTag: String?,
     )
 
+    private class ActiveBlobTransfer(
+        val requestId: String,
+        val assembler: BlobTransferAssembler,
+        val timeoutRunnable: Runnable,
+        val onStarted: (filename: String) -> Unit,
+        val onCompleted: (bytes: ByteArray, filename: String, mimeType: String) -> Unit,
+        val onFailed: (InPageDownloadFailureReason) -> Unit,
+    )
+
     companion object {
         const val BRIDGE_CHANNEL_NAME = "__pocketAgentAndroidChannel"
+        const val BLOB_DOWNLOAD_CHANNEL_NAME = "__pocketAgentAndroidBlobChannel"
         private const val BRIDGE_ASSET_NAME = "BridgeScript.js"
+        private const val BLOB_DOWNLOAD_TIMEOUT_MS = 30_000L
         private const val TEMP_WINDOW_CLEANUP_TIMEOUT_MS = 5_000L
         private const val INITIAL_PAINT_FALLBACK_TIMEOUT_MS = 6_000L
         private const val INITIAL_PAINT_REVEAL_CEILING_MS = 220L

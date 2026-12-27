@@ -103,7 +103,9 @@ data class HardwareKeyEventInput(
  * Pure JVM source of truth for PocketAgent's closed Android hardware keyboard shortcut catalog.
  *
  * Covers:
- * - Session / Terminal: `Esc`, `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+L`, `Ctrl+R` (history search when terminal focused)
+ * - Session / Terminal: `Esc`, and `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+L`, `Ctrl+R` (strictly
+ *   when a terminal / xterm is focused so browser copy/undo/defaults keep working in transcripts
+ *   and prompt inputs)
  * - Navigation: `Ctrl+K` (Quick Search / Command, or terminal clear fallback), `Ctrl+R` (Reload when not in terminal; `Meta+R` always),
  *   `Ctrl+Shift+S` (Server Switcher), `Ctrl+[` (Back with web fallback)
  * - Window (tablet / unfolded foldable): `Ctrl+N` (New adjacent window)
@@ -236,6 +238,8 @@ object HardwareKeyCatalog {
                     sequence = "\u0003",
                 ),
             ),
+            terminalFocusedOnly = true,
+            contextNote = "Terminal focused",
         ),
         HardwareKeyCommandSpec(
             id = "ctrl-d",
@@ -251,6 +255,8 @@ object HardwareKeyCatalog {
                     sequence = "\u0004",
                 ),
             ),
+            terminalFocusedOnly = true,
+            contextNote = "Terminal focused",
         ),
         HardwareKeyCommandSpec(
             id = "ctrl-z",
@@ -266,6 +272,8 @@ object HardwareKeyCatalog {
                     sequence = "\u001a",
                 ),
             ),
+            terminalFocusedOnly = true,
+            contextNote = "Terminal focused",
         ),
         HardwareKeyCommandSpec(
             id = "ctrl-l",
@@ -281,6 +289,8 @@ object HardwareKeyCatalog {
                     sequence = "\u000c",
                 ),
             ),
+            terminalFocusedOnly = true,
+            contextNote = "Terminal focused",
         ),
         HardwareKeyCommandSpec(
             id = "ctrl-r-history",
@@ -423,12 +433,12 @@ object HardwareKeyCatalog {
 
             is HardwareKeyInput.Character -> when (input.value.lowercase()) {
                 "/" -> if (primaryOnly || primaryShift) specsById["ctrl-slash"] else null
-                "c" -> if (ctrlOnly) specsById["ctrl-c"] else null
-                "d" -> if (ctrlOnly) specsById["ctrl-d"] else null
-                "z" -> if (ctrlOnly) specsById["ctrl-z"] else null
+                "c" -> if (ctrlOnly && isTerminalFocused) specsById["ctrl-c"] else null
+                "d" -> if (ctrlOnly && isTerminalFocused) specsById["ctrl-d"] else null
+                "z" -> if (ctrlOnly && isTerminalFocused) specsById["ctrl-z"] else null
                 "l" -> when {
                     primaryShift && isAppLockEnabled -> specsById["ctrl-shift-l"]
-                    ctrlOnly -> specsById["ctrl-l"]
+                    ctrlOnly && isTerminalFocused -> specsById["ctrl-l"]
                     else -> null
                 }
                 "r" -> when {

@@ -411,6 +411,8 @@
       ? config.serverId
       : null;
 
+  let lastReportedTerminalFocused = false;
+
   const bridgeObj = {
     appVersion: typeof config.appVersion === 'string' ? config.appVersion : '0.1.0',
     serverId: configuredServerId,
@@ -444,7 +446,9 @@
     },
     setTerminalFocused: function setTerminalFocused(focused) {
       if (!isOnAllowedMainFrame()) return;
-      post({ type: 'setTerminalFocused', focused: Boolean(focused) });
+      const next = Boolean(focused);
+      lastReportedTerminalFocused = next;
+      post({ type: 'setTerminalFocused', focused: next });
     },
     openServerSwitcher: function openServerSwitcher() {
       if (!isOnAllowedMainFrame()) return;
@@ -1264,6 +1268,247 @@
     configurable: false,
   });
   const bridge = Object.freeze(bridgeObj);
+
+  // PA-369 review fix: Origin-scoped DOM focus probe for xterm terminal focus so hardware
+  // `Ctrl+C/D/Z/L` chords are intercepted ONLY while a terminal is actually focused (preserving
+  // browser copy/undo in transcripts, notes, and prompt boxes). Runs strictly inside the Android
+  // WebView on the allowed main frame; strict no-op in regular browsers.
+  function isXtermFocusElement(el) {
+    try {
+      if (!el || typeof el !== 'object') return false;
+      if (el.classList && typeof el.classList.contains === 'function') {
+        if (el.classList.contains('xterm-helper-textarea')) return true;
+      }
+      if (typeof el.closest === 'function') {
+        if (el.closest('[role="dialog"]')) return false;
+        const xtermRoot = el.closest('.xterm');
+        if (xtermRoot) {
+          const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+          if (tag === 'TEXTAREA') return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function syncTerminalFocusFromDom(candidateEl) {
+    if (!isOnAllowedMainFrame()) return;
+    const next = isXtermFocusElement(candidateEl);
+    if (next !== lastReportedTerminalFocused) {
+      lastReportedTerminalFocused = next;
+      post({ type: 'setTerminalFocused', focused: next });
+    }
+  }
+
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.addEventListener(
+      'focusin',
+      function (ev) {
+        const target = (ev && ev.target) || (document && document.activeElement) || null;
+        syncTerminalFocusFromDom(target);
+      },
+      true
+    );
+    document.addEventListener(
+      'focusout',
+      function (ev) {
+        const related = ev && ev.relatedTarget ? ev.relatedTarget : null;
+        if (related) {
+          syncTerminalFocusFromDom(related);
+          return;
+        }
+        Promise.resolve().then(function () {
+          try {
+            syncTerminalFocusFromDom((document && document.activeElement) || null);
+          } catch {}
+        });
+      },
+      true
+    );
+  }
+
+  // PA-369 review fix: Capture `<a download="...">` filenames for same-origin `blob:` / `data:`
+  // exports and briefly defer synchronous `URL.revokeObjectURL(url)` right after anchor click so
+  // Android WebView's async DownloadListener can fetch the blob in-page before revocation.
+  const MAX_TRACKED_DOWNLOAD_ENTRIES = 8;
+  const BLOB_REVOKE_DEFER_MS = 10000;
+  const trackedBlobDownloads = new Map();
+  let lastTrackedDataDownload = null;
+  const origRevokeObjectURL =
+    typeof URL === 'function' && typeof URL.revokeObjectURL === 'function'
+      ? URL.revokeObjectURL.bind(URL)
+      : null;
+
+  function evictOldestTrackedBlobIfNeeded() {
+    while (trackedBlobDownloads.size >= MAX_TRACKED_DOWNLOAD_ENTRIES) {
+      const oldestKey = trackedBlobDownloads.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = trackedBlobDownloads.get(oldestKey);
+      trackedBlobDownloads.delete(oldestKey);
+      if (oldest) {
+        if (oldest.revokeTimer !== null) {
+          try { clearTimeout(oldest.revokeTimer); } catch {}
+        }
+        if (oldest.deferredRevoke && origRevokeObjectURL) {
+          try { origRevokeObjectURL(oldestKey); } catch {}
+        }
+      }
+    }
+  }
+
+  function recordDownloadAnchor(anchor) {
+    try {
+      if (!isOnAllowedMainFrame() || !anchor || typeof anchor !== 'object') return;
+      const href =
+        typeof anchor.href === 'string' && anchor.href.length > 0
+          ? anchor.href
+          : typeof anchor.getAttribute === 'function'
+            ? anchor.getAttribute('href') || ''
+            : '';
+      if (!href) return;
+      const rawName =
+        typeof anchor.download === 'string' && anchor.download.length > 0
+          ? anchor.download
+          : typeof anchor.getAttribute === 'function'
+            ? anchor.getAttribute('download') || ''
+            : '';
+      const hasDownloadAttr =
+        Boolean(rawName) ||
+        (typeof anchor.hasAttribute === 'function' && anchor.hasAttribute('download'));
+
+      const lower = href.toLowerCase();
+      if (lower.startsWith('blob:')) {
+        const existing = trackedBlobDownloads.get(href);
+        if (existing) {
+          if (rawName) existing.filename = rawName;
+          return;
+        }
+        evictOldestTrackedBlobIfNeeded();
+        trackedBlobDownloads.set(href, {
+          filename: rawName || null,
+          deferredRevoke: false,
+          revokeTimer: null,
+        });
+      } else if (lower.startsWith('data:') && hasDownloadAttr) {
+        lastTrackedDataDownload = {
+          hrefPrefix: href.slice(0, 128),
+          hrefLength: href.length,
+          filename: rawName || null,
+          recordedAt: Date.now(),
+        };
+      }
+    } catch {}
+  }
+
+  if (origRevokeObjectURL) {
+    try {
+      URL.revokeObjectURL = function wrappedRevokeObjectURL(url) {
+        if (typeof url === 'string') {
+          const entry = trackedBlobDownloads.get(url);
+          if (entry && !entry.deferredRevoke) {
+            entry.deferredRevoke = true;
+            if (typeof setTimeout === 'function') {
+              entry.revokeTimer = setTimeout(function () {
+                const current = trackedBlobDownloads.get(url);
+                if (current === entry) {
+                  trackedBlobDownloads.delete(url);
+                }
+                try { origRevokeObjectURL(url); } catch {}
+              }, BLOB_REVOKE_DEFER_MS);
+              return;
+            }
+          }
+        }
+        return origRevokeObjectURL(url);
+      };
+    } catch {}
+  }
+
+  if (
+    typeof HTMLAnchorElement !== 'undefined' &&
+    HTMLAnchorElement &&
+    HTMLAnchorElement.prototype &&
+    typeof HTMLAnchorElement.prototype.click === 'function'
+  ) {
+    try {
+      const origAnchorClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function wrappedAnchorClick() {
+        recordDownloadAnchor(this);
+        return origAnchorClick.apply(this, arguments);
+      };
+    } catch {}
+  }
+
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.addEventListener(
+      'click',
+      function (ev) {
+        try {
+          const target = ev && ev.target;
+          const anchor =
+            target && typeof target.closest === 'function' ? target.closest('a[href]') : null;
+          if (anchor) recordDownloadAnchor(anchor);
+        } catch {}
+      },
+      true
+    );
+  }
+
+  const downloadHelper = Object.freeze({
+    consumeBlob: function consumeBlob(blobUrl) {
+      if (!isOnAllowedMainFrame() || typeof blobUrl !== 'string') {
+        return { filename: null, release: function () {} };
+      }
+      const entry = trackedBlobDownloads.get(blobUrl);
+      if (!entry) {
+        return { filename: null, release: function () {} };
+      }
+      let released = false;
+      return {
+        filename: entry.filename,
+        release: function () {
+          if (released) return;
+          released = true;
+          const current = trackedBlobDownloads.get(blobUrl);
+          if (current === entry) {
+            trackedBlobDownloads.delete(blobUrl);
+          }
+          if (entry.revokeTimer !== null) {
+            try { clearTimeout(entry.revokeTimer); } catch {}
+            entry.revokeTimer = null;
+          }
+          if (entry.deferredRevoke && origRevokeObjectURL) {
+            try { origRevokeObjectURL(blobUrl); } catch {}
+          }
+        },
+      };
+    },
+    consumeDataFilename: function consumeDataFilename(hrefPrefix, hrefLength) {
+      if (!isOnAllowedMainFrame()) return null;
+      const entry = lastTrackedDataDownload;
+      if (!entry) return null;
+      if (Date.now() - entry.recordedAt > BLOB_REVOKE_DEFER_MS) {
+        lastTrackedDataDownload = null;
+        return null;
+      }
+      if (entry.hrefLength === hrefLength && entry.hrefPrefix === hrefPrefix) {
+        lastTrackedDataDownload = null;
+        return entry.filename;
+      }
+      return null;
+    },
+  });
+
+  try {
+    Object.defineProperty(window, '__paAndroidDownloadHelper', {
+      value: downloadHelper,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  } catch {}
 
   // Live fold/unfold & multi-window layout sync dispatched by Kotlin on the allowed main frame
   // so `platform`, `capabilities.multiWindow`, and root CSS classes stay accurate without reload.

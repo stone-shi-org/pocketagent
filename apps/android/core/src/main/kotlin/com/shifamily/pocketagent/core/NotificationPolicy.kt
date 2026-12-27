@@ -124,3 +124,86 @@ object NotificationPolicy {
     /** True on Android 13 (API 33) and newer where `POST_NOTIFICATIONS` is a runtime permission. */
     fun requiresRuntimeNotificationPermission(sdkInt: Int): Boolean = sdkInt >= 33
 }
+
+/**
+ * Pure JVM outcome of resolving a tapped notification against the saved [ServerProfile] list.
+ *
+ * Ensures cross-server notification taps resolve against the target profile (and signal
+ * `requiresServerSwitch = true`) instead of comparing against a stale UI-recomposition snapshot,
+ * while failing closed when the target server no longer exists or disagrees on origin.
+ */
+sealed class NotificationTapResolution {
+    data class Navigate(
+        val targetProfile: ServerProfile,
+        val hashRoute: String,
+        val action: DeepLinkAction?,
+        val prefersAdjacentWindow: Boolean,
+        val notificationTag: String?,
+        val requiresServerSwitch: Boolean,
+    ) : NotificationTapResolution()
+
+    data object NoMatchingServer : NotificationTapResolution()
+    data object InvalidRoute : NotificationTapResolution()
+}
+
+object NotificationTapTargetResolver {
+    fun resolve(
+        tap: DeferredUnlockEvent.NotificationTap,
+        profiles: List<ServerProfile>,
+        currentActiveProfileId: String?,
+        fallbackOriginForServerId: Origin? = null,
+    ): NotificationTapResolution {
+        val parsedExpectedOrigin = tap.expectedOriginSerialized?.let { Origin.fromUrlString(it) }
+        if (tap.expectedOriginSerialized != null && parsedExpectedOrigin == null) {
+            return NotificationTapResolution.NoMatchingServer
+        }
+        val targetOrigin = parsedExpectedOrigin ?: fallbackOriginForServerId
+
+        val targetProfile: ServerProfile? = when {
+            tap.serverId != null -> {
+                val byId = profiles.firstOrNull { it.id == tap.serverId }
+                if (byId != null) {
+                    if (targetOrigin == null || byId.origin == targetOrigin) byId else null
+                } else if (targetOrigin != null) {
+                    profiles.firstOrNull { it.origin == targetOrigin }
+                } else {
+                    null
+                }
+            }
+
+            targetOrigin != null -> {
+                profiles.firstOrNull { it.origin == targetOrigin }
+            }
+
+            else -> {
+                profiles.firstOrNull { it.id == currentActiveProfileId }
+            }
+        }
+
+        if (targetProfile == null) {
+            return NotificationTapResolution.NoMatchingServer
+        }
+        if (targetOrigin != null && targetProfile.origin != targetOrigin) {
+            return NotificationTapResolution.NoMatchingServer
+        }
+
+        val safeHash = DeepLinkRouter.normalizeHashRoute(tap.hashRoute)
+            ?: return NotificationTapResolution.InvalidRoute
+
+        val effectiveAction = when {
+            tap.actionOverride == DeepLinkAction.OPEN_INBOX || safeHash == "#/inbox" -> DeepLinkAction.OPEN_INBOX
+            tap.actionOverride != null -> tap.actionOverride
+            tap.kind == NativeNotificationKind.APPROVAL -> DeepLinkAction.APPROVAL_OPEN
+            else -> null
+        }
+
+        return NotificationTapResolution.Navigate(
+            targetProfile = targetProfile,
+            hashRoute = safeHash,
+            action = effectiveAction,
+            prefersAdjacentWindow = DeepLinkRouter.isBreakoutHash(safeHash),
+            notificationTag = tap.notificationTag,
+            requiresServerSwitch = targetProfile.id != currentActiveProfileId,
+        )
+    }
+}

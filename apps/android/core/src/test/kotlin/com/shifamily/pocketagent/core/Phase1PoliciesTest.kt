@@ -217,4 +217,325 @@ class Phase1PoliciesTest {
         assertTrue(NotificationPolicy.requiresRuntimeNotificationPermission(33))
         assertTrue(NotificationPolicy.requiresRuntimeNotificationPermission(37))
     }
+
+    @Test
+    fun validatesSameOriginBlobAndDataDownloadsWithOriginAndAppLockGating() {
+        val guard = OriginGuard.fromUrlString("https://hub.example.com")!!
+        val allowedPage = "https://hub.example.com/#/s/sess-1"
+        val evilPage = "https://evil.example/phish"
+        val sameOriginBlob = "blob:https://hub.example.com/550e8400-e29b-41d4-a716-446655440000"
+        val crossOriginBlob = "blob:https://evil.example/550e8400-e29b-41d4-a716-446655440000"
+        val opaqueBlob = "blob:null/550e8400-e29b-41d4-a716-446655440000"
+        val jsonDataUrl = "data:application/json;base64,eyJvayI6dHJ1ZX0="
+
+        // Same-origin blob on allowed page -> AllowedSameOriginBlob
+        val allowedBlob = DownloadRequestValidator.validate(sameOriginBlob, guard, isLocked = false, pageUrl = allowedPage)
+        assertTrue(allowedBlob is DownloadValidationResult.AllowedSameOriginBlob)
+        assertEquals(sameOriginBlob, (allowedBlob as DownloadValidationResult.AllowedSameOriginBlob).blobUrl)
+
+        // Same-origin blob on off-origin page or unknown pageUrl -> OffOriginPageDenied
+        assertEquals(
+            DownloadValidationResult.OffOriginPageDenied,
+            DownloadRequestValidator.validate(sameOriginBlob, guard, isLocked = false, pageUrl = evilPage),
+        )
+        assertEquals(
+            DownloadValidationResult.OffOriginPageDenied,
+            DownloadRequestValidator.validate(sameOriginBlob, guard, isLocked = false, pageUrl = null),
+        )
+
+        // Cross-origin blob or opaque blob:null -> denied (never routed to Custom Tabs)
+        assertEquals(
+            DownloadValidationResult.OffOriginPageDenied,
+            DownloadRequestValidator.validate(crossOriginBlob, guard, isLocked = false, pageUrl = allowedPage),
+        )
+        assertEquals(
+            DownloadValidationResult.InvalidUrl,
+            DownloadRequestValidator.validate(opaqueBlob, guard, isLocked = false, pageUrl = allowedPage),
+        )
+
+        // App Lock active -> LockedDenied for both blob: and data:
+        assertEquals(
+            DownloadValidationResult.LockedDenied,
+            DownloadRequestValidator.validate(sameOriginBlob, guard, isLocked = true, pageUrl = allowedPage),
+        )
+        assertEquals(
+            DownloadValidationResult.LockedDenied,
+            DownloadRequestValidator.validate(jsonDataUrl, guard, isLocked = true, pageUrl = allowedPage),
+        )
+
+        // data: URL on allowed page -> AllowedDataUrl; on off-origin/null page -> OffOriginPageDenied; malformed -> InvalidUrl
+        val allowedData = DownloadRequestValidator.validate(jsonDataUrl, guard, isLocked = false, pageUrl = allowedPage)
+        assertEquals(DownloadValidationResult.AllowedDataUrl(jsonDataUrl), allowedData)
+        assertEquals(
+            DownloadValidationResult.OffOriginPageDenied,
+            DownloadRequestValidator.validate(jsonDataUrl, guard, isLocked = false, pageUrl = evilPage),
+        )
+        assertEquals(
+            DownloadValidationResult.OffOriginPageDenied,
+            DownloadRequestValidator.validate(jsonDataUrl, guard, isLocked = false, pageUrl = null),
+        )
+        assertEquals(
+            DownloadValidationResult.InvalidUrl,
+            DownloadRequestValidator.validate("data:text/plain;no-comma", guard, isLocked = false, pageUrl = allowedPage),
+        )
+    }
+
+    @Test
+    fun decodesBoundedDataUrlsAndRejectsOversizedOrMalformedPayloads() {
+        // Base64 JSON export
+        val jsonRes = DataUrlDecoder.decode("data:application/json;charset=utf-8;base64,eyJhIjoxfQ==")
+        assertTrue(jsonRes is DataUrlDecodeResult.Success)
+        val jsonSuccess = jsonRes as DataUrlDecodeResult.Success
+        assertEquals("application/json", jsonSuccess.mimeType)
+        assertEquals("""{"a":1}""", jsonSuccess.bytes.toString(Charsets.UTF_8))
+
+        // Percent-encoded Markdown export (preserving literal '+')
+        val mdRes = DataUrlDecoder.decode("data:text/markdown;charset=utf-8,%23%20Title%0Aa+b%20%E2%9C%93")
+        assertTrue(mdRes is DataUrlDecodeResult.Success)
+        val mdSuccess = mdRes as DataUrlDecodeResult.Success
+        assertEquals("text/markdown", mdSuccess.mimeType)
+        assertEquals("# Title\na+b ✓", mdSuccess.bytes.toString(Charsets.UTF_8))
+
+        // Default MIME type per RFC 2397 is text/plain
+        val plainRes = DataUrlDecoder.decode("data:,hello")
+        assertTrue(plainRes is DataUrlDecodeResult.Success)
+        assertEquals("text/plain", (plainRes as DataUrlDecodeResult.Success).mimeType)
+        assertEquals("hello", plainRes.bytes.toString(Charsets.UTF_8))
+
+        // Empty base64 payload succeeds cleanly
+        val emptyRes = DataUrlDecoder.decode("data:image/png;base64,")
+        assertTrue(emptyRes is DataUrlDecodeResult.Success)
+        assertEquals(0, (emptyRes as DataUrlDecodeResult.Success).bytes.size)
+
+        // Size cap enforced for BOTH base64 and percent-encoded payloads
+        val tooBigB64 = DataUrlDecoder.decode("data:application/octet-stream;base64,QUFBQUFBQUFBQQ==", maxBytes = 5)
+        assertEquals(DataUrlDecodeResult.TooLarge(5), tooBigB64)
+        val tooBigPct = DataUrlDecoder.decode("data:text/plain,1234567890", maxBytes = 5)
+        assertEquals(DataUrlDecodeResult.TooLarge(5), tooBigPct)
+
+        // Malformed inputs rejected cleanly
+        assertEquals(DataUrlDecodeResult.Malformed, DataUrlDecoder.decode("data:text/plain;base64,!!!not-base64!!!"))
+        assertEquals(DataUrlDecodeResult.Malformed, DataUrlDecoder.decode("data:text/plain,%ZZ"))
+        assertEquals(DataUrlDecodeResult.Malformed, DataUrlDecoder.decode("https://hub.example.com/not-data"))
+    }
+
+    @Test
+    fun blobTransferAssemblerEnforcesNonceSizeCapOrderAndFilenameSanitization() {
+        val assembler = BlobTransferAssembler(
+            expectedRequestId = "req-1",
+            maxBytes = 16,
+            fallbackMimeType = "application/octet-stream",
+        )
+
+        // Unsolicited / wrong requestId is silently ignored
+        assertEquals(
+            BlobTransferStep.Ignored,
+            assembler.acceptMessage("""{"requestId":"other","type":"start","totalBytes":5}"""),
+        )
+
+        // Valid start with unsafe filename path traversal -> sanitized
+        val started = assembler.acceptMessage(
+            """{"requestId":"req-1","type":"start","totalBytes":11,"mimeType":"application/json; charset=utf-8","filename":"../../transcript.json"}""",
+        )
+        assertEquals(
+            BlobTransferStep.Started(filename = "transcript.json", mimeType = "application/json", totalBytes = 11),
+            started,
+        )
+
+        // Two sequential base64 chunks ("hello " + "world")
+        assertEquals(
+            BlobTransferStep.Continue,
+            assembler.acceptMessage("""{"requestId":"req-1","type":"chunk","index":0,"dataBase64":"aGVsbG8g"}"""),
+        )
+        assertEquals(
+            BlobTransferStep.Continue,
+            assembler.acceptMessage("""{"requestId":"req-1","type":"chunk","index":1,"dataBase64":"d29ybGQ="}"""),
+        )
+
+        val completed = assembler.acceptMessage("""{"requestId":"req-1","type":"end"}""")
+        assertTrue(completed is BlobTransferStep.Completed)
+        val done = completed as BlobTransferStep.Completed
+        assertEquals("hello world", done.bytes.toString(Charsets.UTF_8))
+        assertEquals("transcript.json", done.filename)
+        assertEquals("application/json", done.mimeType)
+
+        // Declared size above cap -> immediate TOO_LARGE
+        val oversized = BlobTransferAssembler(expectedRequestId = "req-big", maxBytes = 8)
+        assertEquals(
+            BlobTransferStep.Failed(InPageDownloadFailureReason.TOO_LARGE),
+            oversized.acceptMessage("""{"requestId":"req-big","type":"start","totalBytes":100}"""),
+        )
+
+        // Actual decoded bytes exceeding cap even if start lied -> TOO_LARGE
+        val lyingStart = BlobTransferAssembler(expectedRequestId = "req-lie", maxBytes = 4)
+        assertTrue(lyingStart.acceptMessage("""{"requestId":"req-lie","type":"start","totalBytes":4}""") is BlobTransferStep.Started)
+        assertEquals(
+            BlobTransferStep.Failed(InPageDownloadFailureReason.TOO_LARGE),
+            lyingStart.acceptMessage("""{"requestId":"req-lie","type":"chunk","index":0,"dataBase64":"MTIzNDU2Nzg="}"""),
+        )
+
+        // Truncated end (declared 10 bytes, only 5 received) -> MALFORMED
+        val truncated = BlobTransferAssembler(expectedRequestId = "req-trunc", maxBytes = 32)
+        assertTrue(truncated.acceptMessage("""{"requestId":"req-trunc","type":"start","totalBytes":10}""") is BlobTransferStep.Started)
+        assertEquals(
+            BlobTransferStep.Continue,
+            truncated.acceptMessage("""{"requestId":"req-trunc","type":"chunk","index":0,"dataBase64":"aGVsbG8="}"""),
+        )
+        assertEquals(
+            BlobTransferStep.Failed(InPageDownloadFailureReason.MALFORMED),
+            truncated.acceptMessage("""{"requestId":"req-trunc","type":"end"}"""),
+        )
+
+        // Out-of-order chunk index -> MALFORMED
+        val outOfOrder = BlobTransferAssembler(expectedRequestId = "req-ooo", maxBytes = 32)
+        assertTrue(outOfOrder.acceptMessage("""{"requestId":"req-ooo","type":"start","totalBytes":5}""") is BlobTransferStep.Started)
+        assertEquals(
+            BlobTransferStep.Failed(InPageDownloadFailureReason.MALFORMED),
+            outOfOrder.acceptMessage("""{"requestId":"req-ooo","type":"chunk","index":1,"dataBase64":"aGVsbG8="}"""),
+        )
+
+        // Error envelope from page maps cleanly
+        val errAsm = BlobTransferAssembler(expectedRequestId = "req-err", maxBytes = 32)
+        assertEquals(
+            BlobTransferStep.Failed(InPageDownloadFailureReason.TOO_LARGE),
+            errAsm.acceptMessage("""{"requestId":"req-err","type":"error","reason":"too_large"}"""),
+        )
+
+        // Fallback filename inference for in-page downloads
+        assertEquals(
+            "download.md",
+            FilenameSanitizer.inferFilenameForInPageDownload(suggestedFilename = null, mimeType = "text/markdown"),
+        )
+        assertEquals(
+            "ink-page.pdf",
+            FilenameSanitizer.inferFilenameForInPageDownload(suggestedFilename = "../ink-page.pdf", mimeType = "application/pdf"),
+        )
+
+        // Failure messages never contain sensitive info and are non-blank
+        for (reason in InPageDownloadFailureReason.entries) {
+            assertTrue(DownloadFailureMessages.messageFor(reason).isNotBlank())
+        }
+    }
+
+    @Test
+    fun notificationTapTargetResolverHandlesNonActiveServerSwitchAndFailsClosedOnMismatch() {
+        val serverA = ServerProfile.create(id = "srv-a", name = "Alpha", urlString = "https://alpha.example.com")
+        val serverB = ServerProfile.create(id = "srv-b", name = "Beta", urlString = "https://beta.example.com")
+        val profiles = listOf(serverA, serverB)
+
+        // Tapping notification for non-active server B (matched by origin) switches and navigates
+        val crossServerByOrigin = NotificationTapTargetResolver.resolve(
+            tap = DeferredUnlockEvent.NotificationTap(
+                hashRoute = "#/s/sess-42",
+                expectedOriginSerialized = "https://beta.example.com",
+                notificationTag = "approval-42",
+                kind = NativeNotificationKind.APPROVAL,
+            ),
+            profiles = profiles,
+            currentActiveProfileId = serverA.id,
+        )
+        assertEquals(
+            NotificationTapResolution.Navigate(
+                targetProfile = serverB,
+                hashRoute = "#/s/sess-42",
+                action = DeepLinkAction.APPROVAL_OPEN,
+                prefersAdjacentWindow = false,
+                notificationTag = "approval-42",
+                requiresServerSwitch = true,
+            ),
+            crossServerByOrigin,
+        )
+
+        // Tapping notification for non-active server B matched by serverId alone
+        val crossServerById = NotificationTapTargetResolver.resolve(
+            tap = DeferredUnlockEvent.NotificationTap(
+                hashRoute = "#/breakout/notes/v1",
+                expectedOriginSerialized = null,
+                serverId = serverB.id,
+                kind = NativeNotificationKind.TURN_COMPLETE,
+            ),
+            profiles = profiles,
+            currentActiveProfileId = serverA.id,
+        )
+        assertEquals(
+            NotificationTapResolution.Navigate(
+                targetProfile = serverB,
+                hashRoute = "#/breakout/notes/v1",
+                action = null,
+                prefersAdjacentWindow = true,
+                notificationTag = null,
+                requiresServerSwitch = true,
+            ),
+            crossServerById,
+        )
+
+        // Active server tap does not require server switch
+        val sameServer = NotificationTapTargetResolver.resolve(
+            tap = DeferredUnlockEvent.NotificationTap(
+                hashRoute = "#/agents",
+                expectedOriginSerialized = "https://alpha.example.com",
+                kind = NativeNotificationKind.INFO,
+            ),
+            profiles = profiles,
+            currentActiveProfileId = serverA.id,
+        )
+        assertTrue(sameServer is NotificationTapResolution.Navigate)
+        assertFalse((sameServer as NotificationTapResolution.Navigate).requiresServerSwitch)
+        assertEquals(serverA, sameServer.targetProfile)
+
+        // Deleted / unknown origin fails closed without navigating active server
+        assertEquals(
+            NotificationTapResolution.NoMatchingServer,
+            NotificationTapTargetResolver.resolve(
+                tap = DeferredUnlockEvent.NotificationTap(
+                    hashRoute = "#/s/sess-99",
+                    expectedOriginSerialized = "https://deleted.example.com",
+                ),
+                profiles = profiles,
+                currentActiveProfileId = serverA.id,
+            ),
+        )
+
+        // Disagreement between serverId and expectedOriginSerialized fails closed
+        assertEquals(
+            NotificationTapResolution.NoMatchingServer,
+            NotificationTapTargetResolver.resolve(
+                tap = DeferredUnlockEvent.NotificationTap(
+                    hashRoute = "#/s/sess-99",
+                    expectedOriginSerialized = "https://beta.example.com",
+                    serverId = serverA.id,
+                ),
+                profiles = profiles,
+                currentActiveProfileId = serverA.id,
+            ),
+        )
+
+        // Unsafe hash route rejected cleanly
+        assertEquals(
+            NotificationTapResolution.InvalidRoute,
+            NotificationTapTargetResolver.resolve(
+                tap = DeferredUnlockEvent.NotificationTap(
+                    hashRoute = "javascript:alert(1)",
+                    expectedOriginSerialized = "https://beta.example.com",
+                ),
+                profiles = profiles,
+                currentActiveProfileId = serverA.id,
+            ),
+        )
+
+        // Inbox route for non-active server resolves OPEN_INBOX + requiresServerSwitch = true
+        val inboxOtherServer = NotificationTapTargetResolver.resolve(
+            tap = DeferredUnlockEvent.NotificationTap(
+                hashRoute = "#/inbox",
+                expectedOriginSerialized = "https://beta.example.com",
+            ),
+            profiles = profiles,
+            currentActiveProfileId = serverA.id,
+        )
+        assertTrue(inboxOtherServer is NotificationTapResolution.Navigate)
+        val inboxNav = inboxOtherServer as NotificationTapResolution.Navigate
+        assertEquals(DeepLinkAction.OPEN_INBOX, inboxNav.action)
+        assertTrue(inboxNav.requiresServerSwitch)
+        assertEquals(serverB, inboxNav.targetProfile)
+    }
 }

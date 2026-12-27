@@ -9,13 +9,18 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.CookieManager
 import androidx.activity.result.contract.ActivityResultContract
+import com.shifamily.pocketagent.core.DataUrlDecodeResult
+import com.shifamily.pocketagent.core.DataUrlDecoder
+import com.shifamily.pocketagent.core.DownloadFailureMessages
 import com.shifamily.pocketagent.core.DownloadRequestValidator
 import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.FilenameSanitizer
+import com.shifamily.pocketagent.core.InPageDownloadFailureReason
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectException
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
+import com.shifamily.pocketagent.webview.PocketWebViewController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +34,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.TimeUnit
@@ -87,11 +93,24 @@ class AuthenticatedDownloadManager(
     private val _bannerState = MutableStateFlow<DownloadBannerState?>(null)
     val bannerState: StateFlow<DownloadBannerState?> = _bannerState.asStateFlow()
 
+    fun isLocked(): Boolean = isLockedProvider()
+
+    fun markInProgress(filename: String) {
+        if (isLockedProvider()) return
+        _bannerState.value = DownloadBannerState.InProgress(FilenameSanitizer.sanitize(filename))
+    }
+
+    fun reportFailure(message: String) {
+        if (isLockedProvider()) return
+        _bannerState.value = DownloadBannerState.Failed(message.ifBlank { "Download failed." })
+    }
+
     /**
      * Starts an authenticated download if `urlString` belongs to `originGuard`.
      *
      * Returns `DownloadValidationResult` so the caller can hand off cross-origin URLs
-     * to Chrome Custom Tabs (strictly without PocketAgent session cookies).
+     * to Chrome Custom Tabs (strictly without PocketAgent session cookies), handle
+     * same-origin `blob:` / `data:` URLs in-page, or display a visible failure banner.
      */
     fun startDownload(
         urlString: String?,
@@ -99,11 +118,13 @@ class AuthenticatedDownloadManager(
         contentDisposition: String?,
         mimeType: String?,
         originGuard: OriginGuard?,
+        pageUrl: String? = null,
     ): DownloadValidationResult {
         val validation = DownloadRequestValidator.validate(
             urlString = urlString,
             originGuard = originGuard,
             isLocked = isLockedProvider(),
+            pageUrl = pageUrl,
         )
         if (validation !is DownloadValidationResult.AllowedSameOrigin || originGuard == null) {
             return validation
@@ -149,6 +170,147 @@ class AuthenticatedDownloadManager(
         }
         activeJob = job
         return validation
+    }
+
+    /**
+     * Decodes a validated RFC 2397 `data:` URL under [DownloadRequestValidator.MAX_IN_PAGE_DOWNLOAD_BYTES]
+     * and writes it atomically to scoped `MediaStore.Downloads`. Always shows a visible error banner
+     * on malformed or oversized payloads when unlocked.
+     */
+    fun startDataUrlDownload(
+        dataUrl: String,
+        contentDisposition: String?,
+        mimeType: String?,
+        suggestedFilename: String? = null,
+    ) {
+        if (isLockedProvider()) return
+        val initialFilename = FilenameSanitizer.inferFilenameForInPageDownload(
+            suggestedFilename = suggestedFilename,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+        )
+        _bannerState.value = DownloadBannerState.InProgress(initialFilename)
+
+        val job = scope.launch {
+            try {
+                if (isLockedProvider()) throw CancellationException("App locked")
+                when (val decoded = DataUrlDecoder.decode(dataUrl, DownloadRequestValidator.MAX_IN_PAGE_DOWNLOAD_BYTES)) {
+                    is DataUrlDecodeResult.Success -> {
+                        val effectiveMime = if (decoded.mimeType != "application/octet-stream") {
+                            decoded.mimeType
+                        } else {
+                            FilenameSanitizer.normalizeMimeType(mimeType)
+                        }
+                        val safeFilename = FilenameSanitizer.inferFilenameForInPageDownload(
+                            suggestedFilename = suggestedFilename,
+                            contentDisposition = contentDisposition,
+                            mimeType = effectiveMime,
+                        )
+                        val (savedUri, byteCount) = writeToScopedDownloads(
+                            filename = safeFilename,
+                            mimeType = effectiveMime,
+                            source = ByteArrayInputStream(decoded.bytes),
+                            maxBytes = DownloadRequestValidator.MAX_IN_PAGE_DOWNLOAD_BYTES,
+                        )
+                        if (!isLockedProvider()) {
+                            _bannerState.value = DownloadBannerState.Completed(
+                                filename = safeFilename,
+                                mimeType = effectiveMime,
+                                savedUri = savedUri,
+                                byteCount = byteCount,
+                            )
+                        } else {
+                            _bannerState.value = null
+                        }
+                    }
+
+                    is DataUrlDecodeResult.TooLarge -> {
+                        if (!isLockedProvider()) {
+                            _bannerState.value = DownloadBannerState.Failed(
+                                DownloadFailureMessages.messageFor(
+                                    InPageDownloadFailureReason.TOO_LARGE,
+                                    decoded.maxBytes,
+                                ),
+                            )
+                        }
+                    }
+
+                    DataUrlDecodeResult.Malformed -> {
+                        if (!isLockedProvider()) {
+                            _bannerState.value = DownloadBannerState.Failed(
+                                DownloadFailureMessages.messageFor(InPageDownloadFailureReason.MALFORMED),
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                _bannerState.value = null
+            } catch (e: IOException) {
+                if (!isLockedProvider()) {
+                    _bannerState.value = DownloadBannerState.Failed(e.message ?: "Download failed.")
+                }
+            } catch (_: Exception) {
+                if (!isLockedProvider()) {
+                    _bannerState.value = DownloadBannerState.Failed("Download failed.")
+                }
+            }
+        }
+        activeJob = job
+    }
+
+    /**
+     * Persists bounded in-memory bytes (from a validated same-origin in-page `blob:` fetch)
+     * atomically into scoped `MediaStore.Downloads` with 1-tap SAF "Save As..." support.
+     */
+    fun saveInMemoryBytes(
+        bytes: ByteArray,
+        filename: String,
+        mimeType: String,
+    ) {
+        if (isLockedProvider()) return
+        if (bytes.size.toLong() > DownloadRequestValidator.MAX_IN_PAGE_DOWNLOAD_BYTES) {
+            reportFailure(DownloadFailureMessages.messageFor(InPageDownloadFailureReason.TOO_LARGE))
+            return
+        }
+        val safeMime = FilenameSanitizer.normalizeMimeType(mimeType)
+        val safeFilename = FilenameSanitizer.inferFilenameForInPageDownload(
+            suggestedFilename = filename,
+            mimeType = safeMime,
+        )
+        _bannerState.value = DownloadBannerState.InProgress(safeFilename)
+
+        val job = scope.launch {
+            try {
+                if (isLockedProvider()) throw CancellationException("App locked")
+                val (savedUri, byteCount) = writeToScopedDownloads(
+                    filename = safeFilename,
+                    mimeType = safeMime,
+                    source = ByteArrayInputStream(bytes),
+                    maxBytes = DownloadRequestValidator.MAX_IN_PAGE_DOWNLOAD_BYTES,
+                )
+                if (!isLockedProvider()) {
+                    _bannerState.value = DownloadBannerState.Completed(
+                        filename = safeFilename,
+                        mimeType = safeMime,
+                        savedUri = savedUri,
+                        byteCount = byteCount,
+                    )
+                } else {
+                    _bannerState.value = null
+                }
+            } catch (_: CancellationException) {
+                _bannerState.value = null
+            } catch (e: IOException) {
+                if (!isLockedProvider()) {
+                    _bannerState.value = DownloadBannerState.Failed(e.message ?: "Download failed.")
+                }
+            } catch (_: Exception) {
+                if (!isLockedProvider()) {
+                    _bannerState.value = DownloadBannerState.Failed("Download failed.")
+                }
+            }
+        }
+        activeJob = job
     }
 
     /** Copies a completed scoped-Downloads file into a user-chosen Android SAF `CreateDocument` URI. */
@@ -308,6 +470,7 @@ class AuthenticatedDownloadManager(
         filename: String,
         mimeType: String,
         source: java.io.InputStream,
+        maxBytes: Long = DownloadRequestValidator.MAX_DOWNLOAD_BYTES,
     ): Pair<Uri, Long> {
         val resolver = appContext.contentResolver
         val values = ContentValues().apply {
@@ -328,7 +491,7 @@ class AuthenticatedDownloadManager(
                     val read = source.read(buffer)
                     if (read <= 0) break
                     written += read
-                    if (written > DownloadRequestValidator.MAX_DOWNLOAD_BYTES) {
+                    if (written > maxBytes) {
                         throw IOException("Download exceeds maximum allowed file size.")
                     }
                     output.write(buffer, 0, read)
@@ -349,4 +512,114 @@ class AuthenticatedDownloadManager(
             throw e
         }
     }
+}
+
+/**
+ * Shared entry point routing `WebView.DownloadListener` callbacks across `RootShellScreen`,
+ * `BreakoutActivity`, and `InAppWebSheet`:
+ * - Same-origin `http(s)` -> authenticated OkHttp download
+ * - Same-origin `blob:` on allowed main-frame page -> bounded in-page fetch over origin-scoped channel
+ * - `data:` on allowed main-frame page -> bounded RFC 2397 decode
+ * - Cross-origin `http(s)` -> Chrome Custom Tabs (never attaching PocketAgent session cookies)
+ * - Off-origin/invalid/oversized -> visible [DownloadBannerState.Failed] (never silent drop)
+ * - App Lock active -> silently denied with zero network, JS, or disk side effects
+ */
+fun handleWebDownloadRequest(
+    url: String,
+    userAgent: String,
+    contentDisposition: String,
+    mimeType: String,
+    originGuard: OriginGuard?,
+    pageUrl: String?,
+    downloadManager: AuthenticatedDownloadManager,
+    webController: PocketWebViewController?,
+): DownloadValidationResult {
+    val validation = DownloadRequestValidator.validate(
+        urlString = url,
+        originGuard = originGuard,
+        isLocked = downloadManager.isLocked(),
+        pageUrl = pageUrl,
+    )
+    when (validation) {
+        is DownloadValidationResult.AllowedSameOrigin -> {
+            downloadManager.startDownload(
+                urlString = url,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                originGuard = originGuard,
+                pageUrl = pageUrl,
+            )
+        }
+
+        is DownloadValidationResult.AllowedSameOriginBlob -> {
+            if (webController == null) {
+                downloadManager.reportFailure(
+                    DownloadFailureMessages.messageFor(InPageDownloadFailureReason.FETCH_FAILED),
+                )
+            } else {
+                val initialName = FilenameSanitizer.inferFilenameForInPageDownload(
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                )
+                downloadManager.markInProgress(initialName)
+                webController.fetchSameOriginBlob(
+                    blobUrl = validation.blobUrl,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                    onStarted = { filename -> downloadManager.markInProgress(filename) },
+                    onCompleted = { bytes, filename, resolvedMime ->
+                        downloadManager.saveInMemoryBytes(
+                            bytes = bytes,
+                            filename = filename,
+                            mimeType = resolvedMime,
+                        )
+                    },
+                    onFailed = { reason ->
+                        downloadManager.reportFailure(DownloadFailureMessages.messageFor(reason))
+                    },
+                )
+            }
+        }
+
+        is DownloadValidationResult.AllowedDataUrl -> {
+            if (webController != null) {
+                webController.peekDataDownloadFilename(validation.dataUrl) { suggestedName ->
+                    downloadManager.startDataUrlDownload(
+                        dataUrl = validation.dataUrl,
+                        contentDisposition = contentDisposition,
+                        mimeType = mimeType,
+                        suggestedFilename = suggestedName,
+                    )
+                }
+            } else {
+                downloadManager.startDataUrlDownload(
+                    dataUrl = validation.dataUrl,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                    suggestedFilename = null,
+                )
+            }
+        }
+
+        is DownloadValidationResult.CrossOriginBlocked -> {
+            // Never attach PocketAgent session cookies to cross-origin downloads; hand off to Custom Tabs.
+            webController?.openExternalUrlInCustomTab(validation.urlString)
+        }
+
+        DownloadValidationResult.OffOriginPageDenied -> {
+            downloadManager.reportFailure(
+                DownloadFailureMessages.messageFor(InPageDownloadFailureReason.OFF_ORIGIN),
+            )
+        }
+
+        DownloadValidationResult.InvalidUrl -> {
+            downloadManager.reportFailure(
+                DownloadFailureMessages.messageFor(InPageDownloadFailureReason.INVALID_URL),
+            )
+        }
+
+        DownloadValidationResult.LockedDenied -> Unit
+    }
+    return validation
 }

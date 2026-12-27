@@ -119,6 +119,8 @@ import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeVoiceMode
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
+import com.shifamily.pocketagent.core.NotificationTapResolution
+import com.shifamily.pocketagent.core.NotificationTapTargetResolver
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginCookieExpiryPlanner
 import com.shifamily.pocketagent.core.OriginGuard
@@ -151,6 +153,7 @@ import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.download.handleWebDownloadRequest
 import com.shifamily.pocketagent.drop.DropZoneOverlay
 import com.shifamily.pocketagent.drop.NativeDropOverlayState
 import com.shifamily.pocketagent.drop.pocketAgentDropTarget
@@ -318,6 +321,7 @@ fun RootShellScreen(
     var quickCaptureAutoScan by remember { mutableStateOf(false) }
     var showingAttentionInbox by remember { mutableStateOf(false) }
     var attentionInboxSection by remember { mutableStateOf<AttentionInboxSection?>(null) }
+    var pendingInboxOpenForProfileId by remember { mutableStateOf<String?>(null) }
     val dropOverlayState = remember { NativeDropOverlayState() }
     var quickCaptureInitialHostId by remember { mutableStateOf<String?>(null) }
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
@@ -509,9 +513,10 @@ fun RootShellScreen(
         action: DeepLinkAction?,
         prefersAdjacentWindow: Boolean,
         notificationTag: String? = null,
+        targetProfile: ServerProfile? = null,
     ) {
-        val profile = latestActiveProfile ?: return
-        val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
+        val profile = targetProfile ?: store.activeProfile ?: latestActiveProfile ?: return
+        val guard = OriginGuard.fromUrlString(profile.urlString)
 
         if (prefersAdjacentWindow && latestLayoutProfile.supportsMultiWindow) {
             val fullUrl = DeepLinkRouter.buildUrl(profile.urlString, hashRoute)
@@ -571,7 +576,7 @@ fun RootShellScreen(
             expectedProfileId = profile.id,
         ) == true
 
-        if (!dispatched && hashRoute.isNotEmpty()) {
+        if (!dispatched && hashRoute.isNotEmpty() && webControllerRef?.currentOriginGuard?.allowedOrigin == profile.origin) {
             val fullUrl = DeepLinkRouter.buildUrl(profile.urlString, hashRoute)
             if (fullUrl != null) {
                 webControllerRef?.loadSameOriginUrl(fullUrl)
@@ -579,9 +584,12 @@ fun RootShellScreen(
         }
     }
 
-    fun openAttentionInboxIfUnlocked(section: AttentionInboxSection? = null) {
+    fun openAttentionInboxIfUnlocked(
+        section: AttentionInboxSection? = null,
+        profile: ServerProfile? = store.activeProfile ?: latestActiveProfile,
+    ) {
         if (!AppLockPolicy.allowsAttentionInboxPresentation(isLocked = appLockManager.isLocked)) return
-        if (latestActiveProfile == null) return
+        if (profile == null) return
         showingSwitcher = false
         showingDiagnostics = false
         showingShortcutHud = false
@@ -672,12 +680,13 @@ fun RootShellScreen(
                 if (matchingProfile != null && matchingProfile.id != store.activeProfileId) {
                     store.select(matchingProfile.id)
                 }
-                val profile = matchingProfile ?: latestActiveProfile ?: return
+                val profile = matchingProfile ?: store.activeProfile ?: latestActiveProfile ?: return
                 val resolved = DeepLinkRouter.resolve(link, lastRouteStore.contextFor(profile)) ?: return
                 dispatchResolvedRoute(
                     hashRoute = resolved.hashRoute,
                     action = resolved.action,
                     prefersAdjacentWindow = resolved.prefersAdjacentWindowOnLargeScreen,
+                    targetProfile = profile,
                 )
             }
 
@@ -725,33 +734,43 @@ fun RootShellScreen(
     }
 
     fun handleNotificationTapNow(tap: DeferredUnlockEvent.NotificationTap) {
-        val targetOrigin = tap.expectedOriginSerialized?.let { Origin.fromUrlString(it) }
-            ?: nativePushCoordinator.originForServerId(tap.serverId)
-        if (targetOrigin != null) {
-            val matchingProfile = store.profiles.firstOrNull { it.origin == targetOrigin }
-            if (matchingProfile != null && matchingProfile.id != store.activeProfileId) {
-                store.select(matchingProfile.id)
+        val resolution = NotificationTapTargetResolver.resolve(
+            tap = tap,
+            profiles = store.profiles,
+            currentActiveProfileId = store.activeProfileId,
+            fallbackOriginForServerId = nativePushCoordinator.originForServerId(tap.serverId),
+        )
+        if (resolution !is NotificationTapResolution.Navigate) return
+
+        if (resolution.requiresServerSwitch) {
+            store.select(resolution.targetProfile.id)
+        }
+        // Always compare against the store's live newly-selected profile (never stale recomposition state).
+        val selectedProfile = store.activeProfile ?: return
+        if (selectedProfile.id != resolution.targetProfile.id) {
+            return
+        }
+
+        if (resolution.action == DeepLinkAction.OPEN_INBOX || resolution.hashRoute == "#/inbox") {
+            if (resolution.requiresServerSwitch) {
+                pendingInboxOpenForProfileId = selectedProfile.id
+            } else {
+                openAttentionInboxIfUnlocked(section = null, profile = selectedProfile)
             }
-        }
-        val activeOrigin = latestActiveProfile?.origin
-        if (targetOrigin != null && activeOrigin != null && targetOrigin != activeOrigin) {
             return
         }
-        val safeHash = DeepLinkRouter.normalizeHashRoute(tap.hashRoute) ?: return
-        if (tap.actionOverride == DeepLinkAction.OPEN_INBOX || safeHash == "#/inbox") {
-            openAttentionInboxIfUnlocked(section = null)
-            return
-        }
-        val action = tap.actionOverride ?: if (tap.kind == NativeNotificationKind.APPROVAL) {
-            DeepLinkAction.APPROVAL_OPEN
-        } else {
-            null
-        }
+
+        showingSwitcher = false
+        showingDiagnostics = false
+        showingShortcutHud = false
+        inAppSheetUrl = null
+
         dispatchResolvedRoute(
-            hashRoute = safeHash,
-            action = action,
-            prefersAdjacentWindow = DeepLinkRouter.isBreakoutHash(safeHash),
-            notificationTag = tap.notificationTag,
+            hashRoute = resolution.hashRoute,
+            action = resolution.action,
+            prefersAdjacentWindow = resolution.prefersAdjacentWindow,
+            notificationTag = resolution.notificationTag,
+            targetProfile = selectedProfile,
         )
     }
 
@@ -835,20 +854,23 @@ fun RootShellScreen(
         userAgent: String,
         contentDisposition: String,
         mimeType: String,
+        sourceController: PocketWebViewController? = webControllerRef,
     ) {
-        val guard = webControllerRef?.currentOriginGuard
-            ?: latestActiveProfile?.let { OriginGuard.fromUrlString(it.urlString) }
-        val result = downloadManager.startDownload(
-            urlString = url,
+        val effectiveController = sourceController ?: webControllerRef
+        val guard = effectiveController?.currentOriginGuard
+            ?: (store.activeProfile ?: latestActiveProfile)?.let { OriginGuard.fromUrlString(it.urlString) }
+        val pageUrl = effectiveController?.currentLiveUrl
+            ?: if (effectiveController == webControllerRef) shellState.currentUrl else null
+        handleWebDownloadRequest(
+            url = url,
             userAgent = userAgent,
             contentDisposition = contentDisposition,
             mimeType = mimeType,
             originGuard = guard,
+            pageUrl = pageUrl,
+            downloadManager = downloadManager,
+            webController = effectiveController,
         )
-        if (result is DownloadValidationResult.CrossOriginBlocked) {
-            // Never attach PocketAgent session cookies to cross-origin downloads; hand off to Custom Tabs.
-            webControllerRef?.openExternalUrlInCustomTab(result.urlString)
-        }
     }
 
     fun handleCommandPaletteSelection(item: CommandPaletteItem, openInNewWindow: Boolean) {
@@ -1506,7 +1528,7 @@ fun RootShellScreen(
                 controller.clearPendingNetworkChange()
                 controller.clearPendingCommandPaletteResync()
                 controller.clearPendingOfflineNotesResync()
-                controller.clearPendingNavigate()
+                controller.clearPendingNavigateUnlessFor(activeProfile?.id)
             }
             if (activeInkRequest != null) {
                 activeInkRequest = null
@@ -1531,6 +1553,7 @@ fun RootShellScreen(
             quickCaptureAutoScan = false
             showingAttentionInbox = false
             attentionInboxSection = null
+            inAppSheetUrl = null
             attentionInboxStore.handleServerSwitched()
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
@@ -1543,6 +1566,10 @@ fun RootShellScreen(
                 toProfile = activeProfile,
                 isLocked = appLockManager.isLocked,
             )
+        }
+        if (pendingInboxOpenForProfileId != null && pendingInboxOpenForProfileId == activeProfile?.id) {
+            pendingInboxOpenForProfileId = null
+            openAttentionInboxIfUnlocked(section = null, profile = activeProfile)
         }
         offlineNotesCoordinator.refreshForProfile(activeProfile, isLocked = appLockManager.isLocked)
         nativePushCoordinator.onActiveProfileChanged(activeProfile)
@@ -1632,6 +1659,7 @@ fun RootShellScreen(
             quickCaptureAutoScan = false
             showingAttentionInbox = false
             attentionInboxSection = null
+            pendingInboxOpenForProfileId = null
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -2227,23 +2255,6 @@ fun RootShellScreen(
                             )
                         }
 
-                        val activeBanner = downloadBanner
-                        if (activeBanner != null && !appLockState.isLocked) {
-                            DownloadBanner(
-                                state = activeBanner,
-                                onSaveAsSaf = { completed ->
-                                    pendingSafSource = completed
-                                    if (!safCreateDocLauncher.launch(completed.filename to completed.mimeType)) {
-                                        pendingSafSource = null
-                                    }
-                                },
-                                onDismiss = { downloadManager.dismissBanner() },
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = if (chromeStore.dock.isBottomDockVisible) 76.dp else 0.dp),
-                            )
-                        }
-
                         if (!appLockState.isLocked) {
                             PredictiveBackEdgeIndicator(
                                 state = predictiveBackProgress,
@@ -2284,8 +2295,14 @@ fun RootShellScreen(
                 keepAwakeManager = keepAwakeManager,
                 supportsNativeInk = supportsNativeInk,
                 isLockedProvider = { appLockManager.isLocked },
-                onDownloadRequest = { url, userAgent, disposition, mime ->
-                    handleDownloadStart(url, userAgent, disposition, mime)
+                onDownloadRequest = { url, userAgent, disposition, mime, sheetController ->
+                    handleDownloadStart(
+                        url = url,
+                        userAgent = userAgent,
+                        contentDisposition = disposition,
+                        mimeType = mime,
+                        sourceController = sheetController,
+                    )
                 },
                 onBridgeMessage = { message ->
                     if (message is BridgeMessage.SetAudioActive) {
@@ -2316,6 +2333,30 @@ fun RootShellScreen(
                     audioFocusManager.releaseInstance("sheet-$windowInstanceId")
                     inAppSheetUrl = null
                 },
+            )
+        }
+
+        val activeBanner = downloadBanner
+        if (activeBanner != null && !appLockState.isLocked) {
+            DownloadBanner(
+                state = activeBanner,
+                onSaveAsSaf = { completed ->
+                    pendingSafSource = completed
+                    if (!safCreateDocLauncher.launch(completed.filename to completed.mimeType)) {
+                        pendingSafSource = null
+                    }
+                },
+                onDismiss = { downloadManager.dismissBanner() },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(
+                        bottom = if (inAppSheetUrl == null && chromeStore.dock.isBottomDockVisible) {
+                            76.dp
+                        } else {
+                            0.dp
+                        },
+                    ),
             )
         }
 

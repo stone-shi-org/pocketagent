@@ -123,6 +123,7 @@ import com.shifamily.pocketagent.core.WindowTitleStateMachine
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.CreateDocumentWithMimeContract
 import com.shifamily.pocketagent.download.DownloadBannerState
+import com.shifamily.pocketagent.download.handleWebDownloadRequest
 import com.shifamily.pocketagent.drop.DropZoneOverlay
 import com.shifamily.pocketagent.drop.NativeDropOverlayState
 import com.shifamily.pocketagent.drop.pocketAgentDropTarget
@@ -1021,16 +1022,16 @@ private fun BreakoutShellScreen(
             onNewWindowUrl = { url -> routeSecondaryNewWindow(url) },
             onDownloadRequest = { url, userAgent, disposition, mime ->
                 val guard = webControllerRef?.currentOriginGuard ?: OriginGuard.fromUrlString(profile.urlString)
-                val result = downloadManager.startDownload(
-                    urlString = url,
+                handleWebDownloadRequest(
+                    url = url,
                     userAgent = userAgent,
                     contentDisposition = disposition,
                     mimeType = mime,
                     originGuard = guard,
+                    pageUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl,
+                    downloadManager = downloadManager,
+                    webController = webControllerRef,
                 )
-                if (result is DownloadValidationResult.CrossOriginBlocked) {
-                    webControllerRef?.openExternalUrlInCustomTab(result.urlString)
-                }
             },
             onVisitedUrl = { profileId, url ->
                 app.lastRouteStore.recordUrl(url, profileId)
