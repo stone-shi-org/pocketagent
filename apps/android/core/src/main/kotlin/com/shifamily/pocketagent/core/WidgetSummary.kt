@@ -1,5 +1,6 @@
 package com.shifamily.pocketagent.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -277,14 +278,158 @@ object WidgetSummaryMapper {
 
     fun sanitizeErrorMessage(raw: String?): String? {
         if (raw == null) return null
-        val cleaned = raw.replace(Regex("[\\r\\n\\t\\u0000-\\u001f\\u007f]+"), " ").trim()
+        val cleaned = stripControlCharsAndUnpairedSurrogates(raw).trim()
         if (cleaned.isEmpty()) return null
+        if (looksLikeSecretOrSensitive(cleaned)) return "Request failed"
         return cleaned.take(MAX_ERROR_MESSAGE_LENGTH)
     }
 
-    private fun sanitizeLabel(raw: String): String {
-        val cleaned = raw.replace(Regex("[\\r\\n\\t\\u0000-\\u001f\\u007f]+"), " ").trim()
-        return cleaned.take(40).ifEmpty { "PocketAgent" }
+    /**
+     * Enforces zero-secret & fail-closed invariants on any [WidgetSummarySnapshot]
+     * loaded from disk or received from upstream mappers.
+     */
+    fun sanitizeSnapshot(snapshot: WidgetSummarySnapshot): WidgetSummarySnapshot {
+        val safeName = sanitizeLabel(snapshot.serverName)
+        val safeError = sanitizeErrorMessage(snapshot.lastErrorMessage)
+        return when (snapshot.reachability) {
+            WidgetReachability.LOCKED -> locked(fetchedAtEpochMs = snapshot.fetchedAtEpochMs)
+            WidgetReachability.UNAUTHENTICATED -> WidgetSummarySnapshot(
+                profileId = null,
+                serverName = "PocketAgent",
+                serverKind = ServerKind.UNKNOWN,
+                reachability = WidgetReachability.UNAUTHENTICATED,
+                pendingApprovals = 0,
+                activeAgents = 0,
+                activeCodingAgents = 0,
+                activePocketAgents = 0,
+                unreadCount = 0,
+                queuedCount = 0,
+                onlineHosts = 0,
+                totalHosts = 0,
+                fetchedAtEpochMs = snapshot.fetchedAtEpochMs,
+                lastErrorMessage = "Sign in to view status",
+            )
+
+            WidgetReachability.UNCONFIGURED -> unconfigured(fetchedAtEpochMs = snapshot.fetchedAtEpochMs)
+            WidgetReachability.ONLINE,
+            WidgetReachability.DEGRADED,
+            WidgetReachability.OFFLINE,
+            -> snapshot.copy(
+                serverName = safeName,
+                pendingApprovals = maxOf(0, snapshot.pendingApprovals),
+                activeAgents = maxOf(0, snapshot.activeAgents),
+                activeCodingAgents = maxOf(0, snapshot.activeCodingAgents),
+                activePocketAgents = maxOf(0, snapshot.activePocketAgents),
+                unreadCount = maxOf(0, snapshot.unreadCount),
+                queuedCount = maxOf(0, snapshot.queuedCount),
+                onlineHosts = maxOf(0, snapshot.onlineHosts),
+                totalHosts = maxOf(0, snapshot.totalHosts),
+                lastErrorMessage = safeError,
+            )
+        }
+    }
+
+    internal fun sanitizeLabel(raw: String): String {
+        val cleaned = stripControlCharsAndUnpairedSurrogates(raw).trim()
+        if (cleaned.isEmpty() || looksLikeSecretOrSensitive(cleaned)) return "PocketAgent"
+        return truncateSafeUnicode(cleaned, 40).trim().ifEmpty { "PocketAgent" }
+    }
+
+    private val credentialPrefixes = listOf(
+        "pah_",
+        "pam_",
+        "pan_",
+        "phm_",
+        "pax_",
+        "pab_",
+        "pad_",
+        "sk-",
+        "ghp_",
+        "xoxb-",
+    )
+
+    internal fun looksLikeSecretOrSensitive(text: String): Boolean {
+        val lower = text.lowercase()
+        if (lower.contains("-----begin ") ||
+            lower.contains("bearer ") ||
+            lower.contains("pocketagent_sid=") ||
+            lower.contains("pocketagent_hub_sid=") ||
+            lower.contains("cookie:") ||
+            lower.contains("authorization:") ||
+            lower.contains("password=") ||
+            lower.contains("token=")
+        ) {
+            return true
+        }
+        val tokens = text.split(Regex("[\\s=:\"'()\\[\\],;]+"))
+        for (tok in tokens) {
+            if (tok.length < 12) continue
+            val tLower = tok.lowercase()
+            if (credentialPrefixes.any { prefix ->
+                    tLower.startsWith(prefix) && (if (prefix.length <= 4) tok.length >= 12 else tok.length >= 20)
+                }
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun stripControlCharsAndUnpairedSurrogates(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            when {
+                ch.code < 0x20 || ch.code == 0x7f || (ch.code in 0x80..0x9f) -> {
+                    sb.append(' ')
+                    i += 1
+                }
+
+                Character.isHighSurrogate(ch) -> {
+                    if (i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                        sb.append(ch)
+                        sb.append(raw[i + 1])
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+
+                Character.isLowSurrogate(ch) -> {
+                    i += 1
+                }
+
+                else -> {
+                    sb.append(ch)
+                    i += 1
+                }
+            }
+        }
+        return sb.toString().replace(Regex(" {2,}"), " ")
+    }
+
+    private fun truncateSafeUnicode(raw: String, maxCodePoints: Int): String {
+        if (maxCodePoints <= 0) return ""
+        val sb = StringBuilder()
+        var count = 0
+        var i = 0
+        while (i < raw.length && count < maxCodePoints) {
+            val ch = raw[i]
+            if (Character.isHighSurrogate(ch) && i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                sb.append(ch)
+                sb.append(raw[i + 1])
+                i += 2
+                count += 1
+            } else if (!Character.isSurrogate(ch)) {
+                sb.append(ch)
+                i += 1
+                count += 1
+            } else {
+                i += 1
+            }
+        }
+        return sb.toString()
     }
 }
 
@@ -328,7 +473,7 @@ object WidgetSummaryRedactor {
         if (rawSnapshot.profileId != null && rawSnapshot.profileId != activeProfileId) {
             return WidgetSummaryMapper.unauthenticated(fetchedAtEpochMs = nowEpochMs)
         }
-        return rawSnapshot
+        return WidgetSummaryMapper.sanitizeSnapshot(rawSnapshot)
     }
 }
 
@@ -345,16 +490,18 @@ class WidgetSummarySnapshotStore(
     fun load(): WidgetSummarySnapshot? = synchronized(lock) {
         if (!snapshotFile.exists()) return@synchronized null
         try {
-            json.decodeFromString<WidgetSummarySnapshot>(snapshotFile.readText(Charsets.UTF_8))
+            val decoded = json.decodeFromString<WidgetSummarySnapshot>(snapshotFile.readText(Charsets.UTF_8))
+            WidgetSummaryMapper.sanitizeSnapshot(decoded)
         } catch (_: Exception) {
             null
         }
     }
 
     fun save(snapshot: WidgetSummarySnapshot) = synchronized(lock) {
+        val sanitized = WidgetSummaryMapper.sanitizeSnapshot(snapshot)
         val parent = snapshotFile.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
-        val bytes = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
+        val bytes = json.encodeToString(sanitized).toByteArray(Charsets.UTF_8)
         val tmp = File(parent, ".${snapshotFile.name}.${UUID.randomUUID().toString().take(8)}.tmp")
         try {
             FileOutputStream(tmp).use { fos ->
@@ -418,37 +565,75 @@ class WidgetSummaryClient(
         isAppLockEnabled: Boolean = false,
         isAppLocked: Boolean = false,
         nowEpochMs: Long = System.currentTimeMillis(),
-    ): WidgetSummarySnapshot {
+    ): WidgetSummarySnapshot = fetchSummaryOutcome(
+        profile = profile,
+        previous = previous,
+        isAppLockEnabled = isAppLockEnabled,
+        isAppLocked = isAppLocked,
+        nowEpochMs = nowEpochMs,
+    ).snapshot
+
+    suspend fun fetchSummaryOutcome(
+        profile: ServerProfile?,
+        previous: WidgetSummarySnapshot? = null,
+        isAppLockEnabled: Boolean = false,
+        isAppLocked: Boolean = false,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): WidgetSummaryFetchOutcome {
         // Fail-closed: never perform network fetch or reveal counts while locked.
         if (AppLockPolicy.shouldRedactWidgetSummary(isAppLockEnabled, isAppLocked)) {
-            return WidgetSummaryMapper.locked(nowEpochMs)
+            return WidgetSummaryFetchOutcome(
+                snapshot = WidgetSummaryMapper.locked(nowEpochMs),
+                failureReason = WidgetRefreshFailureReason.LOCKED,
+                didAttemptNetwork = false,
+            )
         }
         if (profile == null) {
-            return WidgetSummaryMapper.unconfigured(nowEpochMs)
+            return WidgetSummaryFetchOutcome(
+                snapshot = WidgetSummaryMapper.unconfigured(nowEpochMs),
+                failureReason = WidgetRefreshFailureReason.UNCONFIGURED,
+                didAttemptNetwork = false,
+            )
         }
-        val origin = profile.origin ?: return WidgetSummaryMapper.offline(
-            profile = profile,
-            previous = previous,
-            fetchedAtEpochMs = nowEpochMs,
-            errorMessage = "Invalid server URL",
-        )
-        val cookieHeader = PushCookieFilter.extractSessionCookieHeader(cookieHeaderProvider(origin))
-            ?: return WidgetSummaryMapper.unauthenticated(profile = profile, fetchedAtEpochMs = nowEpochMs)
-
-        val request = buildRequest(profile, cookieHeader)
-            ?: return WidgetSummaryMapper.offline(
+        val origin = profile.origin ?: return WidgetSummaryFetchOutcome(
+            snapshot = WidgetSummaryMapper.offline(
                 profile = profile,
                 previous = previous,
                 fetchedAtEpochMs = nowEpochMs,
                 errorMessage = "Invalid server URL",
+            ),
+            failureReason = WidgetRefreshFailureReason.NETWORK_UNAVAILABLE,
+            didAttemptNetwork = false,
+        )
+        val cookieHeader = PushCookieFilter.extractSessionCookieHeader(cookieHeaderProvider(origin))
+            ?: return WidgetSummaryFetchOutcome(
+                snapshot = WidgetSummaryMapper.unauthenticated(profile = profile, fetchedAtEpochMs = nowEpochMs),
+                failureReason = WidgetRefreshFailureReason.UNAUTHENTICATED,
+                didAttemptNetwork = false,
+            )
+
+        val request = buildRequest(profile, cookieHeader)
+            ?: return WidgetSummaryFetchOutcome(
+                snapshot = WidgetSummaryMapper.offline(
+                    profile = profile,
+                    previous = previous,
+                    fetchedAtEpochMs = nowEpochMs,
+                    errorMessage = "Invalid server URL",
+                ),
+                failureReason = WidgetRefreshFailureReason.NETWORK_UNAVAILABLE,
+                didAttemptNetwork = false,
             )
 
         return try {
             val response = transport.execute(request)
             when (response.statusCode) {
-                401, 403 -> WidgetSummaryMapper.unauthenticated(
-                    profile = profile,
-                    fetchedAtEpochMs = nowEpochMs,
+                401, 403 -> WidgetSummaryFetchOutcome(
+                    snapshot = WidgetSummaryMapper.unauthenticated(
+                        profile = profile,
+                        fetchedAtEpochMs = nowEpochMs,
+                    ),
+                    failureReason = WidgetRefreshFailureReason.UNAUTHENTICATED,
+                    didAttemptNetwork = true,
                 )
 
                 in 200..299 -> {
@@ -460,13 +645,21 @@ class WidgetSummaryClient(
                             null
                         }
                         if (dto != null) {
-                            WidgetSummaryMapper.fromHub(dto, profile, fetchedAtEpochMs = nowEpochMs)
+                            WidgetSummaryFetchOutcome(
+                                snapshot = WidgetSummaryMapper.fromHub(dto, profile, fetchedAtEpochMs = nowEpochMs),
+                                failureReason = null,
+                                didAttemptNetwork = true,
+                            )
                         } else {
-                            WidgetSummaryMapper.offline(
-                                profile = profile,
-                                previous = previous,
-                                fetchedAtEpochMs = nowEpochMs,
-                                errorMessage = "Invalid response",
+                            WidgetSummaryFetchOutcome(
+                                snapshot = WidgetSummaryMapper.offline(
+                                    profile = profile,
+                                    previous = previous,
+                                    fetchedAtEpochMs = nowEpochMs,
+                                    errorMessage = "Invalid response",
+                                ),
+                                failureReason = WidgetRefreshFailureReason.INVALID_RESPONSE,
+                                didAttemptNetwork = true,
                             )
                         }
                     } else {
@@ -476,38 +669,60 @@ class WidgetSummaryClient(
                             null
                         }
                         if (dto != null) {
-                            WidgetSummaryMapper.fromStandalone(dto, profile, fetchedAtEpochMs = nowEpochMs)
+                            WidgetSummaryFetchOutcome(
+                                snapshot = WidgetSummaryMapper.fromStandalone(dto, profile, fetchedAtEpochMs = nowEpochMs),
+                                failureReason = null,
+                                didAttemptNetwork = true,
+                            )
                         } else {
-                            WidgetSummaryMapper.offline(
-                                profile = profile,
-                                previous = previous,
-                                fetchedAtEpochMs = nowEpochMs,
-                                errorMessage = "Invalid response",
+                            WidgetSummaryFetchOutcome(
+                                snapshot = WidgetSummaryMapper.offline(
+                                    profile = profile,
+                                    previous = previous,
+                                    fetchedAtEpochMs = nowEpochMs,
+                                    errorMessage = "Invalid response",
+                                ),
+                                failureReason = WidgetRefreshFailureReason.INVALID_RESPONSE,
+                                didAttemptNetwork = true,
                             )
                         }
                     }
                 }
 
-                else -> WidgetSummaryMapper.offline(
+                else -> WidgetSummaryFetchOutcome(
+                    snapshot = WidgetSummaryMapper.offline(
+                        profile = profile,
+                        previous = previous,
+                        fetchedAtEpochMs = nowEpochMs,
+                        errorMessage = "Server error (${response.statusCode})",
+                    ),
+                    failureReason = WidgetRefreshFailureReason.SERVER_ERROR,
+                    didAttemptNetwork = true,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: SameOriginRedirectException) {
+            WidgetSummaryFetchOutcome(
+                snapshot = WidgetSummaryMapper.offline(
                     profile = profile,
                     previous = previous,
                     fetchedAtEpochMs = nowEpochMs,
-                    errorMessage = "Server error (${response.statusCode})",
-                )
-            }
-        } catch (_: SameOriginRedirectException) {
-            WidgetSummaryMapper.offline(
-                profile = profile,
-                previous = previous,
-                fetchedAtEpochMs = nowEpochMs,
-                errorMessage = "Redirect blocked",
+                    errorMessage = "Redirect blocked",
+                ),
+                failureReason = WidgetRefreshFailureReason.CROSS_ORIGIN_REDIRECT_REFUSED,
+                didAttemptNetwork = true,
             )
         } catch (_: Exception) {
-            WidgetSummaryMapper.offline(
-                profile = profile,
-                previous = previous,
-                fetchedAtEpochMs = nowEpochMs,
-                errorMessage = "Offline",
+            WidgetSummaryFetchOutcome(
+                snapshot = WidgetSummaryMapper.offline(
+                    profile = profile,
+                    previous = previous,
+                    fetchedAtEpochMs = nowEpochMs,
+                    errorMessage = "Offline",
+                ),
+                failureReason = WidgetRefreshFailureReason.NETWORK_UNAVAILABLE,
+                didAttemptNetwork = true,
             )
         }
     }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.RemoteViews
+import androidx.annotation.DrawableRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -13,12 +14,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
+import androidx.glance.Image
+import androidx.glance.ImageProvider
 import androidx.glance.action.ActionParameters
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.ActionCallback
@@ -37,6 +43,7 @@ import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
 import androidx.glance.layout.padding
+import androidx.glance.layout.size
 import androidx.glance.layout.width
 import androidx.glance.state.GlanceStateDefinition
 import androidx.glance.state.PreferencesGlanceStateDefinition
@@ -46,12 +53,16 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.shifamily.pocketagent.MainActivity
 import com.shifamily.pocketagent.PocketAgentApplication
+import com.shifamily.pocketagent.R
 import com.shifamily.pocketagent.core.ServerKind
+import com.shifamily.pocketagent.core.WidgetDeepLinks
+import com.shifamily.pocketagent.core.WidgetPinnedShortcut
 import com.shifamily.pocketagent.core.WidgetReachability
 import com.shifamily.pocketagent.core.WidgetSummaryMapper
 import com.shifamily.pocketagent.core.WidgetSummarySnapshot
 
 internal val WIDGET_REVISION_KEY = longPreferencesKey("widget_revision")
+internal val WIDGET_PINNED_SHORTCUT_KEY = stringPreferencesKey("widget_pinned_shortcut")
 
 private val WidgetBg = ColorProvider(Color(0xFFFFFFFF))
 private val WidgetSurface = ColorProvider(Color(0xFFF3F4F6))
@@ -64,18 +75,35 @@ private val WidgetAccent = ColorProvider(Color(0xFF2563EB))
 private val WidgetDanger = ColorProvider(Color(0xFFDC2626))
 private val WidgetOk = ColorProvider(Color(0xFF16A34A))
 
-/** Small (2x2) Jetpack Glance Home Screen status widget. */
+/**
+ * Small (2x2) interactive Jetpack Glance Home Screen status widget (PA-372 / PA-380).
+ *
+ * - Counts-only display (`Need You`, `Running`) with fail-closed App Lock badge redaction.
+ * - Interactive Refresh `ActionCallback` backed by `WidgetSummaryRefreshCoordinator` (15 s throttle).
+ * - Quick Capture button (`pocketagent://native-capture`) and optional closed-enum Pinned Shortcut.
+ * - NEVER displays prompts/commands/note text and NEVER exposes Approve/Deny buttons.
+ */
 class PocketAgentSmallWidget : GlanceAppWidget() {
     override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
     override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val coordinator = (context.applicationContext as? PocketAgentApplication)?.widgetCoordinator
+        val appWidgetId = try {
+            GlanceAppWidgetManager(context).getAppWidgetId(id)
+        } catch (_: Exception) {
+            -1
+        }
         provideContent {
-            // Observe both Glance Preferences revision and live coordinator StateFlow so warm
-            // sessions immediately recompose on App Lock, logout, server switch, or refresh.
+            val prefs = currentState<Preferences>()
             @Suppress("UNUSED_VARIABLE")
-            val revision = currentState<Preferences>()[WIDGET_REVISION_KEY] ?: 0L
+            val revision = prefs[WIDGET_REVISION_KEY] ?: 0L
+            val shortcutWire = prefs[WIDGET_PINNED_SHORTCUT_KEY]
+            val pinnedShortcut = if (shortcutWire != null) {
+                WidgetPinnedShortcut.fromWire(shortcutWire)
+            } else {
+                coordinator?.getPinnedShortcut(appWidgetId) ?: WidgetPinnedShortcut.NONE
+            }
             val snapshot = if (coordinator != null) {
                 val flowSnapshot by coordinator.effectiveSnapshotState.collectAsState()
                 flowSnapshot
@@ -83,7 +111,11 @@ class PocketAgentSmallWidget : GlanceAppWidget() {
                 WidgetSummaryMapper.locked()
             }
             GlanceTheme {
-                SmallWidgetBody(context = context, snapshot = snapshot)
+                SmallWidgetBody(
+                    context = context,
+                    snapshot = snapshot,
+                    pinnedShortcut = pinnedShortcut,
+                )
             }
         }
     }
@@ -101,16 +133,35 @@ class PocketAgentSmallWidget : GlanceAppWidget() {
     }
 }
 
-/** Medium (4x2) Jetpack Glance Home Screen status widget with counts & quick links. */
+/**
+ * Medium (4x2) interactive Jetpack Glance Home Screen status widget (PA-372 / PA-380).
+ *
+ * - Counts-only display (`Need You`, `Running`, `Unread`, `Queued`) + Hub online host ratio.
+ * - Fail-closed App Lock locked badge hiding all counts & server name.
+ * - Interactive Refresh `ActionCallback` backed by `WidgetSummaryRefreshCoordinator` (15 s throttle).
+ * - Quick Capture (`pocketagent://native-capture`) + optional closed-enum Pinned Shortcut.
+ */
 class PocketAgentMediumWidget : GlanceAppWidget() {
     override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
     override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val coordinator = (context.applicationContext as? PocketAgentApplication)?.widgetCoordinator
+        val appWidgetId = try {
+            GlanceAppWidgetManager(context).getAppWidgetId(id)
+        } catch (_: Exception) {
+            -1
+        }
         provideContent {
+            val prefs = currentState<Preferences>()
             @Suppress("UNUSED_VARIABLE")
-            val revision = currentState<Preferences>()[WIDGET_REVISION_KEY] ?: 0L
+            val revision = prefs[WIDGET_REVISION_KEY] ?: 0L
+            val shortcutWire = prefs[WIDGET_PINNED_SHORTCUT_KEY]
+            val pinnedShortcut = if (shortcutWire != null) {
+                WidgetPinnedShortcut.fromWire(shortcutWire)
+            } else {
+                coordinator?.getPinnedShortcut(appWidgetId) ?: WidgetPinnedShortcut.NONE
+            }
             val snapshot = if (coordinator != null) {
                 val flowSnapshot by coordinator.effectiveSnapshotState.collectAsState()
                 flowSnapshot
@@ -118,7 +169,11 @@ class PocketAgentMediumWidget : GlanceAppWidget() {
                 WidgetSummaryMapper.locked()
             }
             GlanceTheme {
-                MediumWidgetBody(context = context, snapshot = snapshot)
+                MediumWidgetBody(
+                    context = context,
+                    snapshot = snapshot,
+                    pinnedShortcut = pinnedShortcut,
+                )
             }
         }
     }
@@ -147,6 +202,11 @@ class PocketAgentSmallWidgetReceiver : GlanceAppWidgetReceiver() {
         }
     }
 
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        (context.applicationContext as? PocketAgentApplication)?.widgetCoordinator?.deleteWidgetConfigs(appWidgetIds)
+    }
+
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
         (context.applicationContext as? PocketAgentApplication)?.widgetCoordinator?.cancelPeriodicRefreshIfNoWidgets()
@@ -164,12 +224,23 @@ class PocketAgentMediumWidgetReceiver : GlanceAppWidgetReceiver() {
         }
     }
 
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        (context.applicationContext as? PocketAgentApplication)?.widgetCoordinator?.deleteWidgetConfigs(appWidgetIds)
+    }
+
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
         (context.applicationContext as? PocketAgentApplication)?.widgetCoordinator?.cancelPeriodicRefreshIfNoWidgets()
     }
 }
 
+/**
+ * Interactive Jetpack Glance Refresh `ActionCallback` delegating to
+ * [PocketAgentWidgetCoordinator.refreshManual] (`WidgetSummaryRefreshCoordinator` with
+ * 15 s clock-skew-safe throttling, `OriginGuard` + `SameOriginRedirect`, and fail-closed
+ * App Lock redaction).
+ */
 class RefreshWidgetAction : ActionCallback {
     override suspend fun onAction(
         context: Context,
@@ -177,7 +248,7 @@ class RefreshWidgetAction : ActionCallback {
         parameters: ActionParameters,
     ) {
         val app = context.applicationContext as? PocketAgentApplication ?: return
-        app.widgetCoordinator.refreshNow(force = true)
+        app.widgetCoordinator.refreshManual()
     }
 }
 
@@ -190,13 +261,22 @@ private fun openAppIntent(context: Context, deepLinkUri: String? = null): Intent
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
     }
 
+@DrawableRes
+private fun shortcutIconRes(shortcut: WidgetPinnedShortcut): Int = when (shortcut) {
+    WidgetPinnedShortcut.OPEN_APPROVALS -> R.drawable.ic_widget_approvals
+    WidgetPinnedShortcut.OPEN_DAILY_NOTE -> R.drawable.ic_widget_daily_note
+    WidgetPinnedShortcut.OPEN_INK_NOTEBOOK -> R.drawable.ic_widget_ink
+    WidgetPinnedShortcut.NONE -> R.drawable.ic_widget_capture
+}
+
 @Composable
 private fun SmallWidgetBody(
     context: Context,
     snapshot: WidgetSummarySnapshot,
+    pinnedShortcut: WidgetPinnedShortcut,
 ) {
     val tapIntent = if (snapshot.showsCounts) {
-        openAppIntent(context, "pocketagent://agents")
+        openAppIntent(context, WidgetDeepLinks.agentsUri())
     } else {
         openAppIntent(context)
     }
@@ -207,7 +287,7 @@ private fun SmallWidgetBody(
             .background(WidgetBg)
             .cornerRadius(20.dp)
             .clickable(actionStartActivity(tapIntent))
-            .padding(12.dp),
+            .padding(10.dp),
         verticalAlignment = Alignment.Top,
     ) {
         Row(
@@ -219,15 +299,32 @@ private fun SmallWidgetBody(
                 maxLines = 1,
                 style = TextStyle(
                     color = WidgetText,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                 ),
                 modifier = GlanceModifier.defaultWeight(),
             )
+            Spacer(modifier = GlanceModifier.width(4.dp))
             StatusBadge(snapshot.reachability)
+            Spacer(modifier = GlanceModifier.width(4.dp))
+            Box(
+                modifier = GlanceModifier
+                    .size(24.dp)
+                    .background(WidgetSurface)
+                    .cornerRadius(12.dp)
+                    .clickable(actionRunCallback<RefreshWidgetAction>()),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    provider = ImageProvider(R.drawable.ic_widget_refresh),
+                    contentDescription = "Refresh status",
+                    colorFilter = ColorFilter.tint(WidgetAccent),
+                    modifier = GlanceModifier.size(14.dp),
+                )
+            }
         }
 
-        Spacer(modifier = GlanceModifier.height(10.dp))
+        Spacer(modifier = GlanceModifier.height(6.dp))
 
         if (!snapshot.showsCounts) {
             RestrictedPlaceholder(
@@ -246,12 +343,38 @@ private fun SmallWidgetBody(
                     highlighted = snapshot.pendingApprovals > 0,
                     modifier = GlanceModifier.defaultWeight(),
                 )
-                Spacer(modifier = GlanceModifier.width(8.dp))
+                Spacer(modifier = GlanceModifier.width(6.dp))
                 CountTile(
                     label = "Running",
                     count = snapshot.activeAgents,
                     highlighted = false,
                     accentWhenPositive = true,
+                    modifier = GlanceModifier.defaultWeight(),
+                )
+            }
+        }
+
+        Spacer(modifier = GlanceModifier.height(6.dp))
+
+        val pinnedUri = pinnedShortcut.deepLinkUri
+        Row(
+            modifier = GlanceModifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QuickLinkPill(
+                label = "Capture",
+                iconRes = R.drawable.ic_widget_capture,
+                accentTint = true,
+                intent = openAppIntent(context, WidgetDeepLinks.nativeCaptureUri()),
+                modifier = GlanceModifier.defaultWeight(),
+            )
+            if (pinnedShortcut.isActionable && pinnedUri != null) {
+                Spacer(modifier = GlanceModifier.width(6.dp))
+                QuickLinkPill(
+                    label = pinnedShortcut.shortTitle,
+                    iconRes = shortcutIconRes(pinnedShortcut),
+                    accentTint = false,
+                    intent = openAppIntent(context, pinnedUri),
                     modifier = GlanceModifier.defaultWeight(),
                 )
             }
@@ -263,9 +386,10 @@ private fun SmallWidgetBody(
 private fun MediumWidgetBody(
     context: Context,
     snapshot: WidgetSummarySnapshot,
+    pinnedShortcut: WidgetPinnedShortcut,
 ) {
     val tapIntent = if (snapshot.showsCounts) {
-        openAppIntent(context, "pocketagent://agents")
+        openAppIntent(context, WidgetDeepLinks.agentsUri())
     } else {
         openAppIntent(context)
     }
@@ -302,25 +426,30 @@ private fun MediumWidgetBody(
                 }
             }
             StatusBadge(snapshot.reachability)
-            if (snapshot.showsCounts) {
-                Spacer(modifier = GlanceModifier.width(6.dp))
-                Box(
-                    modifier = GlanceModifier
-                        .background(WidgetSurface)
-                        .cornerRadius(8.dp)
-                        .clickable(actionRunCallback<RefreshWidgetAction>())
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Refresh",
-                        style = TextStyle(
-                            color = WidgetAccent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                    )
-                }
+            Spacer(modifier = GlanceModifier.width(6.dp))
+            Row(
+                modifier = GlanceModifier
+                    .background(WidgetSurface)
+                    .cornerRadius(10.dp)
+                    .clickable(actionRunCallback<RefreshWidgetAction>())
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Image(
+                    provider = ImageProvider(R.drawable.ic_widget_refresh),
+                    contentDescription = "Refresh status",
+                    colorFilter = ColorFilter.tint(WidgetAccent),
+                    modifier = GlanceModifier.size(13.dp),
+                )
+                Spacer(modifier = GlanceModifier.width(4.dp))
+                Text(
+                    text = "Refresh",
+                    style = TextStyle(
+                        color = WidgetAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                )
             }
         }
 
@@ -366,22 +495,37 @@ private fun MediumWidgetBody(
                     modifier = GlanceModifier.defaultWeight(),
                 )
             }
+        }
 
-            Spacer(modifier = GlanceModifier.height(8.dp))
+        Spacer(modifier = GlanceModifier.height(8.dp))
 
-            Row(
-                modifier = GlanceModifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        val pinnedUri = pinnedShortcut.deepLinkUri
+        Row(
+            modifier = GlanceModifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QuickLinkPill(
+                label = "Quick Capture",
+                iconRes = R.drawable.ic_widget_capture,
+                accentTint = true,
+                intent = openAppIntent(context, WidgetDeepLinks.nativeCaptureUri()),
+                modifier = GlanceModifier.defaultWeight(),
+            )
+            Spacer(modifier = GlanceModifier.width(8.dp))
+            if (pinnedShortcut.isActionable && pinnedUri != null) {
                 QuickLinkPill(
-                    label = "Agents",
-                    intent = openAppIntent(context, "pocketagent://agents"),
+                    label = pinnedShortcut.displayTitle,
+                    iconRes = shortcutIconRes(pinnedShortcut),
+                    accentTint = false,
+                    intent = openAppIntent(context, pinnedUri),
                     modifier = GlanceModifier.defaultWeight(),
                 )
-                Spacer(modifier = GlanceModifier.width(8.dp))
+            } else {
                 QuickLinkPill(
-                    label = "Quick Capture",
-                    intent = openAppIntent(context, "pocketagent://native-capture"),
+                    label = "Agents",
+                    iconRes = R.drawable.ic_widget_approvals,
+                    accentTint = false,
+                    intent = openAppIntent(context, WidgetDeepLinks.agentsUri()),
                     modifier = GlanceModifier.defaultWeight(),
                 )
             }
@@ -400,15 +544,25 @@ private fun StatusBadge(reachability: WidgetReachability) {
         WidgetReachability.UNCONFIGURED,
         -> WidgetSurface to WidgetTextDim
     }
-    Box(
+    Row(
         modifier = GlanceModifier
             .background(bg)
             .cornerRadius(8.dp)
-            .padding(horizontal = 7.dp, vertical = 3.dp),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (reachability == WidgetReachability.LOCKED) {
+            Image(
+                provider = ImageProvider(R.drawable.ic_widget_lock),
+                contentDescription = "Locked",
+                colorFilter = ColorFilter.tint(fg),
+                modifier = GlanceModifier.size(11.dp),
+            )
+            Spacer(modifier = GlanceModifier.width(3.dp))
+        }
         Text(
             text = reachability.shortLabel,
+            maxLines = 1,
             style = TextStyle(
                 color = fg,
                 fontSize = 10.sp,
@@ -441,7 +595,7 @@ private fun CountTile(
         modifier = modifier
             .background(bg)
             .cornerRadius(12.dp)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -449,7 +603,7 @@ private fun CountTile(
             text = count.toString(),
             style = TextStyle(
                 color = valueColor,
-                fontSize = 20.sp,
+                fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
             ),
         )
@@ -468,22 +622,34 @@ private fun CountTile(
 @Composable
 private fun QuickLinkPill(
     label: String,
+    @DrawableRes iconRes: Int,
+    accentTint: Boolean,
     intent: Intent,
     modifier: GlanceModifier = GlanceModifier,
 ) {
-    Box(
+    val bg = if (accentTint) WidgetAccentSoft else WidgetSurface
+    val fg = if (accentTint) WidgetAccent else WidgetText
+    Row(
         modifier = modifier
-            .background(WidgetSurface)
+            .background(bg)
             .cornerRadius(10.dp)
             .clickable(actionStartActivity(intent))
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        Image(
+            provider = ImageProvider(iconRes),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(fg),
+            modifier = GlanceModifier.size(12.dp),
+        )
+        Spacer(modifier = GlanceModifier.width(4.dp))
         Text(
             text = label,
             maxLines = 1,
             style = TextStyle(
-                color = WidgetText,
+                color = fg,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
             ),
@@ -514,25 +680,36 @@ private fun RestrictedPlaceholder(
             .fillMaxWidth()
             .background(WidgetSurface)
             .cornerRadius(12.dp)
-            .padding(horizontal = 10.dp, vertical = if (compact) 12.dp else 16.dp),
+            .padding(horizontal = 10.dp, vertical = if (compact) 8.dp else 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = headline,
-                style = TextStyle(
-                    color = WidgetText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                ),
-            )
-            Spacer(modifier = GlanceModifier.height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (reachability == WidgetReachability.LOCKED) {
+                    Image(
+                        provider = ImageProvider(R.drawable.ic_widget_lock),
+                        contentDescription = null,
+                        colorFilter = ColorFilter.tint(WidgetTextDim),
+                        modifier = GlanceModifier.size(14.dp),
+                    )
+                    Spacer(modifier = GlanceModifier.width(4.dp))
+                }
+                Text(
+                    text = headline,
+                    style = TextStyle(
+                        color = WidgetText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                )
+            }
+            Spacer(modifier = GlanceModifier.height(2.dp))
             Text(
                 text = detail,
                 maxLines = 2,
                 style = TextStyle(
                     color = WidgetTextDim,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                 ),
             )
         }

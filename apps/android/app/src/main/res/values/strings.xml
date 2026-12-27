@@ -2,10 +2,13 @@
     <string name="app_name">PocketAgent</string>
     <string name="share_capture_label">Save to PocketAgent</string>
     <string name="widget_small_label">PocketAgent Status (Small)</string>
-    <string name="widget_small_description">Shows pending approvals and running agents at a glance.</string>
+    <string name="widget_small_description">Live counts with one-tap Refresh, Quick Capture, and an optional pinned shortcut.</string>
     <string name="widget_medium_label">PocketAgent Status (Medium)</string>
-    <string name="widget_medium_description">Shows agent counts, host status, and quick links to Agents and Capture.</string>
+    <string name="widget_medium_description">Live counts, host status, interactive Refresh, Quick Capture, and an optional pinned shortcut.</string>
+    <string name="widget_config_label">Configure PocketAgent Widget</string>
     <string name="tile_quick_capture_label">Quick Capture</string>
+    <string name="tile_voice_assist_label">Voice Assist</string>
+    <string name="tile_agents_status_label">PocketAgent</string>
     <string name="shortcut_quick_capture_short">Quick Capture</string>
     <string name="shortcut_quick_capture_long">Quick Capture &amp; Voice Memo</string>
     <string name="shortcut_agents_short">Agents</string>

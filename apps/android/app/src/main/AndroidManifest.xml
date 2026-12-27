@@ -133,12 +133,36 @@
                 android:resource="@xml/file_provider_paths" />
         </provider>
 
-        <!-- PA-378: Quick Settings Tile opening zero-load Native Quick Capture (App Lock deferred). -->
+        <!-- PA-378 / PA-380: Quick Settings Tile opening zero-load Native Quick Capture (App Lock deferred). -->
         <service
             android:name=".capture.QuickCaptureTileService"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher"
+            android:icon="@drawable/ic_qs_quick_capture"
             android:label="@string/tile_quick_capture_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-380: Quick Settings Tile opening Voice Assist (`pocketagent://voice`, deferred under App Lock). -->
+        <service
+            android:name=".tiles.VoiceAssistTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_voice_assist"
+            android:label="@string/tile_voice_assist_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- PA-380: Quick Settings Tile showing live counts-only agent status & opening `pocketagent://agents`. -->
+        <service
+            android:name=".tiles.AgentsStatusTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_agents_status"
+            android:label="@string/tile_agents_status_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
@@ -173,7 +197,18 @@
             </intent-filter>
         </receiver>
 
-        <!-- PA-372: Small (2x2) Jetpack Glance Home Screen widget. -->
+        <!-- PA-380: Reconfigurable AppWidget configuration Activity for optional closed-enum Pinned Shortcut. -->
+        <activity
+            android:name=".widget.PocketAgentWidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/widget_config_label"
+            android:theme="@style/Theme.PocketAgent">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <!-- PA-372 / PA-380: Small (2x2) interactive Jetpack Glance Home Screen widget. -->
         <receiver
             android:name=".widget.PocketAgentSmallWidgetReceiver"
             android:exported="true"

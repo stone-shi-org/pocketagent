@@ -446,6 +446,7 @@ fun RootShellScreen(
             route = hashRoute.ifEmpty { null },
             action = actionWire,
             notificationTag = notificationTag,
+            expectedProfileId = profile.id,
         ) == true
 
         if (!dispatched && hashRoute.isNotEmpty()) {
@@ -785,6 +786,7 @@ fun RootShellScreen(
                             webControllerRef?.clearPendingNetworkChange()
                             webControllerRef?.clearPendingCommandPaletteResync()
                             webControllerRef?.clearPendingOfflineNotesResync()
+                            webControllerRef?.clearPendingNavigate()
                             keepAwakeManager.handleLogout(
                                 ownerId = windowInstanceId,
                                 profileId = latestActiveProfile?.id,
@@ -1150,6 +1152,7 @@ fun RootShellScreen(
                 controller.clearPendingNetworkChange()
                 controller.clearPendingCommandPaletteResync()
                 controller.clearPendingOfflineNotesResync()
+                controller.clearPendingNavigate()
             }
             if (activeInkRequest != null) {
                 activeInkRequest = null

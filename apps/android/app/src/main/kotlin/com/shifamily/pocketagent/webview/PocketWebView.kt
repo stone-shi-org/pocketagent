@@ -177,6 +177,7 @@ class PocketWebViewController(
     private var pendingCommandPaletteResyncReason: CommandPaletteResyncReason? = null
     private var pendingOfflineNotesResyncReason: OfflineNotesResyncReason? = null
     private var pendingNetworkChange: NetworkChangeEventPayload? = null
+    private var pendingNavigateRequest: PendingNavigateRequest? = null
     private val terminalPinchQuantizer = TerminalPinchQuantizer()
     private var isTerminalPinchInProgress: Boolean = false
     private var consumedMultiTouchGesture: Boolean = false
@@ -527,17 +528,70 @@ class PocketWebViewController(
     /**
      * Dispatches an `OriginGuard`-checked `pocketagent:navigate` `CustomEvent`
      * (`cancelable: true`) to the active main frame. Blocked while App Lock is active.
+     *
+     * When called during cold start before initial page load finishes (`!shellState.hasLoadedOnce`),
+     * buffers the request strictly in memory (cleared on lock, logout, server switch, or destroy)
+     * and delivers it once `onPageFinished` confirms the allowed main-frame origin.
      */
     fun dispatchNavigateEvent(
         route: String?,
         action: String? = null,
         notificationTag: String? = null,
+        expectedProfileId: String? = null,
     ): Boolean {
         if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard
+        val currentUrl = webView.url
+        if (!shellState.hasLoadedOnce || guard == null || currentUrl == null) {
+            pendingNavigateRequest = PendingNavigateRequest(
+                expectedProfileId = expectedProfileId ?: activeProfile?.id,
+                route = route,
+                action = action,
+                notificationTag = notificationTag,
+            )
+            return true
+        }
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+        pendingNavigateRequest = null
+        return evaluateNavigateEventJs(
+            guard = guard,
+            route = route,
+            action = action,
+            notificationTag = notificationTag,
+        )
+    }
+
+    fun clearPendingNavigate() {
+        pendingNavigateRequest = null
+    }
+
+    fun flushPendingNavigateIfNeeded(): Boolean {
+        if (isDestroyed || isLockedProvider() || !shellState.hasLoadedOnce) return false
+        val pending = pendingNavigateRequest ?: return false
+        val profile = activeProfile ?: return false
+        if (pending.expectedProfileId != null && pending.expectedProfileId != profile.id) {
+            pendingNavigateRequest = null
+            return false
+        }
         val guard = activeOriginGuard ?: return false
         val currentUrl = webView.url ?: return false
-        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
 
+        pendingNavigateRequest = null
+        return evaluateNavigateEventJs(
+            guard = guard,
+            route = pending.route,
+            action = pending.action,
+            notificationTag = pending.notificationTag,
+        )
+    }
+
+    private fun evaluateNavigateEventJs(
+        guard: OriginGuard,
+        route: String?,
+        action: String?,
+        notificationTag: String?,
+    ): Boolean {
         val detailJson = Json.encodeToString(
             buildJsonObject {
                 if (route != null) put("route", route)
@@ -1061,6 +1115,7 @@ class PocketWebViewController(
         if (isDestroyed) return
         if (locked) {
             shellState.isTerminalFocused = false
+            pendingNavigateRequest = null
             cancelActiveTerminalPinch()
             webView.clearFocus()
             webView.isFocusable = false
@@ -1072,6 +1127,7 @@ class PocketWebViewController(
             flushPendingCommandPaletteResyncIfNeeded()
             flushPendingOfflineNotesResyncIfNeeded()
             flushPendingNetworkChangeIfNeeded()
+            flushPendingNavigateIfNeeded()
         }
     }
 
@@ -1081,6 +1137,7 @@ class PocketWebViewController(
         cancelInitialPaintTimers()
         cancelActiveTerminalPinch()
         pendingNetworkChange = null
+        pendingNavigateRequest = null
         flushCookies()
         removeOriginScopedBridge()
         webView.setOnTouchListener(null)
@@ -1503,6 +1560,7 @@ class PocketWebViewController(
                 flushPendingCommandPaletteResyncIfNeeded()
                 flushPendingOfflineNotesResyncIfNeeded()
                 flushPendingNetworkChangeIfNeeded()
+                flushPendingNavigateIfNeeded()
             }
             revealAfterFirstPaint()
         }
@@ -1692,6 +1750,13 @@ class PocketWebViewController(
             )
         }
     }
+
+    private data class PendingNavigateRequest(
+        val expectedProfileId: String?,
+        val route: String?,
+        val action: String?,
+        val notificationTag: String?,
+    )
 
     companion object {
         const val BRIDGE_CHANNEL_NAME = "__pocketAgentAndroidChannel"

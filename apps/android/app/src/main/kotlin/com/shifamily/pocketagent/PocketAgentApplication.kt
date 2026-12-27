@@ -152,6 +152,7 @@ class PocketAgentApplication : Application() {
             context = this,
             serverStore = serverStore,
             appLockManager = appLockManager,
+            cookieMirror = sessionCookieMirror,
         )
         captureQueueCoordinator = CaptureQueueCoordinator(
             context = this,
