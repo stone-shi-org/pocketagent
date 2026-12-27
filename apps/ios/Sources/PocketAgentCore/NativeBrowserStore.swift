@@ -73,6 +73,9 @@ public final class NativeBrowserStore: ObservableObject {
 
     private var activeProfile: ServerProfile?
     private var activeSocket: NativeBrowserSocket?
+    private var outboundContinuation: AsyncStream<String>.Continuation?
+    private var outboundDrainTask: Task<Void, Never>?
+    private var hasReceivedServerHandshake: Bool = false
     private var reconnectTask: Task<Void, Never>?
     private var agentActivityResetTask: Task<Void, Never>?
     private var stateGeneration: UInt64 = 0
@@ -132,9 +135,7 @@ public final class NativeBrowserStore: ObservableObject {
         reconnectTask = nil
         agentActivityResetTask?.cancel()
         agentActivityResetTask = nil
-        let socketToClose = activeSocket
-        activeSocket = nil
-        socketToClose?.close()
+        teardownActiveSocketAndOutboundQueue()
 
         activeProfile = nil
         activeRequest = nil
@@ -401,9 +402,7 @@ public final class NativeBrowserStore: ObservableObject {
 
         reconnectTask?.cancel()
         reconnectTask = nil
-        let previous = activeSocket
-        activeSocket = nil
-        previous?.close()
+        teardownActiveSocketAndOutboundQueue()
 
         activeConnectionID &+= 1
         let connID = activeConnectionID
@@ -436,9 +435,11 @@ public final class NativeBrowserStore: ObservableObject {
                     socket.close()
                     return
                 }
-                self.activeSocket = socket
-                self.connectionState = .connected
-                self.reconnectAttempt = 0
+                // Keep `connectionState` as `.connecting` / `.reconnecting` and preserve
+                // `reconnectAttempt` until the server actually completes the handshake
+                // and delivers `hello` (or the first frame), so consecutive failures grow
+                // exponential backoff instead of retrying indefinitely at base delay.
+                self.installActiveSocket(socket)
                 self.sendResizeInternal(socket: socket)
                 self.sendVisibleInternal(socket: socket, visible: self.isViewerVisible)
             } catch let err as NativeBrowserError {
@@ -476,7 +477,7 @@ public final class NativeBrowserStore: ObservableObject {
 
         switch message {
         case .hello(_, let browser, let sandbox):
-            connectionState = .connected
+            markServerHandshakeEstablished()
             browserInfo = browser
             sandboxAvailable = sandbox
             tabs = browser.tabs
@@ -486,6 +487,7 @@ public final class NativeBrowserStore: ObservableObject {
             }
 
         case .frame(let jpegData, let metadata):
+            markServerHandshakeEstablished()
             // Bounded single-frame buffer: strictly replaces prior frame in RAM.
             frameSequence &+= 1
             currentFrame = NativeBrowserFrame(
@@ -552,7 +554,7 @@ public final class NativeBrowserStore: ObservableObject {
               activeConnectionID == connectionID else {
             return
         }
-        activeSocket = nil
+        teardownActiveSocketAndOutboundQueue()
         let effectiveError = error ?? .networkError("Browser stream disconnected.")
         handleConnectionFailure(effectiveError, connectionID: connectionID, generation: generation)
     }
@@ -570,6 +572,7 @@ public final class NativeBrowserStore: ObservableObject {
 
         if error == .unauthorized {
             disconnectAndWipe()
+            connectionState = .closed
             requiresWebLogin = true
             fatalError = .unauthorized
             errorMessage = error.errorDescription
@@ -578,6 +581,7 @@ public final class NativeBrowserStore: ObservableObject {
         }
 
         if error.isFatalClose {
+            teardownActiveSocketAndOutboundQueue()
             connectionState = .closed
             fatalError = error
             errorMessage = error.errorDescription
@@ -705,7 +709,7 @@ public final class NativeBrowserStore: ObservableObject {
         }
 
         let frames = [
-            NativeBrowserRequestBuilder.encodeMouseFrame(event: .mouseMoved, x: point.x, y: point.y, button: .none),
+            NativeBrowserRequestBuilder.encodeMouseFrame(event: .mouseMoved, x: point.x, y: point.y, button: NativeBrowserMouseButton.none),
             NativeBrowserRequestBuilder.encodeMouseFrame(event: .mousePressed, x: point.x, y: point.y, button: .left, clickCount: 1),
             NativeBrowserRequestBuilder.encodeMouseFrame(event: .mouseReleased, x: point.x, y: point.y, button: .left, clickCount: 1),
         ].compactMap { $0 }
@@ -910,17 +914,18 @@ public final class NativeBrowserStore: ObservableObject {
     ) {
         guard explicitUserAction,
               AppLockPolicy.allowsNativeBrowserInput(isLocked: isLocked),
-              let socket = activeSocket else {
+              let socket = activeSocket,
+              let dialog = activeDialog else {
             return
         }
+        activeDialog = nil
         let encoded: String?
         if accept {
-            let textArg = activeDialog?.dialogType == .prompt ? promptText : nil
+            let textArg = dialog.dialogType == .prompt ? promptText : nil
             encoded = NativeBrowserRequestBuilder.encodeDialogAcceptFrame(promptText: textArg)
         } else {
             encoded = NativeBrowserRequestBuilder.encodeSimpleActionFrame("dialog-dismiss")
         }
-        activeDialog = nil
         if let encoded {
             sendFramesOrdered([encoded], on: socket)
         }
@@ -1017,12 +1022,52 @@ public final class NativeBrowserStore: ObservableObject {
         sendFramesOrdered([encoded], on: socket)
     }
 
-    private func sendFramesOrdered(_ frames: [String], on socket: NativeBrowserSocket) {
-        guard !frames.isEmpty else { return }
-        Task {
-            for frame in frames {
+    private func markServerHandshakeEstablished() {
+        if !hasReceivedServerHandshake || connectionState != .connected {
+            hasReceivedServerHandshake = true
+            connectionState = .connected
+            reconnectAttempt = 0
+            errorMessage = nil
+        }
+    }
+
+    private func installActiveSocket(_ socket: NativeBrowserSocket) {
+        teardownActiveSocketAndOutboundQueue()
+        activeSocket = socket
+        hasReceivedServerHandshake = false
+        let (stream, continuation) = AsyncStream.makeStream(of: String.self)
+        outboundContinuation = continuation
+        outboundDrainTask = Task {
+            for await frame in stream {
+                if Task.isCancelled { break }
                 try? await socket.sendFrame(frame)
             }
+        }
+    }
+
+    private func teardownActiveSocketAndOutboundQueue() {
+        hasReceivedServerHandshake = false
+        outboundContinuation?.finish()
+        outboundContinuation = nil
+        outboundDrainTask?.cancel()
+        outboundDrainTask = nil
+        let socketToClose = activeSocket
+        activeSocket = nil
+        socketToClose?.close()
+    }
+
+    /// Enqueues outbound frames synchronously onto the single per-connection FIFO
+    /// `AsyncStream` so consecutive typed characters, drag events, and key pairs
+    /// can never race or reorder across separate tasks.
+    private func sendFramesOrdered(_ frames: [String], on socket: NativeBrowserSocket) {
+        guard !frames.isEmpty,
+              let active = activeSocket,
+              active === socket,
+              let continuation = outboundContinuation else {
+            return
+        }
+        for frame in frames {
+            _ = continuation.yield(frame)
         }
     }
 }

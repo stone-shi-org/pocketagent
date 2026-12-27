@@ -10,10 +10,19 @@ final class NativeBrowserTests: XCTestCase {
         private let lock = NSLock()
         private(set) var sentFrames: [String] = []
         private(set) var closedCount = 0
+        var firstSendDelayNs: UInt64 = 0
+        private var sendCallCount = 0
         var onMessage: (@Sendable (NativeBrowserServerMessage) -> Void)?
         var onClosed: (@Sendable (NativeBrowserError?) -> Void)?
 
         func sendFrame(_ jsonString: String) async throws {
+            let delayNs: UInt64 = lock.withLock {
+                sendCallCount += 1
+                return sendCallCount == 1 ? firstSendDelayNs : 0
+            }
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
             lock.withLock {
                 sentFrames.append(jsonString)
             }
@@ -53,6 +62,7 @@ final class NativeBrowserTests: XCTestCase {
         var stopResult: Result<NativeBrowserInfo?, Error> = .success(nil)
         var resolveHelpResult: Result<String?, Error> = .success("chat-1")
         var connectError: Error?
+        var firstSendDelayNs: UInt64 = 0
 
         private(set) var sockets: [MockBrowserSocket] = []
         private(set) var connectCalls: [(hostID: String?, browserID: String)] = []
@@ -94,6 +104,7 @@ final class NativeBrowserTests: XCTestCase {
                 throw connectError
             }
             let socket = MockBrowserSocket()
+            socket.firstSendDelayNs = lock.withLock { self.firstSendDelayNs }
             socket.onMessage = onMessage
             socket.onClosed = onClosed
             lock.withLock {
@@ -155,6 +166,14 @@ final class NativeBrowserTests: XCTestCase {
 
     private static func sampleJPEGData(tag: UInt8 = 0xAA) -> Data {
         Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, tag, 0xFF, 0xD9])
+    }
+
+    private static func sampleHello(id: String = "pocket-agent1", label: String = "Research") -> NativeBrowserServerMessage {
+        .hello(
+            version: NativeBrowserProtocolConstants.protocolVersion,
+            browser: NativeBrowserInfo(id: id, kind: id.hasPrefix("project-") ? .project : .pocket, label: label, state: .running),
+            sandbox: true
+        )
     }
 
     @MainActor
@@ -513,13 +532,18 @@ final class NativeBrowserTests: XCTestCase {
             isMobile: true
         )
 
-        await Self.waitUntil { store.connectionState == .connected }
+        await Self.waitUntil { service.snapshotConnectCount() == 1 && service.latestSocket() != nil }
         XCTAssertEqual(service.snapshotConnectCount(), 1)
+        // Stays `.connecting` until server sends `hello` (or first frame).
+        XCTAssertEqual(store.connectionState, .connecting)
 
         guard let firstSocket = service.latestSocket() else {
             XCTFail("Expected active mock socket")
             return
         }
+
+        firstSocket.emit(Self.sampleHello(id: "pocket-agent1", label: "Research"))
+        await Self.waitUntil { store.connectionState == .connected }
 
         await Self.waitUntil { firstSocket.snapshotSentFrames().count >= 2 }
         let initialSent = firstSocket.snapshotSentFrames()
@@ -536,14 +560,18 @@ final class NativeBrowserTests: XCTestCase {
         XCTAssertEqual(store.currentFrame?.jpegData, Self.sampleJPEGData(tag: 0x22))
 
         firstSocket.simulateClose(error: .networkError("socket dropped"))
-        await Self.waitUntil { service.snapshotConnectCount() == 2 && store.connectionState == .connected }
+        await Self.waitUntil { service.snapshotConnectCount() == 2 }
         XCTAssertEqual(service.snapshotConnectCount(), 2)
-        XCTAssertEqual(store.connectionState, .connected)
+        XCTAssertEqual(store.connectionState, .reconnecting)
 
         guard let secondSocket = service.latestSocket() else {
             XCTFail("Expected reconnected socket")
             return
         }
+        secondSocket.emit(Self.sampleHello(id: "pocket-agent1", label: "Research"))
+        await Self.waitUntil { store.connectionState == .connected }
+        XCTAssertEqual(store.reconnectAttempt, 0)
+
         secondSocket.simulateClose(error: .forbidden("origin not allowed"))
         await Self.waitUntil { store.connectionState == .closed }
         XCTAssertEqual(store.fatalError, .forbidden("origin not allowed"))
@@ -553,6 +581,240 @@ final class NativeBrowserTests: XCTestCase {
         store.disconnectAndWipe()
         XCTAssertNil(store.currentFrame)
         XCTAssertEqual(store.connectionState, .disconnected)
+    }
+
+    @MainActor
+    func testReconnectBackoffGrowsAcrossConsecutiveFailuresAndResetsOnlyAfterHello() async {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var attempts: [Int] = []
+            private var defaultDelays: [UInt64] = []
+
+            func record(attempt: Int, delay: UInt64) {
+                lock.withLock {
+                    attempts.append(attempt)
+                    defaultDelays.append(delay)
+                }
+            }
+
+            func snapshot() -> ([Int], [UInt64]) {
+                lock.withLock { (attempts, defaultDelays) }
+            }
+        }
+
+        let service = MockBrowserService()
+        let recorder = Recorder()
+
+        let store = NativeBrowserStore(
+            service: service,
+            reconnectDelayProvider: { attempt in
+                let realDelay = NativeBrowserStore.defaultReconnectDelayNanoseconds(attempt: attempt)
+                recorder.record(attempt: attempt, delay: realDelay)
+                return 5_000_000 // 5ms in test
+            }
+        )
+        let profile = Self.makeProfile()
+        let req = NativeBrowserOpenRequest(browserID: "pocket-agent1", label: "Research")
+
+        store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 390, height: 640))
+
+        // 3 consecutive handshake/4503 failures before any `hello`: backoff must grow (1 -> 2 -> 3)
+        // and never reset to 0 between failed attempts.
+        for expectedAttempt in 1...3 {
+            await Self.waitUntil { service.snapshotConnectCount() == expectedAttempt && service.latestSocket() != nil }
+            XCTAssertNotEqual(store.connectionState, .connected)
+            service.latestSocket()?.simulateClose(error: .unavailable("Chromium unavailable"))
+            await Self.waitUntil { store.reconnectAttempt == expectedAttempt }
+        }
+
+        // Wait for attempt 4 socket to attach and complete server handshake via `hello`.
+        await Self.waitUntil { service.snapshotConnectCount() == 4 && service.latestSocket() != nil }
+        XCTAssertEqual(store.reconnectAttempt, 3)
+        XCTAssertEqual(store.connectionState, .reconnecting)
+
+        service.latestSocket()?.emit(Self.sampleHello(id: "pocket-agent1", label: "Research"))
+        await Self.waitUntil { store.connectionState == .connected }
+        XCTAssertEqual(store.reconnectAttempt, 0)
+
+        // After a successful handshake, a subsequent drop restarts backoff at attempt 1.
+        service.latestSocket()?.simulateClose(error: .networkError("transient drop"))
+        await Self.waitUntil { store.reconnectAttempt == 1 }
+
+        let (attempts, delays) = recorder.snapshot()
+        XCTAssertEqual(Array(attempts.prefix(4)), [1, 2, 3, 1])
+        XCTAssertEqual(delays[0], 500_000_000)
+        XCTAssertEqual(delays[1], 1_000_000_000)
+        XCTAssertEqual(delays[2], 2_000_000_000)
+        XCTAssertTrue(delays[0] < delays[1] && delays[1] < delays[2])
+        XCTAssertEqual(delays[3], 500_000_000)
+
+        store.disconnectAndWipe()
+    }
+
+    @MainActor
+    func testHandshakeHTTP401MapsToUnauthorizedAndStopsRetries() async {
+        // Direct HTTP handshake mapping check (expired cookie on WS upgrade).
+        let mapped401 = NativeBrowserClient.mapWebSocketCloseError(
+            closeCode: 0,
+            reason: "",
+            httpStatusCode: 401,
+            underlying: URLError(.badServerResponse)
+        )
+        XCTAssertEqual(mapped401, .unauthorized)
+        XCTAssertTrue(mapped401.isFatalClose)
+
+        XCTAssertEqual(
+            NativeBrowserClient.mapWebSocketCloseError(
+                closeCode: 0,
+                reason: "denied",
+                httpStatusCode: 403,
+                underlying: URLError(.badServerResponse)
+            ),
+            .forbidden("denied")
+        )
+        XCTAssertEqual(
+            NativeBrowserClient.mapWebSocketCloseError(
+                closeCode: 0,
+                reason: "missing",
+                httpStatusCode: 404,
+                underlying: URLError(.badServerResponse)
+            ),
+            .notFound("missing")
+        )
+        XCTAssertEqual(
+            NativeBrowserClient.mapWebSocketCloseError(
+                closeCode: 0,
+                reason: "no chromium",
+                httpStatusCode: 503,
+                underlying: URLError(.badServerResponse)
+            ),
+            .unavailable("no chromium")
+        )
+
+        // Store-level behavior: 401 wipes state, sets requiresWebLogin, fires onUnauthorized, and stops retries.
+        let service = MockBrowserService()
+        let store = NativeBrowserStore(
+            service: service,
+            reconnectDelayProvider: { _ in 5_000_000 }
+        )
+        var unauthorizedCallbacks = 0
+        store.onUnauthorized = {
+            unauthorizedCallbacks += 1
+        }
+        let profile = Self.makeProfile()
+        let req = NativeBrowserOpenRequest(browserID: "pocket-agent1", label: "Research")
+
+        store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 390, height: 640))
+        await Self.waitUntil { service.snapshotConnectCount() == 1 && service.latestSocket() != nil }
+
+        service.latestSocket()?.simulateClose(error: .unauthorized)
+        await Self.waitUntil { store.requiresWebLogin && store.connectionState == .closed }
+
+        XCTAssertEqual(store.fatalError, .unauthorized)
+        XCTAssertEqual(unauthorizedCallbacks, 1)
+        XCTAssertNil(store.currentFrame)
+        XCTAssertEqual(store.reconnectAttempt, 0)
+
+        // Verify no retries occur automatically or via reconnectNow / network recovery.
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        store.handleNetworkPathRecovered()
+        store.reconnectNow()
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(service.snapshotConnectCount(), 1)
+    }
+
+    @MainActor
+    func testSerialFIFOOutboundQueuePreservesTypingAndDragOrder() async {
+        let service = MockBrowserService()
+        // Delay the first send so unstructured parallel tasks would overtake it;
+        // the store's single serial FIFO outbound queue must preserve strict order.
+        service.firstSendDelayNs = 25_000_000
+        let store = NativeBrowserStore(service: service)
+        let profile = Self.makeProfile()
+        let req = NativeBrowserOpenRequest(browserID: "pocket-agent1", label: "Portal")
+
+        store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 400, height: 600))
+        await Self.waitUntil { service.latestSocket() != nil }
+        guard let socket = service.latestSocket() else {
+            XCTFail("Missing socket")
+            return
+        }
+
+        let meta = NativeBrowserScreencastMetadata(deviceWidth: 400, deviceHeight: 600)
+        socket.emit(Self.sampleHello(id: "pocket-agent1", label: "Portal"))
+        socket.emit(.frame(jpegData: Self.sampleJPEGData(), metadata: meta))
+        await Self.waitUntil { store.connectionState == .connected && store.currentFrame != nil }
+
+        // Fire consecutive typed characters and drag sequence synchronously on MainActor.
+        store.sendInsertText("a", explicitUserAction: true)
+        store.sendInsertText("b", explicitUserAction: true)
+        store.sendInsertText("c", explicitUserAction: true)
+        store.sendPointerDragEvent(.mousePressed, at: NativeBrowserPoint(x: 10, y: 20), viewportSize: NativeBrowserSize(width: 400, height: 600), explicitUserAction: true)
+        store.sendPointerDragEvent(.mouseMoved, at: NativeBrowserPoint(x: 50, y: 60), viewportSize: NativeBrowserSize(width: 400, height: 600), explicitUserAction: true)
+        store.sendPointerDragEvent(.mouseReleased, at: NativeBrowserPoint(x: 90, y: 100), viewportSize: NativeBrowserSize(width: 400, height: 600), explicitUserAction: true)
+
+        await Self.waitUntil { socket.snapshotSentFrames().count >= 8 }
+        let sent = socket.snapshotSentFrames()
+        let inputFrames = sent.filter { $0.contains("\"insertText\"") || $0.contains("\"mouse\"") }
+        XCTAssertEqual(inputFrames.count, 6)
+        XCTAssertTrue(inputFrames[0].contains("\"text\":\"a\""))
+        XCTAssertTrue(inputFrames[1].contains("\"text\":\"b\""))
+        XCTAssertTrue(inputFrames[2].contains("\"text\":\"c\""))
+        XCTAssertTrue(inputFrames[3].contains("\"mousePressed\""))
+        XCTAssertTrue(inputFrames[4].contains("\"mouseMoved\""))
+        XCTAssertTrue(inputFrames[5].contains("\"mouseReleased\""))
+
+        store.disconnectAndWipe()
+    }
+
+    @MainActor
+    func testJSDialogConfirmAcceptSendsAcceptNeverDismiss() async {
+        let service = MockBrowserService()
+        let store = NativeBrowserStore(service: service)
+        let profile = Self.makeProfile()
+        let req = NativeBrowserOpenRequest(browserID: "pocket-agent1", label: "Portal")
+
+        store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 400, height: 600))
+        await Self.waitUntil { service.latestSocket() != nil }
+        guard let socket = service.latestSocket() else {
+            XCTFail("Missing socket")
+            return
+        }
+        socket.emit(Self.sampleHello(id: "pocket-agent1", label: "Portal"))
+        await Self.waitUntil { store.connectionState == .connected }
+
+        // 1. Page confirm() -> OK sends strictly dialog-accept (never dialog-dismiss), and ignores redundant calls.
+        socket.emit(.dialog(NativeBrowserDialogState(dialogType: .confirm, message: "Proceed with payment?")))
+        await Self.waitUntil { store.activeDialog?.dialogType == .confirm }
+
+        store.answerDialog(accept: true, explicitUserAction: true)
+        // Redundant dismiss after already answered must be a strict no-op.
+        store.answerDialog(accept: false, explicitUserAction: true)
+        XCTAssertNil(store.activeDialog)
+
+        await Self.waitUntil { socket.snapshotSentFrames().contains { $0.contains("dialog-accept") } }
+        let afterConfirm = socket.snapshotSentFrames().filter { $0.contains("dialog-") }
+        XCTAssertEqual(afterConfirm, [#"{"type":"dialog-accept"}"#])
+
+        // 2. Page prompt() -> OK sends dialog-accept with promptText.
+        socket.emit(.dialog(NativeBrowserDialogState(dialogType: .prompt, message: "Enter code", defaultPrompt: "")))
+        await Self.waitUntil { store.activeDialog?.dialogType == .prompt }
+        store.answerDialog(accept: true, promptText: "424242", explicitUserAction: true)
+
+        await Self.waitUntil { socket.snapshotSentFrames().contains { $0.contains("424242") } }
+        let promptFrames = socket.snapshotSentFrames().filter { $0.contains("dialog-") }
+        XCTAssertEqual(promptFrames.last, #"{"promptText":"424242","type":"dialog-accept"}"#)
+
+        // 3. Page confirm() -> Cancel sends dialog-dismiss.
+        socket.emit(.dialog(NativeBrowserDialogState(dialogType: .confirm, message: "Leave page?")))
+        await Self.waitUntil { store.activeDialog?.dialogType == .confirm }
+        store.answerDialog(accept: false, explicitUserAction: true)
+
+        await Self.waitUntil { socket.snapshotSentFrames().contains { $0.contains("dialog-dismiss") } }
+        let dismissFrames = socket.snapshotSentFrames().filter { $0.contains("dialog-") }
+        XCTAssertEqual(dismissFrames.last, #"{"type":"dialog-dismiss"}"#)
+
+        store.disconnectAndWipe()
     }
 
     // MARK: - 5. Explicit Manual Interaction & Human-Help Resolution
@@ -579,15 +841,16 @@ final class NativeBrowserTests: XCTestCase {
             deviceScaleFactor: 2.0,
             isMobile: true
         )
-        await Self.waitUntil { store.connectionState == .connected }
+        await Self.waitUntil { service.latestSocket() != nil }
         guard let socket = service.latestSocket() else {
             XCTFail("Missing socket")
             return
         }
 
         let meta = NativeBrowserScreencastMetadata(deviceWidth: 400, deviceHeight: 600)
+        socket.emit(Self.sampleHello(id: "pocket-agent1", label: "Portal"))
         socket.emit(.frame(jpegData: Self.sampleJPEGData(), metadata: meta))
-        await Self.waitUntil { store.currentFrame != nil }
+        await Self.waitUntil { store.connectionState == .connected && store.currentFrame != nil }
 
         // Refuses non-explicit/automated tap and help resolution (anti-bypass invariant).
         let deniedTap = store.sendTap(
@@ -651,16 +914,17 @@ final class NativeBrowserTests: XCTestCase {
             request: req,
             viewportSize: NativeBrowserSize(width: 400, height: 600)
         )
-        await Self.waitUntil { store.connectionState == .connected }
+        await Self.waitUntil { service.latestSocket() != nil }
         guard let socket = service.latestSocket() else {
             XCTFail("Missing socket")
             return
         }
 
         let meta = NativeBrowserScreencastMetadata(deviceWidth: 400, deviceHeight: 600)
+        socket.emit(Self.sampleHello(id: "pocket-agent1", label: "Banking"))
         socket.emit(.frame(jpegData: Self.sampleJPEGData(tag: 0xEE), metadata: meta))
         socket.emit(.url(url: "https://secret.example.com/account", title: "Account"))
-        await Self.waitUntil { store.currentFrame != nil && !store.currentURL.isEmpty }
+        await Self.waitUntil { store.connectionState == .connected && store.currentFrame != nil && !store.currentURL.isEmpty }
 
         // Engage App Lock -> frame buffer, URL, tabs, and help requests are wiped immediately.
         store.setLocked(true)
@@ -699,9 +963,10 @@ final class NativeBrowserTests: XCTestCase {
 
         // 1. Background while unlocked pauses streaming (`visible: false`) without wiping.
         store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 400, height: 600))
-        await Self.waitUntil { store.connectionState == .connected }
+        await Self.waitUntil { service.snapshotConnectCount() == 1 && service.latestSocket() != nil }
+        service.latestSocket()?.emit(Self.sampleHello(id: "project-0123456789abcdef", label: "Repo"))
         service.latestSocket()?.emit(.frame(jpegData: Self.sampleJPEGData(tag: 0x01), metadata: meta))
-        await Self.waitUntil { store.currentFrame != nil }
+        await Self.waitUntil { store.connectionState == .connected && store.currentFrame != nil }
         store.handleSceneBackgrounded(isLocked: false)
         await Self.waitUntil {
             service.latestSocket()?.snapshotSentFrames().contains { $0.contains("\"visible\":false") } == true
@@ -716,9 +981,10 @@ final class NativeBrowserTests: XCTestCase {
 
         // 3. Logout wipes frame buffer immediately.
         store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 400, height: 600))
-        await Self.waitUntil { store.connectionState == .connected }
+        await Self.waitUntil { service.snapshotConnectCount() == 2 && service.latestSocket() != nil }
+        service.latestSocket()?.emit(Self.sampleHello(id: "project-0123456789abcdef", label: "Repo"))
         service.latestSocket()?.emit(.frame(jpegData: Self.sampleJPEGData(tag: 0x02), metadata: meta))
-        await Self.waitUntil { store.currentFrame != nil }
+        await Self.waitUntil { store.connectionState == .connected && store.currentFrame != nil }
         store.setAuthenticated(false)
         XCTAssertNil(store.currentFrame)
         XCTAssertTrue(store.requiresWebLogin)
@@ -726,16 +992,18 @@ final class NativeBrowserTests: XCTestCase {
 
         // 4. Server switch & delete wipe frame buffer immediately.
         store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 400, height: 600))
-        await Self.waitUntil { store.connectionState == .connected }
+        await Self.waitUntil { service.snapshotConnectCount() == 3 && service.latestSocket() != nil }
+        service.latestSocket()?.emit(Self.sampleHello(id: "project-0123456789abcdef", label: "Repo"))
         service.latestSocket()?.emit(.frame(jpegData: Self.sampleJPEGData(tag: 0x03), metadata: meta))
-        await Self.waitUntil { store.currentFrame != nil }
+        await Self.waitUntil { store.connectionState == .connected && store.currentFrame != nil }
         store.handleServerSwitched()
         XCTAssertNil(store.currentFrame)
 
         store.connect(profile: profile, request: req, viewportSize: NativeBrowserSize(width: 400, height: 600))
-        await Self.waitUntil { store.connectionState == .connected }
+        await Self.waitUntil { service.snapshotConnectCount() == 4 && service.latestSocket() != nil }
+        service.latestSocket()?.emit(Self.sampleHello(id: "project-0123456789abcdef", label: "Repo"))
         service.latestSocket()?.emit(.frame(jpegData: Self.sampleJPEGData(tag: 0x04), metadata: meta))
-        await Self.waitUntil { store.currentFrame != nil }
+        await Self.waitUntil { store.connectionState == .connected && store.currentFrame != nil }
         store.handleServerDeleted()
         XCTAssertNil(store.currentFrame)
     }

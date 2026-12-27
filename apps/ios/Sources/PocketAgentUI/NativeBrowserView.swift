@@ -186,7 +186,12 @@ public struct NativeBrowserView: View {
             "The page says",
             isPresented: Binding(
                 get: { browserStore.activeDialog != nil && !appLock.isLocked },
-                set: { if !$0 && browserStore.activeDialog != nil { browserStore.answerDialog(accept: false, explicitUserAction: true) } }
+                // Do NOT call `answerDialog(accept: false)` inside `set`: SwiftUI invokes
+                // `isPresented.set(false)` before running the `"OK"` button's action closure,
+                // which would prematurely send `dialog-dismiss` when the user tapped OK.
+                // Every button below explicitly calls `answerDialog(accept: ...)`, and
+                // App Lock / dismiss clears `activeDialog` via `disconnectAndWipe()`.
+                set: { _ in }
             )
         ) {
             if browserStore.activeDialog?.dialogType == .prompt {

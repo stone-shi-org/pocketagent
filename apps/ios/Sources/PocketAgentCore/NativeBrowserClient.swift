@@ -1462,6 +1462,56 @@ public final class NativeBrowserClient: NativeBrowserService, @unchecked Sendabl
         return socket
     }
 
+    /// Maps a WebSocket close code, HTTP upgrade handshake status code, or transport error
+    /// to a typed `NativeBrowserError`. Handshake HTTP `401` maps strictly to `.unauthorized`
+    /// so expired cookies stop retrying and prompt re-authentication.
+    public static func mapWebSocketCloseError(
+        closeCode: Int,
+        reason: String,
+        httpStatusCode: Int? = nil,
+        underlying: Error
+    ) -> NativeBrowserError {
+        switch closeCode {
+        case NativeBrowserProtocolConstants.closeForbidden:
+            return .forbidden(reason)
+        case NativeBrowserProtocolConstants.closeNotFound:
+            return .notFound(reason)
+        case NativeBrowserProtocolConstants.closeProtocol:
+            return .protocolMismatch(reason)
+        case NativeBrowserProtocolConstants.closeUnavailable:
+            return .unavailable(reason)
+        default:
+            break
+        }
+
+        if let httpStatusCode {
+            switch httpStatusCode {
+            case 401:
+                return .unauthorized
+            case 403:
+                return .forbidden(reason)
+            case 404:
+                return .notFound(reason)
+            case 503:
+                return .unavailable(reason)
+            default:
+                break
+            }
+        }
+
+        let nsErr = underlying as NSError
+        if nsErr.domain == NSURLErrorDomain,
+           nsErr.code == NSURLErrorUserAuthenticationRequired {
+            return .unauthorized
+        }
+        if nsErr.domain == NSURLErrorDomain,
+           nsErr.code == NSURLErrorCancelled,
+           reason.isEmpty {
+            return .networkError("Connection closed.")
+        }
+        return .networkError(reason.isEmpty ? underlying.localizedDescription : reason)
+    }
+
     // MARK: - Internal Auth & Error Mapping
 
     private func authenticatedContext(
@@ -1660,7 +1710,13 @@ private final class URLSessionNativeBrowserSocket: NativeBrowserSocket, @uncheck
                 }
                 let closeRaw = task.closeCode.rawValue
                 let reasonText = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                let mappedError = Self.mapCloseError(closeCode: closeRaw, reason: reasonText, underlying: error)
+                let httpStatus = (task.response as? HTTPURLResponse)?.statusCode
+                let mappedError = NativeBrowserClient.mapWebSocketCloseError(
+                    closeCode: closeRaw,
+                    reason: reasonText,
+                    httpStatusCode: httpStatus,
+                    underlying: error
+                )
                 lock.withLock {
                     if !isClosed {
                         isClosed = true
@@ -1671,31 +1727,6 @@ private final class URLSessionNativeBrowserSocket: NativeBrowserSocket, @uncheck
                 onClosed(mappedError)
                 return
             }
-        }
-    }
-
-    static func mapCloseError(closeCode: Int, reason: String, underlying: Error) -> NativeBrowserError {
-        switch closeCode {
-        case NativeBrowserProtocolConstants.closeForbidden:
-            return .forbidden(reason)
-        case NativeBrowserProtocolConstants.closeNotFound:
-            return .notFound(reason)
-        case NativeBrowserProtocolConstants.closeProtocol:
-            return .protocolMismatch(reason)
-        case NativeBrowserProtocolConstants.closeUnavailable:
-            return .unavailable(reason)
-        default:
-            let nsErr = underlying as NSError
-            if nsErr.domain == NSURLErrorDomain,
-               nsErr.code == NSURLErrorUserAuthenticationRequired {
-                return .unauthorized
-            }
-            if nsErr.domain == NSURLErrorDomain,
-               nsErr.code == NSURLErrorCancelled,
-               reason.isEmpty {
-                return .networkError("Connection closed.")
-            }
-            return .networkError(reason.isEmpty ? underlying.localizedDescription : reason)
         }
     }
 }
