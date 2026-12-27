@@ -84,6 +84,31 @@ public struct NativeChatTurnStats: Equatable, Hashable, Sendable {
     }
 }
 
+/// An inline `browser_help_request` card surfaced inside `NativeChatView` when a
+/// Pocket Agent pauses on a login wall, 2FA prompt, or CAPTCHA (PA-400).
+public struct NativeChatBrowserHelpRequest: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let browserID: String
+    public let reason: String
+    public var resolvedOutcome: String?
+
+    public init(
+        id: String,
+        browserID: String,
+        reason: String,
+        resolvedOutcome: String? = nil
+    ) {
+        self.id = id
+        self.browserID = browserID
+        self.reason = reason
+        self.resolvedOutcome = resolvedOutcome
+    }
+
+    public var isResolved: Bool {
+        resolvedOutcome != nil
+    }
+}
+
 /// One visual item rendered inside `NativeChatView`'s 120 Hz scrolling transcript.
 public enum NativeChatTimelineItem: Identifiable, Equatable, Sendable {
     case message(
@@ -96,6 +121,7 @@ public enum NativeChatTimelineItem: Identifiable, Equatable, Sendable {
     )
     case thinking(id: String, text: String, isStreaming: Bool)
     case toolCall(NativeChatToolCallItem)
+    case browserHelp(NativeChatBrowserHelpRequest)
     case notice(id: String, level: String, text: String)
     case turnFooter(id: String, stats: NativeChatTurnStats)
 
@@ -104,6 +130,7 @@ public enum NativeChatTimelineItem: Identifiable, Equatable, Sendable {
         case .message(let id, _, _, _, _, _): return "msg:\(id)"
         case .thinking(let id, _, _): return "think:\(id)"
         case .toolCall(let tool): return "tool:\(tool.id)"
+        case .browserHelp(let help): return "browserHelp:\(help.id)"
         case .notice(let id, _, _): return "notice:\(id)"
         case .turnFooter(let id, _): return "footer:\(id)"
         }
@@ -419,6 +446,7 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var target: FastPathTargetSelection?
     @Published public private(set) var timeline: [NativeChatTimelineItem] = []
     @Published public private(set) var pendingApprovals: [NativeChatApprovalRequest] = []
+    @Published public private(set) var pendingBrowserHelps: [NativeChatBrowserHelpRequest] = []
     @Published public private(set) var isLoadingHistory: Bool = false
     @Published public private(set) var isStreaming: Bool = false
     @Published public private(set) var isSending: Bool = false
@@ -645,6 +673,7 @@ public final class NativeChatStore: ObservableObject {
         target = nil
         timeline = []
         pendingApprovals = []
+        pendingBrowserHelps = []
         seenEventKeys = []
         activePlannerPostStreams = 0
         isLoadingHistory = false
@@ -684,6 +713,23 @@ public final class NativeChatStore: ObservableObject {
             // can finish best-effort server-side restore without retaining local state.
             clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: true)
         }
+    }
+
+    /// Optimistically marks a `browser_help_request` resolved in this chat timeline
+    /// right after the user taps "Done — Hand Back to Agent" (or Cancel) in `NativeBrowserView`.
+    public func markBrowserHelpResolvedLocally(
+        helpID: String,
+        outcome: NativeBrowserHelpOutcome
+    ) {
+        guard !isLocked else { return }
+        pendingBrowserHelps.removeAll { $0.id == helpID }
+        for idx in timeline.indices {
+            if case .browserHelp(var existing) = timeline[idx], existing.id == helpID {
+                existing.resolvedOutcome = outcome.rawValue
+                timeline[idx] = .browserHelp(existing)
+            }
+        }
+        streamTick &+= 1
     }
 
     public func setAuthenticated(_ authenticated: Bool) {
@@ -851,6 +897,7 @@ public final class NativeChatStore: ObservableObject {
         lastSubmittedCodingPromptText = nil
         timeline = []
         pendingApprovals = []
+        pendingBrowserHelps = []
         seenEventKeys = []
         activePlannerPostStreams = 0
         isLoadingHistory = true
@@ -2073,16 +2120,38 @@ public final class NativeChatStore: ObservableObject {
             ))
             streamTick &+= 1
 
-        case .browserHelpRequest(let id, _, let reason):
-            timeline.append(.notice(
+        case .browserHelpRequest(let id, let browserID, let reason):
+            let request = NativeChatBrowserHelpRequest(
                 id: id,
-                level: "warn",
-                text: "Browser input needed: \(reason) (Open Full View)"
-            ))
+                browserID: browserID,
+                reason: reason,
+                resolvedOutcome: nil
+            )
+            if !pendingBrowserHelps.contains(where: { $0.id == id }) {
+                pendingBrowserHelps.append(request)
+            }
+            if let existingIdx = timeline.firstIndex(where: {
+                if case .browserHelp(let existing) = $0 { return existing.id == id }
+                return false
+            }) {
+                timeline[existingIdx] = .browserHelp(request)
+            } else {
+                timeline.append(.browserHelp(request))
+            }
+            if !isReplayOrHistory {
+                onApprovalHaptic?(.warning)
+            }
             streamTick &+= 1
 
-        case .browserHelpResolved:
-            break
+        case .browserHelpResolved(let id, let outcome):
+            pendingBrowserHelps.removeAll { $0.id == id }
+            for idx in timeline.indices {
+                if case .browserHelp(var existing) = timeline[idx], existing.id == id {
+                    existing.resolvedOutcome = outcome
+                    timeline[idx] = .browserHelp(existing)
+                }
+            }
+            streamTick &+= 1
 
         case .promptQueue(let prompts):
             if let key = activeSessionKey {

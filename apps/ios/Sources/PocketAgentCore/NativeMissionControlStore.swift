@@ -113,6 +113,10 @@ public struct MissionControlCard: Identifiable, Equatable, Hashable, Sendable {
     public let isApprovalInputTruncated: Bool
     public let approvalInputTotalChars: Int?
     public let approvalHasQuestions: Bool
+    /// Active `browser_help_request` waiting on a human takeover in the shared Chromium (PA-400).
+    public let pendingBrowserHelpID: String?
+    public let pendingBrowserID: String?
+    public let pendingBrowserHelpReason: String?
     public let unread: Bool
     public let pinned: Bool
     public let adopted: Bool
@@ -146,6 +150,9 @@ public struct MissionControlCard: Identifiable, Equatable, Hashable, Sendable {
         isApprovalInputTruncated: Bool = false,
         approvalInputTotalChars: Int? = nil,
         approvalHasQuestions: Bool = false,
+        pendingBrowserHelpID: String? = nil,
+        pendingBrowserID: String? = nil,
+        pendingBrowserHelpReason: String? = nil,
         unread: Bool = false,
         pinned: Bool = false,
         adopted: Bool = false,
@@ -179,6 +186,9 @@ public struct MissionControlCard: Identifiable, Equatable, Hashable, Sendable {
         self.isApprovalInputTruncated = isApprovalInputTruncated
         self.approvalInputTotalChars = approvalInputTotalChars
         self.approvalHasQuestions = approvalHasQuestions
+        self.pendingBrowserHelpID = pendingBrowserHelpID
+        self.pendingBrowserID = pendingBrowserID
+        self.pendingBrowserHelpReason = pendingBrowserHelpReason
         self.unread = unread
         self.pinned = pinned
         self.adopted = adopted
@@ -346,6 +356,23 @@ public struct MissionControlCard: Identifiable, Equatable, Hashable, Sendable {
             isLive: isLive,
             adopted: adopted,
             skipPermissionsEnabled: skipPermissionsEnabled
+        )
+    }
+
+    public var browserHelpOpenRequest: NativeBrowserOpenRequest? {
+        guard let browserID = pendingBrowserID,
+              NativeBrowserIDValidator.isValid(browserID) else {
+            return nil
+        }
+        return NativeBrowserOpenRequest(
+            browserID: browserID,
+            hostID: hostID,
+            hostLabel: hostLabel,
+            label: displayTitle,
+            initialHelpID: pendingBrowserHelpID,
+            initialHelpReason: pendingBrowserHelpReason,
+            initialChatID: kind == .pocketAgent ? itemID : nil,
+            initialChatTitle: displayTitle
         )
     }
 
@@ -1049,12 +1076,63 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
 
         for idx in result.indices where budget > 0 {
             let card = result[idx]
-            guard card.awaitingApproval,
-                  !card.isApprovalPreviewLoaded,
-                  let expectedApprovalID = card.pendingApprovalID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !expectedApprovalID.isEmpty else {
+            guard card.awaitingApproval, !card.isApprovalPreviewLoaded else {
                 continue
             }
+
+            let trimmedApprovalID = card.pendingApprovalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            // Pocket Agent `browser_help_request` sets `awaitingApproval == true` with
+            // `pendingApprovalID == nil`. Enrich from `/history` so Mission Control shows
+            // an inline native browser takeover card (PA-400).
+            if trimmedApprovalID.isEmpty {
+                guard card.kind == .pocketAgent, card.pendingBrowserID == nil else { continue }
+                budget -= 1
+                guard let histReq = NativeChatRequestBuilder.plannerHistoryRequest(
+                    baseURLString: baseURLString,
+                    hostID: card.hostID,
+                    chatID: card.itemID,
+                    cookieHeader: cookieHeader
+                ),
+                      let (data, _) = try? await perform(histReq, originGuard: originGuard),
+                      let events = try? NativeChatEventParser.parseHistoryResponse(data: data),
+                      let help = Self.findPendingBrowserHelp(in: events) else {
+                    continue
+                }
+                result[idx] = MissionControlCard(
+                    kind: card.kind,
+                    itemID: card.itemID,
+                    hostID: card.hostID,
+                    hostLabel: card.hostLabel,
+                    title: card.title,
+                    agentID: card.agentID,
+                    agentDisplayName: card.agentDisplayName,
+                    projectName: card.projectName,
+                    workspaceLabel: card.workspaceLabel,
+                    gitBranch: card.gitBranch,
+                    cwd: card.cwd,
+                    model: card.model,
+                    transport: card.transport,
+                    isLive: card.isLive,
+                    isBusy: card.isBusy,
+                    isResuming: card.isResuming,
+                    busySinceMs: card.busySinceMs,
+                    updatedAtMs: card.updatedAtMs,
+                    awaitingApproval: card.awaitingApproval,
+                    pendingApprovalsCount: card.pendingApprovalsCount,
+                    pendingApprovalID: nil,
+                    pendingBrowserHelpID: help.id,
+                    pendingBrowserID: help.browserID,
+                    pendingBrowserHelpReason: help.reason,
+                    unread: card.unread,
+                    pinned: card.pinned,
+                    adopted: card.adopted,
+                    skipPermissionsEnabled: card.skipPermissionsEnabled
+                )
+                continue
+            }
+
+            let expectedApprovalID = trimmedApprovalID
             budget -= 1
 
             let matched: NativeChatApprovalRequest?
@@ -1124,6 +1202,24 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
             )
         }
         return result
+    }
+
+    private static func findPendingBrowserHelp(
+        in events: [NativeChatEvent]
+    ) -> (id: String, browserID: String, reason: String)? {
+        var resolved: Set<String> = []
+        var requests: [(id: String, browserID: String, reason: String)] = []
+        for event in events {
+            switch event {
+            case .browserHelpRequest(let id, let browserID, let reason) where NativeBrowserIDValidator.isValid(browserID):
+                requests.append((id, browserID, reason))
+            case .browserHelpResolved(let id, _):
+                resolved.insert(id)
+            default:
+                break
+            }
+        }
+        return requests.last(where: { !resolved.contains($0.id) })
     }
 
     private static func findPendingApproval(

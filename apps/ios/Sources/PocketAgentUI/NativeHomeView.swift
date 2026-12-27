@@ -39,6 +39,7 @@ public struct NativeHomeView: View {
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
+    public let onOpenBrowser: (NativeBrowserOpenRequest) -> Void
     public let onAskAgentFromInspector: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
     public let onOpenWorktreeManager: (String?, String?) -> Void
     public let onOpenOpsConsole: (NativeOpsConsoleTab, String?) -> Void
@@ -87,6 +88,7 @@ public struct NativeHomeView: View {
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void = { _ in },
+        onOpenBrowser: @escaping (NativeBrowserOpenRequest) -> Void = { _ in },
         onAskAgentFromInspector: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome = { _ in .unavailable("Composer unavailable.") },
         onOpenWorktreeManager: @escaping (String?, String?) -> Void = { _, _ in },
         onOpenOpsConsole: @escaping (NativeOpsConsoleTab, String?) -> Void = { _, _ in },
@@ -129,6 +131,7 @@ public struct NativeHomeView: View {
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenBrowser = onOpenBrowser
         self.onAskAgentFromInspector = onAskAgentFromInspector
         self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onOpenOpsConsole = onOpenOpsConsole
@@ -175,6 +178,7 @@ public struct NativeHomeView: View {
                     },
                     onOpenWebRoute: onOpenWebRoute,
                     onOpenDiffViewer: onOpenDiffViewer,
+                    onOpenBrowser: onOpenBrowser,
                     onOpenNewSession: { kind, hostID in
                         onOpenNewSession(kind, hostID ?? homeStore.selectedHostID, nil)
                     }
@@ -325,6 +329,10 @@ public struct NativeHomeView: View {
 
             if !filteredDocWorkspaces.isEmpty {
                 docWorkspacesSection
+            }
+
+            if !homeStore.filteredBrowsers.isEmpty {
+                sharedBrowsersSection
             }
 
             if !homeStore.filteredProjects.isEmpty {
@@ -671,6 +679,46 @@ public struct NativeHomeView: View {
                     .accessibilityIdentifier("nativeHome.approval.unloadedNotice.\(item.sessionID)")
             }
 
+            if let browserReq = item.browserHelpOpenRequest {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let reason = item.browserHelpReason, !reason.isEmpty {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenBrowser(browserReq)
+                        } label: {
+                            Label("Take Over Browser", systemImage: "hand.tap.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(PocketTheme.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("nativeHome.approval.takeOverBrowser.\(item.sessionID)")
+
+                        Button {
+                            onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
+                        } label: {
+                            Label("Full Web View", systemImage: "safari")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PocketTheme.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(PocketTheme.elevated, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nativeHome.approval.browserFullWeb.\(item.sessionID)")
+                    }
+                }
+            } else {
             HStack(spacing: 8) {
                 if !item.canDecideDirectly || item.hasQuestions {
                     Button {
@@ -788,8 +836,70 @@ public struct NativeHomeView: View {
                     ProgressView().controlSize(.small)
                 }
             }
+            }
         }
         .padding(.vertical, 4)
+    }
+
+    private var sharedBrowsersSection: some View {
+        Section {
+            ForEach(homeStore.filteredBrowsers) { browser in
+                Button {
+                    guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenBrowser(browser.openRequest)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "globe")
+                            .font(.subheadline)
+                            .foregroundStyle(browser.pendingHelp > 0 ? PocketTheme.warn : PocketTheme.ok)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(browser.label)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(PocketTheme.text)
+                                    .lineLimit(1)
+                                if browser.pendingHelp > 0 {
+                                    Text("Needs Help")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(PocketTheme.warn, in: Capsule())
+                                }
+                            }
+                            Text("\(browser.state.displayLabel) · Shared Chromium")
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        onOpenBrowser(browser.openRequest)
+                    } label: {
+                        Label("Open Native Browser", systemImage: "hand.tap.fill")
+                    }
+                    Button {
+                        onOpenWebRoute(browser.openRequest.fullWebHashRoute, .fullWebView)
+                    } label: {
+                        Label("Open Full Web View", systemImage: "safari")
+                    }
+                }
+                .accessibilityIdentifier("nativeHome.browser.\(browser.id)")
+            }
+        } header: {
+            Text("Shared Browsers")
+                .accessibilityIdentifier("nativeHome.section.browsers")
+        }
     }
 
     private var hostsSection: some View {
@@ -1666,6 +1776,18 @@ public struct NativeHomeView: View {
                 } label: {
                     Label("Browse Workspace Files", systemImage: "folder")
                 }
+                if let browserID = project.browserID {
+                    Button {
+                        onOpenBrowser(NativeBrowserOpenRequest(
+                            browserID: browserID,
+                            hostID: project.hostID ?? homeStore.selectedHostID,
+                            hostLabel: project.hostLabel ?? homeStore.selectedHostLabel,
+                            label: project.name
+                        ))
+                    } label: {
+                        Label("Open Shared Browser", systemImage: "globe")
+                    }
+                }
                 Button {
                     onOpenWebRoute(project.composeHashRoute, .compose)
                 } label: {
@@ -1920,6 +2042,7 @@ public struct NativeHomeView: View {
                                 onOpenFileBrowser(fileReq)
                             }
                         },
+                        onOpenBrowser: onOpenBrowser,
                         onOpenVoiceMode: onOpenVoiceMode,
                         onShareRouteQR: onShareRouteQR,
                         isInspectorOpen: inspectorStore.isInspectorOpen,

@@ -27,6 +27,7 @@ public struct NativeChatView: View {
     public let onOpenFullWebView: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onOpenVoiceMode: () -> Void
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let isInspectorOpen: Bool
@@ -56,6 +57,7 @@ public struct NativeChatView: View {
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onOpenVoiceMode: @escaping () -> Void,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         isInspectorOpen: Bool = false,
@@ -69,6 +71,7 @@ public struct NativeChatView: View {
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenBrowser = onOpenBrowser
         self.onOpenVoiceMode = onOpenVoiceMode
         self.onShareRouteQR = onShareRouteQR
         self.isInspectorOpen = isInspectorOpen
@@ -159,6 +162,10 @@ public struct NativeChatView: View {
             }
 
             transcriptScrollView
+
+            if !chatStore.pendingBrowserHelps.isEmpty {
+                pendingBrowserHelpsDock
+            }
 
             if !chatStore.pendingApprovals.isEmpty {
                 pendingApprovalsDock
@@ -577,6 +584,9 @@ public struct NativeChatView: View {
         case .toolCall(let tool):
             toolCallPill(tool)
 
+        case .browserHelp(let help):
+            browserHelpCard(help, isInlineTimeline: true)
+
         case .notice(_, let level, let text):
             noticeRow(level: level, text: text)
 
@@ -909,6 +919,133 @@ public struct NativeChatView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - Inline Shared Browser Human-Help Handoff Card (PA-400)
+
+    private var pendingBrowserHelpsDock: some View {
+        VStack(spacing: 8) {
+            ForEach(chatStore.pendingBrowserHelps) { help in
+                browserHelpCard(help, isInlineTimeline: false)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+    }
+
+    private func browserHelpOpenRequest(for help: NativeChatBrowserHelpRequest) -> NativeBrowserOpenRequest {
+        let chatID: String?
+        if case .plannerChat(let id, _, _, _, _) = target {
+            chatID = id
+        } else {
+            chatID = nil
+        }
+        return NativeBrowserOpenRequest(
+            browserID: help.browserID,
+            hostID: target.hostID,
+            hostLabel: resolvedColorBadge?.label,
+            label: target.displayTitle,
+            initialHelpID: help.id,
+            initialHelpReason: help.reason,
+            initialChatID: chatID,
+            initialChatTitle: target.displayTitle
+        )
+    }
+
+    @ViewBuilder
+    private func browserHelpCard(
+        _ help: NativeChatBrowserHelpRequest,
+        isInlineTimeline: Bool
+    ) -> some View {
+        if help.isResolved {
+            HStack(spacing: 8) {
+                Image(systemName: help.resolvedOutcome == "done" ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(help.resolvedOutcome == "done" ? PocketTheme.ok : PocketTheme.textDim)
+                Text(
+                    help.resolvedOutcome == "done"
+                        ? "Browser handoff completed — handed back to agent."
+                        : "Browser handoff cancelled."
+                )
+                .font(.caption)
+                .foregroundStyle(PocketTheme.textDim)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .accessibilityIdentifier("nativeChat.browserHelp.resolved.\(help.id)")
+        } else {
+            let openReq = browserHelpOpenRequest(for: help)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "globe.badge.chevron.backward")
+                        .font(.title3)
+                        .foregroundStyle(PocketTheme.warn)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Browser help needed")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PocketTheme.text)
+                            if let badge = resolvedColorBadge {
+                                HostColorBadgePill(badge: badge, compact: true)
+                            }
+                        }
+                        Text(help.reason)
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    if let onOpenBrowser, NativeBrowserIDValidator.isValid(help.browserID) {
+                        Button {
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenBrowser(openReq)
+                        } label: {
+                            Label("Take Over Browser", systemImage: "hand.tap.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(PocketTheme.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("nativeChat.browserHelp.takeOver.\(help.id)")
+                    }
+
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenFullWebView(openReq.fullWebHashRoute)
+                    } label: {
+                        Label("Full Web View", systemImage: "safari")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(PocketTheme.elevated, in: Capsule())
+                            .overlay(Capsule().stroke(PocketTheme.border, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("nativeChat.browserHelp.fullWeb.\(help.id)")
+
+                    Spacer()
+                }
+            }
+            .padding(11)
+            .background(PocketTheme.warn.opacity(isInlineTimeline ? 0.10 : 0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(PocketTheme.warn.opacity(0.45), lineWidth: 1)
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("nativeChat.browserHelp.card.\(help.id)")
+        }
     }
 
     // MARK: - Inline Native Approval Card (NEVER Auto-Approves)

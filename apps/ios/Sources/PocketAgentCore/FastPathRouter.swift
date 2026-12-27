@@ -308,6 +308,12 @@ public enum FastPathRouteBuilder {
         return serverKind == .hub ? "#/hub/agents" : "#/agents"
     }
 
+    public static func browserHash(browserID: String, hostID: String? = nil) -> String {
+        let leaf = "browser/\(encodeSegment(browserID))"
+        guard let safeHost = sanitizeSegment(hostID) else { return "#/\(leaf)" }
+        return "#/h/\(encodeSegment(safeHost))/\(leaf)"
+    }
+
     public static func classifyWebHandoffReason(for hashRoute: String) -> WebViewHandoffReason {
         let normalized = DeepLinkRouter.normalizeHashRoute(hashRoute) ?? hashRoute
         let withoutHost: String
@@ -330,7 +336,7 @@ public enum FastPathRouteBuilder {
         if withoutHost.hasPrefix("#/new") {
             return .compose
         }
-        if withoutHost.hasPrefix("#/s/") {
+        if withoutHost.hasPrefix("#/s/") || withoutHost.hasPrefix("#/browser/") {
             return .fullWebView
         }
         return .route

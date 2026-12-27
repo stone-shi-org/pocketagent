@@ -466,6 +466,30 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Native 60 fps Shared Browser Live Viewer (`PA-400`) must stay hidden and
+    /// immediately wipe its strictly in-memory frame buffer while App Lock is active.
+    public static func allowsNativeBrowserPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Shared Browser REST & WebSocket network activity (list, start/stop,
+    /// screencast WS, reconnect) is strictly refused while App Lock is active (`PA-400`).
+    public static func allowsNativeBrowserNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Explicit manual user input forwarding (taps, drags, scrolling, typing,
+    /// navigation) to the shared browser is strictly refused while App Lock is active (`PA-400`).
+    public static func allowsNativeBrowserInput(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
+    /// Resolving a `browser_help_request` ("Done — Hand Back to Agent" / Cancel)
+    /// requires explicit human confirmation and is strictly refused while App Lock is active (`PA-400`).
+    public static func allowsNativeBrowserHelpResolution(isLocked: Bool) -> Bool {
+        allows(.bridgeAction, isLocked: isLocked)
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

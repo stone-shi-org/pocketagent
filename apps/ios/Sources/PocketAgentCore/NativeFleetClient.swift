@@ -104,6 +104,10 @@ public struct FleetPendingApprovalItem: Identifiable, Equatable, Hashable, Senda
     public let inputTotalChars: Int?
     /// True when this approval requires answering interactive questions in Full View.
     public let hasQuestions: Bool
+    /// Present when this Pocket Agent row is parked on a `browser_help_request` (PA-400).
+    public let browserID: String?
+    public let browserHelpID: String?
+    public let browserHelpReason: String?
 
     public init(
         approvalID: String?,
@@ -120,9 +124,12 @@ public struct FleetPendingApprovalItem: Identifiable, Equatable, Hashable, Senda
         isPreviewLoaded: Bool = false,
         isInputTruncated: Bool = false,
         inputTotalChars: Int? = nil,
-        hasQuestions: Bool = false
+        hasQuestions: Bool = false,
+        browserID: String? = nil,
+        browserHelpID: String? = nil,
+        browserHelpReason: String? = nil
     ) {
-        self.id = "\(hostID ?? "local"):\(agentKind.rawValue):\(sessionID):\(approvalID ?? "prompt")"
+        self.id = "\(hostID ?? "local"):\(agentKind.rawValue):\(sessionID):\(approvalID ?? browserHelpID ?? "prompt")"
         self.approvalID = approvalID
         self.sessionID = sessionID
         self.hostID = hostID
@@ -138,6 +145,23 @@ public struct FleetPendingApprovalItem: Identifiable, Equatable, Hashable, Senda
         self.isInputTruncated = isInputTruncated
         self.inputTotalChars = inputTotalChars
         self.hasQuestions = hasQuestions
+        self.browserID = browserID
+        self.browserHelpID = browserHelpID
+        self.browserHelpReason = browserHelpReason
+    }
+
+    public var browserHelpOpenRequest: NativeBrowserOpenRequest? {
+        guard let browserID, NativeBrowserIDValidator.isValid(browserID) else { return nil }
+        return NativeBrowserOpenRequest(
+            browserID: browserID,
+            hostID: hostID,
+            hostLabel: hostLabel,
+            label: title,
+            initialHelpID: browserHelpID,
+            initialHelpReason: browserHelpReason,
+            initialChatID: agentKind == .pocket ? sessionID : nil,
+            initialChatTitle: title
+        )
     }
 
     public var canDecideDirectly: Bool {
@@ -517,6 +541,7 @@ public struct FleetProjectItem: Identifiable, Equatable, Hashable, Sendable {
     public let gitBranch: String?
     public let gitStatus: String?
     public let isWorkspace: Bool
+    public let browserID: String?
     public let chats: [FleetProjectChatRef]
     public let worktrees: [FleetProjectItem]
 
@@ -530,6 +555,7 @@ public struct FleetProjectItem: Identifiable, Equatable, Hashable, Sendable {
         gitBranch: String? = nil,
         gitStatus: String? = nil,
         isWorkspace: Bool = true,
+        browserID: String? = nil,
         chats: [FleetProjectChatRef] = [],
         worktrees: [FleetProjectItem] = []
     ) {
@@ -543,6 +569,7 @@ public struct FleetProjectItem: Identifiable, Equatable, Hashable, Sendable {
         self.gitBranch = gitBranch
         self.gitStatus = gitStatus
         self.isWorkspace = isWorkspace
+        self.browserID = browserID
         self.chats = chats
         self.worktrees = worktrees
     }
@@ -599,6 +626,7 @@ public struct NativeFleetSnapshot: Equatable, Sendable {
     public let plannerChats: [FleetPlannerChatItem]
     public let projects: [FleetProjectItem]
     public let vaults: [FleetVaultItem]
+    public let browsers: [NativeBrowserTreeEntry]
     public let partialWarnings: [String]
 
     public init(
@@ -610,6 +638,7 @@ public struct NativeFleetSnapshot: Equatable, Sendable {
         plannerChats: [FleetPlannerChatItem] = [],
         projects: [FleetProjectItem] = [],
         vaults: [FleetVaultItem] = [],
+        browsers: [NativeBrowserTreeEntry] = [],
         partialWarnings: [String] = []
     ) {
         self.hosts = hosts
@@ -620,6 +649,7 @@ public struct NativeFleetSnapshot: Equatable, Sendable {
         self.plannerChats = plannerChats
         self.projects = projects
         self.vaults = vaults
+        self.browsers = browsers
         self.partialWarnings = partialWarnings
     }
 }
@@ -932,12 +962,22 @@ private struct FleetProjectsResponseDTO: Decodable {
         let gitStatus: String?
         let hidden: Bool?
         let isWorkspace: Bool?
+        let browserId: String?
         let chats: [ChatDTO]?
         let worktrees: [ProjectDTO]?
     }
 
+    struct BrowserTreeEntryDTO: Decodable {
+        let id: String
+        let kind: String
+        let label: String
+        let state: String
+        let pendingHelp: Int?
+    }
+
     let projects: [ProjectDTO]
     let shells: [ShellDTO]?
+    let browsers: [BrowserTreeEntryDTO]?
 }
 
 private struct FleetSessionsResponseDTO: Decodable {
@@ -1338,6 +1378,23 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
             )
         }
 
+        let mappedBrowsers: [NativeBrowserTreeEntry] = (projectsOutcome.dto?.browsers ?? []).compactMap { row in
+            guard NativeBrowserIDValidator.isValid(row.id),
+                  let kind = NativeBrowserScopeKind(rawValue: row.kind),
+                  let state = NativeBrowserState(rawValue: row.state) else {
+                return nil
+            }
+            return NativeBrowserTreeEntry(
+                id: row.id,
+                kind: kind,
+                label: row.label,
+                state: state,
+                pendingHelp: row.pendingHelp ?? 0,
+                hostID: resolvedHostID,
+                hostLabel: resolvedHostLabel
+            )
+        }
+
         return NativeFleetSnapshot(
             hosts: hosts,
             selectedHostID: resolvedHostID,
@@ -1347,6 +1404,7 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
             plannerChats: Self.sortPlannerChats(plannerChats),
             projects: mappedProjects,
             vaults: mappedVaults,
+            browsers: mappedBrowsers,
             partialWarnings: warnings
         )
     }
@@ -1729,6 +1787,24 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                       let events = try? NativeChatEventParser.parseHistoryResponse(data: data) else {
                     continue
                 }
+                if item.approvalID == nil,
+                   let help = Self.findPendingBrowserHelp(in: events) {
+                    enriched[idx] = FleetPendingApprovalItem(
+                        approvalID: nil,
+                        sessionID: item.sessionID,
+                        hostID: item.hostID,
+                        hostLabel: item.hostLabel,
+                        agentKind: item.agentKind,
+                        title: item.title,
+                        subtitle: item.subtitle,
+                        route: FastPathRouteBuilder.browserHash(browserID: help.browserID, hostID: item.hostID),
+                        pendingCount: item.pendingCount,
+                        browserID: help.browserID,
+                        browserHelpID: help.id,
+                        browserHelpReason: help.reason
+                    )
+                    continue
+                }
                 matched = Self.findPendingApproval(in: events, approvalID: item.approvalID)
             }
 
@@ -1752,6 +1828,24 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
             )
         }
         return enriched
+    }
+
+    private static func findPendingBrowserHelp(
+        in events: [NativeChatEvent]
+    ) -> (id: String, browserID: String, reason: String)? {
+        var resolved: Set<String> = []
+        var requests: [(id: String, browserID: String, reason: String)] = []
+        for event in events {
+            switch event {
+            case .browserHelpRequest(let id, let browserID, let reason) where NativeBrowserIDValidator.isValid(browserID):
+                requests.append((id, browserID, reason))
+            case .browserHelpResolved(let id, _):
+                resolved.insert(id)
+            default:
+                break
+            }
+        }
+        return requests.last(where: { !resolved.contains($0.id) })
     }
 
     private static func findPendingApproval(
@@ -1829,6 +1923,7 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
             gitBranch: dto.gitBranch,
             gitStatus: dto.gitStatus,
             isWorkspace: dto.isWorkspace ?? true,
+            browserID: dto.browserId.flatMap { NativeBrowserIDValidator.isValid($0) ? $0 : nil },
             chats: chats,
             worktrees: worktrees
         )
