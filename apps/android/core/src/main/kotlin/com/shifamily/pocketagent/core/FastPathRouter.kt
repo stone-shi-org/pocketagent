@@ -150,7 +150,18 @@ sealed class FastPathTargetSelection {
         override val subtitle: String
             get() = hostId?.let { "$it · Notes Vault" } ?: "Notes Vault"
         override val fullWebHashRoute: String
-            get() = FastPathRouteBuilder.notesVaultHash(vaultId = vaultId, hostId = hostId)
+            get() {
+                val note = initialNotePath?.trim()?.takeIf { it.isNotEmpty() }
+                return if (note != null) {
+                    FastPathRouteBuilder.notesDocumentHash(
+                        vaultId = vaultId,
+                        notePath = note,
+                        hostId = hostId,
+                    )
+                } else {
+                    FastPathRouteBuilder.notesVaultHash(vaultId = vaultId, hostId = hostId)
+                }
+            }
         override val diffViewerRequest: DiffViewerOpenRequest? = null
     }
 
@@ -208,6 +219,13 @@ object FastPathRouteBuilder {
         val safeHost = sanitizeSegment(hostId) ?: return "#/$leaf"
         return "#/h/${encodeSegment(safeHost)}/$leaf"
     }
+
+    fun notesDocumentHash(vaultId: String, notePath: String, hostId: String? = null): String =
+        AttentionInboxRequestBuilder.buildNoteHashRoute(
+            vaultId = vaultId,
+            notePath = notePath,
+            hostId = sanitizeSegment(hostId),
+        )
 
     fun composeHash(cwd: String? = null, hostId: String? = null): String {
         val leaf = if (!cwd.isNullOrEmpty()) "new/${encodeSegment(cwd)}" else "new"

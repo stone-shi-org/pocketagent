@@ -147,14 +147,19 @@ object StudyMasteryRequestBuilder {
             if (update.baseVersion != null) put("baseVersion", update.baseVersion)
         }.toString()
 
+        val origin = Origin.fromUrlString(normalized)
+        val headers = buildMap {
+            put("Content-Type", "application/json; charset=utf-8")
+            put("Accept", "application/json")
+            if (origin != null) {
+                put("Origin", origin.serialized)
+            }
+            put("Cookie", cookieHeader)
+        }
         return HttpRequest(
             url = url,
             method = "PATCH",
-            headers = mapOf(
-                "Content-Type" to "application/json; charset=utf-8",
-                "Accept" to "application/json",
-                "Cookie" to cookieHeader,
-            ),
+            headers = headers,
             body = bodyJson.toByteArray(Charsets.UTF_8),
         )
     }
@@ -403,17 +408,54 @@ class OfflineStudySyncQueue(
     }
 
     /**
-     * Explicitly resolves a parked `409 version_conflict` by adopting `conflictServerVersion`
-     * (or clearing `baseVersion` if none was provided) so the user's chosen mastery applies on
-     * the next flush — strictly requires explicit user confirmation.
+     * Parks an existing queued mastery update into [OfflineStudySyncStatus.CONFLICT] with the
+     * server's reported latest version so background flushes do not touch it until the user
+     * explicitly confirms, and so [resolveConflictApplyMine] always has the exact confirmed
+     * `conflictServerVersion` (`PA-409`, mirroring iOS PA-396).
      */
-    fun resolveConflictApplyMine(id: String, nowEpochMs: Long = clockMs()): QueuedMasteryUpdate? = synchronized(lock) {
+    fun parkConflict(
+        id: String,
+        serverVersion: String?,
+        actorLabel: String?,
+        message: String,
+        nowEpochMs: Long = clockMs(),
+    ): QueuedMasteryUpdate? = synchronized(lock) {
         val envelope = loadEnvelopeLocked()
         val idx = envelope.items.indexOfFirst { it.id == id }
         if (idx < 0) return@synchronized null
         val existing = envelope.items[idx]
+        val trimmedVersion = serverVersion?.trim()?.takeIf { it.isNotEmpty() }
         val updated = existing.copy(
-            baseVersion = existing.conflictServerVersion,
+            status = OfflineStudySyncStatus.CONFLICT,
+            conflictServerVersion = trimmedVersion,
+            conflictActorLabel = actorLabel,
+            lastError = message.take(240),
+            updatedAtEpochMs = nowEpochMs,
+        )
+        envelope.items[idx] = updated
+        saveEnvelopeLocked(envelope)
+        updated
+    }
+
+    /**
+     * Explicitly resolves a parked `409 version_conflict` by adopting [confirmedServerVersion]
+     * (or the persisted `conflictServerVersion`, or clearing `baseVersion` if none was provided)
+     * so the user's chosen mastery applies on the next flush without silently overwriting a
+     * newer server edit — strictly requires explicit user confirmation.
+     */
+    fun resolveConflictApplyMine(
+        id: String,
+        confirmedServerVersion: String? = null,
+        nowEpochMs: Long = clockMs(),
+    ): QueuedMasteryUpdate? = synchronized(lock) {
+        val envelope = loadEnvelopeLocked()
+        val idx = envelope.items.indexOfFirst { it.id == id }
+        if (idx < 0) return@synchronized null
+        val existing = envelope.items[idx]
+        val targetBaseVersion = confirmedServerVersion?.trim()?.takeIf { it.isNotEmpty() }
+            ?: existing.conflictServerVersion
+        val updated = existing.copy(
+            baseVersion = targetBaseVersion,
             revision = existing.revision + 1,
             status = OfflineStudySyncStatus.PENDING,
             attemptCount = 0,

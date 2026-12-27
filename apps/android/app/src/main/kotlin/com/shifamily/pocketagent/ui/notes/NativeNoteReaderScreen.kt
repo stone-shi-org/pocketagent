@@ -1,0 +1,1465 @@
+package com.shifamily.pocketagent.ui.notes
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.CheckCircleOutline
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.Style
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
+import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
+import com.shifamily.pocketagent.core.NativeCodeHighlighter
+import com.shifamily.pocketagent.core.NativeCodeTokenKind
+import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeMarkdownInlineSegment
+import com.shifamily.pocketagent.core.NativeMarkdownTableAlignment
+import com.shifamily.pocketagent.core.NativeNoteDocument
+import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
+import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
+import com.shifamily.pocketagent.core.NativeNotesUiState
+import com.shifamily.pocketagent.core.OfflineCachedNote
+import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
+import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.ui.theme.PocketColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * Clean light-mode Compose Markdown reader for `NativeNoteDocument` (`PA-409`, mirroring iOS PA-396).
+ *
+ * Supports YAML frontmatter metadata, headings with anchor scrolling, GFM pipe tables,
+ * dark syntax-tinted code cards with 1-tap Copy, foldable Obsidian callouts, tappable
+ * `[[wikilinks]]`, live `- [ ]` checkboxes with `baseVersion` 409 conflict reload,
+ * an idempotent bottom Quick Append Bullet / Voice Note bar, and a persistent
+ * **Full Editor / Ink** handoff button opening that exact note in pre-warmed WebView.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun NativeNoteReaderScreen(
+    document: NativeNoteDocument,
+    uiState: NativeNotesUiState,
+    showBackButton: Boolean,
+    isLocked: Boolean,
+    audioFocusManager: AudioFocusManager?,
+    onBack: () -> Unit,
+    onReloadNote: () -> Unit,
+    onToggleCheckbox: (line: Int) -> Unit,
+    onWikilinkTap: (rawInner: String) -> Unit,
+    onOpenFullEditor: (hashRoute: String) -> Unit,
+    onStartFlashcardStudy: (() -> Unit)? = null,
+    onShareRouteQr: ((hashRoute: String) -> Unit)? = null,
+    showSummarizeAction: Boolean = false,
+    onSummarizeNote: ((text: String, sourceTitle: String) -> Unit)? = null,
+    onQuickAppendDraftChange: (String) -> Unit,
+    onSubmitQuickAppend: () -> Unit,
+    onDismissBanners: () -> Unit,
+    onHaptic: (NativeHapticStyle) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    if (isLocked) return
+
+    val context = LocalContext.current
+    val parsed = remember(document.id, document.content) {
+        NativeNoteMarkdownParser.parse(document.content)
+    }
+    val listState = rememberLazyListState()
+
+    // Scroll to heading anchor when navigating via `[[Note#Heading]]` or `[[#Heading]]`.
+    LaunchedEffect(document.id, uiState.activeHeadingAnchor) {
+        val anchor = uiState.activeHeadingAnchor ?: return@LaunchedEffect
+        val blockIdx = parsed.blocks.indexOfFirst { block ->
+            block is NativeNoteMarkdownBlock.Heading && block.anchorSlug == anchor
+        }
+        if (blockIdx >= 0) {
+            // +1 accounts for the document header item at index 0.
+            listState.animateScrollToItem(blockIdx + 1)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(PocketColors.Background)
+            .testTag("notesReader.container"),
+    ) {
+        // ---- Persistent Reader Top Bar ----
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .background(PocketColors.Background)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (showBackButton || uiState.canNavigateBack) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.testTag("notesReader.backButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = if (uiState.canNavigateBack) "Previous note" else "Back to files",
+                        tint = PocketColors.Text,
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = document.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PocketColors.Text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = document.path,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = PocketColors.TextDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (uiState.isLoadingNote) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp).padding(end = 2.dp),
+                    strokeWidth = 2.dp,
+                    color = PocketColors.Accent,
+                )
+            }
+
+            if (onStartFlashcardStudy != null && document.isStudyLesson) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onStartFlashcardStudy()
+                    },
+                    modifier = Modifier.testTag("notesReader.studyButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Style,
+                        contentDescription = "Study Flashcards",
+                        tint = PocketColors.Accent,
+                    )
+                }
+            }
+
+            if (onShareRouteQr != null) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onShareRouteQr(document.fullWebHashRoute)
+                    },
+                    modifier = Modifier.testTag("notesReader.shareQrButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.QrCode2,
+                        contentDescription = "Share route QR",
+                        tint = PocketColors.TextDim,
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    onOpenFullEditor(document.fullWebHashRoute)
+                },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PocketColors.Accent,
+                    contentColor = Color.White,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .height(34.dp)
+                    .testTag("notesReader.openFullEditorButton"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.EditNote,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "Full Editor / Ink",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+        HorizontalDivider(color = PocketColors.Border)
+
+        // ---- Status / Conflict / Offline Banners ----
+        val conflictBanner = uiState.conflictBannerMessage
+        val errorBanner = uiState.errorMessage
+        val statusBanner = uiState.statusBannerMessage
+        if (conflictBanner != null) {
+            NotesStatusBanner(
+                icon = Icons.Rounded.WarningAmber,
+                tint = PocketColors.Warn,
+                background = PocketColors.Warn.copy(alpha = 0.12f),
+                text = conflictBanner,
+                actionLabel = "Reload",
+                onAction = onReloadNote,
+                onDismiss = onDismissBanners,
+                tag = "notesReader.conflictBanner",
+            )
+        } else if (errorBanner != null) {
+            NotesStatusBanner(
+                icon = Icons.Rounded.ErrorOutline,
+                tint = PocketColors.Danger,
+                background = PocketColors.Danger.copy(alpha = 0.10f),
+                text = errorBanner,
+                onDismiss = onDismissBanners,
+                tag = "notesReader.errorBanner",
+            )
+        } else if (statusBanner != null) {
+            NotesStatusBanner(
+                icon = if (uiState.isOfflineMode) Icons.Rounded.CloudOff else Icons.Rounded.Info,
+                tint = if (uiState.isOfflineMode) PocketColors.Warn else PocketColors.Accent,
+                background = if (uiState.isOfflineMode) {
+                    PocketColors.Warn.copy(alpha = 0.10f)
+                } else {
+                    PocketColors.Accent.copy(alpha = 0.08f)
+                },
+                text = statusBanner,
+                onDismiss = onDismissBanners,
+                tag = "notesReader.statusBanner",
+            )
+        } else if (document.isOfflineFallback) {
+            NotesStatusBanner(
+                icon = Icons.Rounded.CloudOff,
+                tint = PocketColors.Warn,
+                background = PocketColors.Warn.copy(alpha = 0.10f),
+                text = "Viewing cached offline copy — reconnect to edit tasks.",
+                actionLabel = "Refresh",
+                onAction = onReloadNote,
+                tag = "notesReader.offlineBanner",
+            )
+        }
+
+        // ---- Scrollable Markdown Body ----
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .testTag("notesReader.body"),
+        ) {
+            item(key = "header:${document.id}") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = document.title,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = PocketColors.Text,
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        document.vaultName?.takeIf { it.isNotBlank() }?.let { vName ->
+                            ReaderMetaPill(text = vName, color = PocketColors.Accent)
+                        }
+                        if (document.isStudyLesson) {
+                            val mastery = document.mastery ?: 0
+                            ReaderMetaPill(
+                                text = "L$mastery ${OfflineCachedNote.masteryDisplayName(mastery)}",
+                                color = if (mastery >= 3) PocketColors.Ok else PocketColors.Accent,
+                                icon = Icons.Rounded.School,
+                            )
+                            (document.trackTitle ?: document.track)?.takeIf { it.isNotBlank() }?.let { track ->
+                                ReaderMetaPill(text = track, color = PocketColors.TextDim)
+                            }
+                            document.nextReview?.let { nr ->
+                                ReaderMetaPill(text = "Review $nr", color = PocketColors.TextDim)
+                            }
+                        }
+                        for (tag in parsed.frontmatter.tags.take(8)) {
+                            ReaderMetaPill(text = "#$tag", color = PocketColors.TextDim)
+                        }
+                    }
+
+                    if (parsed.frontmatter.properties.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = PocketColors.Elevated,
+                            border = BorderStroke(1.dp, PocketColors.Border),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                for (prop in parsed.frontmatter.properties.take(6)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = "${prop.key}:",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = PocketColors.TextDim,
+                                        )
+                                        Text(
+                                            text = prop.value,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PocketColors.Text,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (showSummarizeAction &&
+                        onSummarizeNote != null &&
+                        document.content.trim().length >= OnDeviceSummaryConfig.MIN_INPUT_CHARS
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onSummarizeNote(document.content, document.title)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("notesReader.summarizeButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Summarize on Device",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PocketColors.Accent,
+                            )
+                        }
+                    }
+
+                    if (document.truncated) {
+                        NotesStatusBanner(
+                            icon = Icons.Rounded.Info,
+                            tint = PocketColors.Warn,
+                            background = PocketColors.Warn.copy(alpha = 0.10f),
+                            text = "Long note truncated for offline cache. Reconnect or tap Full Editor / Ink to view all.",
+                        )
+                    }
+
+                    HorizontalDivider(color = PocketColors.Border)
+                }
+            }
+
+            if (parsed.blocks.isEmpty()) {
+                item(key = "empty:${document.id}") {
+                    Text(
+                        text = "This note is empty. Tap Full Editor / Ink to start writing.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PocketColors.TextDim,
+                        modifier = Modifier.padding(vertical = 24.dp),
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = parsed.blocks,
+                    key = { idx, block -> "${document.id}:$idx:${block::class.simpleName}" },
+                ) { _, block ->
+                    NativeMarkdownBlockView(
+                        block = block,
+                        inFlightCheckboxLines = uiState.inFlightCheckboxLines,
+                        onToggleCheckbox = { line ->
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            onToggleCheckbox(line)
+                        },
+                        onWikilinkTap = { inner ->
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onWikilinkTap(inner)
+                        },
+                        onCopyCode = { code ->
+                            copyTextToClipboard(context, code)
+                            onHaptic(NativeHapticStyle.SUCCESS)
+                        },
+                    )
+                }
+            }
+
+            item(key = "footer-spacer") {
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+
+        // ---- Bottom Quick Append Bullet / Voice Note Bar ----
+        HorizontalDivider(color = PocketColors.Border)
+        QuickAppendBulletBar(
+            draft = uiState.quickAppendDraft,
+            isSubmitting = uiState.isAppendingQuickNote,
+            isOffline = uiState.isOfflineMode,
+            isLocked = isLocked,
+            audioFocusManager = audioFocusManager,
+            onDraftChange = onQuickAppendDraftChange,
+            onSubmit = onSubmitQuickAppend,
+            onHaptic = onHaptic,
+        )
+    }
+}
+
+/** Shared non-lazy Markdown block column reused by `NativeFlashcardStudyScreen` card backs. */
+@Composable
+internal fun NativeMarkdownBlocksColumn(
+    markdown: String,
+    modifier: Modifier = Modifier,
+    onWikilinkTap: (String) -> Unit = {},
+    onHaptic: (NativeHapticStyle) -> Unit = {},
+) {
+    val context = LocalContext.current
+    val parsed = remember(markdown) { NativeNoteMarkdownParser.parse(markdown) }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        for (block in parsed.blocks) {
+            NativeMarkdownBlockView(
+                block = block,
+                inFlightCheckboxLines = emptySet(),
+                onToggleCheckbox = {},
+                onWikilinkTap = onWikilinkTap,
+                onCopyCode = { code ->
+                    copyTextToClipboard(context, code)
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                },
+                interactiveCheckboxes = false,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun NativeMarkdownBlockView(
+    block: NativeNoteMarkdownBlock,
+    inFlightCheckboxLines: Set<Int>,
+    onToggleCheckbox: (Int) -> Unit,
+    onWikilinkTap: (String) -> Unit,
+    onCopyCode: (String) -> Unit,
+    interactiveCheckboxes: Boolean = true,
+) {
+    when (block) {
+        is NativeNoteMarkdownBlock.Heading -> {
+            val style = when (block.level) {
+                1 -> MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                2 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                3 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+            }
+            SelectionContainer {
+                Text(
+                    text = block.text,
+                    style = style,
+                    color = PocketColors.Text,
+                    modifier = Modifier.padding(top = if (block.level <= 2) 6.dp else 2.dp),
+                )
+            }
+        }
+
+        is NativeNoteMarkdownBlock.Paragraph -> {
+            SelectionContainer {
+                RichInlineSegmentsText(
+                    segments = block.segments,
+                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                    color = PocketColors.Text,
+                    onWikilinkTap = onWikilinkTap,
+                )
+            }
+        }
+
+        is NativeNoteMarkdownBlock.CodeBlock -> {
+            MarkdownCodeCard(
+                language = block.language,
+                code = block.code,
+                onCopy = { onCopyCode(block.code) },
+            )
+        }
+
+        is NativeNoteMarkdownBlock.Table -> {
+            MarkdownTableCard(
+                headers = block.headers,
+                alignments = block.alignments,
+                rows = block.rows,
+                onWikilinkTap = onWikilinkTap,
+            )
+        }
+
+        is NativeNoteMarkdownBlock.Callout -> {
+            MarkdownCalloutCard(
+                callout = block,
+                onWikilinkTap = onWikilinkTap,
+            )
+        }
+
+        is NativeNoteMarkdownBlock.Blockquote -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .fillMaxHeight()
+                        .background(PocketColors.BorderStrong, RoundedCornerShape(2.dp)),
+                )
+                Spacer(Modifier.width(12.dp))
+                SelectionContainer {
+                    RichInlineSegmentsText(
+                        segments = block.segments,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontStyle = FontStyle.Italic,
+                            lineHeight = 21.sp,
+                        ),
+                        color = PocketColors.TextDim,
+                        onWikilinkTap = onWikilinkTap,
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    )
+                }
+            }
+        }
+
+        is NativeNoteMarkdownBlock.ChecklistItem -> {
+            val isBusy = block.line in inFlightCheckboxLines
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (block.indentLevel * 18).dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = interactiveCheckboxes && !isBusy) {
+                        onToggleCheckbox(block.line)
+                    }
+                    .padding(vertical = 3.dp, horizontal = 2.dp)
+                    .testTag("notesReader.checkbox.${block.line}"),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.padding(top = 2.dp).size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = PocketColors.Accent,
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (block.checked) {
+                            Icons.Rounded.CheckBox
+                        } else {
+                            Icons.Rounded.CheckBoxOutlineBlank
+                        },
+                        contentDescription = if (block.checked) "Completed task" else "Incomplete task",
+                        tint = if (block.checked) PocketColors.Ok else PocketColors.Accent,
+                        modifier = Modifier.padding(top = 1.dp).size(20.dp),
+                    )
+                }
+                RichInlineSegmentsText(
+                    segments = block.segments,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        lineHeight = 21.sp,
+                        textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
+                    ),
+                    color = if (block.checked) PocketColors.TextDim else PocketColors.Text,
+                    onWikilinkTap = onWikilinkTap,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        is NativeNoteMarkdownBlock.BulletItem -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (block.indentLevel * 18).dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "•",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = PocketColors.TextDim,
+                    modifier = Modifier.padding(top = 0.dp),
+                )
+                SelectionContainer {
+                    RichInlineSegmentsText(
+                        segments = block.segments,
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                        color = PocketColors.Text,
+                        onWikilinkTap = onWikilinkTap,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        is NativeNoteMarkdownBlock.NumberedItem -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (block.indentLevel * 18).dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "${block.number}.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = PocketColors.TextDim,
+                )
+                SelectionContainer {
+                    RichInlineSegmentsText(
+                        segments = block.segments,
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                        color = PocketColors.Text,
+                        onWikilinkTap = onWikilinkTap,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        NativeNoteMarkdownBlock.Divider -> {
+            HorizontalDivider(
+                color = PocketColors.Border,
+                modifier = Modifier.padding(vertical = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MarkdownCodeCard(
+    language: String?,
+    code: String,
+    onCopy: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+    val highlighted = remember(code) { buildHighlightedNoteCode(code) }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = PocketColors.Console,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = language?.lowercase()?.ifBlank { "text" } ?: "text",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = PocketColors.ConsoleText.copy(alpha = 0.7f),
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            onCopy()
+                            copied = true
+                            scope.launch {
+                                delay(1_500L)
+                                copied = false
+                            }
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = "Copy code",
+                        tint = if (copied) Color(0xFF3FB950) else PocketColors.ConsoleText.copy(alpha = 0.8f),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (copied) "Copied" else "Copy",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (copied) Color(0xFF3FB950) else PocketColors.ConsoleText.copy(alpha = 0.85f),
+                    )
+                }
+            }
+            SelectionContainer {
+                Text(
+                    text = highlighted,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 18.sp,
+                        fontSize = 12.sp,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTableCard(
+    headers: List<List<NativeMarkdownInlineSegment>>,
+    alignments: List<NativeMarkdownTableAlignment>,
+    rows: List<List<List<NativeMarkdownInlineSegment>>>,
+    onWikilinkTap: (String) -> Unit,
+) {
+    val colWidths = remember(headers, rows) {
+        fun plainLen(segs: List<NativeMarkdownInlineSegment>): Int = segs.sumOf {
+            when (it) {
+                is NativeMarkdownInlineSegment.Text -> it.value.length
+                is NativeMarkdownInlineSegment.Wikilink -> it.displayText.length
+                is NativeMarkdownInlineSegment.Tag -> it.value.length + 1
+            }
+        }
+        headers.indices.map { col ->
+            val maxChars = maxOf(
+                plainLen(headers[col]),
+                rows.maxOfOrNull { row -> row.getOrNull(col)?.let(::plainLen) ?: 0 } ?: 0,
+            )
+            (maxChars * 8 + 32).coerceIn(104, 260).dp
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = PocketColors.Background,
+        border = BorderStroke(1.dp, PocketColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val containerMinWidth = maxWidth
+            val contentWidth = colWidths.fold(0.dp) { acc, w -> acc + w }.coerceAtLeast(containerMinWidth)
+            val useWeighted = contentWidth <= containerMinWidth && headers.isNotEmpty()
+            Column(
+                modifier = Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .width(contentWidth),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PocketColors.Elevated)
+                        .padding(vertical = 8.dp),
+                ) {
+                    headers.forEachIndexed { col, cellSegments ->
+                        val align = alignments.getOrNull(col).toTextAlign()
+                        val colMod = if (useWeighted) Modifier.weight(colWidths[col].value) else Modifier.width(colWidths[col])
+                        RichInlineSegmentsText(
+                            segments = cellSegments,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = align,
+                            ),
+                            color = PocketColors.Text,
+                            onWikilinkTap = onWikilinkTap,
+                            modifier = colMod.padding(horizontal = 12.dp),
+                        )
+                    }
+                }
+                HorizontalDivider(color = PocketColors.Border, modifier = Modifier.fillMaxWidth())
+                rows.forEachIndexed { rowIdx, row ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (rowIdx % 2 == 1) PocketColors.Elevated.copy(alpha = 0.45f) else PocketColors.Background,
+                            )
+                            .padding(vertical = 7.dp),
+                    ) {
+                        headers.indices.forEach { col ->
+                            val cellSegments = row.getOrNull(col).orEmpty()
+                            val align = alignments.getOrNull(col).toTextAlign()
+                            val colMod = if (useWeighted) Modifier.weight(colWidths[col].value) else Modifier.width(colWidths[col])
+                            RichInlineSegmentsText(
+                                segments = cellSegments,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    lineHeight = 18.sp,
+                                    textAlign = align,
+                                ),
+                                color = PocketColors.Text,
+                                onWikilinkTap = onWikilinkTap,
+                                modifier = colMod.padding(horizontal = 12.dp),
+                            )
+                        }
+                    }
+                    if (rowIdx < rows.lastIndex) {
+                        HorizontalDivider(color = PocketColors.Border.copy(alpha = 0.6f), modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun NativeMarkdownTableAlignment?.toTextAlign(): TextAlign = when (this) {
+    NativeMarkdownTableAlignment.CENTER -> TextAlign.Center
+    NativeMarkdownTableAlignment.TRAILING -> TextAlign.End
+    else -> TextAlign.Start
+}
+
+@Composable
+private fun MarkdownCalloutCard(
+    callout: NativeNoteMarkdownBlock.Callout,
+    onWikilinkTap: (String) -> Unit,
+) {
+    var collapsed by remember(callout.kind, callout.title, callout.initiallyCollapsed) {
+        mutableStateOf(callout.initiallyCollapsed)
+    }
+    val (accent, icon) = remember(callout.kind) { calloutStyle(callout.kind) }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = accent.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.25f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (callout.foldable) {
+                            Modifier.clickable { collapsed = !collapsed }
+                        } else {
+                            Modifier
+                        },
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(imageVector = icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                Text(
+                    text = callout.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accent,
+                    modifier = Modifier.weight(1f),
+                )
+                if (callout.foldable) {
+                    Icon(
+                        imageVector = if (collapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                        contentDescription = if (collapsed) "Expand callout" else "Collapse callout",
+                        tint = accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (!collapsed && callout.bodyLines.isNotEmpty()) {
+                val joined = remember(callout.bodyLines) { callout.bodyLines.joinToString("\n").trim() }
+                if (joined.isNotEmpty()) {
+                    val bodySegments = remember(joined) { NativeNoteMarkdownParser.parseInlineSegments(joined) }
+                    SelectionContainer {
+                        RichInlineSegmentsText(
+                            segments = bodySegments,
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                            color = PocketColors.Text,
+                            onWikilinkTap = onWikilinkTap,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun calloutStyle(kind: String): Pair<Color, ImageVector> = when (kind.lowercase()) {
+    "tip", "hint", "important" -> Color(0xFF0E8A6A) to Icons.Rounded.Lightbulb
+    "warning", "caution", "attention" -> PocketColors.Warn to Icons.Rounded.WarningAmber
+    "danger", "error", "failure", "fail", "missing" -> PocketColors.Danger to Icons.Rounded.ErrorOutline
+    "bug" -> Color(0xFFC92A6A) to Icons.Rounded.BugReport
+    "success", "check", "done" -> PocketColors.Ok to Icons.Rounded.CheckCircleOutline
+    "question", "help", "faq" -> Color(0xFF7B4DFF) to Icons.AutoMirrored.Rounded.HelpOutline
+    "quote", "cite" -> PocketColors.TextDim to Icons.Rounded.FormatQuote
+    "example", "abstract", "summary", "tldr" -> Color(0xFF007EA7) to Icons.Rounded.Description
+    else -> PocketColors.Accent to Icons.Rounded.Info
+}
+
+@Composable
+internal fun RichInlineSegmentsText(
+    segments: List<NativeMarkdownInlineSegment>,
+    style: TextStyle,
+    color: Color,
+    onWikilinkTap: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val annotated = remember(segments, color) {
+        buildAnnotatedString {
+            for (seg in segments) {
+                when (seg) {
+                    is NativeMarkdownInlineSegment.Text -> appendStyledMarkdownInline(seg.value)
+                    is NativeMarkdownInlineSegment.Wikilink -> {
+                        val linkStyles = TextLinkStyles(
+                            style = SpanStyle(
+                                color = PocketColors.Accent,
+                                fontWeight = FontWeight.Medium,
+                                textDecoration = TextDecoration.Underline,
+                                background = PocketColors.Accent.copy(alpha = 0.08f),
+                            ),
+                        )
+                        val link = LinkAnnotation.Clickable(
+                            tag = "wikilink",
+                            styles = linkStyles,
+                            linkInteractionListener = { onWikilinkTap(seg.rawInner) },
+                        )
+                        withLink(link) {
+                            append(if (seg.isEmbed) "↗ ${seg.displayText}" else seg.displayText)
+                        }
+                    }
+                    is NativeMarkdownInlineSegment.Tag -> {
+                        withStyle(
+                            SpanStyle(
+                                color = PocketColors.Accent,
+                                background = PocketColors.Accent.copy(alpha = 0.10f),
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                            ),
+                        ) {
+                            append(" #${seg.value} ")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Text(
+        text = annotated,
+        style = style.copy(color = color),
+        modifier = modifier,
+    )
+}
+
+private fun AnnotatedString.Builder.appendStyledMarkdownInline(raw: String) {
+    val text = raw.replace("\\|", "|")
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        // Inline code: `...`
+        if (text[i] == '`') {
+            val end = text.indexOf('`', i + 1)
+            if (end > i + 1) {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = PocketColors.Elevated,
+                        fontSize = 12.sp,
+                    ),
+                ) {
+                    append(text.substring(i + 1, end))
+                }
+                i = end + 1
+                continue
+            }
+        }
+        // Bold: **...**
+        if (i + 1 < len && text[i] == '*' && text[i + 1] == '*') {
+            val end = text.indexOf("**", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(text.substring(i + 2, end))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        // Strikethrough: ~~...~~
+        if (i + 1 < len && text[i] == '~' && text[i + 1] == '~') {
+            val end = text.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = PocketColors.TextDim)) {
+                    append(text.substring(i + 2, end))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        // Highlight: ==...==
+        if (i + 1 < len && text[i] == '=' && text[i + 1] == '=') {
+            val end = text.indexOf("==", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(background = Color(0xFFFFF3B0))) {
+                    append(text.substring(i + 2, end))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        // Italic: *...*
+        if (text[i] == '*' && (i + 1 >= len || text[i + 1] != ' ')) {
+            val end = text.indexOf('*', i + 1)
+            if (end > i + 1) {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    append(text.substring(i + 1, end))
+                }
+                i = end + 1
+                continue
+            }
+        }
+        // Markdown link: [label](url) -> render readable label with accent style
+        if (text[i] == '[') {
+            val closeBracket = text.indexOf(']', i + 1)
+            if (closeBracket > i + 1 && closeBracket + 1 < len && text[closeBracket + 1] == '(') {
+                val closeParen = text.indexOf(')', closeBracket + 2)
+                if (closeParen > closeBracket + 2) {
+                    val label = text.substring(i + 1, closeBracket)
+                    withStyle(SpanStyle(color = PocketColors.Accent, textDecoration = TextDecoration.Underline)) {
+                        append(label)
+                    }
+                    i = closeParen + 1
+                    continue
+                }
+            }
+        }
+        append(text[i])
+        i += 1
+    }
+}
+
+private fun buildHighlightedNoteCode(code: String): AnnotatedString = buildAnnotatedString {
+    val lines = code.split('\n')
+    lines.forEachIndexed { idx, line ->
+        if (idx > 0) append('\n')
+        for (tok in NativeCodeHighlighter.tokenizeLine(line)) {
+            val c = when (tok.kind) {
+                NativeCodeTokenKind.PLAIN -> PocketColors.ConsoleText
+                NativeCodeTokenKind.KEYWORD -> Color(0xFFFF7B72)
+                NativeCodeTokenKind.STRING -> Color(0xFFA5D6FF)
+                NativeCodeTokenKind.COMMENT -> Color(0xFF8B949E)
+                NativeCodeTokenKind.NUMBER -> Color(0xFF79C0FF)
+                NativeCodeTokenKind.TYPE_NAME -> Color(0xFFD2A8FF)
+            }
+            withStyle(SpanStyle(color = c)) { append(tok.text) }
+        }
+    }
+}
+
+@Composable
+internal fun ReaderMetaPill(
+    text: String,
+    color: Color,
+    icon: ImageVector? = null,
+) {
+    Surface(
+        shape = CircleShape,
+        color = color.copy(alpha = 0.11f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (icon != null) {
+                Icon(imageVector = icon, contentDescription = null, tint = color, modifier = Modifier.size(12.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun NotesStatusBanner(
+    icon: ImageVector,
+    tint: Color,
+    background: Color,
+    text: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
+    tag: String? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(background)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = PocketColors.Text,
+            modifier = Modifier.weight(1f),
+        )
+        if (actionLabel != null && onAction != null) {
+            TextButton(
+                onClick = onAction,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.height(28.dp),
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(3.dp))
+                Text(actionLabel, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = tint)
+            }
+        }
+        if (onDismiss != null) {
+            IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = PocketColors.TextDim, modifier = Modifier.size(15.dp))
+            }
+        }
+    }
+    HorizontalDivider(color = PocketColors.Border)
+}
+
+/**
+ * Shared bottom bar for idempotent quick-append bullets and on-device voice dictation
+ * into today's Daily Note (`POST .../capture` online or `OfflineCaptureQueueStore` offline).
+ */
+@Composable
+internal fun QuickAppendBulletBar(
+    draft: String,
+    isSubmitting: Boolean,
+    isOffline: Boolean,
+    isLocked: Boolean,
+    audioFocusManager: AudioFocusManager?,
+    onDraftChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onHaptic: (NativeHapticStyle) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val speechRecognizer = remember(context, audioFocusManager) {
+        audioFocusManager?.let { OnDeviceSpeechRecognizer(context, it) }
+    }
+    var baseDraftBeforeDictation by remember { mutableStateOf("") }
+    var pendingStartAfterPermission by remember { mutableStateOf(false) }
+
+    LaunchedEffect(speechRecognizer) {
+        speechRecognizer?.onTranscriptChanged = { transcript, isFinal ->
+            val clean = transcript.trim()
+            val merged = when {
+                baseDraftBeforeDictation.isBlank() -> clean
+                clean.isEmpty() -> baseDraftBeforeDictation
+                else -> "${baseDraftBeforeDictation.trimEnd()} $clean"
+            }
+            onDraftChange(merged)
+            if (isFinal) onHaptic(NativeHapticStyle.SUCCESS)
+        }
+    }
+
+    LaunchedEffect(isLocked) {
+        if (isLocked) {
+            speechRecognizer?.handleAppLock()
+        }
+    }
+
+    DisposableEffect(speechRecognizer) {
+        onDispose {
+            speechRecognizer?.dispose()
+        }
+    }
+
+    val micPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val shouldStart = pendingStartAfterPermission
+        pendingStartAfterPermission = false
+        val rec = speechRecognizer ?: return@rememberAppLockAwareLauncherForActivityResult
+        if (granted && shouldStart && !isLocked) {
+            baseDraftBeforeDictation = draft
+            rec.start(isLocked = false, allowCloudFallback = false)
+        } else if (!granted) {
+            rec.setPermissionDeniedError()
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(PocketColors.Elevated)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val disclosureBanner = speechRecognizer?.activeDisclosureBanner
+        val speechError = speechRecognizer?.errorMessage
+        if (!disclosureBanner.isNullOrBlank()) {
+            Text(
+                text = disclosureBanner,
+                style = MaterialTheme.typography.labelSmall,
+                color = PocketColors.TextDim,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+        if (!speechError.isNullOrBlank()) {
+            Text(
+                text = speechError,
+                style = MaterialTheme.typography.labelSmall,
+                color = PocketColors.Danger,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (speechRecognizer != null) {
+                val listening = speechRecognizer.isListening
+                IconButton(
+                    onClick = {
+                        if (isLocked) return@IconButton
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        if (listening) {
+                            speechRecognizer.stop()
+                        } else if (speechRecognizer.hasRecordAudioPermission()) {
+                            baseDraftBeforeDictation = draft
+                            speechRecognizer.start(isLocked = false, allowCloudFallback = false)
+                        } else {
+                            pendingStartAfterPermission = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(if (listening) PocketColors.Danger.copy(alpha = 0.14f) else Color.Transparent)
+                        .testTag("notes.quickAppendVoiceButton"),
+                ) {
+                    Icon(
+                        imageVector = if (listening) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        contentDescription = if (listening) "Stop dictation" else "Dictate voice note",
+                        tint = if (listening) PocketColors.Danger else PocketColors.Accent,
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = draft,
+                onValueChange = onDraftChange,
+                placeholder = {
+                    Text(
+                        text = if (isOffline) "Queue bullet (offline)…" else "Append bullet to Daily Note…",
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = true,
+                enabled = !isSubmitting && !isLocked,
+                textStyle = MaterialTheme.typography.bodySmall.copy(color = PocketColors.Text),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = PocketColors.Background,
+                    unfocusedContainerColor = PocketColors.Background,
+                    focusedBorderColor = PocketColors.Accent,
+                    unfocusedBorderColor = PocketColors.Border,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (draft.isNotBlank() && !isSubmitting && !isLocked) {
+                            onSubmit()
+                        }
+                    },
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("notes.quickAppendField"),
+            )
+
+            IconButton(
+                onClick = {
+                    if (draft.isNotBlank() && !isSubmitting && !isLocked) {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        speechRecognizer?.stop()
+                        onSubmit()
+                    }
+                },
+                enabled = draft.isNotBlank() && !isSubmitting && !isLocked,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (draft.isNotBlank() && !isSubmitting) PocketColors.Accent else PocketColors.Border,
+                    )
+                    .testTag("notes.quickAppendSendButton"),
+            ) {
+                if (isSubmitting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = "Append bullet",
+                        tint = if (draft.isNotBlank()) Color.White else PocketColors.TextDim,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    val cloudDisclosure = speechRecognizer?.cloudDisclosureMessage
+    if (!cloudDisclosure.isNullOrBlank()) {
+        AlertDialog(
+            onDismissRequest = { speechRecognizer.dismissCloudDisclosure() },
+            title = { Text("Cloud Speech Recognition") },
+            text = { Text(cloudDisclosure) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        baseDraftBeforeDictation = draft
+                        speechRecognizer.dismissCloudDisclosure()
+                        speechRecognizer.start(isLocked = isLocked, allowCloudFallback = true)
+                    },
+                ) {
+                    Text("Continue", color = PocketColors.Accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { speechRecognizer.dismissCloudDisclosure() }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+private fun copyTextToClipboard(context: Context, text: String) {
+    try {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("Code snippet", text))
+    } catch (_: Exception) {
+    }
+}

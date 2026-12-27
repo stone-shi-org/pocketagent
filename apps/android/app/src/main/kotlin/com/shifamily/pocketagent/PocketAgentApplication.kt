@@ -25,6 +25,10 @@ import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeNotesClient
+import com.shifamily.pocketagent.core.NativeStudyDeckClient
+import com.shifamily.pocketagent.core.NativeStudyDeckStore
 import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
@@ -173,6 +177,12 @@ class PocketAgentApplication : Application() {
     lateinit var nativeChatStore: NativeChatStore
         private set
 
+    lateinit var nativeNotesStore: NativeNotesBrowserStore
+        private set
+
+    lateinit var nativeStudyDeckStore: NativeStudyDeckStore
+        private set
+
     lateinit var profileBackupManager: ProfileBackupManager
         private set
 
@@ -251,9 +261,22 @@ class PocketAgentApplication : Application() {
                         if (active != null && ::offlineNotesCoordinator.isInitialized && offlineNotesCoordinator.studyQueue.pendingCount(active.id) > 0) {
                             offlineNotesCoordinator.flushActiveProfileNow(active, isLocked = appLockManager.isLocked)
                         }
+                        if (::nativeStudyDeckStore.isInitialized) {
+                            nativeStudyDeckStore.handleNetworkAvailabilityChanged(
+                                isOnline = true,
+                                profile = active,
+                            )
+                        }
                         if (::meetingRecorderCoordinator.isInitialized) {
                             meetingRecorderCoordinator.onNetworkReconnected()
                         }
+                    }
+                } else if (!isOnline && ::nativeStudyDeckStore.isInitialized) {
+                    appScope.launch(Dispatchers.IO) {
+                        nativeStudyDeckStore.handleNetworkAvailabilityChanged(
+                            isOnline = false,
+                            profile = null,
+                        )
                     }
                 }
             },
@@ -410,6 +433,33 @@ class PocketAgentApplication : Application() {
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
+        val notesHttpTransport = OkHttpSameOriginTransport()
+        nativeNotesStore = NativeNotesBrowserStore(
+            service = NativeNotesClient(
+                transport = notesHttpTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            offlineCache = offlineNotesCoordinator.cache,
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
+        nativeStudyDeckStore = NativeStudyDeckStore(
+            service = NativeStudyDeckClient(
+                transport = notesHttpTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            offlineCache = offlineNotesCoordinator.cache,
+            studyQueue = offlineNotesCoordinator.studyQueue,
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+            store.networkOnlineProvider = { connectivityObserver.uiState.value.isOnline }
+            store.onScheduleDiskSync = {
+                offlineNotesCoordinator.scheduleBackgroundStudySync(replaceExisting = true)
+            }
+        }
         onDeviceSummaryManager = OnDeviceSummaryManager(
             context = this,
             initialLocked = appLockManager.isLocked,
@@ -465,6 +515,8 @@ class PocketAgentApplication : Application() {
                     fastPathRouter.setLocked(state.isLocked)
                     nativeHomeStore.setLocked(state.isLocked)
                     nativeChatStore.setLocked(state.isLocked)
+                    nativeNotesStore.setLocked(state.isLocked)
+                    nativeStudyDeckStore.setLocked(state.isLocked)
                     onDeviceSummaryManager.setLocked(state.isLocked)
                     if (state.isLocked) {
                         appScope.launch(Dispatchers.IO) {
@@ -494,6 +546,8 @@ class PocketAgentApplication : Application() {
             fastPathRouter = fastPathRouter,
             nativeHomeStore = nativeHomeStore,
             nativeChatStore = nativeChatStore,
+            nativeNotesStore = nativeNotesStore,
+            nativeStudyDeckStore = nativeStudyDeckStore,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
 
@@ -531,6 +585,8 @@ class PocketAgentApplication : Application() {
                         fastPathRouter.handleServerSwitched()
                         nativeHomeStore.handleServerSwitched()
                         nativeChatStore.handleServerSwitched()
+                        nativeNotesStore.handleServerSwitched()
+                        nativeStudyDeckStore.handleServerSwitched()
                         onDeviceSummaryManager.clearAll()
                     }
                     if (deleted) {
@@ -538,6 +594,8 @@ class PocketAgentApplication : Application() {
                         fastPathRouter.handleServerDeleted(remainingEmpty = snapshot.profiles.isEmpty())
                         nativeHomeStore.handleServerDeleted()
                         nativeChatStore.handleServerDeleted()
+                        nativeNotesStore.handleServerDeleted()
+                        nativeStudyDeckStore.handleServerDeleted()
                         onDeviceSummaryManager.clearAll()
                     }
                 }
@@ -592,6 +650,8 @@ class PocketAgentApplication : Application() {
             fastPathRouter: FastPathRouter? = null,
             nativeHomeStore: NativeHomeStore? = null,
             nativeChatStore: NativeChatStore? = null,
+            nativeNotesStore: NativeNotesBrowserStore? = null,
+            nativeStudyDeckStore: NativeStudyDeckStore? = null,
             onDeviceSummaryManager: OnDeviceSummaryManager? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
@@ -601,12 +661,16 @@ class PocketAgentApplication : Application() {
                     fastPathRouter?.setLocked(true)
                     nativeHomeStore?.setLocked(true)
                     nativeChatStore?.setLocked(true)
+                    nativeNotesStore?.setLocked(true)
+                    nativeStudyDeckStore?.setLocked(true)
                     onDeviceSummaryManager?.setLocked(true)
                 } else {
                     diffViewerStoreRegistry?.setLocked(false)
                     fastPathRouter?.setLocked(false)
                     nativeHomeStore?.setLocked(false)
                     nativeChatStore?.setLocked(false)
+                    nativeNotesStore?.setLocked(false)
+                    nativeStudyDeckStore?.setLocked(false)
                     onDeviceSummaryManager?.setLocked(false)
                 }
                 entityCoordinator?.onAppLockChanged(effectivelyLocked)

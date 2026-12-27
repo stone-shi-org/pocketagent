@@ -119,12 +119,20 @@ import com.shifamily.pocketagent.core.FastPathAskAgentResolution
 import com.shifamily.pocketagent.core.FastPathAskAgentRouter
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
 import com.shifamily.pocketagent.core.FastPathRouter
+import com.shifamily.pocketagent.core.FastPathSurface
+import com.shifamily.pocketagent.core.FastPathTargetSelection
+import com.shifamily.pocketagent.core.FlashcardStudyRequest
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeNotesClient
+import com.shifamily.pocketagent.core.NativeStudyDeckClient
+import com.shifamily.pocketagent.core.NativeStudyDeckStore
+import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
@@ -253,6 +261,7 @@ import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
 import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
+import com.shifamily.pocketagent.ui.notes.NativeFlashcardStudyScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.layout.rememberExternalDisplayMetrics
@@ -380,6 +389,31 @@ fun RootShellScreen(
             initialLocked = appLockManager.isLocked,
         )
     },
+    nativeNotesStore: NativeNotesBrowserStore = remember(sessionCookieMirror, offlineNotesCoordinator) {
+        NativeNotesBrowserStore(
+            service = NativeNotesClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            offlineCache = offlineNotesCoordinator.cache,
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeStudyDeckStore: NativeStudyDeckStore = remember(sessionCookieMirror, offlineNotesCoordinator) {
+        NativeStudyDeckStore(
+            service = NativeStudyDeckClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            offlineCache = offlineNotesCoordinator.cache,
+            studyQueue = offlineNotesCoordinator.studyQueue,
+            initialLocked = appLockManager.isLocked,
+        )
+    },
     onDeviceSummaryManager: OnDeviceSummaryManager? = null,
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
@@ -410,6 +444,7 @@ fun RootShellScreen(
     val remotePushState by nativePushCoordinator.remotePushState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
     val fastPathState by fastPathRouter.state.collectAsState()
+    val connectivityState by connectivityObserver.uiState.collectAsState()
     val onDeviceSummaryState by (onDeviceSummaryManager?.uiState?.collectAsState()
         ?: remember { mutableStateOf(OnDeviceSummaryUiState()) })
     val layoutProfile = rememberDeviceLayoutProfile()
@@ -454,6 +489,7 @@ fun RootShellScreen(
     var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
     var liveTextForFastPathComposer by remember { mutableStateOf(false) }
     var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
+    var activeFlashcardStudyRequest by remember { mutableStateOf<FlashcardStudyRequest?>(null) }
     var activeRouteHandoffPayload by remember { mutableStateOf<RouteHandoffQRPayload?>(null) }
     var showingOnDeviceSummary by remember { mutableStateOf(false) }
     var showingMacroEditor by remember { mutableStateOf(false) }
@@ -559,6 +595,7 @@ fun RootShellScreen(
         activeQuickLookRequest != null ||
         activeLiveTextRequest != null ||
         activeDiffViewerRequest != null ||
+        activeFlashcardStudyRequest != null ||
         activeRouteHandoffPayload != null ||
         showingOnDeviceSummary ||
         showingMacroEditor
@@ -813,12 +850,36 @@ fun RootShellScreen(
         }
     }
 
+    fun tryOpenNativeNotesTabInFastPath(): Boolean {
+        if (!fastPathRouter.currentState.isFastPathEnabled ||
+            !AppLockPolicy.allowsNativeNotesPresentation(isLocked = appLockManager.isLocked)
+        ) {
+            return false
+        }
+        val firstVault = nativeHomeStore.currentState.vaults.firstOrNull()
+            ?: NativeVaultTreeBuilder.syntheticFleetVaults(offlineNotesCoordinator.uiState.value.cachedNotes)
+                .firstOrNull()
+            ?: return false
+        nativeChatStore.closeActiveTarget()
+        fastPathRouter.selectNativeTarget(
+            FastPathTargetSelection.NotesVault(
+                vaultId = firstVault.vaultId,
+                hostId = firstVault.hostId,
+                name = firstVault.name,
+            ),
+        )
+        return true
+    }
+
     fun selectDockTabNow(tab: com.shifamily.pocketagent.core.NativeDockTab): Boolean {
         if (appLockManager.isLocked) return false
         val profile = latestActiveProfile ?: return false
         val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
         if (tab == com.shifamily.pocketagent.core.NativeDockTab.HUB && !isHub) {
             return false
+        }
+        if (tab == com.shifamily.pocketagent.core.NativeDockTab.NOTES && tryOpenNativeNotesTabInFastPath()) {
+            return true
         }
         val chromeAction = chromeStore.dock.actionForTabTap(tab)
         if (chromeAction != null && webControllerRef?.dispatchNativeChromeAction(chromeAction) == true) {
@@ -834,6 +895,34 @@ fun RootShellScreen(
         return true
     }
 
+    fun openFlashcardStudyIfUnlocked(
+        vaultId: String?,
+        vaultName: String,
+        hostId: String?,
+        focusPath: String?,
+    ) {
+        if (!AppLockPolicy.allowsFlashcardStudyPresentation(isLocked = appLockManager.isLocked)) return
+        if ((store.activeProfile ?: latestActiveProfile) == null) return
+        showingSwitcher = false
+        showingDiagnostics = false
+        showingShortcutHud = false
+        showingCommandPalette = false
+        showingOfflineReader = false
+        activeFlashcardStudyRequest = null
+        showingQuickCapture = false
+        showingAttentionInbox = false
+        attentionInboxSection = null
+        activeDiffViewerRequest = null
+        onboardingMode = null
+        inAppSheetUrl = null
+        activeFlashcardStudyRequest = FlashcardStudyRequest(
+            vaultId = vaultId,
+            vaultName = vaultName,
+            hostId = hostId,
+            focusPath = focusPath,
+        )
+    }
+
     fun openAttentionInboxIfUnlocked(
         section: AttentionInboxSection? = null,
         profile: ServerProfile? = store.activeProfile ?: latestActiveProfile,
@@ -845,6 +934,7 @@ fun RootShellScreen(
         showingShortcutHud = false
         showingCommandPalette = false
         showingOfflineReader = false
+        activeFlashcardStudyRequest = null
         showingQuickCapture = false
         onboardingMode = null
         inAppSheetUrl = null
@@ -866,6 +956,7 @@ fun RootShellScreen(
         showingShortcutHud = false
         showingCommandPalette = false
         showingOfflineReader = false
+        activeFlashcardStudyRequest = null
         showingQuickCapture = false
         showingAttentionInbox = false
         onboardingMode = null
@@ -949,6 +1040,7 @@ fun RootShellScreen(
                     showingShortcutHud = false
                     showingCommandPalette = false
                     showingOfflineReader = false
+                    activeFlashcardStudyRequest = null
                     showingQuickCapture = false
                     showingAttentionInbox = false
                     showingMacroEditor = false
@@ -967,6 +1059,7 @@ fun RootShellScreen(
                     showingShortcutHud = false
                     showingCommandPalette = false
                     showingOfflineReader = false
+                    activeFlashcardStudyRequest = null
                     showingQuickCapture = false
                     showingAttentionInbox = false
                     showingMacroEditor = false
@@ -1401,7 +1494,10 @@ fun RootShellScreen(
                             fastPathRouter.handleAuthenticatedChanged(false)
                             nativeHomeStore.setAuthenticated(false)
                             nativeChatStore.setAuthenticated(false)
+                            nativeNotesStore.setAuthenticated(false)
+                            nativeStudyDeckStore.setAuthenticated(false)
                             activeDiffViewerRequest = null
+                            activeFlashcardStudyRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
                             showingCommandPalette = false
@@ -1421,6 +1517,8 @@ fun RootShellScreen(
                             )
                             nativeHomeStore.setAuthenticated(true)
                             nativeChatStore.setAuthenticated(true)
+                            nativeNotesStore.setAuthenticated(true)
+                            nativeStudyDeckStore.setAuthenticated(true)
                             fastPathRouter.handleAuthenticatedChanged(true)
                         }
                     }
@@ -1473,6 +1571,7 @@ fun RootShellScreen(
                                 showingShortcutHud ||
                                 showingCommandPalette ||
                                 showingOfflineReader ||
+                                activeFlashcardStudyRequest != null ||
                                 showingQuickCapture ||
                                 onboardingMode != null ||
                                 inAppSheetUrl != null ||
@@ -1500,6 +1599,7 @@ fun RootShellScreen(
                             showingShortcutHud ||
                             showingCommandPalette ||
                             showingOfflineReader ||
+                            activeFlashcardStudyRequest != null ||
                             showingQuickCapture ||
                             showingAttentionInbox ||
                             chromeStore.isVoiceModePresented ||
@@ -1556,6 +1656,7 @@ fun RootShellScreen(
                                 showingShortcutHud ||
                                 showingCommandPalette ||
                                 showingOfflineReader ||
+                                activeFlashcardStudyRequest != null ||
                                 showingQuickCapture ||
                                 onboardingMode != null ||
                                 inAppSheetUrl != null ||
@@ -1712,6 +1813,7 @@ fun RootShellScreen(
                                 showingSwitcher ||
                                 showingCommandPalette ||
                                 showingOfflineReader ||
+                                activeFlashcardStudyRequest != null ||
                                 onboardingMode != null ||
                                 inAppSheetUrl != null -> {
                                 webControllerRef?.dispatchNativeInkResult(
@@ -1851,6 +1953,7 @@ fun RootShellScreen(
                         activeQuickLookRequest != null ||
                         activeLiveTextRequest != null ||
                         activeDiffViewerRequest != null ||
+                        activeFlashcardStudyRequest != null ||
                         showingMacroEditor
                 },
                 isShowingShortcutHud = { showingShortcutHud },
@@ -2032,6 +2135,7 @@ fun RootShellScreen(
             showingAttentionInbox = false
             attentionInboxSection = null
             activeDiffViewerRequest = null
+            activeFlashcardStudyRequest = null
             activeRouteHandoffPayload = null
             showingOnDeviceSummary = false
             onDeviceSummaryManager?.clearAll()
@@ -2044,6 +2148,8 @@ fun RootShellScreen(
             fastPathRouter.handleServerSwitched()
             nativeHomeStore.handleServerSwitched()
             nativeChatStore.handleServerSwitched()
+            nativeNotesStore.handleServerSwitched()
+            nativeStudyDeckStore.handleServerSwitched()
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -2162,6 +2268,7 @@ fun RootShellScreen(
             attentionInboxSection = null
             pendingInboxOpenForProfileId = null
             activeDiffViewerRequest = null
+            activeFlashcardStudyRequest = null
             activeRouteHandoffPayload = null
             showingOnDeviceSummary = false
             onDeviceSummaryManager?.setLocked(true)
@@ -2171,6 +2278,8 @@ fun RootShellScreen(
             fastPathRouter.setLocked(true)
             nativeHomeStore.setLocked(true)
             nativeChatStore.setLocked(true)
+            nativeNotesStore.setLocked(true)
+            nativeStudyDeckStore.setLocked(true)
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -2222,6 +2331,7 @@ fun RootShellScreen(
         activeQuickLookRequest != null ||
         activeLiveTextRequest != null ||
         activeDiffViewerRequest != null ||
+        activeFlashcardStudyRequest != null ||
         activeRouteHandoffPayload != null ||
         showingOnDeviceSummary ||
         showingMacroEditor
@@ -2357,6 +2467,7 @@ fun RootShellScreen(
                     activeQuickLookRequest != null ||
                     activeLiveTextRequest != null ||
                     activeDiffViewerRequest != null ||
+                    activeFlashcardStudyRequest != null ||
                     activeRouteHandoffPayload != null ||
                     showingOnDeviceSummary ||
                     showingMacroEditor
@@ -2388,8 +2499,12 @@ fun RootShellScreen(
                 )
             }
             val handleDockTabTap: (com.shifamily.pocketagent.core.NativeDockTab) -> Unit = { tab ->
-                chromeStore.dock.actionForTabTap(tab)?.let { action ->
-                    controller.dispatchNativeChromeAction(action)
+                if (tab == com.shifamily.pocketagent.core.NativeDockTab.NOTES && tryOpenNativeNotesTabInFastPath()) {
+                    triggerChromeHaptic(NativeHapticStyle.LIGHT)
+                } else {
+                    chromeStore.dock.actionForTabTap(tab)?.let { action ->
+                        controller.dispatchNativeChromeAction(action)
+                    }
                 }
             }
             val handleDockInboxTap: () -> Unit = {
@@ -2968,7 +3083,7 @@ fun RootShellScreen(
                                 isLocked = appLockState.isLocked,
                                 audioFocusManager = audioFocusManager,
                                 onSelectTarget = { target ->
-                                    if (target == null) {
+                                    if (target == null || target.isNotesVault) {
                                         nativeChatStore.closeActiveTarget()
                                     }
                                     fastPathRouter.selectNativeTarget(target)
@@ -3037,10 +3152,36 @@ fun RootShellScreen(
                                         )
                                     }
                                 },
+                                notesStore = nativeNotesStore,
+                                captureQueueCoordinator = captureQueueCoordinator,
+                                offlineCachedNotes = offlineNotesState.cachedNotes,
+                                isOnline = connectivityState.isOnline,
+                                onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                                    openFlashcardStudyIfUnlocked(vId, vName, hId, fPath)
+                                },
                                 onShareRouteQr = { target ->
                                     presentRouteHandoffResult(
                                         RouteHandoffQRBuilder.build(activeProfile, target.fullWebHashRoute),
                                     )
+                                },
+                                onShareHashRouteQr = { hashRoute ->
+                                    presentRouteHandoffResult(
+                                        RouteHandoffQRBuilder.build(activeProfile, hashRoute),
+                                    )
+                                },
+                                showSummarizeAction = onDeviceSummaryManager != null &&
+                                    onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
+                                onSummarizeNote = { text, sourceTitle ->
+                                    val mgr = onDeviceSummaryManager
+                                    if (mgr != null && mgr.current.shouldShowAction(appLockManager.isLocked)) {
+                                        showingOnDeviceSummary = true
+                                        mgr.summarize(
+                                            rawText = text,
+                                            kind = OnDeviceSummaryKind.VOICE_NOTE,
+                                            sourceTitle = sourceTitle,
+                                            isLocked = appLockManager.isLocked,
+                                        )
+                                    }
                                 },
                                 onSetHostColorTag = { hostId, tag ->
                                     store.setHostColorTag(activeProfile.id, hostId, tag)
@@ -3541,6 +3682,9 @@ fun RootShellScreen(
                             attentionInboxStore.handleServerDeleted()
                             diffViewerStoreRegistry.handleServerDeleted()
                             activeDiffViewerRequest = null
+                            nativeNotesStore.handleServerDeleted()
+                            nativeStudyDeckStore.handleServerDeleted()
+                            activeFlashcardStudyRequest = null
                             offlineNotesCoordinator.handleServerOriginChanged(activeOnboarding.profile, saved)
                             keepAwakeManager.handleServerDeleted(
                                 profileId = activeOnboarding.profile.id,
@@ -3635,6 +3779,9 @@ fun RootShellScreen(
                 attentionInboxStore.handleServerDeleted()
                 diffViewerStoreRegistry.handleServerDeleted()
                 activeDiffViewerRequest = null
+                nativeNotesStore.handleServerDeleted()
+                nativeStudyDeckStore.handleServerDeleted()
+                activeFlashcardStudyRequest = null
                 windowTitleMachine = windowTitleMachine.resetForServerSwitch()
                 toastPresenter.dismiss()
                 chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -3877,7 +4024,10 @@ fun RootShellScreen(
                     fastPathRouter.handleServerDeleted(remainingEmpty = store.profiles.size <= 1)
                     nativeHomeStore.handleServerDeleted()
                     nativeChatStore.handleServerDeleted()
+                    nativeNotesStore.handleServerDeleted()
+                    nativeStudyDeckStore.handleServerDeleted()
                     activeDiffViewerRequest = null
+                    activeFlashcardStudyRequest = null
                     activeRouteHandoffPayload = null
                     showingOnDeviceSummary = false
                     onDeviceSummaryManager?.clearAll()
@@ -4266,6 +4416,9 @@ fun RootShellScreen(
                         activeDiffViewerRequest = diffReq
                     }
                 },
+                onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                    openFlashcardStudyIfUnlocked(vId, vName, hId, fPath)
+                },
                 onInboxWebEvent = { payload ->
                     controller.dispatchAttentionInboxAction(payload)
                     if (payload.kind == AttentionInboxWebEventKind.APPROVAL_RESOLVED) {
@@ -4336,6 +4489,19 @@ fun RootShellScreen(
                         )
                     }
                 },
+                onOpenInWebView = { hashRoute ->
+                    showingOfflineReader = false
+                    fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
+                    dispatchResolvedRoute(
+                        hashRoute = hashRoute,
+                        action = null,
+                        prefersAdjacentWindow = false,
+                        targetProfile = activeProfile,
+                    )
+                },
+                onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                    openFlashcardStudyIfUnlocked(vId, vName, hId, fPath)
+                },
                 onHaptic = { style ->
                     hapticsManager.trigger(
                         style = style,
@@ -4344,6 +4510,41 @@ fun RootShellScreen(
                     )
                 },
                 onDismiss = { showingOfflineReader = false },
+            )
+        }
+
+        val studyReq = activeFlashcardStudyRequest
+        if (studyReq != null && activeProfile != null && !appLockState.isLocked) {
+            LaunchedEffect(fastPathState.activeSurface) {
+                if (fastPathState.activeSurface == FastPathSurface.WebView(WebViewHandoffReason.AUTH_REQUIRED)) {
+                    activeFlashcardStudyRequest = null
+                }
+            }
+            NativeFlashcardStudyScreen(
+                studyStore = nativeStudyDeckStore,
+                request = studyReq,
+                profile = activeProfile,
+                isOnline = connectivityState.isOnline,
+                isLocked = appLockState.isLocked,
+                onOpenFullEditor = { hashRoute ->
+                    activeFlashcardStudyRequest = null
+                    nativeStudyDeckStore.clearAll()
+                    fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
+                    dispatchResolvedRoute(
+                        hashRoute = hashRoute,
+                        action = null,
+                        prefersAdjacentWindow = false,
+                        targetProfile = activeProfile,
+                    )
+                },
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { activeFlashcardStudyRequest = null },
             )
         }
 

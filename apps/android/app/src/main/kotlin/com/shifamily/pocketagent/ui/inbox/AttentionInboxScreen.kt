@@ -42,7 +42,9 @@ import androidx.compose.material.icons.rounded.FrontHand
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NorthEast
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WifiOff
@@ -138,6 +140,7 @@ fun AttentionInboxScreen(
     windowWidthDp: Int = 800,
     onOpenRoute: (String) -> Unit,
     onOpenDiff: ((DiffViewerOpenRequest) -> Unit)? = null,
+    onStartFlashcardStudy: ((vaultId: String, vaultName: String, hostId: String?, focusPath: String?) -> Unit)? = null,
     onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
@@ -773,6 +776,65 @@ fun AttentionInboxScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Column {
+                                            val firstReview = uiState.dueReviews.firstOrNull()
+                                            if (firstReview != null && onStartFlashcardStudy != null) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable(enabled = !isLocked) {
+                                                            if (!isLocked) {
+                                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                                onStartFlashcardStudy(
+                                                                    firstReview.vaultId,
+                                                                    firstReview.vaultName,
+                                                                    firstReview.hostId,
+                                                                    null,
+                                                                )
+                                                            }
+                                                        }
+                                                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                                                        .testTag("inbox.studyFlashcardsButton"),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(30.dp)
+                                                            .background(PocketColors.Accent, RoundedCornerShape(8.dp)),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Style,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(17.dp),
+                                                        )
+                                                    }
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        val count = uiState.dueReviews.size
+                                                        Text(
+                                                            text = "Study $count Due Flashcard${if (count == 1) "" else "s"}",
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = PocketColors.Accent,
+                                                        )
+                                                        Text(
+                                                            text = "120 Hz swipeable recall deck · ${firstReview.vaultName}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = PocketColors.TextDim,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.PlayArrow,
+                                                        contentDescription = "Start study",
+                                                        tint = PocketColors.Accent,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
+                                                HorizontalDivider(color = PocketColors.Border)
+                                            }
                                             uiState.dueReviews.forEachIndexed { idx, review ->
                                                 if (idx > 0) {
                                                     HorizontalDivider(
@@ -786,9 +848,29 @@ fun AttentionInboxScreen(
                                                     onClick = {
                                                         if (!isLocked) {
                                                             onHaptic(NativeHapticStyle.LIGHT)
-                                                            onOpenRoute(review.route)
-                                                            onDismiss()
+                                                            if (onStartFlashcardStudy != null) {
+                                                                onStartFlashcardStudy(
+                                                                    review.vaultId,
+                                                                    review.vaultName,
+                                                                    review.hostId,
+                                                                    review.path,
+                                                                )
+                                                            } else {
+                                                                onOpenRoute(review.route)
+                                                                onDismiss()
+                                                            }
                                                         }
+                                                    },
+                                                    onOpenNote = if (onStartFlashcardStudy != null) {
+                                                        {
+                                                            if (!isLocked) {
+                                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                                onOpenRoute(review.route)
+                                                                onDismiss()
+                                                            }
+                                                        }
+                                                    } else {
+                                                        null
                                                     },
                                                 )
                                             }
@@ -1542,6 +1624,7 @@ private fun DueReviewRow(
     review: AttentionDueReviewItem,
     enabled: Boolean,
     onClick: () -> Unit,
+    onOpenNote: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -1603,12 +1686,27 @@ private fun DueReviewRow(
                 )
             }
         }
-        Icon(
-            imageVector = Icons.Rounded.ChevronRight,
-            contentDescription = null,
-            tint = PocketColors.TextDim,
-            modifier = Modifier.size(18.dp),
-        )
+        if (onOpenNote != null) {
+            IconButton(
+                onClick = onOpenNote,
+                enabled = enabled,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.NorthEast,
+                    contentDescription = "Open note",
+                    tint = PocketColors.TextDim,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = PocketColors.TextDim,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 

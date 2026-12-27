@@ -870,4 +870,24 @@ object AppLockPolicy {
      * is strictly denied while App Lock is active.
      */
     fun allowsOnDeviceSummary(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native online + offline Notes Browser & Reader (`PA-409`, mirroring iOS PA-396)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsNativeNotesPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Notes API calls (tree, read, task toggle, quick capture, search) are
+     * strictly refused while App Lock is active (`PA-409`).
+     */
+    fun allowsNativeNotesNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * 120 Hz Knowledge Studio Flashcard Study Mode (`PA-409`, mirroring iOS PA-396)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsFlashcardStudyPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
 }

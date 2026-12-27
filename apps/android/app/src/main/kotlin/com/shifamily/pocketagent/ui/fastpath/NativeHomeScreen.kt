@@ -93,6 +93,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.AttentionApprovalActionOutcome
 import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
@@ -111,10 +112,14 @@ import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
+import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
+import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.launch
@@ -148,7 +153,15 @@ fun NativeHomeScreen(
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcrForComposer: () -> Unit,
+    notesStore: NativeNotesBrowserStore? = null,
+    captureQueueCoordinator: CaptureQueueCoordinator? = null,
+    offlineCachedNotes: List<OfflineCachedNote> = emptyList(),
+    isOnline: Boolean = true,
+    onStartFlashcardStudy: ((vaultId: String, vaultName: String, hostId: String?, focusPath: String?) -> Unit)? = null,
     onShareRouteQr: ((FastPathTargetSelection) -> Unit)? = null,
+    onShareHashRouteQr: ((String) -> Unit)? = null,
+    showSummarizeAction: Boolean = false,
+    onSummarizeNote: ((text: String, sourceTitle: String) -> Unit)? = null,
     onSetHostColorTag: ((hostId: String, tag: HostColorTag?) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -176,23 +189,52 @@ fun NativeHomeScreen(
     }
 
     if (!isDualPane && selectedTarget != null) {
-        NativeChatScreen(
-            activity = activity,
-            chatStore = chatStore,
-            target = selectedTarget,
-            profile = profile,
-            isLocked = isLocked,
-            showBackButton = true,
-            audioFocusManager = audioFocusManager,
-            onBack = { onSelectTarget(null) },
-            onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
-            onOpenDiffViewer = onOpenDiffViewer,
-            onOpenVoiceMode = onOpenVoiceMode,
-            onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
-            onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
-            onHaptic = onHaptic,
-            modifier = modifier.fillMaxSize(),
-        )
+        if (selectedTarget is FastPathTargetSelection.NotesVault &&
+            notesStore != null &&
+            captureQueueCoordinator != null
+        ) {
+            NativeNotesBrowserScreen(
+                notesStore = notesStore,
+                captureQueueCoordinator = captureQueueCoordinator,
+                profile = profile,
+                vaultId = selectedTarget.vaultId,
+                vaultName = selectedTarget.name,
+                hostId = selectedTarget.hostId,
+                initialNotePath = selectedTarget.initialNotePath,
+                isOnline = isOnline,
+                isLocked = isLocked,
+                showBackButton = true,
+                audioFocusManager = audioFocusManager,
+                onBack = { onSelectTarget(null) },
+                onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.NOTES) },
+                onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                    onStartFlashcardStudy?.invoke(vId, vName, hId, fPath)
+                },
+                onShareRouteQr = onShareHashRouteQr,
+                showSummarizeAction = showSummarizeAction,
+                onSummarizeNote = onSummarizeNote,
+                onHaptic = onHaptic,
+                modifier = modifier.fillMaxSize(),
+            )
+        } else {
+            NativeChatScreen(
+                activity = activity,
+                chatStore = chatStore,
+                target = selectedTarget,
+                profile = profile,
+                isLocked = isLocked,
+                showBackButton = true,
+                audioFocusManager = audioFocusManager,
+                onBack = { onSelectTarget(null) },
+                onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
+                onOpenDiffViewer = onOpenDiffViewer,
+                onOpenVoiceMode = onOpenVoiceMode,
+                onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+                onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
+                onHaptic = onHaptic,
+                modifier = modifier.fillMaxSize(),
+            )
+        }
         return
     }
 
@@ -407,7 +449,17 @@ fun NativeHomeScreen(
                 val sessions = homeState.filteredSessions
                 val shells = homeState.filteredShells
                 val plannerChats = homeState.filteredPlannerChats
-                val vaults = homeState.filteredVaults
+                val vaults = remember(homeState.filteredVaults, offlineCachedNotes, homeState.searchQuery, isLocked) {
+                    if (isLocked) {
+                        emptyList()
+                    } else if (homeState.filteredVaults.isNotEmpty()) {
+                        homeState.filteredVaults
+                    } else {
+                        val synthetic = NativeVaultTreeBuilder.syntheticFleetVaults(offlineCachedNotes)
+                        val q = homeState.searchQuery.trim().lowercase()
+                        if (q.isEmpty()) synthetic else synthetic.filter { it.name.lowercase().contains(q) }
+                    }
+                }
                 val projects = homeState.filteredProjects
 
                 LazyColumn(
@@ -612,11 +664,28 @@ fun NativeHomeScreen(
                             HomeSectionHeader(title = "Notes Vaults", count = vaults.size)
                         }
                         items(vaults, key = { "vault:${it.id}" }) { vault ->
+                            val vaultTarget = FastPathTargetSelection.NotesVault(
+                                vaultId = vault.vaultId,
+                                hostId = vault.hostId,
+                                name = vault.name,
+                            )
                             HomeVaultRow(
                                 vault = vault,
+                                isSelected = selectedTarget?.id == vaultTarget.id,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                                canOpenNativeReader = notesStore != null && captureQueueCoordinator != null,
                                 onTap = {
+                                    if (notesStore != null && captureQueueCoordinator != null) {
+                                        onSelectTarget(vaultTarget)
+                                    } else {
+                                        onOpenWebViewRoute(vault.hashRoute, WebViewHandoffReason.NOTES)
+                                    }
+                                },
+                                onOpenFullWeb = {
                                     onOpenWebViewRoute(vault.hashRoute, WebViewHandoffReason.NOTES)
+                                },
+                                onStartFlashcardStudy = onStartFlashcardStudy?.let { cb ->
+                                    { cb(vault.vaultId, vault.name, vault.hostId, null) }
                                 },
                                 onOpenAdjacent = { onOpenAdjacentWindow(vault.hashRoute) },
                             )
@@ -640,7 +709,7 @@ fun NativeHomeScreen(
                         }
                     }
 
-                    if (homeState.isEffectivelyEmpty && !homeState.isLoading) {
+                    if (homeState.isEffectivelyEmpty && vaults.isEmpty() && !homeState.isLoading) {
                         item(key = "home.empty") {
                             Column(
                                 modifier = Modifier
@@ -686,23 +755,52 @@ fun NativeHomeScreen(
                     .testTag("fastpath.home.detailPane"),
             ) {
                 if (selectedTarget != null) {
-                    NativeChatScreen(
-                        activity = activity,
-                        chatStore = chatStore,
-                        target = selectedTarget,
-                        profile = profile,
-                        isLocked = isLocked,
-                        showBackButton = false,
-                        audioFocusManager = audioFocusManager,
-                        onBack = { onSelectTarget(null) },
-                        onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
-                        onOpenDiffViewer = onOpenDiffViewer,
-                        onOpenVoiceMode = onOpenVoiceMode,
-                        onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
-                        onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
-                        onHaptic = onHaptic,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    if (selectedTarget is FastPathTargetSelection.NotesVault &&
+                        notesStore != null &&
+                        captureQueueCoordinator != null
+                    ) {
+                        NativeNotesBrowserScreen(
+                            notesStore = notesStore,
+                            captureQueueCoordinator = captureQueueCoordinator,
+                            profile = profile,
+                            vaultId = selectedTarget.vaultId,
+                            vaultName = selectedTarget.name,
+                            hostId = selectedTarget.hostId,
+                            initialNotePath = selectedTarget.initialNotePath,
+                            isOnline = isOnline,
+                            isLocked = isLocked,
+                            showBackButton = false,
+                            audioFocusManager = audioFocusManager,
+                            onBack = { onSelectTarget(null) },
+                            onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.NOTES) },
+                            onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                                onStartFlashcardStudy?.invoke(vId, vName, hId, fPath)
+                            },
+                            onShareRouteQr = onShareHashRouteQr,
+                            showSummarizeAction = showSummarizeAction,
+                            onSummarizeNote = onSummarizeNote,
+                            onHaptic = onHaptic,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        NativeChatScreen(
+                            activity = activity,
+                            chatStore = chatStore,
+                            target = selectedTarget,
+                            profile = profile,
+                            isLocked = isLocked,
+                            showBackButton = false,
+                            audioFocusManager = audioFocusManager,
+                            onBack = { onSelectTarget(null) },
+                            onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
+                            onOpenDiffViewer = onOpenDiffViewer,
+                            onOpenVoiceMode = onOpenVoiceMode,
+                            onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+                            onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
+                            onHaptic = onHaptic,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 } else {
                     Column(
                         modifier = Modifier
@@ -721,7 +819,7 @@ fun NativeHomeScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Select a Coding Agent or Pocket Agent chat on the left for 120 Hz streaming, or open a terminal or Notes vault in pre-warmed WebView.",
+                            text = "Select a Coding Agent, Pocket Agent chat, or Notes vault on the left for instant 120 Hz reading and streaming, or open a terminal / full editor in pre-warmed WebView.",
                             style = MaterialTheme.typography.bodySmall,
                             color = PocketColors.TextDim,
                         )
@@ -1481,15 +1579,22 @@ private fun HomePlannerChatRow(
 @Composable
 private fun HomeVaultRow(
     vault: FleetVaultItem,
+    isSelected: Boolean = false,
     supportsMultiWindow: Boolean,
+    canOpenNativeReader: Boolean = true,
     onTap: () -> Unit,
+    onOpenFullWeb: () -> Unit = onTap,
+    onStartFlashcardStudy: (() -> Unit)? = null,
     onOpenAdjacent: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = if (isSelected) PocketColors.Accent.copy(alpha = 0.10f) else PocketColors.Background,
+        border = BorderStroke(
+            1.dp,
+            if (isSelected) PocketColors.Accent.copy(alpha = 0.55f) else PocketColors.Border,
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(
@@ -1512,16 +1617,16 @@ private fun HomeVaultRow(
             Text(
                 text = vault.name,
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-                color = PocketColors.Text,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (isSelected) PocketColors.Accent else PocketColors.Text,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = "Notes / Ink",
+                text = if (canOpenNativeReader) "Reader" else "Notes / Ink",
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.TextDim,
+                color = if (isSelected) PocketColors.Accent else PocketColors.TextDim,
             )
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
@@ -1533,11 +1638,29 @@ private fun HomeVaultRow(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
             ) {
+                if (canOpenNativeReader) {
+                    DropdownMenuItem(
+                        text = { Text("Open Native Notes Reader") },
+                        onClick = {
+                            menuExpanded = false
+                            onTap()
+                        },
+                    )
+                }
+                if (onStartFlashcardStudy != null) {
+                    DropdownMenuItem(
+                        text = { Text("Flashcard Study Mode") },
+                        onClick = {
+                            menuExpanded = false
+                            onStartFlashcardStudy()
+                        },
+                    )
+                }
                 DropdownMenuItem(
-                    text = { Text("Open Notes / Ink") },
+                    text = { Text("Open Full Editor / Ink") },
                     onClick = {
                         menuExpanded = false
-                        onTap()
+                        onOpenFullWeb()
                     },
                 )
                 if (supportsMultiWindow) {

@@ -155,6 +155,8 @@ class MainActivity : AppCompatActivity() {
                     fastPathRouter = app.fastPathRouter,
                     nativeHomeStore = app.nativeHomeStore,
                     nativeChatStore = app.nativeChatStore,
+                    nativeNotesStore = app.nativeNotesStore,
+                    nativeStudyDeckStore = app.nativeStudyDeckStore,
                     onDeviceSummaryManager = app.onDeviceSummaryManager,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
