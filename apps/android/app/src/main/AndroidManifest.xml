@@ -186,7 +186,9 @@
             </intent-filter>
         </service>
 
-        <!-- PA-378: Headless App Actions & Tasker explicit-intent Activity (zero WebView boot, fail-closed App Lock). -->
+        <!-- PA-378: Minimum exported App Actions BII surface (CREATE_NOTE / CAPTURE).
+             Unverified callers require explicit user confirmation and receive zero result data;
+             ASK_POCKET_AGENT / CHECK_STATUS require opt-in External Automation + per-install automation_key. -->
         <activity
             android:name=".actions.PocketAgentAppActionsActivity"
             android:excludeFromRecents="true"
@@ -194,23 +196,23 @@
             android:label="@string/app_actions_label"
             android:theme="@style/Theme.PocketAgent.ShareSheet">
             <intent-filter>
+                <action android:name="actions.intent.CREATE_NOTE" />
                 <action android:name="com.shifamily.pocketagent.action.CAPTURE" />
-                <action android:name="com.shifamily.pocketagent.action.CHECK_STATUS" />
-                <action android:name="com.shifamily.pocketagent.action.ASK_POCKET_AGENT" />
-                <action android:name="com.shifamily.pocketagent.action.OPEN_QUICK_CAPTURE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 
-        <!-- PA-378: Headless Tasker / automation BroadcastReceiver (zero UI, fail-closed App Lock, never auto-approves). -->
+        <!-- PA-378: Opt-in headless Tasker / automation BroadcastReceiver (DISABLED by default at
+             PackageManager level; requires explicit External Automation opt-in + per-install
+             automation_key, fail-closed App Lock, zero shell commands, never auto-approves). -->
         <receiver
             android:name=".actions.PocketAgentAppActionsReceiver"
+            android:enabled="false"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.shifamily.pocketagent.action.CAPTURE" />
                 <action android:name="com.shifamily.pocketagent.action.CHECK_STATUS" />
                 <action android:name="com.shifamily.pocketagent.action.ASK_POCKET_AGENT" />
-                <action android:name="com.shifamily.pocketagent.action.OPEN_QUICK_CAPTURE" />
             </intent-filter>
         </receiver>
 

@@ -33,6 +33,7 @@ import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
@@ -104,6 +105,9 @@ class PocketAgentApplication : Application() {
     lateinit var sessionCookieMirror: EncryptedSessionCookieMirror
         private set
 
+    lateinit var externalAutomationManager: ExternalAutomationManager
+        private set
+
     lateinit var quickLookTempStaging: QuickLookTempStaging
         private set
 
@@ -133,6 +137,7 @@ class PocketAgentApplication : Application() {
         val encryptedPersistence = EncryptedServerStorePersistence(this)
         serverStore = ServerStore(persistence = encryptedPersistence)
         sessionCookieMirror = EncryptedSessionCookieMirror(this)
+        externalAutomationManager = ExternalAutomationManager(this)
         quickLookTempStaging = QuickLookTempStaging(
             baseDirectory = File(cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME),
         )

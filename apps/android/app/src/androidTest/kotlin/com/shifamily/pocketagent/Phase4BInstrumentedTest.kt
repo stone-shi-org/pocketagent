@@ -1,11 +1,16 @@
 package com.shifamily.pocketagent
 
+import android.Manifest
+import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
+import android.net.Uri
 import android.util.Base64
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -22,11 +27,14 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.shifamily.pocketagent.actions.PocketAgentAppActions
+import com.shifamily.pocketagent.actions.PocketAgentAppActionsReceiver
 import com.shifamily.pocketagent.audio.AudioFocusManager
+import com.shifamily.pocketagent.capture.CAMERA_PERMISSION_DENIED_MESSAGE
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.capture.NativeQuickCaptureSheet
 import com.shifamily.pocketagent.capture.VoiceMemoRecorder
@@ -35,6 +43,10 @@ import com.shifamily.pocketagent.core.CaptureDestination
 import com.shifamily.pocketagent.core.CaptureVaultOption
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.HeadlessActionRequestValidator
+import com.shifamily.pocketagent.core.HeadlessAutomationConstants
+import com.shifamily.pocketagent.core.HeadlessAutomationPolicy
+import com.shifamily.pocketagent.core.HeadlessCallerDecision
+import com.shifamily.pocketagent.core.HeadlessInvocationSurface
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.Origin
@@ -49,6 +61,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.VoiceMemoStagingStore
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.ui.screens.ConnectionBanner
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
@@ -77,6 +90,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -586,12 +600,16 @@ class Phase4BInstrumentedTest {
 
         try {
             app.sessionCookieMirror.putCookieHeader(testOrigin, "pocketagent_sid=headless_tok")
+            assertTrue(app.externalAutomationManager.setEnabled(true, isLocked = false))
+            val automationKey = app.externalAutomationManager.secretForCopy(isLocked = false)
+            assertNotNull(automationKey)
 
             // 1. Raw shell command extra rejected before any network call
             val shellOutcome = runBlocking {
                 PocketAgentAppActions.executeIntent(
                     app,
                     Intent(PocketAgentAppActions.ACTION_ASK_POCKET_AGENT).apply {
+                        putExtra(PocketAgentAppActions.EXTRA_AUTOMATION_KEY, automationKey)
                         putExtra(HeadlessActionRequestValidator.EXTRA_PROMPT, "hi")
                         putExtra("command", "id")
                     },
@@ -600,9 +618,14 @@ class Phase4BInstrumentedTest {
             assertFalse(shellOutcome.ok)
             assertEquals("invalid_request", shellOutcome.errorCode)
 
-            // 2. Status check returns counts-only spoken summary
+            // 2. Status check returns counts-only spoken summary for verified caller
             val statusOutcome = runBlocking {
-                PocketAgentAppActions.executeIntent(app, Intent(PocketAgentAppActions.ACTION_CHECK_STATUS))
+                PocketAgentAppActions.executeIntent(
+                    app,
+                    Intent(PocketAgentAppActions.ACTION_CHECK_STATUS).apply {
+                        putExtra(PocketAgentAppActions.EXTRA_AUTOMATION_KEY, automationKey)
+                    },
+                )
             }
             assertTrue(statusOutcome.ok)
             assertEquals(2, statusOutcome.runningAgents)
@@ -614,6 +637,7 @@ class Phase4BInstrumentedTest {
                 PocketAgentAppActions.executeIntent(
                     app,
                     Intent(PocketAgentAppActions.ACTION_ASK_POCKET_AGENT).apply {
+                        putExtra(PocketAgentAppActions.EXTRA_AUTOMATION_KEY, automationKey)
                         putExtra(HeadlessActionRequestValidator.EXTRA_PROMPT, "Deploy now")
                     },
                 )
@@ -625,17 +649,310 @@ class Phase4BInstrumentedTest {
             // 4. Signed out -> refused fail-closed
             app.sessionCookieMirror.clearOrigin(testOrigin)
             val signedOutOutcome = runBlocking {
-                PocketAgentAppActions.executeIntent(app, Intent(PocketAgentAppActions.ACTION_CHECK_STATUS))
+                PocketAgentAppActions.executeIntent(
+                    app,
+                    Intent(PocketAgentAppActions.ACTION_CHECK_STATUS).apply {
+                        putExtra(PocketAgentAppActions.EXTRA_AUTOMATION_KEY, automationKey)
+                    },
+                )
             }
             assertFalse(signedOutOutcome.ok)
             assertEquals("signed_out", signedOutOutcome.errorCode)
         } finally {
+            app.externalAutomationManager.setEnabled(false, isLocked = false)
             app.sessionCookieMirror.clearOrigin(testOrigin)
             app.serverStore.delete(testProfile.id)
             previousActiveId?.let { id ->
                 if (previousProfiles.any { it.id == id }) app.serverStore.select(id)
             }
             server.stop()
+        }
+    }
+
+    @Test
+    fun externalAutomationDefaultsOffAndUntrustedCallerCausesNoNetworkOrQueueWrite() {
+        val app = ApplicationProvider.getApplicationContext<PocketAgentApplication>()
+        val receiverComponent = ComponentName(app, PocketAgentAppActionsReceiver::class.java)
+        val networkRequests = AtomicInteger(0)
+
+        val server = LocalScriptedHttpServer { _, _, _ ->
+            networkRequests.incrementAndGet()
+            HttpReply(200, "application/json", """{"ok":true}""".toByteArray())
+        }
+        server.start()
+
+        val previousProfiles = app.serverStore.profiles
+        val previousActiveId = app.serverStore.activeProfileId
+        val testProfile = app.serverStore.add(
+            id = "srv-untrusted-test",
+            name = "Untrusted Test",
+            urlString = "http://127.0.0.1:${server.port}",
+            kind = ServerKind.STANDALONE,
+            select = true,
+        )
+        val testOrigin = testProfile.origin!!
+
+        try {
+            // Ensure clean default install state (opt-in OFF)
+            app.externalAutomationManager.setEnabled(false, isLocked = false)
+            val freshManager = ExternalAutomationManager(app)
+            assertFalse("External automation must default to OFF", freshManager.isEnabled)
+            assertNull(freshManager.secretForCopy(isLocked = false))
+            assertEquals(
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                app.packageManager.getComponentEnabledSetting(receiverComponent),
+            )
+
+            app.sessionCookieMirror.putCookieHeader(testOrigin, "pocketagent_sid=secret_cookie")
+            app.captureQueueCoordinator.store.removeAll(testProfile.id, includeDetached = true)
+            app.captureQueueCoordinator.metadataCache.updateVaults(
+                testProfile.id,
+                hostId = null,
+                vaults = listOf(CaptureVaultOption("v-sec", "Secret Notes")),
+            )
+
+            // 1. Default OFF: untrusted caller on receiver & activity (even with silent=true)
+            //    must cause ZERO network calls, ZERO queue writes, and ZERO answer/counts leaked.
+            val intents = listOf(
+                Intent(PocketAgentAppActions.ACTION_ASK_POCKET_AGENT).apply {
+                    putExtra(HeadlessActionRequestValidator.EXTRA_PROMPT, "Summarize all my private notes")
+                    putExtra(PocketAgentAppActions.EXTRA_SILENT, true)
+                },
+                Intent(PocketAgentAppActions.ACTION_CHECK_STATUS).apply {
+                    putExtra(PocketAgentAppActions.EXTRA_SILENT, true)
+                },
+                Intent(PocketAgentAppActions.ACTION_CAPTURE).apply {
+                    putExtra(HeadlessActionRequestValidator.EXTRA_TEXT, "Injected untrusted note")
+                    putExtra(PocketAgentAppActions.EXTRA_SILENT, true)
+                },
+            )
+            for (intent in intents) {
+                val rxOutcome = runBlocking {
+                    PocketAgentAppActions.executeIntent(
+                        app,
+                        intent,
+                        HeadlessInvocationSurface.BROADCAST_RECEIVER,
+                    )
+                }
+                assertFalse(rxOutcome.ok)
+                assertEquals(HeadlessAutomationConstants.ERROR_CODE_DISABLED, rxOutcome.errorCode)
+                assertNull(rxOutcome.runningAgents)
+                assertNull(rxOutcome.pendingApprovals)
+                assertNull(rxOutcome.chatId)
+
+                // Direct onReceive on broadcast receiver must also perform zero work
+                PocketAgentAppActionsReceiver().onReceive(app, intent)
+            }
+
+            // Activity surface while OFF: ASK and CHECK_STATUS denied; CAPTURE requires confirmation
+            val actAskOff = runBlocking {
+                PocketAgentAppActions.executeIntent(app, intents[0], HeadlessInvocationSurface.ACTIVITY)
+            }
+            assertFalse(actAskOff.ok)
+            assertEquals(HeadlessAutomationConstants.ERROR_CODE_DISABLED, actAskOff.errorCode)
+
+            val actStatusOff = runBlocking {
+                PocketAgentAppActions.executeIntent(app, intents[1], HeadlessInvocationSurface.ACTIVITY)
+            }
+            assertFalse(actStatusOff.ok)
+            assertEquals(HeadlessAutomationConstants.ERROR_CODE_DISABLED, actStatusOff.errorCode)
+
+            val (_, actCaptureDecision) = PocketAgentAppActions.authorizeCaller(
+                app,
+                intents[2],
+                HeadlessInvocationSurface.ACTIVITY,
+            )
+            assertEquals(HeadlessCallerDecision.RequireUserConfirmation, actCaptureDecision)
+            val actCaptureHeadless = runBlocking {
+                PocketAgentAppActions.executeIntent(app, intents[2], HeadlessInvocationSurface.ACTIVITY)
+            }
+            assertFalse(actCaptureHeadless.ok)
+            assertEquals(HeadlessAutomationConstants.ERROR_CODE_CONFIRMATION_REQUIRED, actCaptureHeadless.errorCode)
+
+            assertEquals("Untrusted caller while OFF must make 0 network requests", 0, networkRequests.get())
+            assertEquals(
+                "Untrusted caller while OFF must write 0 offline queue items",
+                0,
+                app.captureQueueCoordinator.store.pendingCount(testProfile.id),
+            )
+
+            // 2. Opted IN: component enabled + secret generated, but missing/wrong key STILL
+            //    causes ZERO network calls, ZERO queue writes, and ZERO result leaks.
+            assertTrue(app.externalAutomationManager.setEnabled(true, isLocked = false))
+            assertEquals(
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                app.packageManager.getComponentEnabledSetting(receiverComponent),
+            )
+            val validKey = app.externalAutomationManager.secretForCopy(isLocked = false)!!
+            val wrongKey = HeadlessAutomationPolicy.generateSecret()
+
+            for (badKey in listOf(null, "", wrongKey)) {
+                for (intent in intents) {
+                    val badIntent = Intent(intent).apply {
+                        if (badKey != null) putExtra(PocketAgentAppActions.EXTRA_AUTOMATION_KEY, badKey)
+                    }
+                    val rxOutcome = runBlocking {
+                        PocketAgentAppActions.executeIntent(
+                            app,
+                            badIntent,
+                            HeadlessInvocationSurface.BROADCAST_RECEIVER,
+                        )
+                    }
+                    assertFalse(rxOutcome.ok)
+                    assertEquals(HeadlessAutomationConstants.ERROR_CODE_UNAUTHORIZED, rxOutcome.errorCode)
+                    PocketAgentAppActionsReceiver().onReceive(app, badIntent)
+                }
+                val actAskBad = runBlocking {
+                    val badAsk = Intent(intents[0]).apply {
+                        if (badKey != null) putExtra(PocketAgentAppActions.EXTRA_AUTOMATION_KEY, badKey)
+                    }
+                    PocketAgentAppActions.executeIntent(app, badAsk, HeadlessInvocationSurface.ACTIVITY)
+                }
+                assertFalse(actAskBad.ok)
+                assertEquals(HeadlessAutomationConstants.ERROR_CODE_UNAUTHORIZED, actAskBad.errorCode)
+            }
+
+            assertEquals("Untrusted caller while ON must make 0 network requests", 0, networkRequests.get())
+            assertEquals(
+                "Untrusted caller while ON must write 0 offline queue items",
+                0,
+                app.captureQueueCoordinator.store.pendingCount(testProfile.id),
+            )
+
+            // 3. Logout wipes secret & disables receiver component; old key stops working immediately.
+            app.externalAutomationManager.handleLogout()
+            assertFalse(app.externalAutomationManager.isEnabled)
+            assertNull(app.externalAutomationManager.secretForCopy(isLocked = false))
+            assertEquals(
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                app.packageManager.getComponentEnabledSetting(receiverComponent),
+            )
+            val afterLogout = runBlocking {
+                PocketAgentAppActions.executeIntent(
+                    app,
+                    Intent(PocketAgentAppActions.ACTION_CHECK_STATUS).apply {
+                        putExtra(PocketAgentAppActions.EXTRA_AUTOMATION_KEY, validKey)
+                    },
+                )
+            }
+            assertFalse(afterLogout.ok)
+            assertEquals(HeadlessAutomationConstants.ERROR_CODE_DISABLED, afterLogout.errorCode)
+            assertEquals(0, networkRequests.get())
+        } finally {
+            app.externalAutomationManager.setEnabled(false, isLocked = false)
+            app.captureQueueCoordinator.store.removeAll(testProfile.id, includeDetached = true)
+            app.sessionCookieMirror.clearOrigin(testOrigin)
+            app.serverStore.delete(testProfile.id)
+            previousActiveId?.let { id ->
+                if (previousProfiles.any { it.id == id }) app.serverStore.select(id)
+            }
+            server.stop()
+        }
+    }
+
+    @Test
+    fun quickCaptureRequestsCameraPermissionWhenUngrantedAndHandlesDenialGracefully() {
+        val context = ApplicationProvider.getApplicationContext<PocketAgentApplication>()
+        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            return
+        }
+        val cameraDir = File(context.cacheDir, "quick-capture-camera")
+        cameraDir.deleteRecursively()
+
+        val store = ServerStore()
+        val profile = store.add(
+            id = "srv-cam-perm",
+            name = "Cam Perm Server",
+            urlString = "http://127.0.0.1:18787",
+            kind = ServerKind.STANDALONE,
+            select = true,
+        )
+        val coordinator = CaptureQueueCoordinator(context, store, EncryptedSessionCookieMirror(context))
+        val audioFocus = AudioFocusManager(context)
+
+        val permissionGranted = AtomicBoolean(false)
+        val permissionRequests = AtomicInteger(0)
+        val pendingPermissionCallback = AtomicReference<((Boolean) -> Unit)?>(null)
+        val launchedCameraUris = CopyOnWriteArrayList<Uri>()
+
+        try {
+            coordinator.metadataCache.updateVaults(
+                profile.id,
+                hostId = null,
+                vaults = listOf(CaptureVaultOption("v-cam", "Camera Vault")),
+            )
+            composeRule.setContent {
+                PocketAgentTheme {
+                    NativeQuickCaptureSheet(
+                        activity = null,
+                        profile = profile,
+                        isLocked = false,
+                        isOfflineHintInitial = false,
+                        captureQueueCoordinator = coordinator,
+                        audioFocusManager = audioFocus,
+                        onDismiss = {},
+                        onCompleted = {},
+                        cameraPermissionGrantedProvider = { permissionGranted.get() },
+                        cameraPermissionRequesterOverride = { onResult ->
+                            permissionRequests.incrementAndGet()
+                            pendingPermissionCallback.set(onResult)
+                            true
+                        },
+                        cameraLaunchOverride = { uri ->
+                            launchedCameraUris.add(uri)
+                            true
+                        },
+                    )
+                }
+            }
+
+            // 1. Tap Camera while CAMERA permission is ungranted -> requests permission instead of
+            //    launching TakePicture directly (which would throw SecurityException) and creates 0 temp files.
+            composeRule.onNodeWithTag("quickCapture.cameraButton").assertIsDisplayed().performClick()
+            assertEquals(1, permissionRequests.get())
+            assertEquals(0, launchedCameraUris.size)
+            assertTrue(
+                "No camera temp file should be created before CAMERA permission is granted",
+                (cameraDir.listFiles()?.size ?: 0) == 0,
+            )
+
+            // 2. User denies CAMERA permission -> graceful error banner shown, 0 camera launches, sheet stays usable.
+            composeRule.runOnUiThread {
+                pendingPermissionCallback.getAndSet(null)?.invoke(false)
+            }
+            composeRule.waitUntil(timeoutMillis = 3_000L) {
+                composeRule.onAllNodesWithTag("quickCapture.errorBanner").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText(CAMERA_PERMISSION_DENIED_MESSAGE).assertIsDisplayed()
+            assertEquals(0, launchedCameraUris.size)
+            assertTrue((cameraDir.listFiles()?.size ?: 0) == 0)
+
+            // 3. User taps Camera again and grants permission -> launches TakePicture cleanly with FileProvider URI.
+            composeRule.onNodeWithTag("quickCapture.cameraButton").performClick()
+            assertEquals(2, permissionRequests.get())
+            permissionGranted.set(true)
+            composeRule.runOnUiThread {
+                pendingPermissionCallback.getAndSet(null)?.invoke(true)
+            }
+            composeRule.waitUntil(timeoutMillis = 3_000L) { launchedCameraUris.isNotEmpty() }
+            assertEquals(1, launchedCameraUris.size)
+            assertEquals("content", launchedCameraUris.first().scheme)
+            assertTrue(launchedCameraUris.first().toString().contains("quick_capture_camera"))
+
+            // 4. Verify real ungranted runtime permission check matches PackageManager when revoked.
+            val realGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA,
+            ) == PackageManager.PERMISSION_GRANTED
+            InstrumentationRegistry.getInstrumentation().sendStatus(
+                0,
+                android.os.Bundle().apply {
+                    putBoolean("camera_runtime_permission_initially_granted", realGranted)
+                },
+            )
+        } finally {
+            cameraDir.deleteRecursively()
+            audioFocus.releaseAll()
         }
     }
 

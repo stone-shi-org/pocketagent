@@ -168,6 +168,9 @@ fun NativeQuickCaptureSheet(
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
     onCompleted: (toastMessage: String) -> Unit,
+    cameraPermissionGrantedProvider: (() -> Boolean)? = null,
+    cameraPermissionRequesterOverride: (((Boolean) -> Unit) -> Boolean)? = null,
+    cameraLaunchOverride: ((Uri) -> Boolean)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -230,6 +233,7 @@ fun NativeQuickCaptureSheet(
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var pendingCameraTempFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraAfterPermission by remember { mutableStateOf(false) }
 
     val hasVoiceMemo = voiceRecorder.recordedMemo != null || voiceRecorder.isRecording
     val remainingSlots = remember(attachments.size, hasVoiceMemo, destination) {
@@ -252,6 +256,7 @@ fun NativeQuickCaptureSheet(
     }
 
     fun discardAndClose() {
+        pendingCameraAfterPermission = false
         wipePendingCameraTemp()
         speechRecognizer.cancel()
         voiceRecorder.discardRecording()
@@ -485,6 +490,81 @@ fun NativeQuickCaptureSheet(
         }
     }
 
+    fun launchCameraIntentNow() {
+        if (isLocked || isSubmitting || remainingSlots <= 0) return
+        val dir = File(context.cacheDir, CAMERA_TEMP_DIR_NAME)
+        if (!dir.exists()) dir.mkdirs()
+        val tempFile = File(dir, "capture-${UUID.randomUUID().toString().lowercase(Locale.US)}.jpg")
+        try {
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${BuildConfig.APPLICATION_ID}.fileprovider",
+                tempFile,
+            )
+            wipePendingCameraTemp()
+            pendingCameraTempFile = tempFile
+            val launched = cameraLaunchOverride?.invoke(contentUri) ?: takePictureLauncher.launch(contentUri)
+            if (!launched) {
+                pendingCameraTempFile = null
+                try {
+                    tempFile.delete()
+                } catch (_: Exception) {
+                }
+                errorMessage = "Could not launch the camera on this device."
+            }
+        } catch (_: SecurityException) {
+            pendingCameraTempFile = null
+            try {
+                tempFile.delete()
+            } catch (_: Exception) {
+            }
+            errorMessage = CAMERA_PERMISSION_DENIED_MESSAGE
+        } catch (_: Exception) {
+            pendingCameraTempFile = null
+            try {
+                tempFile.delete()
+            } catch (_: Exception) {
+            }
+            errorMessage = "Could not launch the camera on this device."
+        }
+    }
+
+    fun handleCameraPermissionResult(granted: Boolean) {
+        val shouldProceed = pendingCameraAfterPermission
+        pendingCameraAfterPermission = false
+        if (granted && shouldProceed && !isLocked && !isSubmitting && remainingSlots > 0) {
+            errorMessage = null
+            launchCameraIntentNow()
+        } else if (!granted) {
+            errorMessage = CAMERA_PERMISSION_DENIED_MESSAGE
+        }
+    }
+
+    val cameraPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        handleCameraPermissionResult(granted)
+    }
+
+    fun startCameraCapture() {
+        if (isLocked || isSubmitting || remainingSlots <= 0) return
+        val hasCameraPermission = cameraPermissionGrantedProvider?.invoke()
+            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+        if (hasCameraPermission) {
+            launchCameraIntentNow()
+        } else {
+            pendingCameraAfterPermission = true
+            val requested = cameraPermissionRequesterOverride?.invoke { granted ->
+                handleCameraPermissionResult(granted)
+            } ?: cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            if (!requested) {
+                pendingCameraAfterPermission = false
+                errorMessage = CAMERA_PERMISSION_DENIED_MESSAGE
+            }
+        }
+    }
+
     val documentScannerLauncher = if (activity != null) {
         rememberDocumentScannerLauncher(
             activity = activity,
@@ -588,36 +668,6 @@ fun NativeQuickCaptureSheet(
             -> blocker.userMessage
 
             else -> null
-        }
-    }
-
-    fun startCameraCapture() {
-        if (isLocked || isSubmitting || remainingSlots <= 0) return
-        val dir = File(context.cacheDir, CAMERA_TEMP_DIR_NAME)
-        if (!dir.exists()) dir.mkdirs()
-        val tempFile = File(dir, "capture-${UUID.randomUUID().toString().lowercase(Locale.US)}.jpg")
-        try {
-            val contentUri = FileProvider.getUriForFile(
-                context,
-                "${BuildConfig.APPLICATION_ID}.fileprovider",
-                tempFile,
-            )
-            wipePendingCameraTemp()
-            pendingCameraTempFile = tempFile
-            if (!takePictureLauncher.launch(contentUri)) {
-                pendingCameraTempFile = null
-                try {
-                    tempFile.delete()
-                } catch (_: Exception) {
-                }
-                errorMessage = "Could not launch the camera on this device."
-            }
-        } catch (_: Exception) {
-            try {
-                tempFile.delete()
-            } catch (_: Exception) {
-            }
-            errorMessage = "Could not launch the camera on this device."
         }
     }
 
@@ -1831,3 +1881,5 @@ private fun formatQuickCaptureBytes(bytes: Int): String = when {
 }
 
 private const val CAMERA_TEMP_DIR_NAME = "quick-capture-camera"
+internal const val CAMERA_PERMISSION_DENIED_MESSAGE =
+    "Camera permission is required to take a photo. Allow camera access in Settings or choose an existing photo."

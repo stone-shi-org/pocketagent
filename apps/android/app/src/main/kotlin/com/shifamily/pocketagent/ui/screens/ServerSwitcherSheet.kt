@@ -1,8 +1,10 @@
 package com.shifamily.pocketagent.ui.screens
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.PersistableBundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -73,6 +75,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.display.KeepAwakeUiState
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.security.AppLockUiState
+import com.shifamily.pocketagent.security.ExternalAutomationUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
@@ -98,6 +101,7 @@ fun ServerSwitcherSheet(
     keepAwakeState: KeepAwakeUiState = KeepAwakeUiState(),
     spokenCueState: SpokenCueUiState = SpokenCueUiState(),
     offlineNotesState: OfflineNotesUiState = OfflineNotesUiState(),
+    externalAutomationState: ExternalAutomationUiState = ExternalAutomationUiState(),
     onOpenNewWindow: (() -> Unit)? = null,
     onOpenCommandPalette: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
@@ -110,6 +114,9 @@ fun ServerSwitcherSheet(
     onOpenOfflineReader: (() -> Unit)? = null,
     onClearOfflineNotes: () -> Unit = {},
     onDiscardDetachedStudyUpdates: () -> Unit = {},
+    onToggleExternalAutomation: (Boolean) -> Unit = {},
+    onCopyExternalAutomationKey: () -> String? = { null },
+    onRotateExternalAutomationKey: () -> Unit = {},
     onSelectServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onEditServer: (ServerProfile) -> Unit,
@@ -128,6 +135,7 @@ fun ServerSwitcherSheet(
     val coroutineScope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var copiedUrl by remember { mutableStateOf(false) }
+    var copiedAutomationKey by remember { mutableStateOf(false) }
     var isClearingCache by remember { mutableStateOf(false) }
     var cacheCleared by remember { mutableStateOf(false) }
     var confirmingDiscardDetachedStudy by remember { mutableStateOf(false) }
@@ -941,6 +949,128 @@ fun ServerSwitcherSheet(
                         }
                     },
                 )
+            }
+
+            SectionHeader("External Automation")
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Tasker & Intent Automation",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Requires this install's secret automation_key extra to run headless Capture, Status Check, or Ask Pocket Agent. Never runs shell commands or auto-approves tool calls. Wipes automatically on disable, logout, or server removal.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = externalAutomationState.isEnabled,
+                            onCheckedChange = { requested ->
+                                copiedAutomationKey = false
+                                onToggleExternalAutomation(requested)
+                            },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.externalAutomationToggle")
+                                .semantics { contentDescription = "Tasker & Intent Automation" },
+                        )
+                    }
+
+                    if (externalAutomationState.isEnabled && !appLockState.isLocked) {
+                        externalAutomationState.maskedSecretPreview?.let { preview ->
+                            Text(
+                                text = "Key: $preview",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = PocketColors.TextDim,
+                                modifier = Modifier.testTag("switcher.externalAutomationKeyPreview"),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val secret = onCopyExternalAutomationKey()
+                                    if (!secret.isNullOrBlank()) {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val clip = ClipData.newPlainText("PocketAgent Automation Key", secret).apply {
+                                            description.extras = PersistableBundle().apply {
+                                                putBoolean(
+                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                        ClipDescription.EXTRA_IS_SENSITIVE
+                                                    } else {
+                                                        "android.content.extra.IS_SENSITIVE"
+                                                    },
+                                                    true,
+                                                )
+                                            }
+                                        }
+                                        cm?.setPrimaryClip(clip)
+                                        copiedAutomationKey = true
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("switcher.copyAutomationKeyButton"),
+                            ) {
+                                Icon(
+                                    imageVector = if (copiedAutomationKey) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    tint = if (copiedAutomationKey) PocketColors.Ok else PocketColors.Accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (copiedAutomationKey) "Key Copied" else "Copy Key",
+                                    color = if (copiedAutomationKey) PocketColors.Ok else PocketColors.Accent,
+                                    maxLines = 1,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    copiedAutomationKey = false
+                                    onRotateExternalAutomationKey()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                modifier = Modifier.testTag("switcher.rotateAutomationKeyButton"),
+                            ) {
+                                Text("Rotate", color = PocketColors.Text)
+                            }
+                        }
+                    }
+                }
             }
 
             SectionHeader("Security")

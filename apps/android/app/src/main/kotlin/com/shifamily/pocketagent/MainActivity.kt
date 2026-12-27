@@ -118,6 +118,7 @@ class MainActivity : AppCompatActivity() {
                     connectivityObserver = app.connectivityObserver,
                     keepAwakeManager = app.keepAwakeManager,
                     sessionCookieMirror = app.sessionCookieMirror,
+                    externalAutomationManager = app.externalAutomationManager,
                     quickLookTempStaging = app.quickLookTempStaging,
                     commandPaletteStore = app.commandPaletteStore,
                     attentionInboxStore = app.attentionInboxStore,

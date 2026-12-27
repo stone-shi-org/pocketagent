@@ -176,6 +176,7 @@ import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.security.ExternalAutomationManager
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
 import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
@@ -239,6 +240,7 @@ fun RootShellScreen(
     connectivityObserver: ConnectivityObserver,
     keepAwakeManager: KeepAwakeManager,
     sessionCookieMirror: EncryptedSessionCookieMirror = remember(activity) { EncryptedSessionCookieMirror(activity) },
+    externalAutomationManager: ExternalAutomationManager = remember(activity) { ExternalAutomationManager(activity) },
     quickLookTempStaging: QuickLookTempStaging = remember(activity) {
         QuickLookTempStaging(File(activity.cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME))
     },
@@ -283,6 +285,7 @@ fun RootShellScreen(
     val keepAwakeState by keepAwakeManager.uiState.collectAsState()
     val spokenCueState by spokenCueService.uiState.collectAsState()
     val offlineNotesState by offlineNotesCoordinator.uiState.collectAsState()
+    val externalAutomationState by externalAutomationManager.uiState.collectAsState()
     val pipState by pipStatusCoordinator.state.collectAsState()
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
@@ -1012,6 +1015,7 @@ fun RootShellScreen(
                             commandPaletteStore.handleLogout(latestActiveProfile)
                             attentionInboxStore.setAuthenticated(false)
                             offlineNotesCoordinator.handleLogout(latestActiveProfile)
+                            externalAutomationManager.handleLogout()
                             showingCommandPalette = false
                             showingOfflineReader = false
                             showingAttentionInbox = false
@@ -2398,6 +2402,7 @@ fun RootShellScreen(
                 keepAwakeState = keepAwakeState,
                 spokenCueState = spokenCueState,
                 offlineNotesState = offlineNotesState,
+                externalAutomationState = externalAutomationState,
                 onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
                 onOpenCommandPalette = {
                     if (!appLockManager.isLocked) {
@@ -2447,6 +2452,18 @@ fun RootShellScreen(
                 },
                 onDiscardDetachedStudyUpdates = {
                     offlineNotesCoordinator.discardDetachedStudyUpdates()
+                },
+                onToggleExternalAutomation = { requested ->
+                    externalAutomationManager.setEnabled(
+                        enabled = requested,
+                        isLocked = appLockManager.isLocked,
+                    )
+                },
+                onCopyExternalAutomationKey = {
+                    externalAutomationManager.secretForCopy(isLocked = appLockManager.isLocked)
+                },
+                onRotateExternalAutomationKey = {
+                    externalAutomationManager.rotateSecret(isLocked = appLockManager.isLocked)
                 },
                 onSelectServer = { selected ->
                     store.select(selected.id)
@@ -2503,6 +2520,9 @@ fun RootShellScreen(
                         liveUpdateNotificationManager.clearAll()
                         widgetCoordinator.onServerSwitchedOrCleared()
                         localNotificationManager.cancelAll()
+                    }
+                    if (store.profiles.isEmpty()) {
+                        externalAutomationManager.handleAllServersDeleted()
                     }
                     if (store.activeProfile == null) {
                         showingSwitcher = false
