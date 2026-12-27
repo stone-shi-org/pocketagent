@@ -849,7 +849,7 @@ export function WorkspacePanel({
             {workspace.autoApproveEdits && (
               <span
                 className="doc-auto-approve-badge"
-                title="Edits to files inside this workspace run without asking; previous versions are saved automatically."
+                title="File, notebook, annotation, sticker, and image tools inside this workspace run without asking; file, notebook, and annotation versions are saved automatically."
               >
                 Auto-approve edits
               </span>

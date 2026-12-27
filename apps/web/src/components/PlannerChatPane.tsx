@@ -2709,7 +2709,7 @@ export function PlannerChatPane({
         variant: 'warn',
         icon: 'info',
         label: 'Edits auto-approved',
-        detail: `Auto-approve edits is enabled for workspace ${effectiveAutoApproveWorkspace.name}. File writes, edits, moves, and deletes inside this workspace run without asking (previous versions are saved automatically); commands and paths outside this workspace still require approval.`,
+        detail: `Auto-approve edits is enabled for workspace ${effectiveAutoApproveWorkspace.name}. File, notebook, annotation, sticker, and image tools inside this workspace run without asking (file, notebook, and annotation changes save automatic version snapshots for undo; sticker and image generation may incur provider API cost). Shell commands, MCP tools, settings, and paths outside this workspace still require approval.`,
       });
     }
     return items;

@@ -108,23 +108,32 @@ Detail moved out of `CLAUDE.md`, which holds the short core. "Above" and "below"
   unattended sets it there, and it reuses the *fifth* override's own field/mechanism
   (`PlannerChat.skipToolApprovalsEnabled`) rather than inventing a second one.
 - **`doc_workspaces.auto_approve_edits` is the seventh override of the approval rule, and it is
-  scoped to file mutations inside one document workspace and gated on its version store** (PA-143).
-  Off by default (`0` in `doc_workspaces`, `false` in `CreateDocWorkspaceRequest`), it pre-approves
-  only workspace-contained file mutations (`write_file`, `edit_file`, `mkdir`, `rename_file`,
-  `delete_file`, `sheet_edit`) in a chat attached to that workspace, and ** only while the
-  workspace's version store is available** (`isVersionStoreAvailable` — enabling the toggle while
+  scoped to editing and media mutations inside one document workspace/vault and gated on its version
+  store** (PA-143). Off by default (`0` in `doc_workspaces`, `false` in `CreateDocWorkspaceRequest`),
+  it pre-approves workspace-contained file/document/sheet mutations (`write_file`, `edit_file`,
+  `mkdir`, `rmdir`, `rename_file`, `delete_file`, `sheet_edit`, `doc_edit`, `create_sheet`,
+  `create_doc`, `export_pdf`), Notes vault ink/annotation mutations (`place_stickers`,
+  `add_notebook_text_box`, `create_note_annotation`, strictly verified against the attached Notes
+  vault and non-protected vault path), and sticker/image tools (`generate_sticker`, `generate_image`,
+  `edit_image`, with `generate_image`/`edit_image` constrained to workspace-contained inputs and
+  `artifacts/` output) in a chat attached to that workspace, and **only while the workspace's
+  version store is available** (`isVersionStoreAvailable` — enabling the toggle while
   `<dataDir>/doc-workspaces/<id>/versions/` is unavailable is refused with 400, and `gateToolCall`
   re-checks both the column and version-store health live on every tool call so turning it off or
-  losing the store tightens immediately with no restart). Every auto-approved mutation still runs
-  optimistic concurrency (`baseVersion`), stores pre- and post-change content-addressed blobs, and
-  records a `doc_file_versions` row so the turn's `"Undo this turn"` chip and History restore can
-  revert it. Like `plannerYoloEnabled` and `skipToolApprovalsEnabled`, it short-circuits before the
-  remembered-decision table and **never writes a `planner_tool_approvals` row**; it never covers
-  `bash`/`exec_command`, `send_instruction`, `send_telegram_message`, Fleet dispatch, MCP tools,
-  settings tools, or any path that resolves outside the attached document workspace (`mkdir` must
-  have every path inside the workspace); and it is disclosed persistently in the workspace header,
-  the Workspace panel, and on `PlannerChat.docWorkspaceAutoApproveEdits`. Asserted in
-  `apps/server/tests/doc-workspaces.test.ts`.
+  losing the store tightens immediately with no restart). Every auto-approved file, notebook, and
+  annotation mutation still runs optimistic concurrency (`baseVersion`), stores pre- and post-change
+  content-addressed blobs, and records a `doc_file_versions` row so the turn's `"Undo this turn"`
+  chip and History restore can revert it. Like `plannerYoloEnabled` and `skipToolApprovalsEnabled`,
+  it short-circuits before the remembered-decision table and **never writes a
+  `planner_tool_approvals` row**; when off (or outside an opted-in workspace), `place_stickers`,
+  `add_notebook_text_box`, and `generate_sticker` still require per-call approval
+  (`rememberScopes: []`). It never covers `bash`/`exec_command`, `send_instruction`,
+  `send_telegram_message`, Fleet dispatch, MCP tools, settings tools, or any path or vault that
+  resolves outside the attached document workspace (`mkdir` must have every path inside the
+  workspace); and it is disclosed persistently in the workspace header, the Workspace panel, and on
+  `PlannerChat.docWorkspaceAutoApproveEdits`. Asserted in `apps/server/tests/doc-workspaces.test.ts`,
+  `apps/server/tests/note-annotations-tools.test.ts`, `apps/server/tests/ink-notebooks-2.test.ts`,
+  `apps/server/tests/ink-notebooks-4.test.ts`, and `apps/server/tests/ideogram-image-edit.test.ts`.
 - **`webhookDispatchSkipApprovals` is the eighth override, and it belongs to the *target*
   machine** (PA-171). A webhook run another server routes here through the Hub may start with
   approvals skipped only while this host's own switch is on. It lives in `settings` like the

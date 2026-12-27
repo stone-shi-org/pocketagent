@@ -4003,8 +4003,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     description:
       'Creates a personal non-destructive annotation (highlight, remark, or callout) anchored to an exact quote in a ' +
       'Notes vault Markdown file. Never modifies note Markdown bytes; writes to the git-synced sidecar under .annotations/ ' +
-      'and requires user approval. Always quote exact text from read_note/read_file; the server verifies the quote and ' +
-      'computes offsets/context/heading before asking the user to approve.',
+      'and requires user approval unless vault Allow edits is enabled. Always quote exact text from read_note/read_file; the ' +
+      'server verifies the quote and computes offsets/context/heading before applying or asking the user to approve.',
     parameters: {
       type: 'object',
       properties: {
@@ -8271,8 +8271,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     name: 'place_stickers',
     description:
       'Propose placing one or more stickers onto a PDF-backed ink notebook by date or page. ' +
-      'Batched into a single user approval card with a page preview; never draws strokes. ' +
-      'Automatically avoids printed day numbers and existing ink/stickers when anchor="auto".',
+      'Batched into a single user approval card with a page preview (or applied directly when vault Allow edits is enabled); ' +
+      'never draws strokes. Automatically avoids printed day numbers and existing ink/stickers when anchor="auto".',
     parameters: {
       type: 'object',
       properties: {
@@ -8322,7 +8322,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     name: 'add_notebook_text_box',
     description:
       'Propose adding a plain text box onto a PDF-backed ink notebook page by date, page, or region label ' +
-      '(e.g. "TO DO", "12:00"). Requires user approval with a page preview and is undoable in one turn.',
+      '(e.g. "TO DO", "12:00"). Requires user approval with a page preview (unless vault Allow edits is enabled) and is undoable in one turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -8353,9 +8353,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     name: 'generate_sticker',
     description:
       'Generate a new sticker with the configured Sticker image model and add it to the host-wide shared library ' +
-      'with full metadata (occasions, category, tags, ai-generated). Always requires user approval because it incurs ' +
-      'image generation cost and adds to the shared library. The returned sticker ID can be used immediately in ' +
-      'search_stickers or place_stickers in the same turn.',
+      'with full metadata (occasions, category, tags, ai-generated). Requires user approval unless workspace/vault ' +
+      'Allow edits is enabled because it incurs image generation cost and adds to the shared library. The returned ' +
+      'sticker ID can be used immediately in search_stickers or place_stickers in the same turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -8390,9 +8390,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     name: 'generate_image',
     description:
       'Generate a raster image (UI mockup, illustration, concept art, diagram, or photo) using the configured ' +
-      'image-generation model and save it into the workspace artifacts/ directory. Always requires user approval ' +
-      'because it incurs per-image provider API cost. Embed the returned artifactRef in your reply using ' +
-      '![caption](artifact:<filename>) so it displays inline in chat.',
+      'image-generation model and save it into the workspace artifacts/ directory. Requires user approval unless ' +
+      'workspace/vault Allow edits is enabled because it incurs per-image provider API cost. Embed the returned ' +
+      'artifactRef in your reply using ![caption](artifact:<filename>) so it displays inline in chat.',
     parameters: {
       type: 'object',
       properties: {

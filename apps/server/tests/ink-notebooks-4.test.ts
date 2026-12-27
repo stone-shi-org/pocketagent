@@ -1290,4 +1290,228 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
     expect(fs.existsSync(skipArtifactPath)).toBe(true);
     expect(fs.readFileSync(skipArtifactPath).equals(samplePng)).toBe(true);
   });
+
+  it('auto-approves generate_sticker when attached vault autoApproveEdits=true and version store is healthy, while keeping it gated when autoApproveEdits=false or version store is unavailable', async () => {
+    const samplePng = makeOpaqueWhiteBackdropPng(64, 64, 210, 40, 45);
+    const fakeImageServer = await startLocalServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url?.includes('/images/generations')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ b64_json: samplePng.toString('base64') }] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+    });
+    cleanups.push(fakeImageServer.close);
+
+    let chatCallIdx = 0;
+    const plannerLlmFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/images/generations')) {
+        return fetch(input, init);
+      }
+      const rawBody = typeof init?.body === 'string' ? init.body : '';
+      if (rawBody.includes('You tag planner stickers/clipart')) {
+        return textReply(
+          JSON.stringify({
+            name: 'Gold Dragon Badge',
+            description: 'Festive gold dragon badge.',
+            tags: ['dragon', 'gold', 'lunar-new-year'],
+            occasions: ['lunar-new-year'],
+            category: 'holiday',
+          }),
+        );
+      }
+      chatCallIdx += 1;
+      if (chatCallIdx === 1) {
+        return callTool(
+          'generate_sticker',
+          { prompt: 'gold dragon badge', style: 'flat-sticker', occasions: ['lunar-new-year'] },
+          'call_auto_gen_sticker',
+        );
+      }
+      if (chatCallIdx === 2) {
+        return textReply('Sticker generated automatically!');
+      }
+      if (chatCallIdx === 3) {
+        return callTool(
+          'generate_sticker',
+          { prompt: 'blocked when version store off', style: 'flat-sticker' },
+          'call_vs_off_gen_sticker',
+        );
+      }
+      if (chatCallIdx === 4) {
+        return textReply('Denied while version store unavailable.');
+      }
+      if (chatCallIdx === 5) {
+        return callTool(
+          'generate_sticker',
+          { prompt: 'blocked when allow edits off', style: 'flat-sticker' },
+          'call_toggle_off_gen_sticker',
+        );
+      }
+      return textReply('Denied while allow edits is off.');
+    };
+
+    const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-ink4-auto-stk-')));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const t = await createTestApp(
+      {
+        POCKETAGENT_DATA_DIR: dataDir,
+        POCKETAGENT_SETTINGS_ENC_KEY: crypto.randomBytes(32).toString('base64'),
+      },
+      undefined,
+      undefined,
+      undefined,
+      plannerLlmFetch,
+    );
+    cleanups.push(t.cleanup);
+
+    const provRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: authHeaders(t.cookie),
+      payload: {
+        label: 'Fake Auto Sticker OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: `${fakeImageServer.baseUrl}/v1`,
+        apiKey: 'sk-auto-stk',
+      },
+    });
+    expect(provRes.statusCode).toBe(201);
+    const providerId = provRes.json<{ id: string }>().id;
+
+    const imgModelId = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/models',
+        headers: authHeaders(t.cookie),
+        payload: { providerId, modelId: 'gpt-image-1', label: 'GPT Image', capabilities: ['image'] },
+      })
+    ).json<{ id: string }>().id;
+    const chatModelId = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/models',
+        headers: authHeaders(t.cookie),
+        payload: { providerId, modelId: 'gpt-4o', label: 'Chat', capabilities: ['chat'] },
+      })
+    ).json<{ id: string }>().id;
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { stickerImageModelId: imgModelId },
+    });
+
+    const vault = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: { mode: 'new', parentDir: t.workspaceRoot, folderName: 'auto-stk-vault', name: 'AutoStkVault' },
+      })
+    ).json<NoteVaultInfo>();
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${encodeURIComponent(vault.id)}`,
+      headers: authHeaders(t.cookie),
+      payload: { autoApproveEdits: true },
+    });
+
+    const defaultAgent = t.context.plannerWorkspaces.list()[0]!;
+    const chatId = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { workspaceId: defaultAgent.id, docWorkspaceId: vault.id, modelId: chatModelId },
+      })
+    ).json<{ id: string }>().id;
+
+    const parseSse = (body: string) =>
+      body
+        .split('\n')
+        .filter((l) => l.startsWith('data: '))
+        .map((l) => {
+          try {
+            return JSON.parse(l.slice(6)) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is Record<string, unknown> => x !== null);
+
+    // 1. Vault autoApproveEdits=true + healthy version store -> runs without pausing
+    const turn1 = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Generate a gold dragon sticker.' },
+    });
+    expect(turn1.statusCode).toBe(200);
+    const ev1 = parseSse(turn1.body);
+    expect(ev1.find((e) => e.kind === 'permission_request')).toBeUndefined();
+    const resEvt = ev1.find((e) => e.kind === 'tool_result' && e.toolUseId === 'call_auto_gen_sticker');
+    expect(resEvt).toBeDefined();
+    expect(resEvt!.isError).toBe(false);
+    expect((JSON.parse(String(resEvt!.content)) as { ok: boolean }).ok).toBe(true);
+    const approvalsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/planner/tool-approvals',
+      headers: authHeaders(t.cookie),
+    });
+    expect(approvalsRes.json<{ approvals: unknown[] }>().approvals).toEqual([]);
+
+    // 2. Version store unavailable -> pauses for approval (rememberScopes: [])
+    t.context.docWorkspaces.setVersionStoreAvailableForTest(vault.id, false);
+    const turn2 = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Generate another sticker while version store is down.' },
+    });
+    expect(turn2.statusCode).toBe(200);
+    const ev2 = parseSse(turn2.body);
+    const perm2 = ev2.find((e) => e.kind === 'permission_request' && e.toolName === 'generate_sticker');
+    expect(perm2).toBeDefined();
+    expect(perm2!.rememberScopes).toEqual([]);
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(String(perm2!.id))}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'deny' },
+    });
+
+    // 3. Version store healthy, autoApproveEdits=false -> pauses for approval (rememberScopes: [])
+    t.context.docWorkspaces.setVersionStoreAvailableForTest(vault.id, true);
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${encodeURIComponent(vault.id)}`,
+      headers: authHeaders(t.cookie),
+      payload: { autoApproveEdits: false },
+    });
+    const turn3 = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Generate sticker with Allow edits off.' },
+    });
+    expect(turn3.statusCode).toBe(200);
+    const ev3 = parseSse(turn3.body);
+    const perm3 = ev3.find((e) => e.kind === 'permission_request' && e.toolName === 'generate_sticker');
+    expect(perm3).toBeDefined();
+    expect(perm3!.rememberScopes).toEqual([]);
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(String(perm3!.id))}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'deny' },
+    });
+  });
 });

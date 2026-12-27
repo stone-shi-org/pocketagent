@@ -1956,7 +1956,7 @@ export function VaultChatPanel({
                 </label>
                 <p className="warn-note">
                   {vault.versionStoreAvailable
-                    ? 'Applies to file writes, edits, moves, and deletes inside this vault (every change is versioned and undoable). Commands and paths outside this vault always ask for approval.'
+                    ? 'Applies to file, notebook, annotation, sticker, and image tools inside this vault (file, notebook, and annotation changes are versioned and undoable; image/sticker generation may incur provider API cost). Shell commands and paths outside this vault always ask for approval.'
                     : 'Unavailable because this vault’s version store could not be initialized.'}
                 </p>
               </div>

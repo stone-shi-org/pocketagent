@@ -556,4 +556,249 @@ describe('Ideogram native provider & edit_image across Ideogram, Gemini, and Ope
     expect(capturedForms[1]!.arrayImages).toHaveLength(3);
     expect(capturedForms[1]!.masks).toHaveLength(1);
   });
+
+  it('auto-approves generate_image and vault-contained edit_image when attached vault autoApproveEdits=true, while still gating outside-vault edit_image inputs and autoApproveEdits=false', async () => {
+    let chatTurn = 0;
+    let genCalls = 0;
+    let editCalls = 0;
+    let outsideImgPath = '';
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/v2/image/generate/ideogram-4-6')) {
+        genCalls += 1;
+        return new Response(
+          JSON.stringify({ data: [{ url: 'https://storage.googleapis.com/ideogram-output/gen.png' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === 'https://storage.googleapis.com/ideogram-output/gen.png') {
+        return new Response(new Uint8Array(SAMPLE_PNG), {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      if (url.includes('/v2/image/precise-edit/ideogram-4-6')) {
+        editCalls += 1;
+        return new Response(new Uint8Array(EDITED_PNG), {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      chatTurn += 1;
+      if (chatTurn === 1) {
+        return callToolResponse(
+          'generate_image',
+          { prompt: 'Clean architecture diagram', aspectRatio: '16:9', filename: 'vault-hero' },
+          'call_vault_gen_1',
+        );
+      }
+      if (chatTurn === 2) {
+        return textResponse('Generated vault-hero.png!');
+      }
+      if (chatTurn === 3) {
+        return callToolResponse(
+          'edit_image',
+          { imagePath: 'artifact:original.png', prompt: 'Make border blue', filename: 'vault-edited' },
+          'call_vault_edit_1',
+        );
+      }
+      if (chatTurn === 4) {
+        return textResponse('Edited vault-edited.png!');
+      }
+      if (chatTurn === 5) {
+        return callToolResponse(
+          'edit_image',
+          { imagePath: outsideImgPath, prompt: 'Exfiltrate outside image', filename: 'should-ask' },
+          'call_outside_edit',
+        );
+      }
+      if (chatTurn === 6) {
+        return textResponse('Outside edit denied.');
+      }
+      if (chatTurn === 7) {
+        return callToolResponse(
+          'generate_image',
+          { prompt: 'Should ask when Allow edits is off', filename: 'blocked-gen' },
+          'call_gen_off',
+        );
+      }
+      return textResponse('Gen off denied.');
+    }) as unknown as typeof fetch;
+
+    const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-vault-img-auto-')));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const t = await createTestApp(
+      {
+        POCKETAGENT_DATA_DIR: dataDir,
+        POCKETAGENT_SETTINGS_ENC_KEY: crypto.randomBytes(32).toString('base64'),
+      },
+      undefined,
+      undefined,
+      undefined,
+      fetchImpl,
+    );
+    cleanups.push(t.cleanup);
+
+    const chatProv = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/providers',
+        headers: authHeaders(t.cookie),
+        payload: { label: 'Chat', kind: 'openai', apiKey: 'sk-chat' },
+      })
+    ).json<{ id: string }>();
+    const chatModel = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/models',
+        headers: authHeaders(t.cookie),
+        payload: { providerId: chatProv.id, modelId: 'gpt-4o-mini', label: 'Chat', capabilities: ['chat'] },
+      })
+    ).json<{ id: string }>();
+    const ideoProv = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/providers',
+        headers: authHeaders(t.cookie),
+        payload: { label: 'Ideogram', kind: 'ideogram', apiKey: 'ideo-live-key' },
+      })
+    ).json<{ id: string }>();
+    const ideoModel = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/models',
+        headers: authHeaders(t.cookie),
+        payload: { providerId: ideoProv.id, modelId: 'ideogram-4-6', label: 'Ideogram 4.6', capabilities: ['image'] },
+      })
+    ).json<{ id: string }>();
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { stickerImageModelId: ideoModel.id },
+    });
+
+    const vault = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: { mode: 'new', parentDir: t.workspaceRoot, folderName: 'img-auto-vault', name: 'ImgAutoVault' },
+      })
+    ).json<{ id: string; path: string }>();
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${encodeURIComponent(vault.id)}`,
+      headers: authHeaders(t.cookie),
+      payload: { autoApproveEdits: true },
+    });
+
+    const defaultAgent = t.context.plannerWorkspaces.list()[0]!;
+    fs.mkdirSync(path.join(vault.path, 'artifacts'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, 'artifacts', 'original.png'), SAMPLE_PNG);
+    fs.mkdirSync(path.join(defaultAgent.path, 'artifacts'), { recursive: true });
+    outsideImgPath = path.join(defaultAgent.path, 'artifacts', 'outside-secret.png');
+    fs.writeFileSync(outsideImgPath, SAMPLE_PNG);
+
+    const chatId = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: {
+          workspaceId: defaultAgent.id,
+          docWorkspaceId: vault.id,
+          title: 'Vault Image Auto Chat',
+          modelId: chatModel.id,
+        },
+      })
+    ).json<{ id: string }>().id;
+
+    const parseSse = (body: string) =>
+      body
+        .split('\n')
+        .filter((l) => l.startsWith('data: '))
+        .map((l) => {
+          try {
+            return JSON.parse(l.slice(6)) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is Record<string, unknown> => x !== null);
+
+    // 1. generate_image runs without approval when vault autoApproveEdits=true
+    const res1 = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Generate diagram' },
+    });
+    expect(res1.statusCode).toBe(200);
+    expect(parseSse(res1.body).find((e) => e.kind === 'permission_request')).toBeUndefined();
+    expect(genCalls).toBe(1);
+    expect(fs.existsSync(path.join(vault.path, 'artifacts', 'vault-hero.png'))).toBe(true);
+
+    // 2. edit_image on artifact inside vault runs without approval
+    const res2 = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Edit vault original.png' },
+    });
+    expect(res2.statusCode).toBe(200);
+    expect(parseSse(res2.body).find((e) => e.kind === 'permission_request')).toBeUndefined();
+    expect(editCalls).toBe(1);
+    expect(fs.existsSync(path.join(vault.path, 'artifacts', 'vault-edited.png'))).toBe(true);
+
+    // 3. edit_image targeting an image OUTSIDE the attached vault MUST still pause for approval
+    const res3 = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Edit outside image' },
+    });
+    expect(res3.statusCode).toBe(200);
+    const perm3 = parseSse(res3.body).find((e) => e.kind === 'permission_request' && e.toolName === 'edit_image');
+    expect(perm3).toBeDefined();
+    expect(editCalls).toBe(1);
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(String(perm3!.id))}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'deny' },
+    });
+
+    // 4. Turning vault autoApproveEdits off -> generate_image pauses for approval immediately
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${encodeURIComponent(vault.id)}`,
+      headers: authHeaders(t.cookie),
+      payload: { autoApproveEdits: false },
+    });
+    const res4 = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Generate with Allow edits off' },
+    });
+    expect(res4.statusCode).toBe(200);
+    const perm4 = parseSse(res4.body).find((e) => e.kind === 'permission_request' && e.toolName === 'generate_image');
+    expect(perm4).toBeDefined();
+    expect(genCalls).toBe(1);
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(String(perm4!.id))}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'deny' },
+    });
+
+    // Zero remembered decisions written to planner_tool_approvals
+    const approvalsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/planner/tool-approvals',
+      headers: authHeaders(t.cookie),
+    });
+    expect(approvalsRes.json<{ approvals: unknown[] }>().approvals).toEqual([]);
+  });
 });

@@ -782,5 +782,246 @@ describe('PA-297 (Ink notebooks 2): planner dates, layout regions, stickers, hol
       }
       expect(typeof addr).toBe('string');
     });
+
+    it('auto-approves place_stickers and add_notebook_text_box when attached vault autoApproveEdits=true, while still gating cross-vault targets and unavailable version store', async () => {
+      const dataDir = makeIsolatedDataDir();
+      let llmStep = 0;
+      const plannerLlmFetch: typeof fetch = async () => {
+        llmStep++;
+        if (llmStep === 1) {
+          return callTool(
+            'place_stickers',
+            {
+              notebook: '2027 Planner.ink.md',
+              placements: [
+                { date: '2027-02-06', stickerId: 'starter-lantern', anchor: 'auto', size: 'small' },
+              ],
+            },
+            'call_auto_place',
+          );
+        }
+        if (llmStep === 2) {
+          return callTool(
+            'add_notebook_text_box',
+            {
+              notebook: '2027 Planner.ink.md',
+              date: '2027-02-06',
+              text: 'Lunar New Year',
+            },
+            'call_auto_tb',
+          );
+        }
+        if (llmStep === 3) {
+          return textReply('Auto-approved sticker and label placed!');
+        }
+        if (llmStep === 4) {
+          return callTool(
+            'place_stickers',
+            {
+              vault: 'OtherPlannerVault',
+              notebook: 'Other 2027.ink.md',
+              placements: [
+                { date: '2027-02-06', stickerId: 'starter-lantern', anchor: 'auto', size: 'small' },
+              ],
+            },
+            'call_cross_vault_place',
+          );
+        }
+        if (llmStep === 5) {
+          return textReply('Cross-vault denied.');
+        }
+        if (llmStep === 6) {
+          return callTool(
+            'add_notebook_text_box',
+            {
+              notebook: '2027 Planner.ink.md',
+              date: '2027-02-06',
+              text: 'Should ask when version store unavailable',
+            },
+            'call_no_vs_tb',
+          );
+        }
+        return textReply('Version-store-off denied.');
+      };
+
+      const t = await createTestApp({ POCKETAGENT_DATA_DIR: dataDir }, undefined, undefined, undefined, plannerLlmFetch);
+      cleanups.push(() => t.cleanup());
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://llm.example.com' },
+      });
+
+      const vRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: { mode: 'new', parentDir: t.workspaceRoot, folderName: 'auto-planner', name: 'AutoPlannerVault' },
+      });
+      expect(vRes.statusCode).toBe(201);
+      const vault = vRes.json<NoteVaultInfo>();
+
+      // Enable vault Allow edits (`autoApproveEdits: true`)
+      const patchVaultRes = await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}`,
+        headers: authHeaders(t.cookie),
+        payload: { autoApproveEdits: true },
+      });
+      expect(patchVaultRes.statusCode).toBe(200);
+      expect(patchVaultRes.json<NoteVaultInfo>().autoApproveEdits).toBe(true);
+
+      const otherRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: { mode: 'new', parentDir: t.workspaceRoot, folderName: 'other-planner', name: 'OtherPlannerVault' },
+      });
+      expect(otherRes.statusCode).toBe(201);
+      const otherVault = otherRes.json<NoteVaultInfo>();
+
+      const pdfBytes = await createSamplePdfBytes([[612, 792]]);
+      const importAndMap = async (vaultId: string, name: string) => {
+        const impRes = await t.app.inject({
+          method: 'POST',
+          url: `/api/notes/vaults/${encodeURIComponent(vaultId)}/notebooks/import-pdf?name=${encodeURIComponent(name)}&pdfName=2027.pdf`,
+          headers: { cookie: t.cookie, 'content-type': 'application/pdf' },
+          payload: Buffer.from(pdfBytes),
+        });
+        expect(impRes.statusCode).toBe(201);
+        const nb = impRes.json<InkNotebookCreateResponse>().notebook;
+        const updRes = await t.app.inject({
+          method: 'PATCH',
+          url: `/api/notes/vaults/${encodeURIComponent(vaultId)}/notebooks/dates`,
+          headers: authHeaders(t.cookie),
+          payload: {
+            path: nb.path,
+            datesConfirmed: true,
+            pageDateUpdates: {
+              '1': { kind: 'day', date: '2027-02-06', startDate: '2027-02-06', endDate: '2027-02-06', source: 'manual' },
+            },
+          },
+        });
+        expect(updRes.statusCode).toBe(200);
+        return nb;
+      };
+
+      const nb = await importAndMap(vault.id, '2027 Planner');
+      await importAndMap(otherVault.id, 'Other 2027');
+
+      const defaultAgent = t.context.plannerWorkspaces.list()[0]!;
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { workspaceId: defaultAgent.id, docWorkspaceId: vault.id, modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chatId = chatRes.json<{ id: string }>().id;
+
+      const parseSseEvents = (raw: string): Array<Record<string, unknown>> =>
+        raw
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trim())
+          .filter((payload) => payload.startsWith('{'))
+          .map((payload) => JSON.parse(payload) as Record<string, unknown>);
+
+      // Turn 1: place_stickers + add_notebook_text_box both run without pausing for approval
+      const turn1Res = await t.app.inject({
+        method: 'POST',
+        url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+        headers: authHeaders(t.cookie),
+        payload: { content: 'Add CNY sticker and label' },
+      });
+      expect(turn1Res.statusCode).toBe(200);
+      const turn1Events = parseSseEvents(turn1Res.payload);
+      expect(turn1Events.find((e) => e.kind === 'permission_request')).toBeUndefined();
+      const turnComplete = turn1Events.find((e) => e.kind === 'turn_complete') as { turnId?: string } | undefined;
+      expect(turnComplete?.turnId).toBeTruthy();
+
+      const p1 = (
+        await t.app.inject({
+          method: 'GET',
+          url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/page?path=${encodeURIComponent(nb.path)}&page=1`,
+          headers: authHeaders(t.cookie),
+        })
+      ).json<InkNotebookPageReadResponse>();
+      expect(p1.data?.stickers).toHaveLength(1);
+      expect(p1.data?.textBoxes).toHaveLength(1);
+      expect(p1.data?.textBoxes?.[0]?.text).toBe('Lunar New Year');
+
+      // Zero remembered decisions written to planner_tool_approvals
+      const approvalsRes = await t.app.inject({
+        method: 'GET',
+        url: '/api/planner/tool-approvals',
+        headers: authHeaders(t.cookie),
+      });
+      expect(approvalsRes.json<{ approvals: unknown[] }>().approvals).toEqual([]);
+
+      // Undo reverts both sticker and text box in one call
+      const undoRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/planner/chats/${encodeURIComponent(chatId)}/turns/${encodeURIComponent(turnComplete!.turnId!)}/undo`,
+        headers: authHeaders(t.cookie),
+        payload: {},
+      });
+      expect(undoRes.statusCode).toBe(200);
+      const p1AfterUndo = (
+        await t.app.inject({
+          method: 'GET',
+          url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/page?path=${encodeURIComponent(nb.path)}&page=1`,
+          headers: authHeaders(t.cookie),
+        })
+      ).json<InkNotebookPageReadResponse>();
+      expect(p1AfterUndo.exists).toBe(false);
+
+      // Turn 2: cross-vault place_stickers MUST still require approval (rememberScopes: [])
+      const turn2Res = await t.app.inject({
+        method: 'POST',
+        url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+        headers: authHeaders(t.cookie),
+        payload: { content: 'Place sticker in OtherPlannerVault' },
+      });
+      expect(turn2Res.statusCode).toBe(200);
+      const turn2Events = parseSseEvents(turn2Res.payload);
+      const crossPerm = turn2Events.find((e) => e.kind === 'permission_request') as
+        | { id: string; toolName: string; rememberScopes?: string[] }
+        | undefined;
+      expect(crossPerm).toBeDefined();
+      expect(crossPerm!.toolName).toBe('place_stickers');
+      expect(crossPerm!.rememberScopes).toEqual([]);
+      await t.app.inject({
+        method: 'POST',
+        url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(crossPerm!.id)}`,
+        headers: authHeaders(t.cookie),
+        payload: { decision: 'deny' },
+      });
+
+      // Turn 3: version store unavailable MUST still require approval for add_notebook_text_box
+      t.context.docWorkspaces.setVersionStoreAvailableForTest(vault.id, false);
+      const turn3Res = await t.app.inject({
+        method: 'POST',
+        url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+        headers: authHeaders(t.cookie),
+        payload: { content: 'Add text box while version store is down' },
+      });
+      expect(turn3Res.statusCode).toBe(200);
+      const turn3Events = parseSseEvents(turn3Res.payload);
+      const vsPerm = turn3Events.find((e) => e.kind === 'permission_request') as
+        | { id: string; toolName: string; rememberScopes?: string[] }
+        | undefined;
+      expect(vsPerm).toBeDefined();
+      expect(vsPerm!.toolName).toBe('add_notebook_text_box');
+      expect(vsPerm!.rememberScopes).toEqual([]);
+      await t.app.inject({
+        method: 'POST',
+        url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(vsPerm!.id)}`,
+        headers: authHeaders(t.cookie),
+        payload: { decision: 'deny' },
+      });
+    });
   });
 });

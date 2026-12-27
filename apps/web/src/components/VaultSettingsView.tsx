@@ -931,7 +931,7 @@ export function VaultSettingsView({
                 </label>
                 <p className="transport-hint">
                   {activeVault.versionStoreAvailable
-                    ? 'When enabled, Pocket Agent note edits apply immediately with automatic version snapshots for undo.'
+                    ? 'When enabled, Pocket Agent file, notebook, annotation, sticker, and image tools inside this vault run without asking (file, notebook, and annotation changes save automatic version snapshots for undo). Shell commands and paths outside this vault still require approval.'
                     : 'Unavailable because the vault version store is currently disabled.'}
                 </p>
               </div>

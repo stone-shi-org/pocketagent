@@ -388,7 +388,7 @@ describe('PA-284: Pocket Agent tools (list_note_annotations, create_note_annotat
     expect(toolErr!.kind === 'tool_result' && toolErr!.content).toMatch(/quote exact text from read_note\/read_file/i);
   });
 
-  it('requires approval even when vault autoApproveEdits=true, computes authoritative anchor + preview, saves with source=agent/chatId/aiModel, records changedFiles, and reverts on undoTurn', async () => {
+  it('requires approval when vault autoApproveEdits=false, computes authoritative anchor + preview, saves with source=agent/chatId/aiModel, records changedFiles, and reverts on undoTurn', async () => {
     const llmFetch = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(
         sseCompletion({
@@ -413,10 +413,10 @@ describe('PA-284: Pocket Agent tools (list_note_annotations, create_note_annotat
       .mockResolvedValueOnce(sseCompletion({ text: 'Added the callout annotation.' }));
 
     t = await createTestApp({}, undefined, undefined, undefined, llmFetch);
-    // Explicitly enable autoApproveEdits — create_note_annotation MUST STILL require approval!
+    // Default autoApproveEdits=false -> create_note_annotation pauses with preview!
     const { vault, notePath } = await createVaultWithNote(t, {
       content: SAMPLE_NOTE,
-      autoApproveEdits: true,
+      autoApproveEdits: false,
     });
     await configureFakePlannerModel(t, 'agent-model-42');
     const chat = await createVaultPlannerChat(t, vault.id, { modelId: 'agent-model-42' });
@@ -495,6 +495,151 @@ describe('PA-284: Pocket Agent tools (list_note_annotations, create_note_annotat
     expect(fs.existsSync(sidecarAbs)).toBe(false);
     const afterUndo = t.context.noteAnnotations.listForNote(vault.id, notePath);
     expect(afterUndo.annotations).toHaveLength(0);
+  });
+
+  it('auto-approves create_note_annotation when attached vault autoApproveEdits=true and version store is healthy, but still gates cross-vault targets and unavailable version store', async () => {
+    const llmFetch = vi.fn<typeof fetch>()
+      // Turn 1: attached vault target -> auto-approved
+      .mockResolvedValueOnce(
+        sseCompletion({
+          toolCalls: [
+            {
+              id: 'call_auto_ann',
+              name: 'create_note_annotation',
+              arguments: {
+                path: 'Architecture.md',
+                quote: 'virtual nodes',
+                kind: 'callout',
+                calloutStyle: 'definition',
+                title: 'Virtual Nodes',
+                body: 'Multiple ring tokens per physical server.',
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(sseCompletion({ text: 'Auto-approved annotation created.' }))
+      // Turn 2: different vault -> MUST pause for approval
+      .mockResolvedValueOnce(
+        sseCompletion({
+          toolCalls: [
+            {
+              id: 'call_cross_vault_ann',
+              name: 'create_note_annotation',
+              arguments: {
+                vault: 'OtherVault',
+                path: 'OtherNote.md',
+                quote: 'virtual nodes',
+                kind: 'highlight',
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(sseCompletion({ text: 'Cross-vault denied.' }))
+      // Turn 3: version store unavailable -> MUST pause for approval
+      .mockResolvedValueOnce(
+        sseCompletion({
+          toolCalls: [
+            {
+              id: 'call_no_vs_ann',
+              name: 'create_note_annotation',
+              arguments: {
+                path: 'Architecture.md',
+                quote: 'randomized election timeouts',
+                kind: 'highlight',
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(sseCompletion({ text: 'Version-store-off denied.' }));
+
+    t = await createTestApp({}, undefined, undefined, undefined, llmFetch);
+    const { vault, notePath } = await createVaultWithNote(t, {
+      content: SAMPLE_NOTE,
+      autoApproveEdits: true,
+    });
+    const { vault: otherVault } = await createVaultWithNote(t, {
+      name: 'OtherVault',
+      relPath: 'OtherNote.md',
+      content: SAMPLE_NOTE,
+      autoApproveEdits: true,
+    });
+    expect(otherVault.name).toBe('OtherVault');
+
+    await configureFakePlannerModel(t, 'agent-model-42');
+    const chat = await createVaultPlannerChat(t, vault.id, { modelId: 'agent-model-42' });
+
+    // Turn 1: runs without permission_request, saves annotation, records changedFiles, writes zero remembered approvals, reverts on undo
+    const turn1Res = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${chat.id}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Annotate virtual nodes' },
+    });
+    expect(turn1Res.statusCode).toBe(200);
+    const turn1Events = parseSseEvents(turn1Res.body);
+    expect(turn1Events.find((e) => e.kind === 'permission_request')).toBeUndefined();
+    const turn1Complete = turn1Events.find((e) => e.kind === 'turn_complete');
+    expect(turn1Complete).toBeDefined();
+    const sidecarRel = annotationSidecarRelPath(notePath);
+    const sidecarAbs = path.join(vault.path, sidecarRel);
+    expect(fs.existsSync(sidecarAbs)).toBe(true);
+    expect(t.context.noteAnnotations.listForNote(vault.id, notePath).annotations).toHaveLength(1);
+    const approvalsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/planner/tool-approvals',
+      headers: authHeaders(t.cookie),
+    });
+    expect(approvalsRes.json<{ approvals: unknown[] }>().approvals).toEqual([]);
+
+    const undoRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${chat.id}/turns/${turn1Complete!.kind === 'turn_complete' ? turn1Complete!.turnId : ''}/undo`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    expect(undoRes.statusCode).toBe(200);
+    expect(fs.existsSync(sidecarAbs)).toBe(false);
+
+    // Turn 2: targeting another vault still pauses for approval
+    const turn2Res = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${chat.id}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Annotate OtherVault' },
+    });
+    expect(turn2Res.statusCode).toBe(200);
+    const turn2Events = parseSseEvents(turn2Res.body);
+    const crossPerm = turn2Events.find((e) => e.kind === 'permission_request');
+    expect(crossPerm).toBeDefined();
+    expect(crossPerm!.kind === 'permission_request' && crossPerm!.toolName).toBe('create_note_annotation');
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${chat.id}/approvals/${crossPerm!.kind === 'permission_request' ? crossPerm!.id : ''}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'deny' },
+    });
+
+    // Turn 3: version store unavailable still pauses for approval
+    t.context.docWorkspaces.setVersionStoreAvailableForTest(vault.id, false);
+    const turn3Res = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${chat.id}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Highlight election timeouts' },
+    });
+    expect(turn3Res.statusCode).toBe(200);
+    const turn3Events = parseSseEvents(turn3Res.body);
+    const vsPerm = turn3Events.find((e) => e.kind === 'permission_request');
+    expect(vsPerm).toBeDefined();
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${chat.id}/approvals/${vsPerm!.kind === 'permission_request' ? vsPerm!.id : ''}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'deny' },
+    });
   });
 
   it('respects skipToolApprovalsEnabled for create_note_annotation identically to other mutating tools', async () => {

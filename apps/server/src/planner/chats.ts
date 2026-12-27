@@ -5938,40 +5938,23 @@ export class PlannerChatService {
    *    generated outputs without interrupting the user.
    * 2. PA-143 / PA-145 (seventh documented override): When the chat has an attached
    *    document workspace with `autoApproveEdits` enabled and its version store
-   *    is available, mutating file/sheet/document/artifact tools whose every resolved
-   *    target path is inside that document workspace run without asking (`mkdir`,
-   *    `rmdir`, `write_file`, `edit_file`, `rename_file`, `delete_file`, `sheet_edit`,
-   *    `doc_edit`, `create_sheet`, `create_doc`, `export_pdf`).
+   *    is available, workspace-scoped editing and media tools run without asking:
+   *    - file/sheet/document/artifact tools (`mkdir`, `rmdir`, `write_file`,
+   *      `edit_file`, `rename_file`, `delete_file`, `sheet_edit`, `doc_edit`,
+   *      `create_sheet`, `create_doc`, `export_pdf`) whose every resolved target
+   *      path is inside that document workspace;
+   *    - Notes/ink/annotation tools (`place_stickers`, `add_notebook_text_box`,
+   *      `create_note_annotation`) targeting an existing non-protected file inside
+   *      the attached Notes vault (rejecting cross-vault or out-of-vault targets);
+   *    - sticker/image generation and editing tools (`generate_sticker`,
+   *      `generate_image`, `edit_image`), with `generate_image`/`edit_image`
+   *      constrained to workspace-contained source/mask/reference images and
+   *      `artifacts/` output.
    *    Never writes to `planner_tool_approvals` and never covers `bash`/`exec_command`,
-   *    MCP tools, settings tools, subagent/Telegram tools, or paths outside the
-   *    document workspace.
+   *    MCP tools, settings tools, subagent/Telegram tools, or paths/vaults outside
+   *    the attached document workspace.
    */
   private isArtifactsOperation(chat: PlannerChat, toolName: string, args: Record<string, unknown>): boolean {
-    if (
-      toolName !== 'mkdir' &&
-      toolName !== 'rmdir' &&
-      toolName !== 'write_file' &&
-      toolName !== 'edit_file' &&
-      toolName !== 'rename_file' &&
-      toolName !== 'delete_file' &&
-      toolName !== 'sheet_edit' &&
-      toolName !== 'doc_edit' &&
-      toolName !== 'create_sheet' &&
-      toolName !== 'create_doc' &&
-      toolName !== 'export_pdf'
-    ) {
-      return false;
-    }
-    const requestedPath =
-      toolName === 'export_pdf'
-        ? typeof args.source === 'string'
-          ? args.source.trim()
-          : ''
-        : typeof args.path === 'string'
-          ? args.path.trim()
-          : '';
-    if (!requestedPath) return false;
-
     const docWs = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     if (
       docWs &&
@@ -5985,43 +5968,145 @@ export class PlannerChatService {
         if (match.relPath && isProtectedWorkspacePath(match.relPath)) return false;
         return allowRoot ? true : Boolean(match.relPath);
       };
-      if (toolName === 'sheet_edit') {
-        const outRaw =
-          typeof args.outputPath === 'string' && args.outputPath.trim() ? args.outputPath.trim() : requestedPath;
-        if (isTargetInsideDocWs(requestedPath, false) && isTargetInsideDocWs(outRaw, false)) {
+      const resolvesToAttachedNotesVault = (rawVaultArg: unknown): boolean => {
+        if (docWs.kind !== 'notes') return false;
+        const rawVault = typeof rawVaultArg === 'string' && rawVaultArg.trim() ? rawVaultArg.trim() : null;
+        if (!rawVault) return true;
+        if (rawVault === '*') return false;
+        try {
+          const matches = this.opts.docWorkspaces?.resolveNotesVaults([rawVault]) ?? [];
+          return matches.length === 1 && matches[0]?.id === docWs.id;
+        } catch {
+          return false;
+        }
+      };
+      const isExistingNotesTargetInsideDocWs = (rawPath: unknown): boolean => {
+        if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+        try {
+          const resolved = this.opts.docWorkspaces?.resolveExistingPathLight(docWs.id, rawPath.trim());
+          return Boolean(resolved && resolved.workspace.id === docWs.id && resolved.relPath);
+        } catch {
+          return false;
+        }
+      };
+      const isSafeOptionalFilename = (raw: unknown): boolean => {
+        if (raw === undefined || raw === null) return true;
+        const s = String(raw).trim();
+        if (!s) return true;
+        return !s.includes('/') && !s.includes('\\') && !s.includes('..') && !s.includes('\0');
+      };
+      const isImageInputInsideDocWs = (rawPath: unknown): boolean => {
+        if (typeof rawPath !== 'string') return false;
+        const trimmed = rawPath.trim();
+        if (!trimmed || trimmed.includes('\0')) return false;
+        if (trimmed.startsWith('artifact:')) {
+          const artifactName = trimmed.slice('artifact:'.length).trim();
+          if (
+            !artifactName ||
+            artifactName.includes('/') ||
+            artifactName.includes('\\') ||
+            artifactName.includes('..')
+          ) {
+            return false;
+          }
+          return isTargetInsideDocWs(path.join('artifacts', artifactName), false);
+        }
+        return isTargetInsideDocWs(trimmed, false);
+      };
+
+      if (toolName === 'place_stickers' || toolName === 'add_notebook_text_box') {
+        if (resolvesToAttachedNotesVault(args.vault) && isExistingNotesTargetInsideDocWs(args.notebook)) {
           return true;
         }
-      } else if (toolName === 'rename_file') {
-        const newPathRaw = typeof args.newPath === 'string' ? args.newPath.trim() : '';
-        if (newPathRaw && isTargetInsideDocWs(requestedPath, false) && isTargetInsideDocWs(newPathRaw, false)) {
+      } else if (toolName === 'create_note_annotation') {
+        if (resolvesToAttachedNotesVault(args.vault) && isExistingNotesTargetInsideDocWs(args.path)) {
           return true;
         }
-      } else if (toolName === 'export_pdf') {
-        const outRaw = typeof args.output === 'string' ? args.output.trim() : '';
-        if (
-          isTargetInsideDocWs(requestedPath, false) &&
-          (!outRaw || isTargetInsideDocWs(outRaw, false))
-        ) {
-          return true;
-        }
-      } else if (toolName === 'create_doc') {
-        const tplRaw = typeof args.template === 'string' ? args.template.trim() : '';
-        if (
-          isTargetInsideDocWs(requestedPath, false) &&
-          (!tplRaw || isTargetInsideDocWs(tplRaw, false))
-        ) {
-          return true;
-        }
-      } else if (toolName === 'mkdir') {
-        if (isTargetInsideDocWs(requestedPath, true)) return true;
-      } else if (isTargetInsideDocWs(requestedPath, false)) {
+      } else if (toolName === 'generate_sticker') {
         return true;
+      } else if (toolName === 'generate_image') {
+        if (isSafeOptionalFilename(args.filename) && isTargetInsideDocWs('artifacts', true)) {
+          return true;
+        }
+      } else if (toolName === 'edit_image') {
+        const maskRaw =
+          typeof args.maskPath === 'string' && args.maskPath.trim().length > 0 ? args.maskPath.trim() : null;
+        const refsValid =
+          args.referenceImagePaths === undefined ||
+          (Array.isArray(args.referenceImagePaths) &&
+            args.referenceImagePaths.every((ref) => isImageInputInsideDocWs(ref)));
+        if (
+          isImageInputInsideDocWs(args.imagePath) &&
+          (!maskRaw || isImageInputInsideDocWs(maskRaw)) &&
+          refsValid &&
+          isSafeOptionalFilename(args.filename) &&
+          isTargetInsideDocWs('artifacts', true)
+        ) {
+          return true;
+        }
+      } else if (
+        toolName === 'mkdir' ||
+        toolName === 'rmdir' ||
+        toolName === 'write_file' ||
+        toolName === 'edit_file' ||
+        toolName === 'rename_file' ||
+        toolName === 'delete_file' ||
+        toolName === 'sheet_edit' ||
+        toolName === 'doc_edit' ||
+        toolName === 'create_sheet' ||
+        toolName === 'create_doc' ||
+        toolName === 'export_pdf'
+      ) {
+        const requestedPath =
+          toolName === 'export_pdf'
+            ? typeof args.source === 'string'
+              ? args.source.trim()
+              : ''
+            : typeof args.path === 'string'
+              ? args.path.trim()
+              : '';
+        if (requestedPath) {
+          if (toolName === 'sheet_edit') {
+            const outRaw =
+              typeof args.outputPath === 'string' && args.outputPath.trim() ? args.outputPath.trim() : requestedPath;
+            if (isTargetInsideDocWs(requestedPath, false) && isTargetInsideDocWs(outRaw, false)) {
+              return true;
+            }
+          } else if (toolName === 'rename_file') {
+            const newPathRaw = typeof args.newPath === 'string' ? args.newPath.trim() : '';
+            if (newPathRaw && isTargetInsideDocWs(requestedPath, false) && isTargetInsideDocWs(newPathRaw, false)) {
+              return true;
+            }
+          } else if (toolName === 'export_pdf') {
+            const outRaw = typeof args.output === 'string' ? args.output.trim() : '';
+            if (
+              isTargetInsideDocWs(requestedPath, false) &&
+              (!outRaw || isTargetInsideDocWs(outRaw, false))
+            ) {
+              return true;
+            }
+          } else if (toolName === 'create_doc') {
+            const tplRaw = typeof args.template === 'string' ? args.template.trim() : '';
+            if (
+              isTargetInsideDocWs(requestedPath, false) &&
+              (!tplRaw || isTargetInsideDocWs(tplRaw, false))
+            ) {
+              return true;
+            }
+          } else if (toolName === 'mkdir') {
+            if (isTargetInsideDocWs(requestedPath, true)) return true;
+          } else if (isTargetInsideDocWs(requestedPath, false)) {
+            return true;
+          }
+        }
       }
     }
 
     if (toolName !== 'mkdir' && toolName !== 'write_file' && toolName !== 'edit_file') {
       return false;
     }
+    const requestedPath = typeof args.path === 'string' ? args.path.trim() : '';
+    if (!requestedPath) return false;
     let workspacePath: string;
     try {
       workspacePath = this.workspacePathFor(chat);
