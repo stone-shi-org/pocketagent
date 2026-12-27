@@ -323,6 +323,47 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Native New Session / New Chat launcher (`PA-393`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsSessionLauncherPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Session Launcher metadata fetches and creation POSTs are strictly
+    /// refused while App Lock is active (`PA-393`).
+    public static func allowsSessionLauncherNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native 120 Hz Agents Mission Control / Kanban (`PA-393`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsMissionControlPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Mission Control polling, stop/interrupt, and approval fetches are
+    /// strictly refused while App Lock is active (`PA-393`).
+    public static func allowsMissionControlNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Mission Control inline Allow / Deny decisions require explicit human
+    /// action and are strictly refused while App Lock is active (`PA-393`).
+    public static func allowsMissionControlApprovalDecision(isLocked: Bool) -> Bool {
+        allows(chromeAction: .approvalAllow, isLocked: isLocked)
+    }
+
+    /// Native 120 Hz Usage & Quota rings and detail sheet (`PA-393`) must stay
+    /// hidden and wiped from memory while App Lock is active.
+    public static func allowsUsagePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Usage & Quota API fetches are strictly refused while App Lock is active (`PA-393`).
+    public static func allowsUsageNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

@@ -469,6 +469,10 @@ public final class NativeChatStore: ObservableObject {
     private var isNetworkOnline: Bool = true
     private var networkOnlineProvider: (@MainActor () -> Bool)?
     private var isStreamClosedForSessionEnd: Bool = false
+    /// Strictly memory-only, single-use initial prompt handed off from `NativeNewSessionSheet`
+    /// (PA-393) when the user explicitly enters an opening prompt during session creation.
+    /// Wiped immediately on App Lock, logout, server switch, or deletion.
+    private var pendingLaunchInitialPrompt: (profileID: UUID, targetID: String, text: String)?
 
     private var effectiveNetworkOnline: Bool {
         networkOnlineProvider?() ?? isNetworkOnline
@@ -552,6 +556,60 @@ public final class NativeChatStore: ObservableObject {
         }
     }
 
+    /// Strictly memory-only spend & token aggregate from completed turns in the active
+    /// timeline (wiped immediately on `clearAll()`, never persisted).
+    public var observedSpendSummary: NativeUsageSpendBreakdown? {
+        guard !isLocked else { return nil }
+        var totalCost = 0.0
+        var hasCost = false
+        var totalInput = 0
+        var hasInput = false
+        var totalOutput = 0
+        var hasOutput = false
+        for item in timeline {
+            if case .turnFooter(_, let stats) = item {
+                if let cost = stats.costUsd, cost >= 0 {
+                    totalCost += cost
+                    hasCost = true
+                }
+                if let inp = stats.inputTokens, inp >= 0 {
+                    totalInput += inp
+                    hasInput = true
+                }
+                if let out = stats.outputTokens, out >= 0 {
+                    totalOutput += out
+                    hasOutput = true
+                }
+            }
+        }
+        guard hasCost || hasInput || hasOutput else { return nil }
+        return NativeUsageSpendBreakdown(
+            spendUsd: hasCost ? totalCost : nil,
+            totalTokens: (hasInput || hasOutput) ? (totalInput + totalOutput) : nil,
+            inputTokens: hasInput ? totalInput : nil,
+            outputTokens: hasOutput ? totalOutput : nil
+        )
+    }
+
+    /// Queues a strictly in-memory, single-use initial prompt from `NativeNewSessionSheet`
+    /// that will be sent once `open(target:profile:)` attaches to `targetID`.
+    public func queueInitialPromptForLaunch(
+        _ text: String,
+        profileID: UUID,
+        targetID: String
+    ) {
+        guard !isLocked, AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked) else {
+            pendingLaunchInitialPrompt = nil
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pendingLaunchInitialPrompt = nil
+            return
+        }
+        pendingLaunchInitialPrompt = (profileID: profileID, targetID: targetID, text: trimmed)
+    }
+
     // MARK: - Lifecycle & Memory-Only Wipes
 
     public func clearAll() {
@@ -559,6 +617,7 @@ public final class NativeChatStore: ObservableObject {
         activeConnectionID &+= 1
         teardownActiveStreams()
         promptQueueStore.clearAll()
+        pendingLaunchInitialPrompt = nil
         activeProfile = nil
         target = nil
         timeline = []
@@ -836,6 +895,11 @@ public final class NativeChatStore: ObservableObject {
                 generation: capturedGen,
                 refetchHistoryFirst: false
             )
+            await consumePendingLaunchInitialPromptIfMatching(
+                profile: profile,
+                targetID: newTarget.id,
+                generation: capturedGen
+            )
         case .codingSession(let sessionID, let hostID, _, _, _, let isLive, _) where isLive:
             await startStructuredSessionStream(
                 profile: profile,
@@ -843,9 +907,31 @@ public final class NativeChatStore: ObservableObject {
                 hostID: hostID,
                 generation: capturedGen
             )
+            await consumePendingLaunchInitialPromptIfMatching(
+                profile: profile,
+                targetID: newTarget.id,
+                generation: capturedGen
+            )
         default:
             break
         }
+    }
+
+    private func consumePendingLaunchInitialPromptIfMatching(
+        profile: ServerProfile,
+        targetID: String,
+        generation: UInt64
+    ) async {
+        guard !isLocked,
+              stateGeneration == generation,
+              let pending = pendingLaunchInitialPrompt,
+              pending.profileID == profile.id,
+              pending.targetID == targetID else {
+            return
+        }
+        pendingLaunchInitialPrompt = nil
+        setDraftTextWithoutPersisting(pending.text)
+        await sendDraft(profile: profile)
     }
 
     // MARK: - Composer Attachments

@@ -68,7 +68,8 @@ apps/ios/
 │   │                             #   RouteHandoffQR, NativePromptQueueStore, OnDeviceSummaryPolicy,
 │   │                             #   NativeNotesClient, NativeStudyDeckStore,
 │   │                             #   NativeFileBrowserClient, NativeOpsClient,
-│   │                             #   TerminalBufferEngine, NativeTerminalClient
+│   │                             #   TerminalBufferEngine, NativeTerminalClient,
+│   │                             #   NativeSessionLauncher, NativeMissionControlStore, NativeUsageClient
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView, DiagnosticsView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -87,7 +88,8 @@ apps/ios/
 │   │   │                         #   HostColorBadgeView, RouteHandoffQRView, OnDeviceSummaryService,
 │   │   │                         #   NativeNotesBrowserView, NativeNoteReaderView, NativeFlashcardStudyView,
 │   │   │                         #   NativeCodeReaderView, NativeCiLogView, NativeCronWebhooksView,
-│   │   │                         #   NativeTerminalView,
+│   │   │                         #   NativeTerminalView, NativeNewSessionSheet,
+│   │   │                         #   NativeMissionControlView, NativeUsageView,
 │   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
@@ -113,10 +115,17 @@ apps/ios/
                                   #   HostColorTagTests, RouteHandoffQRTests,
                                   #   NativePromptQueueStoreTests, OnDeviceSummaryPolicyTests,
                                   #   NativeNotesClientTests, NativeStudyDeckStoreTests,
-                                  #   NativeFileBrowserAndOpsTests, NativeTerminalTests, ...)
+                                  #   NativeFileBrowserAndOpsTests, NativeTerminalTests,
+                                  #   NativeSessionLauncherTests, NativeMissionControlStoreTests,
+                                  #   NativeUsageClientTests, ...)
 ```
 
 ### Key shell behaviors
+
+- **Native SwiftUI Agent Mission Control (Kanban), New Session/Chat Launcher & 120 Hz Usage & Quota Rings (PA-393, `FreeDev` / `FreeRelease` / `PaidRelease`, zero new backend endpoints):**
+  - **Native New Session / New Chat Launcher (`NativeSessionLauncher.swift`, `NativeNewSessionSheet.swift`):** Launchable from `NativeHomeView` toolbar (`+ New Session` / `+ New Chat`), project context menus, and `NativeMissionControlView`. Uses existing authenticated `/api/{workspaces,capabilities,agents,planner/workspaces,planner/models,projects}`, `POST /api/sessions`, `POST /api/planner/chats`, and `POST /api/projects/worktree` endpoints (and `/h/<hostId>/...` on Hub) via `OriginGuard` + `SameOriginRedirectDelegate`. Chooses Host, Workspace/Worktree, Agent (`claude`, `codex`, `gemini`, `agy`, `shell`, or Pocket Agent), Transport (`structured` vs `terminal`), Model, and optional in-memory initial prompt, routing directly into `NativeChatView`, PA-394 `.terminalSession` (`NativeTerminalView`), or `WKWebView`. Strictly enforces `skipPermissions == false` by default with explicit disclosure banners (never quietly enabled).
+  - **120 Hz Agent Mission Control / Kanban (`NativeMissionControlStore.swift`, `NativeMissionControlView.swift`):** Accessible from `NativeHomeView` and the Bottom Dock **Agents** tab in Fast-Path mode (with 1-tap **Full Web** toggle). Buckets standalone and Hub coding sessions & Pocket Agent chats into **Needs You** (pinned at top), **Running** (live elapsed timer + model badge), and **Idle / Recent** columns (segmented/swipeable on iPhone, 3-column board on iPad, with Hub host filter pills). Supports fail-closed inline explicit **Allow / Deny** on approval cards (zero timers, never auto-approving, HTTP `409` → Full View), **Stop** with confirmation dialog, and 1-tap Open / PTY / Diff / Files.
+  - **120 Hz Usage & Quota Rings (`NativeUsageClient.swift`, `NativeUsageView.swift`):** Fetches and aggregates `GET [/h/<hostId>]/api/usage` (cleanly ignoring unknown providers), rendering crisp concentric SwiftUI rings matching `UsageBar.tsx` in `NativeHomeView`'s header card with tap-to-expand detail sheet (`NativeUsageDetailSheet`) showing per-provider windows, live reset countdowns, and spend/token breakdown. All launcher, Mission Control, and usage state is strictly memory-only and wiped immediately on App Lock, logout, server switch, or deletion.
 
 - **Native 120 Hz SwiftUI/CoreText PTY terminal renderer (PA-394, `FreeDev` / `FreeRelease` / `PaidRelease`, zero new backend endpoints):**
   - **Pure-Swift VT100/ANSI Buffer & Direct PTY WebSocket Client (`TerminalBufferEngine.swift`, `NativeTerminalClient.swift`):** Connects directly to existing cookie-authenticated `WS [/h/<hostId>]/api/ws?v=21` (`attach`, `input`, `resize`, `signal`, `detach`, `ping`/`pong` with `afterSeq`+`epoch` replay on `NetworkPathObserver` recovery, `OriginGuard` + `SameOriginRedirectDelegate` + mTLS). Supports VT100/xterm-256color/24-bit truecolor rendering matching `#0b0e13` GitHub Dark, alternate screen buffer (`vim`/`tmux`/`htop`), bracketed paste, write-only OSC 52 clipboard toast + light haptic (refusing `?` reads, never logging payloads), exact `cols × rows` resize negotiation, and a 5,000-line strictly memory-only circular scrollback buffer wiped immediately on dismiss, App Lock, logout, server switch, or deletion.

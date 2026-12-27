@@ -359,6 +359,9 @@ public final class FastPathRouter: ObservableObject {
     @Published public private(set) var isNativeTerminalEnabled: Bool
     @Published public private(set) var activeSurface: FastPathSurface
     @Published public var selectedTarget: FastPathTargetSelection?
+    /// True when the full-width 120 Hz Native Agent Mission Control Kanban board
+    /// is active inside the Native Fast-Path surface (PA-393).
+    @Published public private(set) var isShowingMissionControl: Bool = false
     @Published public private(set) var warmupState: FastPathWebWarmupState = .idle
     @Published public private(set) var isLocked: Bool = false
 
@@ -445,8 +448,24 @@ public final class FastPathRouter: ObservableObject {
             }
         } else {
             selectedTarget = nil
+            isShowingMissionControl = false
             activeSurface = .webView(.fastPathDisabled)
         }
+    }
+
+    /// Opens the full-width native 120 Hz Agent Mission Control Kanban board (PA-393).
+    public func openMissionControl() {
+        guard isFastPathEnabled,
+              AppLockPolicy.allowsMissionControlPresentation(isLocked: isLocked) else {
+            return
+        }
+        activeSurface = .native
+        isShowingMissionControl = true
+    }
+
+    /// Closes Mission Control and returns to the Native Home sidebar/detail view.
+    public func closeMissionControl() {
+        isShowingMissionControl = false
     }
 
     /// Invoked after the first SwiftUI fast-path frame has rendered so `PocketWebViewController`
@@ -467,9 +486,13 @@ public final class FastPathRouter: ObservableObject {
     public func selectNativeTarget(_ target: FastPathTargetSelection?) {
         guard AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked) else {
             selectedTarget = nil
+            isShowingMissionControl = false
             return
         }
         selectedTarget = target
+        if target != nil {
+            isShowingMissionControl = false
+        }
         if isFastPathEnabled {
             activeSurface = .native
         }
@@ -483,6 +506,7 @@ public final class FastPathRouter: ObservableObject {
         if warmupState == .idle {
             warmupState = .warming
         }
+        isShowingMissionControl = false
         activeSurface = .webView(reason)
     }
 
@@ -499,6 +523,7 @@ public final class FastPathRouter: ObservableObject {
     /// so the user signs in via the real `WKWebView` login / passkey flow.
     public func handleUnauthorizedHandoff() {
         selectedTarget = nil
+        isShowingMissionControl = false
         if warmupState == .idle {
             warmupState = .warming
         }
@@ -509,6 +534,7 @@ public final class FastPathRouter: ObservableObject {
     public func handleAuthenticatedChanged(_ authenticated: Bool) {
         if !authenticated {
             selectedTarget = nil
+            isShowingMissionControl = false
             if isFastPathEnabled {
                 activeSurface = .webView(.authRequired)
             }
@@ -524,18 +550,21 @@ public final class FastPathRouter: ObservableObject {
         isLocked = locked
         if locked {
             selectedTarget = nil
+            isShowingMissionControl = false
         }
     }
 
     /// Clears transient in-memory routing state when switching or deleting servers.
     public func handleServerSwitched() {
         selectedTarget = nil
+        isShowingMissionControl = false
         warmupState = .idle
         activeSurface = isFastPathEnabled ? .native : .webView(.fastPathDisabled)
     }
 
     public func handleServerDeleted(remainingEmpty: Bool) {
         selectedTarget = nil
+        isShowingMissionControl = false
         warmupState = .idle
         if remainingEmpty || !isFastPathEnabled {
             activeSurface = .webView(.fastPathDisabled)

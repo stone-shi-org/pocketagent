@@ -56,6 +56,15 @@ public struct RootShellView: View {
     @StateObject private var nativeTerminalStore = NativeTerminalStore(
         service: NativeTerminalClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var sessionLauncherStore = NativeSessionLauncherStore(
+        service: NativeSessionLauncherClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var missionControlStore = NativeMissionControlStore(
+        service: NativeMissionControlClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var usageStore = NativeUsageStore(
+        service: NativeUsageClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -94,6 +103,13 @@ public struct RootShellView: View {
         let hostID: String?
     }
 
+    private struct NewSessionSheetRequest: Identifiable, Equatable {
+        let id = UUID()
+        let kind: NativeSessionLaunchKind
+        let hostID: String?
+        let prefillCwd: String?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -110,6 +126,8 @@ public struct RootShellView: View {
         case routeHandoffQR(RouteHandoffQRRequest)
         case onDeviceSummary
         case flashcardStudy(FlashcardStudyRequest)
+        case newSession(NewSessionSheetRequest)
+        case usageDetail
     }
 
     @State private var showingSwitcher = false
@@ -131,6 +149,8 @@ public struct RootShellView: View {
     @State private var activeRouteHandoffQR: RouteHandoffQRRequest?
     @State private var showingOnDeviceSummary = false
     @State private var activeFlashcardStudyRequest: FlashcardStudyRequest?
+    @State private var activeNewSessionRequest: NewSessionSheetRequest?
+    @State private var showingUsageDetail = false
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -399,6 +419,39 @@ public struct RootShellView: View {
         )
     }
 
+    private var newSessionSheetBinding: Binding<NewSessionSheetRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsSessionLauncherPresentation(isLocked: appLock.isLocked)
+                    ? activeNewSessionRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsSessionLauncherPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeNewSessionRequest = nil
+                    sessionLauncherStore.clearAll()
+                } else {
+                    activeNewSessionRequest = newValue
+                }
+            }
+        )
+    }
+
+    private var usageDetailBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingUsageDetail && AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked)
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked) || !newValue {
+                    showingUsageDetail = false
+                } else {
+                    showingUsageDetail = true
+                }
+            }
+        )
+    }
+
     private var showReturnToNativeHomeBar: Bool {
         !isShowingNativeFastPath
             && !appLock.isLocked
@@ -509,6 +562,9 @@ public struct RootShellView: View {
                                         ciLogStore.setAuthenticated(authenticated)
                                         opsConsoleStore.setAuthenticated(authenticated)
                                         nativeTerminalStore.setAuthenticated(authenticated)
+                                        sessionLauncherStore.setAuthenticated(authenticated)
+                                        missionControlStore.setAuthenticated(authenticated)
+                                        usageStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -522,14 +578,20 @@ public struct RootShellView: View {
                                             activeRouteHandoffQR = nil
                                             showingOnDeviceSummary = false
                                             activeFlashcardStudyRequest = nil
+                                            activeNewSessionRequest = nil
+                                            showingUsageDetail = false
                                             diffViewerStore.clearAll()
                                             fileBrowserStore.clearAll()
                                             ciLogStore.clearAll()
                                             opsConsoleStore.clearAll()
+                                            sessionLauncherStore.clearAll()
+                                            missionControlStore.clearAll()
+                                            usageStore.clearAll()
                                         } else if fastPathRouter.shouldShowNativeSurface {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
                                                 await nativeHomeStore.refresh(for: activeProfile)
+                                                await usageStore.refresh(for: activeProfile, knownHosts: nativeHomeStore.hosts, silent: true)
                                             }
                                         }
                                     },
@@ -658,6 +720,8 @@ public struct RootShellView: View {
                             chatStore: nativeChatStore,
                             notesStore: nativeNotesStore,
                             terminalStore: nativeTerminalStore,
+                            missionControlStore: missionControlStore,
+                            usageStore: usageStore,
                             macroStore: terminalMacroStore,
                             profile: activeProfile,
                             isMultiWindowSupported: isMultiWindowSupported,
@@ -679,6 +743,16 @@ public struct RootShellView: View {
                             },
                             onOpenOpsConsole: { tab, hostID in
                                 openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
+                            },
+                            onOpenNewSession: { kind, hostID, prefillCwd in
+                                openNewSessionLauncherIfUnlocked(
+                                    kind: kind,
+                                    hostID: hostID,
+                                    prefillCwd: prefillCwd
+                                )
+                            },
+                            onOpenUsageDetail: {
+                                openUsageDetailIfUnlocked()
                             },
                             onOpenMacroEditor: {
                                 openMacroEditorIfUnlocked()
@@ -1315,6 +1389,56 @@ public struct RootShellView: View {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: newSessionSheetBinding, onDismiss: {
+            sessionLauncherStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { launchReq in
+            if let profile = activeProfile {
+                NativeNewSessionSheet(
+                    store: sessionLauncherStore,
+                    appLock: appLock,
+                    profile: profile,
+                    initialKind: launchReq.kind,
+                    initialHostID: launchReq.hostID,
+                    prefillCwd: launchReq.prefillCwd,
+                    knownHosts: nativeHomeStore.hosts,
+                    onCreated: { result in
+                        handleSessionLaunchCreated(result, profile: profile)
+                    },
+                    onOpenWebCompose: { composeRoute in
+                        handoffFromFastPathToWebView(
+                            hashRoute: composeRoute,
+                            reason: .compose,
+                            profile: profile
+                        )
+                    },
+                    onDismiss: {
+                        activeNewSessionRequest = nil
+                        sessionLauncherStore.clearAll()
+                    }
+                )
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: usageDetailBinding, onDismiss: {
+            promotePendingNextSheetIfAllowed()
+        }) {
+            if let profile = activeProfile {
+                NativeUsageDetailSheet(
+                    usageStore: usageStore,
+                    appLock: appLock,
+                    profile: profile,
+                    knownHosts: nativeHomeStore.hosts,
+                    observedSessionSpend: nativeChatStore.observedSpendSummary,
+                    onDismiss: {
+                        showingUsageDetail = false
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
         .onOpenURL { url in
             handleDeepLink(url)
         }
@@ -1356,6 +1480,9 @@ public struct RootShellView: View {
             ciLogStore.setLocked(newLocked)
             opsConsoleStore.setLocked(newLocked)
             nativeTerminalStore.setLocked(newLocked)
+            sessionLauncherStore.setLocked(newLocked)
+            missionControlStore.setLocked(newLocked)
+            usageStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1390,6 +1517,7 @@ public struct RootShellView: View {
                             await meetingRecorder.uploadAllPending(for: profile, isLocked: appLock.isLocked)
                             if fastPathRouter.shouldShowNativeSurface {
                                 await nativeHomeStore.refresh(for: profile)
+                                await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
                             }
                         }
                     }
@@ -1410,9 +1538,13 @@ public struct RootShellView: View {
                 nativeChatStore.clearAll()
                 nativeNotesStore.clearAll()
                 nativeTerminalStore.disconnectAndWipe()
+                sessionLauncherStore.clearAll()
+                missionControlStore.clearAll()
+                usageStore.clearAll()
             } else if let profile = activeProfile, !appLock.isLocked {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
+                    await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
                 }
             }
         }
@@ -1440,6 +1572,9 @@ public struct RootShellView: View {
                 ciLogStore.handleServerSwitched()
                 opsConsoleStore.handleServerSwitched()
                 nativeTerminalStore.handleServerSwitched()
+                sessionLauncherStore.handleServerSwitched()
+                missionControlStore.handleServerSwitched()
+                usageStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1487,6 +1622,9 @@ public struct RootShellView: View {
                 ciLogStore.handleServerDeleted()
                 opsConsoleStore.handleServerDeleted()
                 nativeTerminalStore.handleServerDeleted()
+                sessionLauncherStore.handleServerDeleted()
+                missionControlStore.handleServerDeleted()
+                usageStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -1610,6 +1748,9 @@ public struct RootShellView: View {
             nativeNotesStore.setLocked(appLock.isLocked)
             studyDeckStore.setLocked(appLock.isLocked)
             nativeTerminalStore.setLocked(appLock.isLocked)
+            sessionLauncherStore.setLocked(appLock.isLocked)
+            missionControlStore.setLocked(appLock.isLocked)
+            usageStore.setLocked(appLock.isLocked)
             nativeHomeStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
@@ -1620,6 +1761,17 @@ public struct RootShellView: View {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             nativeTerminalStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            sessionLauncherStore.onUnauthorized = {
+                activeNewSessionRequest = nil
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            missionControlStore.onUnauthorized = {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
+            usageStore.onUnauthorized = {
+                showingUsageDetail = false
                 fastPathRouter.handleUnauthorizedHandoff()
             }
             studyDeckStore.onUnauthorized = {
@@ -1818,6 +1970,12 @@ public struct RootShellView: View {
                         state: chromeStore.dock,
                         isDarkSurface: isDarkSurfaceActive,
                         onSelectTab: { tab in
+                            if tab == .agents,
+                               fastPathRouter.isFastPathEnabled,
+                               AppLockPolicy.allowsMissionControlPresentation(isLocked: appLock.isLocked) {
+                                fastPathRouter.openMissionControl()
+                                return
+                            }
                             if tab == .notes,
                                fastPathRouter.isFastPathEnabled,
                                AppLockPolicy.allowsNativeNotesPresentation(isLocked: appLock.isLocked),
@@ -1971,6 +2129,8 @@ public struct RootShellView: View {
             || activeRouteHandoffQR != nil
             || showingOnDeviceSummary
             || activeFlashcardStudyRequest != nil
+            || activeNewSessionRequest != nil
+            || showingUsageDetail
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -1999,11 +2159,14 @@ public struct RootShellView: View {
         activeRouteHandoffQR = nil
         showingOnDeviceSummary = false
         activeFlashcardStudyRequest = nil
+        activeNewSessionRequest = nil
+        showingUsageDetail = false
         diffViewerStore.clearAll()
         fileBrowserStore.clearAll()
         ciLogStore.clearAll()
         opsConsoleStore.clearAll()
         studyDeckStore.clearAll()
+        sessionLauncherStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -2056,6 +2219,10 @@ public struct RootShellView: View {
         case .onDeviceSummary where showingOnDeviceSummary:
             return
         case .flashcardStudy(let req) where activeFlashcardStudyRequest?.vaultID == req.vaultID && activeFlashcardStudyRequest?.focusPath == req.focusPath:
+            return
+        case .newSession(let req) where activeNewSessionRequest?.kind == req.kind && activeNewSessionRequest?.prefillCwd == req.prefillCwd:
+            return
+        case .usageDetail where showingUsageDetail:
             return
         default:
             break
@@ -2145,6 +2312,70 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             activeFlashcardStudyRequest = req
+        case .newSession(let req):
+            guard AppLockPolicy.allowsSessionLauncherPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeNewSessionRequest = req
+        case .usageDetail:
+            guard AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            showingUsageDetail = true
+        }
+    }
+
+    private func openNewSessionLauncherIfUnlocked(
+        kind: NativeSessionLaunchKind,
+        hostID: String?,
+        prefillCwd: String?
+    ) {
+        guard AppLockPolicy.allowsSessionLauncherPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.newSession(NewSessionSheetRequest(
+            kind: kind,
+            hostID: hostID,
+            prefillCwd: prefillCwd
+        )))
+    }
+
+    private func openUsageDetailIfUnlocked() {
+        guard AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.usageDetail)
+    }
+
+    private func handleSessionLaunchCreated(
+        _ result: NativeSessionLaunchResult,
+        profile: ServerProfile
+    ) {
+        activeNewSessionRequest = nil
+        sessionLauncherStore.clearAll()
+
+        let dest = result.destination(useNativeTerminal: fastPathRouter.shouldUseNativeTerminal)
+        switch dest {
+        case .nativeChat(let target, let initialPrompt):
+            if let initialPrompt, !initialPrompt.isEmpty {
+                nativeChatStore.queueInitialPromptForLaunch(
+                    initialPrompt,
+                    profileID: profile.id,
+                    targetID: target.id
+                )
+            }
+            fastPathRouter.selectNativeTarget(target)
+        case .nativeTerminal(let target):
+            fastPathRouter.selectNativeTarget(target)
+        case .webView(let hashRoute, let reason):
+            handoffFromFastPathToWebView(
+                hashRoute: hashRoute,
+                reason: reason,
+                profile: profile
+            )
+        }
+
+        Task { @MainActor in
+            await nativeHomeStore.refresh(for: profile)
+            if fastPathRouter.isShowingMissionControl {
+                await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+            }
         }
     }
 
@@ -2752,6 +2983,12 @@ public struct RootShellView: View {
             guard let profile = activeProfile else { return }
             if action == .voiceMode {
                 openVoiceModeOverlay(for: profile, hostID: hostID, triggerWebStart: true)
+                return
+            }
+            if action == .openAgents,
+               fastPathRouter.isFastPathEnabled,
+               AppLockPolicy.allowsMissionControlPresentation(isLocked: appLock.isLocked) {
+                fastPathRouter.openMissionControl()
                 return
             }
             let context = deepLinkContext(for: profile)
