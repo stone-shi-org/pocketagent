@@ -153,6 +153,7 @@ class DesktopWindowPolicyTest {
             supportsMultiWindow = true,
             isBubblesEnabled = true,
             isSidebarCollapsed = false,
+            hasDiffTarget = true,
         )
         val actionKinds = actions.map { it.action }
         assertTrue(DesktopHeaderAction.TOGGLE_SIDEBAR in actionKinds)
@@ -163,6 +164,21 @@ class DesktopWindowPolicyTest {
         assertTrue(DesktopHeaderAction.NEW_WINDOW in actionKinds)
         assertTrue(DesktopHeaderAction.PIN_BUBBLE in actionKinds)
         assertTrue(actions.all { it.tooltip.isNotBlank() })
+        assertTrue(actions.first { it.action == DesktopHeaderAction.DIFF }.enabled)
+
+        // Without an open session/chat target, Diff header button is disabled with explanatory tooltip
+        val actionsWithoutDiffTarget = DesktopChromePolicy.headerActions(
+            chromeMode = DesktopChromeMode.DESKTOP_FULL,
+            isLocked = false,
+            hasActiveServer = true,
+            supportsMultiWindow = true,
+            isBubblesEnabled = true,
+            isSidebarCollapsed = false,
+            hasDiffTarget = false,
+        )
+        val disabledDiff = actionsWithoutDiffTarget.first { it.action == DesktopHeaderAction.DIFF }
+        assertFalse(disabledDiff.enabled)
+        assertTrue(disabledDiff.tooltip.contains("session or chat", ignoreCase = true))
 
         // App Lock removes all header actions and right-click context menus
         assertTrue(

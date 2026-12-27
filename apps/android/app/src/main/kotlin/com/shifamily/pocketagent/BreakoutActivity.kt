@@ -796,11 +796,16 @@ private fun BreakoutShellScreen(
                         chromeStore.setAuthenticated(message.authenticated)
                         app.spokenCueService.setAuthenticated(message.authenticated)
                         windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
+                        app.bubbleNotificationManager.onAuthenticatedChanged(
+                            authenticated = message.authenticated,
+                            profile = profile,
+                        )
                         if (message.authenticated) {
                             app.appSearchIndexManager.handleLogin(profile, isLocked = app.appLockManager.isLocked)
                             app.commandPaletteStore.handleLogin(profile)
                             app.offlineNotesCoordinator.handleLogin(profile, isLocked = app.appLockManager.isLocked)
                         } else {
+                            app.desktopWindowRegistry.detachWindowsOnLogout(profile.id)
                             app.appLockManager.clearExpectedExternalActivityLease()
                             toastPresenter.dismiss()
                             webControllerRef?.clearPendingNetworkChange()
@@ -1486,6 +1491,12 @@ private fun BreakoutShellScreen(
                     isBreakout -> "Breakout"
                     else -> "Window"
                 }
+                val headerDiffTarget = remember(shellState.currentUrl, targetUrl, profile.origin) {
+                    val currentHash = (shellState.currentUrl ?: targetUrl).let {
+                        DeepLinkRouter.extractHashRoute(it, allowedOrigin = profile.origin)
+                    }
+                    SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
+                }
                 DesktopWindowHeaderBar(
                     chromeMode = desktopChromeMode,
                     serverName = profile.name,
@@ -1499,6 +1510,7 @@ private fun BreakoutShellScreen(
                     isBubblesEnabled = bubbleState.isEnabled,
                     isSidebarCollapsed = true,
                     isSecondaryWindow = true,
+                    hasDiffTarget = headerDiffTarget != null,
                     onQuickCapture = {
                         val captureIntent = Intent(
                             Intent.ACTION_VIEW,
@@ -1515,22 +1527,21 @@ private fun BreakoutShellScreen(
                         }
                     },
                     onOpenDiff = {
-                        if (!app.appLockManager.isLocked) {
-                            val currentHash = (shellState.currentUrl ?: targetUrl).let {
+                        if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = app.appLockManager.isLocked)) {
+                            val currentHash = (webControllerRef?.currentLiveUrl ?: shellState.currentUrl ?: targetUrl).let {
                                 DeepLinkRouter.extractHashRoute(it, allowedOrigin = profile.origin)
                             }
                             val sessionDiffReq = SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
                             if (sessionDiffReq != null) {
                                 activeDiffViewerRequest = sessionDiffReq
                             } else {
-                                val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
-                                val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
-                                val dispatched = webControllerRef?.dispatchNavigateEvent(route = diffHash) == true
-                                if (!dispatched) {
-                                    DeepLinkRouter.buildUrl(profile.urlString, diffHash)?.let {
-                                        webControllerRef?.loadSameOriginUrl(it)
-                                    }
-                                }
+                                toastPresenter.show(
+                                    NativeToastPayload(
+                                        NativeToastKind.INFO,
+                                        "Open a session or chat to view diff",
+                                    ),
+                                    isLocked = app.appLockManager.isLocked,
+                                )
                             }
                         }
                     },

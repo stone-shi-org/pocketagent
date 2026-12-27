@@ -298,6 +298,26 @@ object BubbleMetadataSanitizer {
  * - Strictly bound to the active server (`serverId` + `origin`) and live pending approval set.
  */
 object BubbleApprovalPolicy {
+    /**
+     * Returns `true` strictly when the event/request's `(targetServerId, targetOriginSerialized)`
+     * matches the currently active server's `(activeServerId, activeOriginSerialized)`.
+     *
+     * Used fail-closed before mutating bubble state or posting system bubbles so a push
+     * or secondary-window event from a non-active server can never wipe or hijack the active
+     * server's pending approvals or pinned chat.
+     */
+    fun isForActiveServer(
+        targetServerId: String?,
+        targetOriginSerialized: String?,
+        activeServerId: String?,
+        activeOriginSerialized: String?,
+    ): Boolean = !targetServerId.isNullOrBlank() &&
+        !activeServerId.isNullOrBlank() &&
+        !targetOriginSerialized.isNullOrBlank() &&
+        !activeOriginSerialized.isNullOrBlank() &&
+        targetServerId == activeServerId &&
+        targetOriginSerialized == activeOriginSerialized
+
     fun evaluateDecision(
         decision: BubbleApprovalDecision,
         isEnabled: Boolean,
@@ -322,15 +342,12 @@ object BubbleApprovalPolicy {
         }
         if (!isAuthenticated) return BubbleApprovalGateResult.DENIED_SIGNED_OUT
         if (!explicitUserAction) return BubbleApprovalGateResult.DENIED_NOT_EXPLICIT
-        if (targetServerId.isNullOrBlank() ||
-            activeServerId.isNullOrBlank() ||
-            targetServerId != activeServerId
-        ) {
-            return BubbleApprovalGateResult.DENIED_SERVER_MISMATCH
-        }
-        if (targetOriginSerialized.isNullOrBlank() ||
-            activeOriginSerialized.isNullOrBlank() ||
-            targetOriginSerialized != activeOriginSerialized
+        if (!isForActiveServer(
+                targetServerId = targetServerId,
+                targetOriginSerialized = targetOriginSerialized,
+                activeServerId = activeServerId,
+                activeOriginSerialized = activeOriginSerialized,
+            )
         ) {
             return BubbleApprovalGateResult.DENIED_SERVER_MISMATCH
         }
@@ -446,6 +463,15 @@ data class BubbleStateMachine(
         )
     }
 
+    /** True when `(serverId, originSerialized)` strictly matches this state machine's active server. */
+    fun matchesActiveServer(serverId: String?, originSerialized: String?): Boolean =
+        BubbleApprovalPolicy.isForActiveServer(
+            targetServerId = serverId,
+            targetOriginSerialized = originSerialized,
+            activeServerId = activeServerId,
+            activeOriginSerialized = activeOriginSerialized,
+        )
+
     fun withAuthenticated(authenticated: Boolean): BubbleStateMachine = if (!authenticated) {
         copy(
             isAuthenticated = false,
@@ -459,6 +485,22 @@ data class BubbleStateMachine(
             isAuthenticated = true,
             lastDismissReason = null,
         )
+    }
+
+    /**
+     * Scopes authentication transitions (login/logout from primary or breakout windows)
+     * strictly to the active server so a non-active window cannot sign out or alter
+     * the active server's bubbles.
+     */
+    fun withAuthenticatedForServer(
+        authenticated: Boolean,
+        sourceServerId: String?,
+        sourceOriginSerialized: String?,
+    ): BubbleStateMachine {
+        if (!matchesActiveServer(sourceServerId, sourceOriginSerialized)) {
+            return this
+        }
+        return withAuthenticated(authenticated)
     }
 
     fun withActiveServer(serverId: String?, originSerialized: String?): BubbleStateMachine {
@@ -495,8 +537,16 @@ data class BubbleStateMachine(
         )
     }
 
-    fun onUrgentApprovalReceived(item: AttentionApprovalItem): BubbleStateMachine {
-        if (!isEnabled || isLocked || !isAuthenticated || activeServerId == null) {
+    fun onUrgentApprovalReceived(
+        item: AttentionApprovalItem,
+        sourceServerId: String? = activeServerId,
+        sourceOriginSerialized: String? = activeOriginSerialized,
+    ): BubbleStateMachine {
+        if (!isEnabled ||
+            isLocked ||
+            !isAuthenticated ||
+            !matchesActiveServer(sourceServerId, sourceOriginSerialized)
+        ) {
             return this
         }
         val deduped = pendingApprovals.filterNot {

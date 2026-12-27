@@ -2459,6 +2459,12 @@ fun RootShellScreen(
                         !isTabletopSplitActive &&
                         !fastPathState.shouldShowNativeSurface
                     ) {
+                        val headerDiffTarget = remember(shellState.currentUrl, activeProfile.origin) {
+                            val currentHash = shellState.currentUrl?.let {
+                                DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
+                            }
+                            SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
+                        }
                         DesktopWindowHeaderBar(
                             chromeMode = desktopChromeMode,
                             serverName = activeProfile.name,
@@ -2471,6 +2477,7 @@ fun RootShellScreen(
                             isBubblesEnabled = bubbleState.isEnabled,
                             isSidebarCollapsed = desktopSidebarCollapsed,
                             isSecondaryWindow = false,
+                            hasDiffTarget = headerDiffTarget != null,
                             onToggleSidebar = {
                                 didUserToggleSidebar = true
                                 desktopSidebarCollapsed = !desktopSidebarCollapsed
@@ -2486,20 +2493,20 @@ fun RootShellScreen(
                                 }
                             },
                             onOpenDiff = {
-                                if (!appLockManager.isLocked) {
-                                    val currentHash = shellState.currentUrl?.let {
+                                if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = appLockManager.isLocked)) {
+                                    val currentHash = (webControllerRef?.currentLiveUrl ?: shellState.currentUrl)?.let {
                                         DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
                                     }
                                     val sessionDiffReq = SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
                                     if (sessionDiffReq != null) {
                                         activeDiffViewerRequest = sessionDiffReq
                                     } else {
-                                        val isHub = chromeStore.dock.nav.isHub || activeProfile.kind == ServerKind.HUB
-                                        val diffHash = if (isHub) "#/hub/agents?panel=diff" else "#/agents?panel=diff"
-                                        dispatchResolvedRoute(
-                                            hashRoute = diffHash,
-                                            action = null,
-                                            prefersAdjacentWindow = false,
+                                        toastPresenter.show(
+                                            NativeToastPayload(
+                                                NativeToastKind.INFO,
+                                                "Open a session or chat to view diff",
+                                            ),
+                                            isLocked = appLockManager.isLocked,
                                         )
                                     }
                                 }

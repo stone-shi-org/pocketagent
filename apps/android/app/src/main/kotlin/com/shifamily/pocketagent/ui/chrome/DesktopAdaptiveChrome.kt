@@ -226,6 +226,7 @@ fun DesktopWindowHeaderBar(
     isBubblesEnabled: Boolean,
     isSidebarCollapsed: Boolean,
     isSecondaryWindow: Boolean = false,
+    hasDiffTarget: Boolean = true,
     onToggleSidebar: () -> Unit = {},
     onOpenServerSwitcher: () -> Unit = {},
     onQuickCapture: () -> Unit = {},
@@ -246,6 +247,7 @@ fun DesktopWindowHeaderBar(
         isBubblesEnabled,
         isSidebarCollapsed,
         isSecondaryWindow,
+        hasDiffTarget,
     ) {
         DesktopChromePolicy.headerActions(
             chromeMode = chromeMode,
@@ -255,6 +257,7 @@ fun DesktopWindowHeaderBar(
             isBubblesEnabled = isBubblesEnabled,
             isSidebarCollapsed = isSidebarCollapsed,
             isSecondaryWindow = isSecondaryWindow,
+            hasDiffTarget = hasDiffTarget,
         )
     }
     if (actions.isEmpty()) return
@@ -479,14 +482,15 @@ fun DesktopWindowHeaderBar(
                         }
 
                         DesktopHeaderAction.DIFF -> {
+                            val diffEnabled = !isLocked && spec.enabled
                             DesktopHeaderIconButton(
                                 icon = Icons.Rounded.Difference,
                                 contentDesc = spec.label,
                                 tooltip = spec.tooltip,
                                 shortcutHint = spec.shortcutHint,
-                                tint = fgColor,
+                                tint = if (diffEnabled) fgColor else subFgColor.copy(alpha = 0.45f),
                                 isDarkSurface = isDarkSurface,
-                                enabled = !isLocked,
+                                enabled = diffEnabled,
                                 testTag = "desktop.header.diff",
                                 onClick = {
                                     onHaptic(NativeHapticStyle.LIGHT)

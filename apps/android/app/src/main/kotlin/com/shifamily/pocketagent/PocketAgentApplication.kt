@@ -12,6 +12,7 @@ import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.AttentionApprovalItem
 import com.shifamily.pocketagent.core.AttentionInboxClient
 import com.shifamily.pocketagent.core.AttentionInboxStore
+import com.shifamily.pocketagent.core.BubbleApprovalPolicy
 import com.shifamily.pocketagent.core.ClientIdentityStore
 import com.shifamily.pocketagent.core.DesktopWindowRegistry
 import com.shifamily.pocketagent.core.DiffViewerStore
@@ -312,24 +313,36 @@ class PocketAgentApplication : Application() {
             onLiveActivitySignal = { widgetCoordinator.onLiveActivitySignal() },
             onSpokenCue = { request -> spokenCueService.announce(request) },
             onUrgentApprovalBubble = { sanitized, matchedProfile ->
-                val approvalItem = AttentionApprovalItem(
-                    approvalId = sanitized.routing.approvalId,
-                    sessionId = sanitized.routing.sessionId ?: "session",
-                    hostId = sanitized.routing.hostId,
-                    hostLabel = matchedProfile?.name,
-                    agentKind = if (sanitized.routing.sessionId?.startsWith("planner") == true) {
-                        NativeApprovalAgentKind.POCKET
-                    } else {
-                        NativeApprovalAgentKind.CODING
-                    },
-                    title = "Approval needed",
-                    route = sanitized.hashRoute,
-                )
-                bubbleNotificationManager.postApprovalBubble(
-                    item = approvalItem,
-                    profile = matchedProfile ?: serverStore.activeProfile,
-                    autoExpand = false,
-                )
+                val activeProfile = serverStore.activeProfile
+                val activeOrigin = activeProfile?.origin?.serialized
+                val matchesActive = matchedProfile != null &&
+                    BubbleApprovalPolicy.isForActiveServer(
+                        targetServerId = matchedProfile.id,
+                        targetOriginSerialized = matchedProfile.origin?.serialized,
+                        activeServerId = activeProfile?.id,
+                        activeOriginSerialized = activeOrigin,
+                    ) &&
+                    sanitized.originSerialized == activeOrigin
+                if (matchesActive) {
+                    val approvalItem = AttentionApprovalItem(
+                        approvalId = sanitized.routing.approvalId,
+                        sessionId = sanitized.routing.sessionId ?: "session",
+                        hostId = sanitized.routing.hostId,
+                        hostLabel = matchedProfile.name,
+                        agentKind = if (sanitized.routing.sessionId?.startsWith("planner") == true) {
+                            NativeApprovalAgentKind.POCKET
+                        } else {
+                            NativeApprovalAgentKind.CODING
+                        },
+                        title = "Approval needed",
+                        route = sanitized.hashRoute,
+                    )
+                    bubbleNotificationManager.postApprovalBubble(
+                        item = approvalItem,
+                        profile = matchedProfile,
+                        autoExpand = false,
+                    )
+                }
             },
         )
         watchDataLayerBridge = WatchDataLayerBridge(

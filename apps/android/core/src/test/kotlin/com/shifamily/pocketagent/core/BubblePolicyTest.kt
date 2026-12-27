@@ -415,4 +415,97 @@ class BubblePolicyTest {
         assertNull(disabled.pinnedChat)
         assertEquals(BubbleDismissReason.TOGGLE_DISABLED, disabled.lastDismissReason)
     }
+
+    @Test
+    fun nonActiveServerPushAndAuthChangesDoNotHijackOrWipeActiveBubbleState() {
+        assertTrue(
+            BubbleApprovalPolicy.isForActiveServer(
+                targetServerId = "srv-1",
+                targetOriginSerialized = originA.allowedOrigin.serialized,
+                activeServerId = "srv-1",
+                activeOriginSerialized = originA.allowedOrigin.serialized,
+            ),
+        )
+        assertFalse(
+            BubbleApprovalPolicy.isForActiveServer(
+                targetServerId = "srv-2",
+                targetOriginSerialized = originB.allowedOrigin.serialized,
+                activeServerId = "srv-1",
+                activeOriginSerialized = originA.allowedOrigin.serialized,
+            ),
+        )
+        assertFalse(
+            BubbleApprovalPolicy.isForActiveServer(
+                targetServerId = "srv-1",
+                targetOriginSerialized = originB.allowedOrigin.serialized,
+                activeServerId = "srv-1",
+                activeOriginSerialized = originA.allowedOrigin.serialized,
+            ),
+        )
+        assertFalse(
+            BubbleApprovalPolicy.isForActiveServer(
+                targetServerId = "srv-1",
+                targetOriginSerialized = originA.allowedOrigin.serialized,
+                activeServerId = null,
+                activeOriginSerialized = null,
+            ),
+        )
+
+        val activePinned = BubblePinnedChatTarget(
+            serverId = "srv-1",
+            originSerialized = originA.allowedOrigin.serialized,
+            hashRoute = "#/planner/chat-active",
+            label = "Active Chat",
+        )
+        val activeState = BubbleStateMachine()
+            .withEnabled(true)
+            .withAuthenticated(true)
+            .withActiveServer("srv-1", originA.allowedOrigin.serialized)
+            .onUrgentApprovalReceived(sampleApproval("apr_active"))
+            .onPinPocketAgentChat(activePinned)
+
+        // Incoming push approval from non-active Server B MUST NOT wipe or take over Server A
+        val afterOtherServerPush = activeState.onUrgentApprovalReceived(
+            item = sampleApproval("apr_other", sessionId = "sess_other"),
+            sourceServerId = "srv-2",
+            sourceOriginSerialized = originB.allowedOrigin.serialized,
+        )
+        assertEquals(activeState, afterOtherServerPush)
+        assertEquals("srv-1", afterOtherServerPush.activeServerId)
+        assertEquals(originA.allowedOrigin.serialized, afterOtherServerPush.activeOriginSerialized)
+        assertEquals(listOf("apr_active"), afterOtherServerPush.pendingApprovals.map { it.approvalId })
+        assertEquals(activePinned, afterOtherServerPush.pinnedChat)
+        assertEquals(BubbleKind.POCKET_AGENT_CHAT, afterOtherServerPush.activeKind)
+
+        // Incoming push approval with matching ID but different origin MUST ALSO be ignored
+        val afterOriginMismatchPush = activeState.onUrgentApprovalReceived(
+            item = sampleApproval("apr_spoof"),
+            sourceServerId = "srv-1",
+            sourceOriginSerialized = originB.allowedOrigin.serialized,
+        )
+        assertEquals(activeState, afterOriginMismatchPush)
+
+        // Logout from a non-active breakout window (Server B) MUST NOT sign out Server A's bubbles
+        val afterOtherLogout = activeState.withAuthenticatedForServer(
+            authenticated = false,
+            sourceServerId = "srv-2",
+            sourceOriginSerialized = originB.allowedOrigin.serialized,
+        )
+        assertEquals(activeState, afterOtherLogout)
+        assertTrue(afterOtherLogout.isAuthenticated)
+        assertFalse(afterOtherLogout.shouldDismissSystemBubbles)
+
+        // Logout from the active server (e.g. from a breakout window on Server A) MUST wipe & sign out bubbles
+        val afterActiveLogout = activeState.withAuthenticatedForServer(
+            authenticated = false,
+            sourceServerId = "srv-1",
+            sourceOriginSerialized = originA.allowedOrigin.serialized,
+        )
+        assertFalse(afterActiveLogout.isAuthenticated)
+        assertTrue(afterActiveLogout.shouldDismissSystemBubbles)
+        assertEquals(BubbleSurfaceMode.SIGNED_OUT, afterActiveLogout.effectiveSurfaceMode)
+        assertTrue(afterActiveLogout.pendingApprovals.isEmpty())
+        assertNull(afterActiveLogout.pinnedChat)
+        assertEquals(BubbleDismissReason.LOGGED_OUT, afterActiveLogout.lastDismissReason)
+    }
 }

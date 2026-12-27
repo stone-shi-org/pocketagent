@@ -135,14 +135,36 @@ class BubbleNotificationManager(
     }
 
     fun onAuthenticatedChanged(authenticated: Boolean, profile: ServerProfile?) {
+        val currentActive = serverStore.activeProfile
+        val currentActiveOrigin = currentActive?.origin?.serialized
+        if (profile != null &&
+            !BubbleApprovalPolicy.isForActiveServer(
+                targetServerId = profile.id,
+                targetOriginSerialized = profile.origin?.serialized,
+                activeServerId = currentActive?.id,
+                activeOriginSerialized = currentActiveOrigin,
+            )
+        ) {
+            return
+        }
         val next = synchronized(stateLock) {
             var updated = _state.value
-            if (profile != null &&
-                (profile.id != updated.activeServerId || profile.origin?.serialized != updated.activeOriginSerialized)
+            if (currentActive != null &&
+                currentActiveOrigin != null &&
+                (updated.activeServerId != currentActive.id ||
+                    updated.activeOriginSerialized != currentActiveOrigin)
             ) {
-                updated = updated.withActiveServer(profile.id, profile.origin?.serialized)
+                updated = updated.withActiveServer(currentActive.id, currentActiveOrigin)
             }
-            updated = updated.withAuthenticated(authenticated)
+            updated = if (currentActive != null && currentActiveOrigin != null) {
+                updated.withAuthenticatedForServer(
+                    authenticated = authenticated,
+                    sourceServerId = currentActive.id,
+                    sourceOriginSerialized = currentActiveOrigin,
+                )
+            } else {
+                updated.withAuthenticated(authenticated)
+            }
             _state.value = updated
             updated
         }
@@ -182,32 +204,57 @@ class BubbleNotificationManager(
 
     /**
      * Pops an urgent pending approval into a Floating Notification Bubble (strictly generic metadata,
-     * gated by opt-in toggle, App Lock, and authentication).
+     * gated by opt-in toggle, App Lock, authentication, and strict active-server matching).
+     *
+     * Never mutates bubble state or posts a bubble when [profile] does not match the currently
+     * active server in [serverStore].
      */
     fun postApprovalBubble(
         item: AttentionApprovalItem,
         profile: ServerProfile? = serverStore.activeProfile,
         autoExpand: Boolean = false,
     ): Boolean {
-        val active = profile ?: return false
-        val originGuard = OriginGuard.fromUrlString(active.urlString) ?: return false
+        val currentActive = serverStore.activeProfile ?: return false
+        val currentActiveOrigin = currentActive.origin?.serialized ?: return false
+        val target = profile ?: currentActive
+        val originGuard = OriginGuard.fromUrlString(target.urlString) ?: return false
 
-        val snapshot = synchronized(stateLock) {
+        if (!BubbleApprovalPolicy.isForActiveServer(
+                targetServerId = target.id,
+                targetOriginSerialized = originGuard.allowedOrigin.serialized,
+                activeServerId = currentActive.id,
+                activeOriginSerialized = currentActiveOrigin,
+            )
+        ) {
+            return false
+        }
+
+        val acceptedSnapshot = synchronized(stateLock) {
             var cur = _state.value
-            if (cur.activeServerId != active.id || cur.activeOriginSerialized != originGuard.allowedOrigin.serialized) {
-                cur = cur.withActiveServer(active.id, originGuard.allowedOrigin.serialized)
+            if (cur.activeServerId == null && cur.activeOriginSerialized == null) {
+                cur = cur.withActiveServer(currentActive.id, currentActiveOrigin)
             }
-            cur = cur.onUrgentApprovalReceived(item)
-            _state.value = cur
-            cur
+            if (!cur.matchesActiveServer(target.id, originGuard.allowedOrigin.serialized)) {
+                return false
+            }
+            val updated = cur.onUrgentApprovalReceived(
+                item = item,
+                sourceServerId = target.id,
+                sourceOriginSerialized = originGuard.allowedOrigin.serialized,
+            )
+            if (updated === cur) {
+                return false
+            }
+            _state.value = updated
+            updated
         }
 
         val metadata = BubbleMetadataSanitizer.buildApprovalBubbleMetadata(
-            isEnabled = snapshot.isEnabled,
+            isEnabled = acceptedSnapshot.isEnabled,
             isAppLockEnabled = appLockManager.isEnabled,
             isLocked = appLockManager.isLocked,
-            isAuthenticated = snapshot.isAuthenticated,
-            serverId = active.id,
+            isAuthenticated = acceptedSnapshot.isAuthenticated,
+            serverId = target.id,
             originGuard = originGuard,
             hashRoute = item.route,
             approvalId = item.approvalId,
@@ -222,6 +269,9 @@ class BubbleNotificationManager(
     /**
      * Pins a Pocket Agent chat (or default approvals/chat route for the active server) into an
      * Android Floating Notification Bubble floating over other apps.
+     *
+     * Never mutates bubble state or posts a bubble when [profile] does not match the currently
+     * active server in [serverStore].
      */
     fun pinPocketAgentChatBubble(
         profile: ServerProfile? = serverStore.activeProfile,
@@ -230,37 +280,56 @@ class BubbleNotificationManager(
         label: String? = null,
         autoExpand: Boolean = true,
     ): Boolean {
-        val active = profile ?: return false
-        val originGuard = OriginGuard.fromUrlString(active.urlString) ?: return false
-        val defaultRoute = if (active.kind == ServerKind.HUB) "#/hub/agents" else "#/agents"
+        val currentActive = serverStore.activeProfile ?: return false
+        val currentActiveOrigin = currentActive.origin?.serialized ?: return false
+        val target = profile ?: currentActive
+        val originGuard = OriginGuard.fromUrlString(target.urlString) ?: return false
+
+        if (!BubbleApprovalPolicy.isForActiveServer(
+                targetServerId = target.id,
+                targetOriginSerialized = originGuard.allowedOrigin.serialized,
+                activeServerId = currentActive.id,
+                activeOriginSerialized = currentActiveOrigin,
+            )
+        ) {
+            return false
+        }
+
+        val defaultRoute = if (target.kind == ServerKind.HUB) "#/hub/agents" else "#/agents"
         val resolvedRoute = DeepLinkRouter.normalizeHashRoute(hashRoute ?: defaultRoute) ?: defaultRoute
 
-        val target = BubblePinnedChatTarget(
-            serverId = active.id,
+        val pinnedTarget = BubblePinnedChatTarget(
+            serverId = target.id,
             originSerialized = originGuard.allowedOrigin.serialized,
             hashRoute = resolvedRoute,
             hostId = hostId,
-            label = BubbleMetadataSanitizer.sanitizeChatLabel(label ?: active.name),
+            label = BubbleMetadataSanitizer.sanitizeChatLabel(label ?: target.name),
         )
 
-        val snapshot = synchronized(stateLock) {
+        val acceptedSnapshot = synchronized(stateLock) {
             var cur = _state.value
-            if (cur.activeServerId != active.id || cur.activeOriginSerialized != originGuard.allowedOrigin.serialized) {
-                cur = cur.withActiveServer(active.id, originGuard.allowedOrigin.serialized)
+            if (cur.activeServerId == null && cur.activeOriginSerialized == null) {
+                cur = cur.withActiveServer(currentActive.id, currentActiveOrigin)
             }
-            cur = cur.onPinPocketAgentChat(target)
-            _state.value = cur
-            cur
+            if (!cur.matchesActiveServer(target.id, originGuard.allowedOrigin.serialized)) {
+                return false
+            }
+            val updated = cur.onPinPocketAgentChat(pinnedTarget)
+            if (updated === cur) {
+                return false
+            }
+            _state.value = updated
+            updated
         }
 
         val metadata = BubbleMetadataSanitizer.buildPinnedChatBubbleMetadata(
-            isEnabled = snapshot.isEnabled,
+            isEnabled = acceptedSnapshot.isEnabled,
             isAppLockEnabled = appLockManager.isEnabled,
             isLocked = appLockManager.isLocked,
-            isAuthenticated = snapshot.isAuthenticated,
-            serverId = active.id,
+            isAuthenticated = acceptedSnapshot.isAuthenticated,
+            serverId = target.id,
             originGuard = originGuard,
-            hashRoute = target.hashRoute,
+            hashRoute = pinnedTarget.hashRoute,
             hostId = hostId,
             autoExpand = autoExpand,
         ) ?: return false

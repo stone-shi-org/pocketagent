@@ -350,6 +350,7 @@ object DesktopChromePolicy {
         isBubblesEnabled: Boolean,
         isSidebarCollapsed: Boolean,
         isSecondaryWindow: Boolean = false,
+        hasDiffTarget: Boolean = true,
     ): List<DesktopHeaderActionSpec> {
         if (chromeMode == DesktopChromeMode.COMPACT || isLocked || !hasActiveServer) {
             return emptyList()
@@ -383,7 +384,12 @@ object DesktopChromePolicy {
                 DesktopHeaderActionSpec(
                     action = DesktopHeaderAction.DIFF,
                     label = "Diff",
-                    tooltip = "Review Git Diff & Changes",
+                    tooltip = if (hasDiffTarget) {
+                        "Review Git Diff & Changes"
+                    } else {
+                        "Open a session or chat to view diff"
+                    },
+                    enabled = hasDiffTarget,
                 ),
             )
             add(
