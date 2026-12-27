@@ -18,6 +18,7 @@ import com.shifamily.pocketagent.core.AppSearchLimits
 import com.shifamily.pocketagent.core.AppSearchPendingFlush
 import com.shifamily.pocketagent.core.AppSearchRequestValidator
 import com.shifamily.pocketagent.core.AppSearchResyncReason
+import com.shifamily.pocketagent.core.AppSearchSearchHit
 import com.shifamily.pocketagent.core.AppSearchSyncRequest
 import com.shifamily.pocketagent.core.AppSearchSyncState
 import com.shifamily.pocketagent.core.ServerProfile
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -44,11 +46,12 @@ data class AppSearchUiState(
 )
 
 /**
- * Opt-in, strictly local-only Android AppSearch (`LocalStorage`) title index manager.
+ * Opt-in, strictly app-private, local-only Android AppSearch (`LocalStorage`) title index manager.
  *
- * - Default **OFF** (`Index Titles in Device Search` toggle in `ServerSwitcherSheet`).
+ * - Default **OFF** (`Index Titles for Quick Search` toggle in `ServerSwitcherSheet`).
  * - Uses `androidx.appsearch.localstorage.LocalStorage` ONLY (zero cloud sync, zero
- *   Play Services sync, excluded from Android backups).
+ *   Play Services sync, not exposed to system-wide OS search, excluded from Android backups).
+ * - Powers in-app Quick Search (`Ctrl+K` `CommandPaletteDialog`) via [searchTitleHits] / [searchTitles].
  * - Schema strictly stores ONLY `{ id (opaque SHA-256), kind, title, route }` under
  *   per-server namespace `com.shifamily.pocketagent.server.<serverId>` — zero note bodies,
  *   secrets, transcripts, prompts, or terminal output.
@@ -74,6 +77,9 @@ class AppSearchIndexManager(
 
     private val _uiState: MutableStateFlow<AppSearchUiState>
     val uiState: StateFlow<AppSearchUiState>
+
+    private val _revision = MutableStateFlow(0)
+    val revision: StateFlow<Int> = _revision.asStateFlow()
 
     private val _resyncEvents = MutableSharedFlow<AppSearchResyncReason>(extraBufferCapacity = 8)
     val resyncEvents: SharedFlow<AppSearchResyncReason> = _resyncEvents.asSharedFlow()
@@ -108,6 +114,7 @@ class AppSearchIndexManager(
         val transition = synchronized(stateLock) {
             syncState.setEnabled(enabled = enabled, isLockedOverride = isLocked)
         }
+        bumpRevision()
         if (transition.shouldWipeAll) {
             wipeAll(extraProfiles = profiles)
             return
@@ -127,6 +134,7 @@ class AppSearchIndexManager(
         val transition = synchronized(stateLock) {
             syncState.setLocked(locked)
         }
+        bumpRevision()
         if (locked) return
         if (transition.shouldSyncServerProfiles) {
             syncServerProfiles(profiles)
@@ -258,7 +266,59 @@ class AppSearchIndexManager(
                         prefs.edit().remove(AppSearchConstants.TRACKED_DOMAINS_PREF_KEY).apply()
                     }
                 } catch (_: Throwable) {
+                } finally {
+                    bumpRevision()
                 }
+            }
+        }
+    }
+
+    /**
+     * Searches locally indexed titles (only while enabled and unlocked) and pairs each
+     * sanitized `{ id, kind, title, route }` result with its validated owning `serverId`.
+     *
+     * Used by the in-app Quick Search (`Ctrl+K` `CommandPaletteDialog`).
+     */
+    suspend fun searchTitleHits(
+        query: String,
+        serverId: String? = null,
+        isLocked: Boolean = false,
+        limit: Int = 25,
+    ): List<AppSearchSearchHit> {
+        val allowed = synchronized(stateLock) { syncState.isEnabled && !syncState.isLocked && !isLocked }
+        if (!allowed) return emptyList()
+        val rawTrimmed = query.trim()
+        val searchQuery = if (rawTrimmed.isEmpty()) {
+            ""
+        } else {
+            val sanitized = AppSearchRequestValidator.sanitizeSearchQuery(rawTrimmed)
+            if (sanitized.isEmpty()) return emptyList()
+            sanitized
+        }
+        return storageMutex.withLock {
+            val stillAllowed = synchronized(stateLock) { syncState.isEnabled && !syncState.isLocked && !isLocked }
+            if (!stillAllowed) return@withLock emptyList()
+            val activeSession = getOrCreateSessionLocked() ?: return@withLock emptyList()
+            val specBuilder = SearchSpec.Builder()
+                .addFilterSchemas(AppSearchConstants.SCHEMA_TYPE_TITLE_ITEM)
+                .setResultCountPerPage(limit.coerceIn(1, AppSearchLimits.MAX_ITEMS_PER_SYNC))
+            if (!serverId.isNullOrBlank()) {
+                specBuilder.addFilterNamespaces(AppSearchDomain.namespaceForServer(serverId))
+            }
+            val searchResults = try {
+                activeSession.search(searchQuery, specBuilder.build())
+            } catch (_: Throwable) {
+                return@withLock emptyList()
+            }
+            try {
+                val page = searchResults.nextPageAsync.awaitFuture()
+                page.mapNotNull { result ->
+                    documentToHit(result.genericDocument)
+                }
+            } catch (_: Throwable) {
+                emptyList()
+            } finally {
+                searchResults.close()
             }
         }
     }
@@ -272,28 +332,9 @@ class AppSearchIndexManager(
         serverId: String? = null,
         isLocked: Boolean = false,
         limit: Int = 25,
-    ): List<AppSearchIndexItem> {
-        val allowed = synchronized(stateLock) { syncState.isEnabled && !syncState.isLocked && !isLocked }
-        if (!allowed) return emptyList()
-        return storageMutex.withLock {
-            val activeSession = getOrCreateSessionLocked() ?: return@withLock emptyList()
-            val specBuilder = SearchSpec.Builder()
-                .addFilterSchemas(AppSearchConstants.SCHEMA_TYPE_TITLE_ITEM)
-                .setResultCountPerPage(limit.coerceIn(1, AppSearchLimits.MAX_ITEMS_PER_SYNC))
-            if (!serverId.isNullOrBlank()) {
-                specBuilder.addFilterNamespaces(AppSearchDomain.namespaceForServer(serverId))
-            }
-            val searchResults = activeSession.search(query.trim(), specBuilder.build())
-            try {
-                val page = searchResults.nextPageAsync.awaitFuture()
-                page.mapNotNull { result ->
-                    documentToItem(result.genericDocument)
-                }
-            } finally {
-                searchResults.close()
-            }
-        }
-    }
+    ): List<AppSearchIndexItem> =
+        searchTitleHits(query = query, serverId = serverId, isLocked = isLocked, limit = limit)
+            .map { it.item }
 
     /**
      * Returns the total number of documents currently persisted in local AppSearch storage
@@ -398,7 +439,10 @@ class AppSearchIndexManager(
                             .build()
                         activeSession.removeAsync("", removeSpec).awaitFuture()
                     }
-                    if (items.isEmpty()) return@withLock
+                    if (items.isEmpty()) {
+                        bumpRevision()
+                        return@withLock
+                    }
 
                     // Re-check once more before putAsync so a concurrent toggle-off never leaves docs behind.
                     val stillAllowedBeforePut = wipeGeneration.get() == capturedGen && synchronized(stateLock) {
@@ -424,6 +468,7 @@ class AppSearchIndexManager(
                         .addGenericDocuments(documents)
                         .build()
                     activeSession.putAsync(putRequest).awaitFuture()
+                    bumpRevision()
                 } catch (_: Throwable) {
                 }
             }
@@ -445,6 +490,8 @@ class AppSearchIndexManager(
                         .build()
                     activeSession.removeAsync("", spec).awaitFuture()
                 } catch (_: Throwable) {
+                } finally {
+                    bumpRevision()
                 }
             }
         }
@@ -490,20 +537,31 @@ class AppSearchIndexManager(
         }
     }
 
+    private fun documentToHit(doc: GenericDocument): AppSearchSearchHit? {
+        val serverId = AppSearchDomain.serverIdFromNamespace(doc.namespace) ?: return null
+        val item = documentToItem(doc) ?: return null
+        return AppSearchSearchHit(serverId = serverId, item = item)
+    }
+
     private fun documentToItem(doc: GenericDocument): AppSearchIndexItem? {
         val kind = doc.getPropertyString(AppSearchConstants.PROP_KIND)
             ?.let { AppSearchItemKind.fromWire(it) }
             ?: return null
         val title = doc.getPropertyString(AppSearchConstants.PROP_TITLE)?.takeIf { it.isNotBlank() }
             ?: return null
-        val route = doc.getPropertyString(AppSearchConstants.PROP_ROUTE)?.takeIf { it.isNotBlank() }
+        val rawRoute = doc.getPropertyString(AppSearchConstants.PROP_ROUTE)?.takeIf { it.isNotBlank() }
             ?: return null
+        val route = AppSearchRequestValidator.normalizeSafeRoute(rawRoute) ?: return null
         return AppSearchIndexItem(
             id = doc.id,
             kind = kind,
             title = title,
             route = route,
         )
+    }
+
+    private fun bumpRevision() {
+        _revision.update { it + 1 }
     }
 
     private fun trackedNamespaces(): Set<String> =

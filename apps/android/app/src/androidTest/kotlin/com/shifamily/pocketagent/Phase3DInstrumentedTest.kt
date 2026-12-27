@@ -3,24 +3,34 @@ package com.shifamily.pocketagent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.shifamily.pocketagent.core.AppSearchIndexItem
 import com.shifamily.pocketagent.core.AppSearchItemKind
 import com.shifamily.pocketagent.core.AppSearchSyncRequest
+import com.shifamily.pocketagent.core.CommandPaletteItem
+import com.shifamily.pocketagent.core.CommandPaletteItemKind
 import com.shifamily.pocketagent.core.DocumentScanOutputFormat
 import com.shifamily.pocketagent.core.DocumentScanRequest
 import com.shifamily.pocketagent.core.DocumentScannerPolicy
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.palette.CommandPaletteDialog
+import com.shifamily.pocketagent.palette.CommandPaletteStore
 import com.shifamily.pocketagent.scanner.DocumentScannerLauncher
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockUiState
@@ -149,8 +159,9 @@ class Phase3DInstrumentedTest {
     }
 
     @Test
-    fun serverSwitcherRendersDefaultOffDeviceSearchToggle() {
-        var toggledTo: Boolean? = null
+    fun serverSwitcherRendersDefaultOffLocalTitleSearchToggleAndQuickSearchAction() {
+        var enabledState by mutableStateOf(false)
+        var openedPalette = false
         val profile = ServerProfile(
             id = "srv-qa-ui",
             name = "Dev Server",
@@ -166,9 +177,10 @@ class Phase3DInstrumentedTest {
                     currentUrl = profile.urlString,
                     appLockState = AppLockUiState(isEnabled = false, isLocked = false),
                     supportsMultiWindow = true,
-                    appSearchEnabled = false,
+                    appSearchEnabled = enabledState,
+                    onOpenCommandPalette = { openedPalette = true },
                     onOpenKeyboardShortcuts = {},
-                    onToggleAppSearch = { toggledTo = it },
+                    onToggleAppSearch = { enabledState = it },
                     onSelectServer = {},
                     onAddServer = {},
                     onEditServer = {},
@@ -184,8 +196,132 @@ class Phase3DInstrumentedTest {
 
         composeRule.onNodeWithTag("switcher.appSearchToggle").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("switcher.appSearchToggle").assertIsOff()
+        composeRule.onNodeWithText("Index Titles for Quick Search").assertIsDisplayed()
+        assertTrue(
+            "Search Indexed Titles action should be hidden while toggle is OFF",
+            composeRule.onAllNodesWithTag("switcher.searchIndexedTitlesButton").fetchSemanticsNodes().isEmpty(),
+        )
+
         composeRule.onNodeWithTag("switcher.appSearchToggle").performClick()
-        assertEquals(true, toggledTo)
+        composeRule.waitForIdle()
+        assertTrue(enabledState)
+        composeRule.onNodeWithTag("switcher.appSearchToggle").assertIsOn()
+        composeRule.onNodeWithTag("switcher.searchIndexedTitlesButton").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("switcher.searchIndexedTitlesButton").performClick()
+        assertTrue(openedPalette)
+    }
+
+    @Test
+    fun commandPaletteQueriesLocalAppSearchTitlesWhenEnabledAndHidesWhenDisabledOrLocked() {
+        val context = ApplicationProvider.getApplicationContext<PocketAgentApplication>()
+        context.getSharedPreferences("pocketagent_appsearch_prefs", 0).edit().clear().commit()
+
+        val manager = AppSearchIndexManager(context, databaseName = "pa_test_palette_search_${System.nanoTime()}")
+        val paletteStore = CommandPaletteStore()
+        val profile = ServerProfile(
+            id = "srv-qa-palette",
+            name = "Home Hub",
+            urlString = "http://10.0.2.2:18787",
+            kind = ServerKind.STANDALONE,
+            createdAtEpochMs = 1_700_000_000_000L,
+        )
+        val syncRequest = AppSearchSyncRequest(
+            serverId = profile.id,
+            items = listOf(
+                AppSearchIndexItem(
+                    id = "note:roadmap-1",
+                    kind = AppSearchItemKind.NOTE,
+                    title = "Quarterly Roadmap",
+                    route = "#/notes/v1/roadmap.md",
+                ),
+                AppSearchIndexItem(
+                    id = "project:pa-1",
+                    kind = AppSearchItemKind.PROJECT,
+                    title = "PocketAgent Android",
+                    route = "#/compose?cwd=%2Fws%2Fpa",
+                ),
+            ),
+        )
+
+        // While toggle is OFF, incoming sync buffers only in RAM and nothing is indexed or searchable.
+        manager.syncWebItems(syncRequest, profile = profile, isLocked = false)
+        runBlocking { manager.awaitIdle() }
+
+        var selectedItem by mutableStateOf<CommandPaletteItem?>(null)
+        var locked by mutableStateOf(false)
+        var dismissed by mutableStateOf(false)
+
+        composeRule.setContent {
+            PocketAgentTheme {
+                CommandPaletteDialog(
+                    paletteStore = paletteStore,
+                    activeProfile = profile,
+                    allProfiles = listOf(profile),
+                    isMultiWindowSupported = true,
+                    hasOfflineNotes = false,
+                    isLocked = locked,
+                    appSearchIndexManager = manager,
+                    onSelectItem = { item, _ -> selectedItem = item },
+                    onDismiss = { dismissed = true },
+                )
+            }
+        }
+
+        // Toggle OFF -> searching "Roadmap" yields zero indexed titles.
+        composeRule.onNodeWithTag("commandPalette.searchField").performTextInput("Roadmap")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("commandPalette.emptyState").assertIsDisplayed()
+        assertTrue(
+            composeRule.onAllNodesWithTag("commandPalette.indexedTitlesHeader").fetchSemanticsNodes().isEmpty(),
+        )
+        assertTrue(
+            composeRule.onAllNodesWithText("Quarterly Roadmap").fetchSemanticsNodes().isEmpty(),
+        )
+
+        // Toggle ON -> drains buffer, indexes into LocalStorage, and surfaces in CommandPaletteDialog.
+        manager.setEnabled(enabled = true, profiles = listOf(profile), isLocked = false)
+        runBlocking { manager.awaitIdle() }
+        composeRule.waitUntil(5_000L) {
+            composeRule.onAllNodesWithText("Quarterly Roadmap").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("commandPalette.indexedTitlesHeader").assertIsDisplayed()
+        composeRule.onNodeWithText("Quarterly Roadmap").assertIsDisplayed()
+        composeRule.onNodeWithText("Indexed Note").assertIsDisplayed()
+
+        // Selecting the indexed result delivers the sanitized { title, route } item to navigation.
+        composeRule.onNodeWithText("Quarterly Roadmap").performClick()
+        assertNotNull(selectedItem)
+        assertEquals("Quarterly Roadmap", selectedItem?.title)
+        assertEquals("#/notes/v1/roadmap.md", selectedItem?.route)
+        assertEquals(CommandPaletteItemKind.NOTE, selectedItem?.kind)
+
+        // Toggle OFF -> immediately wipes LocalStorage and hides all indexed results.
+        manager.setEnabled(enabled = false, profiles = listOf(profile), isLocked = false)
+        runBlocking { manager.awaitIdle() }
+        assertEquals(0, runBlocking { manager.indexedDocumentCount() })
+        composeRule.waitUntil(5_000L) {
+            composeRule.onAllNodesWithText("Quarterly Roadmap").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithTag("commandPalette.emptyState").assertIsDisplayed()
+
+        // Re-enable & index, then activate App Lock -> search refuses and palette dismisses immediately.
+        manager.setEnabled(enabled = true, profiles = listOf(profile), isLocked = false)
+        manager.syncWebItems(syncRequest, profile = profile, isLocked = false)
+        runBlocking { manager.awaitIdle() }
+        composeRule.waitUntil(5_000L) {
+            composeRule.onAllNodesWithText("Quarterly Roadmap").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        manager.setLocked(locked = true, profiles = listOf(profile))
+        composeRule.runOnIdle { locked = true }
+        composeRule.waitUntil(3_000L) { dismissed }
+        assertTrue(dismissed)
+        assertTrue(runBlocking { manager.searchTitleHits("Roadmap", isLocked = true) }.isEmpty())
+
+        // Clean up test prefs/DB
+        manager.setLocked(locked = false, profiles = listOf(profile))
+        manager.setEnabled(enabled = false, profiles = listOf(profile), isLocked = false)
+        runBlocking { manager.awaitIdle() }
     }
 
     @Test

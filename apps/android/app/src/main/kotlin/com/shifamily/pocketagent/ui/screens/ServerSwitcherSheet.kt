@@ -855,7 +855,7 @@ fun ServerSwitcherSheet(
                 }
             }
 
-            SectionHeader("Device Search")
+            SectionHeader("Local Title Search")
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = PocketColors.Elevated,
@@ -865,7 +865,7 @@ fun ServerSwitcherSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -879,13 +879,13 @@ fun ServerSwitcherSheet(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
-                                text = "Index Titles in Device Search",
+                                text = "Index Titles for Quick Search",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
                                 color = PocketColors.Text,
                             )
                             Text(
-                                text = "Off by default. Stores only saved server names, recent note titles, and project/workspace names in local-only Android AppSearch (zero cloud sync, never bodies, transcripts, prompts, terminal output, or secrets). Wipes immediately on logout, server deletion, or toggle off.",
+                                text = "Off by default. Stores only saved server names, recent note titles, and project/workspace names in an app-private, local-only Android AppSearch index (zero cloud sync, not exposed to system-wide search; never bodies, transcripts, prompts, terminal output, or secrets) to power in-app Quick Search (Ctrl+K). Wipes immediately on logout, server deletion, or toggle off.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = PocketColors.TextDim,
                             )
@@ -900,8 +900,29 @@ fun ServerSwitcherSheet(
                             ),
                             modifier = Modifier
                                 .testTag("switcher.appSearchToggle")
-                                .semantics { contentDescription = "Index Titles in Device Search" },
+                                .semantics { contentDescription = "Index Titles for Quick Search" },
                         )
+                    }
+
+                    if (appSearchEnabled && !appLockState.isLocked && onOpenCommandPalette != null) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenCommandPalette()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("switcher.searchIndexedTitlesButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Search Indexed Titles")
+                        }
                     }
                 }
             }

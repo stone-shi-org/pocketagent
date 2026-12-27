@@ -45,7 +45,7 @@ object AppSearchLimits {
 }
 
 /**
- * Closed set of non-sensitive entity kinds allowed in local-only device search.
+ * Closed set of non-sensitive entity kinds allowed in app-private local-only title search.
  *
  * Only saved Server/Hub display names, recent Note titles, and Project/Workspace
  * names are indexed — never note bodies, transcripts, prompts, secrets, or terminal output.
@@ -133,6 +133,16 @@ data class AppSearchResyncEventPayload(
 object AppSearchDomain {
     fun namespaceForServer(serverId: String): String =
         "${AppSearchConstants.DOMAIN_PREFIX}${serverId.trim().lowercase()}"
+
+    /**
+     * Parses a per-server AppSearch namespace (`com.shifamily.pocketagent.server.<serverId>`)
+     * back to its validated lowercase `serverId`, or `null` if malformed.
+     */
+    fun serverIdFromNamespace(namespace: String): String? {
+        if (!namespace.startsWith(AppSearchConstants.DOMAIN_PREFIX)) return null
+        val candidate = namespace.removePrefix(AppSearchConstants.DOMAIN_PREFIX).trim().lowercase()
+        return candidate.takeIf { AppSearchRequestValidator.isValidServerId(it) }
+    }
 
     /**
      * Returns the first 128 bits (32 lowercase hex characters) of SHA-256 over the UTF-8
@@ -571,6 +581,174 @@ object AppSearchRequestValidator {
         val el = this[key] as? JsonPrimitive ?: return null
         if (!el.isString) return null
         return el.contentOrNull
+    }
+
+    /**
+     * Sanitizes user-typed query input for AndroidX AppSearch `LocalStorage` prefix search:
+     * removes unpaired UTF-16 surrogates, control chars, and AppSearch query syntax operators
+     * so arbitrary user input never throws query parse errors, collapsing whitespace and
+     * applying surrogate-safe truncation to [AppSearchLimits.MAX_TITLE_LENGTH] code points.
+     */
+    fun sanitizeSearchQuery(rawQuery: String): String {
+        if (rawQuery.isBlank()) return ""
+        val cleaned = StringBuilder(rawQuery.length)
+        var i = 0
+        var prevSpace = true
+        while (i < rawQuery.length) {
+            val ch = rawQuery[i]
+            val cp: Int
+            val step: Int
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < rawQuery.length && Character.isLowSurrogate(rawQuery[i + 1])) {
+                    cp = Character.toCodePoint(ch, rawQuery[i + 1])
+                    step = 2
+                } else {
+                    i += 1
+                    continue
+                }
+            } else if (Character.isLowSurrogate(ch)) {
+                i += 1
+                continue
+            } else {
+                cp = ch.code
+                step = 1
+            }
+
+            val isSeparator = Character.isWhitespace(cp) ||
+                Character.isISOControl(cp) ||
+                (cp < 128 && isQuerySyntaxOperator(cp.toChar()))
+            if (isSeparator) {
+                if (!prevSpace) {
+                    cleaned.append(' ')
+                    prevSpace = true
+                }
+            } else {
+                cleaned.appendCodePoint(cp)
+                prevSpace = false
+            }
+            i += step
+        }
+        return truncateSafeUnicode(cleaned.toString().trim(), AppSearchLimits.MAX_TITLE_LENGTH)
+    }
+
+    private fun isQuerySyntaxOperator(c: Char): Boolean = when (c) {
+        '"', '\'', '(', ')', ':', '-', '*', '\\', '/', '^', '[', ']', '{', '}', '~', '!', '&', '|' -> true
+        else -> false
+    }
+}
+
+/** A single sanitized local-only AppSearch result paired with its validated owning server ID. */
+data class AppSearchSearchHit(
+    val serverId: String,
+    val item: AppSearchIndexItem,
+)
+
+/**
+ * Pure-JVM mapper converting sanitized local-only AppSearch hits (`{ id, kind, title, route }`
+ * + owning `serverId`) into [CommandPaletteItem] entries for in-app Quick Search (`Ctrl+K`).
+ *
+ * Security invariants:
+ * - Fail-closed: returns empty immediately whenever `!isEnabled || isLocked`.
+ * - Drops any hit whose owning `serverId` is no longer in saved [profiles].
+ * - Re-validates `title` (rejecting secrets/control chars/oversized values) and `route`
+ *   (strict `#/...` safe routes without sensitive query params).
+ * - Deduplicates against live in-memory [existingItems] and never surfaces bodies or secrets.
+ */
+object AppSearchPaletteMapper {
+    fun toCommandPaletteItems(
+        hits: List<AppSearchSearchHit>,
+        isEnabled: Boolean,
+        isLocked: Boolean,
+        activeServerId: String?,
+        profiles: List<ServerProfile>,
+        existingItems: List<CommandPaletteItem>,
+        maxResults: Int = 25,
+    ): List<CommandPaletteItem> {
+        if (!isEnabled || isLocked || hits.isEmpty() || maxResults <= 0) return emptyList()
+
+        val profilesByLowerId = LinkedHashMap<String, ServerProfile>(profiles.size)
+        for (profile in profiles) {
+            profilesByLowerId[profile.id.lowercase()] = profile
+        }
+        val normalizedActiveId = activeServerId?.trim()?.lowercase()
+
+        val existingServerIds = HashSet<String>()
+        val existingRouteKeys = HashSet<String>()
+        for (existing in existingItems) {
+            val serverKey = (existing.serverProfileId ?: normalizedActiveId)?.trim()?.lowercase()
+            if (existing.kind == CommandPaletteItemKind.SERVER && !serverKey.isNullOrEmpty()) {
+                existingServerIds.add(serverKey)
+            }
+            if (!serverKey.isNullOrEmpty() && existing.route.isNotBlank()) {
+                existingRouteKeys.add("$serverKey|${existing.route}")
+            }
+        }
+
+        val mapped = ArrayList<CommandPaletteItem>(minOf(hits.size, maxResults))
+        val seenRouteKeys = HashSet<String>(hits.size)
+        val showServerSuffix = profiles.size > 1
+
+        for (hit in hits) {
+            if (mapped.size >= maxResults) break
+            val serverKey = hit.serverId.trim().lowercase()
+            if (!AppSearchRequestValidator.isValidServerId(serverKey)) continue
+            val ownerProfile = profilesByLowerId[serverKey] ?: continue
+
+            val safeTitle = try {
+                AppSearchRequestValidator.normalizeTitle(hit.item.title)
+            } catch (_: BridgeMessageError) {
+                continue
+            }
+            val safeRoute = AppSearchRequestValidator.normalizeSafeRoute(hit.item.route) ?: continue
+
+            if (hit.item.kind == AppSearchItemKind.SERVER) {
+                if (serverKey in existingServerIds || serverKey == normalizedActiveId) continue
+            }
+
+            val routeKey = "$serverKey|$safeRoute"
+            if (routeKey in existingRouteKeys || !seenRouteKeys.add(routeKey)) continue
+
+            val isCrossServer = normalizedActiveId == null || serverKey != normalizedActiveId
+            val safeOwnerName = AppSearchRequestValidator.sanitizeTitleForIndex(ownerProfile.name)
+            val kindLabel = when (hit.item.kind) {
+                AppSearchItemKind.SERVER -> "Indexed Server"
+                AppSearchItemKind.NOTE -> "Indexed Note"
+                AppSearchItemKind.PROJECT -> "Indexed Project"
+                AppSearchItemKind.WORKSPACE -> "Indexed Workspace"
+            }
+            val subtitle = if (
+                (isCrossServer || showServerSuffix) &&
+                safeOwnerName != null &&
+                hit.item.kind != AppSearchItemKind.SERVER
+            ) {
+                "$kindLabel · $safeOwnerName"
+            } else {
+                kindLabel
+            }
+            val paletteKind = when (hit.item.kind) {
+                AppSearchItemKind.SERVER -> CommandPaletteItemKind.SERVER
+                AppSearchItemKind.NOTE -> CommandPaletteItemKind.NOTE
+                AppSearchItemKind.PROJECT -> CommandPaletteItemKind.HOST
+                AppSearchItemKind.WORKSPACE -> CommandPaletteItemKind.HOST
+            }
+
+            mapped.add(
+                CommandPaletteItem(
+                    id = "appsearch:$serverKey:${hit.item.id}",
+                    kind = paletteKind,
+                    title = safeTitle,
+                    subtitle = subtitle,
+                    route = safeRoute,
+                    serverProfileId = if (isCrossServer || hit.item.kind == AppSearchItemKind.SERVER) {
+                        ownerProfile.id
+                    } else {
+                        null
+                    },
+                ),
+            )
+        }
+
+        return mapped
     }
 }
 

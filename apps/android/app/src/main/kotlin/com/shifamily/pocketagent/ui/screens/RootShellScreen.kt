@@ -935,20 +935,33 @@ fun RootShellScreen(
         val targetServerId = item.serverProfileId
         if (targetServerId != null) {
             val targetProfile = store.profile(targetServerId) ?: return
+            val hasNestedRoute = item.route.isNotBlank() && item.route != "#/"
             if (openInNewWindow && latestLayoutProfile.supportsMultiWindow) {
+                val targetUrl = DeepLinkRouter.buildUrl(targetProfile.urlString, item.route)
+                    ?: targetProfile.urlString
                 val guard = OriginGuard.fromUrlString(targetProfile.urlString)
                 MultiWindowLauncher.launchAdjacentWindow(
                     activity = activity,
                     request = WindowLaunchRequest(
                         profileId = targetProfile.id,
-                        urlString = targetProfile.urlString,
-                        isBreakout = false,
+                        urlString = targetUrl,
+                        isBreakout = hasNestedRoute,
                     ),
                     originGuard = guard,
                     isLocked = appLockManager.isLocked,
                 )
-            } else if (targetProfile.id != store.activeProfileId) {
-                store.select(targetProfile.id)
+            } else {
+                if (targetProfile.id != store.activeProfileId) {
+                    store.select(targetProfile.id)
+                }
+                if (hasNestedRoute) {
+                    dispatchResolvedRoute(
+                        hashRoute = item.route,
+                        action = null,
+                        prefersAdjacentWindow = false,
+                        targetProfile = targetProfile,
+                    )
+                }
             }
             return
         }
@@ -2806,6 +2819,7 @@ fun RootShellScreen(
                 windowWidthDp = layoutProfile.windowWidthDp,
                 windowHeightDp = layoutProfile.windowHeightDp,
                 audioFocusManager = audioFocusManager,
+                appSearchIndexManager = appSearchIndexManager,
                 onSelectItem = { item, openInNewWindow ->
                     handleCommandPaletteSelection(item, openInNewWindow)
                 },

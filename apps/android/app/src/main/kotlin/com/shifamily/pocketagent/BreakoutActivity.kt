@@ -2,6 +2,7 @@ package com.shifamily.pocketagent
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -71,6 +72,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.AppSearchDomain
+import com.shifamily.pocketagent.core.AppSearchIndexItem
+import com.shifamily.pocketagent.core.AppSearchItemKind
 import com.shifamily.pocketagent.core.AttentionInboxSection
 import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.BridgeMessage
@@ -626,15 +630,47 @@ private fun BreakoutShellScreen(
         val targetProfileId = item.serverProfileId
         if (targetProfileId != null) {
             val targetProf = app.serverStore.profile(targetProfileId) ?: return
+            val hasNestedRoute = item.route.isNotBlank() && item.route != "#/"
+            val targetUrl = DeepLinkRouter.buildUrl(targetProf.urlString, item.route)
+                ?: targetProf.urlString
             if (openInNewWindow && latestLayoutProfile.supportsMultiWindow) {
                 MultiWindowLauncher.launchAdjacentWindow(
                     activity = activity,
-                    request = WindowLaunchRequest(targetProf.id, targetProf.urlString, isBreakout = false),
+                    request = WindowLaunchRequest(
+                        profileId = targetProf.id,
+                        urlString = targetUrl,
+                        isBreakout = hasNestedRoute,
+                    ),
                     originGuard = OriginGuard.fromUrlString(targetProf.urlString),
                     isLocked = app.appLockManager.isLocked,
                 )
+            } else if (targetProf.id == profile.id && hasNestedRoute) {
+                val dispatched = webControllerRef?.dispatchNavigateEvent(route = item.route) == true
+                if (!dispatched) {
+                    DeepLinkRouter.buildUrl(profile.urlString, item.route)?.let {
+                        webControllerRef?.loadSameOriginUrl(it)
+                    }
+                }
             } else {
                 app.serverStore.select(targetProf.id)
+                if (hasNestedRoute) {
+                    val deepLinkUri = AppSearchDomain.buildDeepLinkUri(
+                        serverId = targetProf.id,
+                        item = AppSearchIndexItem(
+                            id = AppSearchDomain.opaqueServerItemId(targetProf.id),
+                            kind = AppSearchItemKind.NOTE,
+                            title = item.title,
+                            route = item.route,
+                        ),
+                    )
+                    activity.startActivity(
+                        Intent(activity, MainActivity::class.java).apply {
+                            action = Intent.ACTION_VIEW
+                            data = Uri.parse(deepLinkUri)
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        },
+                    )
+                }
             }
             return
         }
@@ -1747,6 +1783,7 @@ private fun BreakoutShellScreen(
                 windowWidthDp = layoutProfile.windowWidthDp,
                 windowHeightDp = layoutProfile.windowHeightDp,
                 audioFocusManager = app.audioFocusManager,
+                appSearchIndexManager = app.appSearchIndexManager,
                 onSelectItem = { item, openInNewWindow ->
                     handleCommandPaletteSelection(item, openInNewWindow)
                 },

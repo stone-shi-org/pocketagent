@@ -7,7 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,6 +74,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -89,6 +90,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
+import com.shifamily.pocketagent.core.AppSearchPaletteMapper
+import com.shifamily.pocketagent.core.AppSearchSearchHit
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.CommandPaletteItemKind
@@ -96,16 +99,20 @@ import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
 /**
- * Native Compose `Ctrl+K` / `Meta+K` Command Palette overlay (`PA-379`).
+ * Native Compose `Ctrl+K` / `Meta+K` Command Palette & Quick Search overlay (`PA-379` / `PA-376`).
  *
  * Searches strictly in memory across built-in quick actions, saved servers, and
  * web-synced hosts, sessions, notes, and Pocket Agents (titles and opaque `#/...`
- * routes only — zero note bodies, transcripts, or terminal logs).
+ * routes only — zero note bodies, transcripts, or terminal logs), and — when the
+ * opt-in **Index Titles for Quick Search** setting is enabled and unlocked — also
+ * queries the app-private local-only Android AppSearch (`LocalStorage`) title index
+ * via [AppSearchIndexManager.searchTitleHits].
  *
  * Supports hardware keyboard navigation:
  * - `↑` / `↓` to move selection
@@ -125,6 +132,7 @@ fun CommandPaletteDialog(
     windowWidthDp: Int = 600,
     windowHeightDp: Int = 800,
     audioFocusManager: AudioFocusManager? = null,
+    appSearchIndexManager: AppSearchIndexManager? = null,
     onSelectItem: (item: CommandPaletteItem, openInNewWindow: Boolean) -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
@@ -143,7 +151,12 @@ fun CommandPaletteDialog(
     }
 
     val storeRevision by paletteStore.revision.collectAsState()
+    val appSearchUiState = appSearchIndexManager?.uiState?.collectAsState()
+    val appSearchRevision = appSearchIndexManager?.revision?.collectAsState()
+    val appSearchEnabled = appSearchUiState?.value?.isEnabled == true
+    val appSearchRev = appSearchRevision?.value ?: 0
     var query by remember { mutableStateOf("") }
+    var rawIndexedHits by remember { mutableStateOf<List<AppSearchSearchHit>>(emptyList()) }
     var selectedIndex by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
@@ -176,7 +189,26 @@ fun CommandPaletteDialog(
         onDismiss()
     }
 
-    val results = remember(
+    LaunchedEffect(
+        appSearchIndexManager,
+        appSearchEnabled,
+        appSearchRev,
+        query,
+        isLocked,
+    ) {
+        if (appSearchIndexManager == null || !appSearchEnabled || isLocked) {
+            rawIndexedHits = emptyList()
+            return@LaunchedEffect
+        }
+        rawIndexedHits = appSearchIndexManager.searchTitleHits(
+            query = query,
+            serverId = null,
+            isLocked = isLocked,
+            limit = 25,
+        )
+    }
+
+    val liveResults = remember(
         storeRevision,
         query,
         activeProfile?.id,
@@ -193,6 +225,29 @@ fun CommandPaletteDialog(
             hasOfflineNotes = hasOfflineNotes,
             isLocked = isLocked,
         )
+    }
+
+    val indexedResults = remember(
+        rawIndexedHits,
+        appSearchEnabled,
+        isLocked,
+        activeProfile?.id,
+        allProfiles,
+        liveResults,
+    ) {
+        AppSearchPaletteMapper.toCommandPaletteItems(
+            hits = rawIndexedHits,
+            isEnabled = appSearchEnabled,
+            isLocked = isLocked,
+            activeServerId = activeProfile?.id,
+            profiles = allProfiles,
+            existingItems = liveResults,
+            maxResults = 25,
+        )
+    }
+
+    val results = remember(liveResults, indexedResults) {
+        if (indexedResults.isEmpty()) liveResults else liveResults + indexedResults
     }
 
     val clampedSelectedIndex = if (results.isEmpty()) 0 else selectedIndex.coerceIn(0, results.lastIndex)
@@ -228,10 +283,15 @@ fun CommandPaletteDialog(
         selectedIndex = 0
     }
 
-    LaunchedEffect(clampedSelectedIndex, results.size) {
+    LaunchedEffect(clampedSelectedIndex, results.size, liveResults.size, indexedResults.size) {
         if (results.isNotEmpty() && clampedSelectedIndex in results.indices) {
+            val lazyTargetIndex = if (indexedResults.isNotEmpty() && clampedSelectedIndex >= liveResults.size) {
+                clampedSelectedIndex + 1 // Account for the "Indexed Titles (Local)" section header
+            } else {
+                clampedSelectedIndex
+            }
             try {
-                listState.animateScrollToItem(clampedSelectedIndex)
+                listState.animateScrollToItem(lazyTargetIndex)
             } catch (_: Exception) {
             }
         }
@@ -256,11 +316,9 @@ fun CommandPaletteDialog(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = if (isDarkSurface) 0.52f else 0.30f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = ::dismissPalette,
-            )
+            .pointerInput(Unit) {
+                detectTapGestures { dismissPalette() }
+            }
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
@@ -314,11 +372,9 @@ fun CommandPaletteDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = paletteMetrics.maxWidthDp.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                ),
+                .pointerInput(Unit) {
+                    detectTapGestures {}
+                },
             shape = RoundedCornerShape(20.dp),
             color = cardBg,
             border = BorderStroke(1.dp, cardBorder),
@@ -584,7 +640,7 @@ fun CommandPaletteDialog(
                             .weight(1f, fill = false)
                             .heightIn(max = paletteMetrics.maxListHeightDp.dp),
                     ) {
-                        itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
+                        itemsIndexed(liveResults, key = { _, item -> item.id }) { index, item ->
                             val isSelected = index == clampedSelectedIndex
                             CommandPaletteResultRow(
                                 item = item,
@@ -604,6 +660,49 @@ fun CommandPaletteDialog(
                                     activateSelected(openInNewWindow = true)
                                 },
                             )
+                        }
+
+                        if (indexedResults.isNotEmpty()) {
+                            item(key = "appsearch_indexed_titles_header") {
+                                Text(
+                                    text = "INDEXED TITLES (LOCAL)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = secondaryFg,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            start = 10.dp,
+                                            end = 10.dp,
+                                            top = if (liveResults.isNotEmpty()) 8.dp else 2.dp,
+                                            bottom = 2.dp,
+                                        )
+                                        .testTag("commandPalette.indexedTitlesHeader"),
+                                )
+                            }
+
+                            itemsIndexed(indexedResults, key = { _, item -> item.id }) { offset, item ->
+                                val index = liveResults.size + offset
+                                val isSelected = index == clampedSelectedIndex
+                                CommandPaletteResultRow(
+                                    item = item,
+                                    index = index,
+                                    isSelected = isSelected,
+                                    isMultiWindowSupported = isMultiWindowSupported,
+                                    isDarkSurface = isDarkSurface,
+                                    primaryFg = primaryFg,
+                                    secondaryFg = secondaryFg,
+                                    elevatedBg = elevatedBg,
+                                    onSelect = {
+                                        selectedIndex = index
+                                        activateSelected(openInNewWindow = false)
+                                    },
+                                    onOpenInAdjacentWindow = {
+                                        selectedIndex = index
+                                        activateSelected(openInNewWindow = true)
+                                    },
+                                )
+                            }
                         }
                     }
                 }

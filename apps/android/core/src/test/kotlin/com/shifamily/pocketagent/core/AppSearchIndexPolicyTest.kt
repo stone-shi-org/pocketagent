@@ -280,4 +280,126 @@ class AppSearchIndexPolicyTest {
         assertEquals(0, state.pendingServerCount)
         assertFalse(state.canIndexServerProfile("srv-2"))
     }
+
+    @Test
+    fun parsesNamespacesSanitizesSearchQueriesAndMapsPaletteHitsSafely() {
+        assertEquals("srv-1", AppSearchDomain.serverIdFromNamespace("com.shifamily.pocketagent.server.SRV-1"))
+        assertNull(AppSearchDomain.serverIdFromNamespace("other.namespace.srv-1"))
+        assertNull(AppSearchDomain.serverIdFromNamespace("com.shifamily.pocketagent.server.../bad"))
+
+        // Query sanitization strips AppSearch operators, control chars, and lone surrogates
+        assertEquals("roadmap alpha", AppSearchRequestValidator.sanitizeSearchQuery("  roadmap: (\"alpha\" - ) \n\uD83D"))
+        assertEquals("", AppSearchRequestValidator.sanitizeSearchQuery("::: --- ()"))
+        val rocket = "\uD83D\uDE80"
+        val longQuery = AppSearchRequestValidator.sanitizeSearchQuery(rocket.repeat(130))
+        assertEquals(AppSearchLimits.MAX_TITLE_LENGTH, longQuery.codePointCount(0, longQuery.length))
+        assertFalse(AppSearchRequestValidator.hasUnpairedSurrogate(longQuery))
+
+        val homeProfile = ServerProfile(
+            id = "srv-home",
+            name = "Home Hub",
+            urlString = "https://home.example.com",
+            kind = ServerKind.HUB,
+            createdAtEpochMs = 1_700_000_000_000L,
+        )
+        val workProfile = ServerProfile(
+            id = "srv-work",
+            name = "Work Node",
+            urlString = "https://work.example.com",
+            kind = ServerKind.STANDALONE,
+            createdAtEpochMs = 1_700_000_000_001L,
+        )
+        val hits = listOf(
+            // Duplicate of live CommandPalette item on active server -> skipped
+            AppSearchSearchHit(
+                serverId = "srv-home",
+                item = AppSearchIndexItem("note:dup", AppSearchItemKind.NOTE, "Live Note", "#/notes/v1/live.md"),
+            ),
+            // Active server indexed note -> mapped without cross-server switch
+            AppSearchSearchHit(
+                serverId = "srv-home",
+                item = AppSearchIndexItem("note:roadmap", AppSearchItemKind.NOTE, "Quarterly Roadmap", "#/notes/v1/roadmap.md"),
+            ),
+            // Cross-server indexed project -> mapped with serverProfileId = srv-work
+            AppSearchSearchHit(
+                serverId = "srv-work",
+                item = AppSearchIndexItem("project:pa", AppSearchItemKind.PROJECT, "PocketAgent", "#/compose?cwd=%2Fws%2Fpa"),
+            ),
+            // Deleted/unknown server -> rejected
+            AppSearchSearchHit(
+                serverId = "srv-deleted",
+                item = AppSearchIndexItem("note:stale", AppSearchItemKind.NOTE, "Stale Note", "#/notes/v1/stale.md"),
+            ),
+            // Unsafe route -> rejected
+            AppSearchSearchHit(
+                serverId = "srv-home",
+                item = AppSearchIndexItem("note:badroute", AppSearchItemKind.NOTE, "Bad Route", "#/notes/v1?token=secret"),
+            ),
+            // Secret-like title -> rejected
+            AppSearchSearchHit(
+                serverId = "srv-home",
+                item = AppSearchIndexItem("note:secret", AppSearchItemKind.NOTE, "Bearer eyJhbGciOiJIUzI1NiJ9", "#/notes/v1/sec.md"),
+            ),
+            // Active server entry -> skipped (already active)
+            AppSearchSearchHit(
+                serverId = "srv-home",
+                item = AppSearchIndexItem("server:home", AppSearchItemKind.SERVER, "Home Hub", "#/"),
+            ),
+        )
+        val existingLive = listOf(
+            CommandPaletteItem(
+                id = "note:live",
+                kind = CommandPaletteItemKind.NOTE,
+                title = "Live Note",
+                route = "#/notes/v1/live.md",
+            ),
+        )
+
+        // Toggle OFF -> returns empty
+        assertTrue(
+            AppSearchPaletteMapper.toCommandPaletteItems(
+                hits = hits,
+                isEnabled = false,
+                isLocked = false,
+                activeServerId = homeProfile.id,
+                profiles = listOf(homeProfile, workProfile),
+                existingItems = existingLive,
+            ).isEmpty(),
+        )
+
+        // App Lock active -> returns empty
+        assertTrue(
+            AppSearchPaletteMapper.toCommandPaletteItems(
+                hits = hits,
+                isEnabled = true,
+                isLocked = true,
+                activeServerId = homeProfile.id,
+                profiles = listOf(homeProfile, workProfile),
+                existingItems = existingLive,
+            ).isEmpty(),
+        )
+
+        // Toggle ON & unlocked -> returns strictly validated, deduplicated hits
+        val mapped = AppSearchPaletteMapper.toCommandPaletteItems(
+            hits = hits,
+            isEnabled = true,
+            isLocked = false,
+            activeServerId = homeProfile.id,
+            profiles = listOf(homeProfile, workProfile),
+            existingItems = existingLive,
+        )
+        assertEquals(2, mapped.size)
+
+        assertEquals("Quarterly Roadmap", mapped[0].title)
+        assertEquals("#/notes/v1/roadmap.md", mapped[0].route)
+        assertEquals(CommandPaletteItemKind.NOTE, mapped[0].kind)
+        assertEquals("Indexed Note · Home Hub", mapped[0].subtitle)
+        assertNull(mapped[0].serverProfileId)
+
+        assertEquals("PocketAgent", mapped[1].title)
+        assertEquals("#/compose?cwd=%2Fws%2Fpa", mapped[1].route)
+        assertEquals(CommandPaletteItemKind.HOST, mapped[1].kind)
+        assertEquals("Indexed Project · Work Node", mapped[1].subtitle)
+        assertEquals("srv-work", mapped[1].serverProfileId)
+    }
 }
