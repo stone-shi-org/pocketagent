@@ -97,6 +97,57 @@ class OfflineCaptureQueueStoreTest {
     }
 
     @Test
+    fun shareUriPolicyRejectsOwnFileProviderAndNonContentUris() {
+        val ownPkg = "com.shifamily.pocketagent"
+
+        // External content providers are allowed
+        assertEquals(
+            ShareUriValidation.Allowed,
+            ShareUriPolicy.validateShareContentUri("content", "media", ownPkg),
+        )
+        assertEquals(
+            ShareUriValidation.Allowed,
+            ShareUriPolicy.validateShareContentUri("content", "com.android.providers.downloads.documents", ownPkg),
+        )
+        // Sibling package sharing a string prefix without a dot separator is not falsely rejected
+        assertEquals(
+            ShareUriValidation.Allowed,
+            ShareUriPolicy.validateShareContentUri("content", "com.shifamily.pocketagent2.fileprovider", ownPkg),
+        )
+
+        // Non-content schemes rejected
+        assertTrue(
+            ShareUriPolicy.validateShareContentUri("file", "", ownPkg) is ShareUriValidation.Rejected,
+        )
+        assertTrue(
+            ShareUriPolicy.validateShareContentUri("https", "example.com", ownPkg) is ShareUriValidation.Rejected,
+        )
+
+        // Missing authority rejected
+        assertTrue(
+            ShareUriPolicy.validateShareContentUri("content", null, ownPkg) is ShareUriValidation.Rejected,
+        )
+        assertTrue(
+            ShareUriPolicy.validateShareContentUri("content", "   ", ownPkg) is ShareUriValidation.Rejected,
+        )
+
+        // Own FileProvider and own package-owned authorities rejected (including case, userId@, and :port variants)
+        val rejectedAuthorities = listOf(
+            "$ownPkg.fileprovider",
+            "${ownPkg.uppercase()}.FILEPROVIDER",
+            "0@$ownPkg.fileprovider",
+            "10@$ownPkg.fileprovider",
+            "$ownPkg.fileprovider:80",
+            ownPkg,
+            "$ownPkg.customprovider",
+        )
+        for (authority in rejectedAuthorities) {
+            val result = ShareUriPolicy.validateShareContentUri("content", authority, ownPkg)
+            assertTrue("Expected authority '$authority' to be rejected", result is ShareUriValidation.Rejected)
+        }
+    }
+
+    @Test
     fun concurrentMultiThreadEnqueueAndClaimAreFileLockedWithoutLoss() {
         val store = makeStore()
         val threads = 8

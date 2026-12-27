@@ -68,7 +68,7 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ANDROID_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="$(git -C "${ANDROID_DIR}" rev-parse --show-toplevel 2>/dev/null || cd "${ANDROID_DIR}/../.." && pwd)"
+REPO_ROOT="$(git -C "${ANDROID_DIR}" rev-parse --show-toplevel 2>/dev/null || (cd "${ANDROID_DIR}/../.." && pwd))"
 OUT_DIR="${POCKETAGENT_RELEASE_OUT_DIR:-${ANDROID_DIR}/build/release}"
 
 # Resolve versionName default from repo root package.json (read-only) if unset.

@@ -295,6 +295,58 @@ object SharePayloadExtractor {
     }
 }
 
+/** Validation outcome for an incoming Android Share Sheet URI before opening via ContentResolver. */
+sealed class ShareUriValidation {
+    data object Allowed : ShareUriValidation()
+    data class Rejected(val userWarning: String) : ShareUriValidation()
+}
+
+/**
+ * Pure JVM policy guarding `ShareIntentParser` against unsafe share URIs:
+ * - Accepts ONLY `content://` URIs (never `file://` or other schemes).
+ * - Rejects URIs targeting this app's own `FileProvider` or package-owned authorities
+ *   (including Android multi-user `<userId>@<authority>` prefixes, port suffixes, and case
+ *   variations), preventing external callers from reflecting internal staged/cache files back
+ *   through the exported Share Sheet activity.
+ */
+object ShareUriPolicy {
+    fun validateShareContentUri(
+        scheme: String?,
+        authority: String?,
+        ownPackageName: String,
+    ): ShareUriValidation {
+        if (!scheme.equals("content", ignoreCase = true)) {
+            return ShareUriValidation.Rejected(
+                "Ignored non-content URI (only Android content providers can be shared).",
+            )
+        }
+        val normalizedAuthority = normalizeContentAuthority(authority)
+            ?: return ShareUriValidation.Rejected("Ignored shared URI with missing authority.")
+        val normalizedPkg = ownPackageName.trim().lowercase()
+        if (normalizedPkg.isNotEmpty() && isOwnAppAuthority(normalizedAuthority, normalizedPkg)) {
+            return ShareUriValidation.Rejected(
+                "Ignored internal PocketAgent file URI for security.",
+            )
+        }
+        return ShareUriValidation.Allowed
+    }
+
+    internal fun normalizeContentAuthority(rawAuthority: String?): String? {
+        val trimmed = rawAuthority?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        // Android ContentProvider authorities can carry a multi-user prefix like "10@com.example.fileprovider".
+        val withoutUser = trimmed.substringAfterLast('@').trim()
+        val hostOnly = withoutUser.substringBefore(':').trim()
+        return hostOnly.takeIf { it.isNotEmpty() }?.lowercase()
+    }
+
+    private fun isOwnAppAuthority(normalizedAuthority: String, normalizedPkg: String): Boolean {
+        if (normalizedAuthority == normalizedPkg) return true
+        if (normalizedAuthority == "$normalizedPkg.fileprovider") return true
+        if (normalizedAuthority.startsWith("$normalizedPkg.")) return true
+        return false
+    }
+}
+
 /** Snapshot of Share Capture composer inputs validated by [CaptureDestinationPolicy]. */
 data class CaptureSubmissionInput(
     val destination: CaptureDestination,

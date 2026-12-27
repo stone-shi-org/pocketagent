@@ -10,6 +10,8 @@ import com.shifamily.pocketagent.core.ExtractedSharePayload
 import com.shifamily.pocketagent.core.FilenameSanitizer
 import com.shifamily.pocketagent.core.ShareAttachmentInput
 import com.shifamily.pocketagent.core.SharePayloadExtractor
+import com.shifamily.pocketagent.core.ShareUriPolicy
+import com.shifamily.pocketagent.core.ShareUriValidation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -38,6 +40,8 @@ data class ParsedShareIntent(
  *
  * Security invariants:
  * - Reads ONLY `content://` URIs through `ContentResolver` (never arbitrary `file://` paths).
+ * - Rejects URIs targeting this app's own `FileProvider` / package-owned authorities via
+ *   [ShareUriPolicy] so external apps cannot reflect internal staged/cache files back in.
  * - Enforces [SharePayloadExtractor.MAX_ATTACHMENT_BYTES] (20 MiB) while streaming so oversized
  *   files never OOM the process.
  * - Never logs shared text, URLs, or file contents.
@@ -93,8 +97,13 @@ object ShareIntentParser {
 
         var idx = 0
         for (uri in uris) {
-            if (!uri.scheme.equals("content", ignoreCase = true)) {
-                warnings.add("Ignored non-content URI (only Android content providers can be shared).")
+            val uriValidation = ShareUriPolicy.validateShareContentUri(
+                scheme = uri.scheme,
+                authority = uri.authority,
+                ownPackageName = context.packageName,
+            )
+            if (uriValidation is ShareUriValidation.Rejected) {
+                warnings.add(uriValidation.userWarning)
                 continue
             }
             if (stagedAttachments.size >= SharePayloadExtractor.MAX_ATTACHMENTS) {
