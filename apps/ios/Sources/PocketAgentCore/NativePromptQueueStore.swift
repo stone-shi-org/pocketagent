@@ -231,7 +231,12 @@ public final class NativePromptQueueStore: ObservableObject {
     // MARK: - Lifecycle & Immediate Memory-Only Wipes
 
     public func clearAll() {
-        clearState(reason: .other)
+        // Preserve an active `.appLock` wipe reason across follow-on `clearAll()` calls
+        // while locked so in-flight server-side prompt restores still complete without
+        // retaining local state. Explicit logout/server-switch/delete calls always pass
+        // `.other` directly so they never restore to a logged-out or switched server.
+        let preservedReason: WipeReason = (isLocked && lastWipeReason == .appLock) ? .appLock : .other
+        clearState(reason: preservedReason)
     }
 
     private func clearState(reason: WipeReason) {

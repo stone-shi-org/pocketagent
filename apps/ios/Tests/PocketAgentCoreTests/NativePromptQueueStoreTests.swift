@@ -11,8 +11,11 @@ private enum SimulatedQueueError: Error, Equatable, Sendable {
 private final class StubStructuredSocket: NativeStructuredSessionSocket, @unchecked Sendable {
     private let lock = NSLock()
     var sentPrompts: [String] = []
+    var cancelledPromptIDs: [String] = []
+    var closed = false
     var failNextSendError: Error?
     var onSendAttempt: (@MainActor @Sendable () -> Void)?
+    var onCancelAttempt: (@MainActor @Sendable (String) -> Void)?
 
     func sendPrompt(text: String, attachmentIDs: [String]) async throws {
         let hook = lock.withLock { onSendAttempt }
@@ -24,21 +27,52 @@ private final class StubStructuredSocket: NativeStructuredSessionSocket, @unchec
                 failNextSendError = nil
                 return e
             }
+            if closed {
+                return NativeChatError.networkError("Socket already closed")
+            }
             sentPrompts.append(text)
             return nil
         }
         if let err { throw err }
     }
 
+    func sendQueuedPromptAction(promptID: String, action: String) async throws {
+        if action == "cancel" {
+            lock.withLock {
+                cancelledPromptIDs.append(promptID)
+            }
+            let hook = lock.withLock { onCancelAttempt }
+            if let hook {
+                await hook(promptID)
+            }
+        }
+    }
+
     func sendInterrupt() async throws {}
-    func close() {}
+
+    func close() {
+        lock.withLock {
+            closed = true
+        }
+    }
+
+    func reopen() {
+        lock.withLock {
+            closed = false
+        }
+    }
 }
 
 private final class StubChatService: NativeChatService, @unchecked Sendable {
+    private let lock = NSLock()
     var socket = StubStructuredSocket()
+    var createFreshSocketPerConnect = false
+    var connectedSockets: [StubStructuredSocket] = []
+    var frameCallbacks: [@Sendable (NativeStructuredWSFrame) -> Void] = []
+    var closedCallbacks: [@Sendable (NativeChatError?) -> Void] = []
     var attachedFrameOnConnect: NativeStructuredWSFrame?
-    var plannerCancelHandler: (@Sendable (String) async throws -> Void)?
-    var plannerEnqueueHandler: (@Sendable (String) async throws -> [NativeQueuedPromptSummary])?
+    var plannerCancelHandler: (@MainActor @Sendable (String) async throws -> Void)?
+    var plannerEnqueueHandler: (@MainActor @Sendable (String) async throws -> [NativeQueuedPromptSummary])?
     var initialPlannerQueue: [NativeQueuedPromptSummary] = []
 
     func fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) async throws -> [NativeChatEvent] {
@@ -145,10 +179,42 @@ private final class StubChatService: NativeChatService, @unchecked Sendable {
         onFrame: @escaping @Sendable (NativeStructuredWSFrame) -> Void,
         onClosed: @escaping @Sendable (NativeChatError?) -> Void
     ) async throws -> NativeStructuredSessionSocket {
+        let nextSocket: StubStructuredSocket = lock.withLock {
+            let s: StubStructuredSocket
+            if createFreshSocketPerConnect {
+                s = StubStructuredSocket()
+            } else {
+                socket.reopen()
+                s = socket
+            }
+            socket = s
+            connectedSockets.append(s)
+            frameCallbacks.append(onFrame)
+            closedCallbacks.append(onClosed)
+            return s
+        }
         if let frame = attachedFrameOnConnect {
             onFrame(frame)
         }
-        return socket
+        return nextSocket
+    }
+
+    func connectionCount() -> Int {
+        lock.withLock { connectedSockets.count }
+    }
+
+    func latestSocket() -> StubStructuredSocket {
+        lock.withLock { socket }
+    }
+
+    func emitFrame(_ frame: NativeStructuredWSFrame, onConnectionIndex idx: Int) {
+        let cb = lock.withLock { frameCallbacks[idx] }
+        cb(frame)
+    }
+
+    func emitClosed(_ error: NativeChatError?, onConnectionIndex idx: Int) {
+        let cb = lock.withLock { closedCallbacks[idx] }
+        cb(error)
     }
 }
 
@@ -939,5 +1005,422 @@ struct NativePromptQueueStoreTests {
         #expect(store.draftText == "Prompt 2")
         #expect(store.draftRecoveredBanner == true)
         #expect(store.errorMessage != nil)
+    }
+
+    // MARK: - Round 2 Rework: Per-Connection Attach Guard on Reconnect & NativeChatStore.setLocked(true)
+
+    @Test("Reconnect with stale idle state never flushes before .attached, respects busy/approval, and flushes once when idle")
+    func reconnectNeverFlushesBeforeAttachedOnStaleIdleState() async throws {
+        let profile = try ServerProfile(name: "QA", urlString: "https://server.example.com", kind: .standalone)
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "sess-reconn",
+            hostID: nil,
+            title: "Build",
+            agentDisplayName: "Claude Code",
+            cwd: "/repo",
+            isLive: true
+        )
+        let service = StubChatService()
+        service.createFreshSocketPerConnect = true
+        let fastBackoff = NativeChatReconnectBackoffPolicy(
+            baseDelayNs: 10_000_000,
+            maxDelayNs: 20_000_000
+        )
+        let store = NativeChatStore(service: service, reconnectBackoff: fastBackoff)
+
+        // Connection 0: attach busy, queue A & B, then end turn with error so local state is
+        // stale idle (`isStreaming == false`, `pendingApprovals == []`, `hasAttachedStructuredOnce == true`)
+        // while [A, B] remain queued.
+        await store.open(target: target, profile: profile)
+        #expect(service.connectionCount() == 1)
+        service.emitFrame(
+            .attached(
+                status: "running",
+                busy: true,
+                epoch: "ep-1",
+                replayEvents: [],
+                pendingPermissions: [],
+                replayTruncated: false
+            ),
+            onConnectionIndex: 0
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        store.draftText = "Follow-up A"
+        await store.sendDraft(profile: profile)
+        store.draftText = "Follow-up B"
+        await store.sendDraft(profile: profile)
+        #expect(store.queuedPrompts.map(\.text) == ["Follow-up A", "Follow-up B"])
+
+        // Turn fails -> leaves stale idle state with [A, B] still queued.
+        service.emitFrame(
+            .agentEvent(
+                seq: 1,
+                event: .turnComplete(isError: true, durationMs: 50, inputTokens: 1, outputTokens: 1, costUsd: nil, completedAtMs: nil)
+            ),
+            onConnectionIndex: 0
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(store.isStreaming == false)
+        #expect(store.pendingApprovals.isEmpty)
+        #expect(service.connectedSockets[0].sentPrompts.isEmpty)
+
+        // Helper to wait for the next reconnect socket to open (WITHOUT emitting `.attached` yet).
+        func waitForConnectionCount(_ expected: Int) async throws {
+            for _ in 0..<50 {
+                if service.connectionCount() >= expected { return }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+
+        // 1. Drop Connection 0 -> Connection 1 opens while server is now BUSY.
+        service.emitClosed(NativeChatError.networkError("drop-1"), onConnectionIndex: 0)
+        try await waitForConnectionCount(2)
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        // BEFORE `.attached` arrives on Connection 1: nothing may be sent!
+        #expect(service.connectedSockets[1].sentPrompts.isEmpty)
+        #expect(store.queuedPrompts.map(\.text) == ["Follow-up A", "Follow-up B"])
+
+        // Deliver busy `.attached` on Connection 1 -> still nothing sent!
+        service.emitFrame(
+            .attached(
+                status: "running",
+                busy: true,
+                epoch: "ep-1",
+                replayEvents: [],
+                pendingPermissions: [],
+                replayTruncated: false
+            ),
+            onConnectionIndex: 1
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(service.connectedSockets[1].sentPrompts.isEmpty)
+        #expect(store.isStreaming == true)
+        #expect(store.queuedPrompts.map(\.text) == ["Follow-up A", "Follow-up B"])
+
+        // Bring back to stale idle via error turn_complete before next drop.
+        service.emitFrame(
+            .agentEvent(
+                seq: 2,
+                event: .turnComplete(isError: true, durationMs: 40, inputTokens: 1, outputTokens: 1, costUsd: nil, completedAtMs: nil)
+            ),
+            onConnectionIndex: 1
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(store.isStreaming == false)
+
+        // 2. Drop Connection 1 -> Connection 2 opens while server has a PENDING APPROVAL.
+        service.emitClosed(NativeChatError.networkError("drop-2"), onConnectionIndex: 1)
+        try await waitForConnectionCount(3)
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        // BEFORE `.attached` arrives on Connection 2: nothing sent!
+        #expect(service.connectedSockets[2].sentPrompts.isEmpty)
+
+        let approval = NativeChatApprovalRequest(id: "perm-reconn", toolName: "Bash", title: "Confirm deploy")
+        service.emitFrame(
+            .attached(
+                status: "running",
+                busy: false,
+                epoch: "ep-1",
+                replayEvents: [],
+                pendingPermissions: [approval],
+                replayTruncated: false
+            ),
+            onConnectionIndex: 2
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(service.connectedSockets[2].sentPrompts.isEmpty)
+        #expect(store.pendingApprovals.map(\.id) == ["perm-reconn"])
+        #expect(store.queuedPrompts.map(\.text) == ["Follow-up A", "Follow-up B"])
+
+        // Clear approval locally to simulate stale idle + zero approvals before drop 3.
+        service.emitFrame(
+            .agentEvent(seq: 3, event: .permissionResolved(id: "perm-reconn", decision: "deny", message: nil)),
+            onConnectionIndex: 2
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(store.isStreaming == false)
+        #expect(store.pendingApprovals.isEmpty)
+
+        // 3. Drop Connection 2 -> Connection 3 opens and receives IDLE `.attached` with NO approvals.
+        service.emitClosed(NativeChatError.networkError("drop-3"), onConnectionIndex: 2)
+        try await waitForConnectionCount(4)
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        // BEFORE `.attached` arrives on Connection 3: STILL nothing sent!
+        #expect(service.connectedSockets[3].sentPrompts.isEmpty)
+        #expect(store.queuedPrompts.map(\.text) == ["Follow-up A", "Follow-up B"])
+
+        // Deliver idle `.attached` with zero pending approvals -> EXACTLY ONE item ("Follow-up A") flushes!
+        service.emitFrame(
+            .attached(
+                status: "running",
+                busy: false,
+                epoch: "ep-1",
+                replayEvents: [],
+                pendingPermissions: [],
+                replayTruncated: false
+            ),
+            onConnectionIndex: 3
+        )
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        #expect(service.connectedSockets[3].sentPrompts == ["Follow-up A"])
+        #expect(store.isStreaming == true)
+        #expect(store.queuedPrompts.map(\.text) == ["Follow-up B"])
+    }
+
+    @Test("NativeChatStore.setLocked(true) mid-planner edit restores server queue and retains zero local state")
+    func nativeChatStoreSetLockedMidPlannerEditRestoresServerQueue() async throws {
+        let profile = try ServerProfile(name: "QA", urlString: "https://server.example.com", kind: .standalone)
+        let target = FastPathTargetSelection.plannerChat(
+            chatID: "chat-lock-edit",
+            hostID: nil,
+            title: "Pocket Agent",
+            workspaceName: "Main"
+        )
+        let key = NativePromptSessionKey(profileID: profile.id, targetID: target.id)
+        let service = StubChatService()
+        var serverQueue: [NativeQueuedPromptSummary] = [
+            NativeQueuedPromptSummary(id: "q1", text: "Keep 1"),
+            NativeQueuedPromptSummary(id: "q2", text: "Keep 2"),
+            NativeQueuedPromptSummary(id: "q3", text: "Keep 3"),
+        ]
+        var nextID = 4
+        service.initialPlannerQueue = serverQueue
+
+        let store = NativeChatStore(service: service)
+        service.plannerCancelHandler = { id in
+            serverQueue.removeAll { $0.id == id }
+            if id == "q3" {
+                // Lock through NativeChatStore (the real RootShellView App Lock path).
+                store.setLocked(true)
+            }
+        }
+        service.plannerEnqueueHandler = { text in
+            let entry = NativeQueuedPromptSummary(id: "q\(nextID)", text: text)
+            nextID += 1
+            serverQueue.append(entry)
+            return serverQueue
+        }
+
+        await store.open(target: target, profile: profile)
+        #expect(store.queuedPrompts.map(\.text) == ["Keep 1", "Keep 2", "Keep 3"])
+
+        await store.editQueuedPrompt(itemID: "q1", newText: "Secret edit", profile: profile)
+
+        // Server queue is fully restored; zero local state remains after App Lock.
+        #expect(serverQueue.map(\.text) == ["Keep 1", "Keep 2", "Keep 3"])
+        #expect(store.isLocked == true)
+        #expect(store.queuedPrompts.isEmpty)
+        #expect(store.draftText.isEmpty)
+        #expect(store.errorMessage == nil)
+        #expect(store.promptQueueStore.draftCount == 0)
+        #expect(store.promptQueueStore.draft(for: key).isEmpty)
+        #expect(store.promptQueueStore.queuedPrompts(for: key).isEmpty)
+        #expect(store.promptQueueStore.lastQueueError == nil)
+    }
+
+    @Test("NativeChatStore.setLocked(true) mid-planner reorder restores server queue and retains zero local state")
+    func nativeChatStoreSetLockedMidPlannerReorderRestoresServerQueue() async throws {
+        let profile = try ServerProfile(name: "QA", urlString: "https://server.example.com", kind: .standalone)
+        let target = FastPathTargetSelection.plannerChat(
+            chatID: "chat-lock-reorder",
+            hostID: nil,
+            title: "Pocket Agent",
+            workspaceName: "Main"
+        )
+        let key = NativePromptSessionKey(profileID: profile.id, targetID: target.id)
+        let service = StubChatService()
+        let store = NativeChatStore(service: service)
+
+        // Part A: Lock via NativeChatStore during cancel phase of reorder.
+        var serverQueue: [NativeQueuedPromptSummary] = [
+            NativeQueuedPromptSummary(id: "r1", text: "One"),
+            NativeQueuedPromptSummary(id: "r2", text: "Two"),
+            NativeQueuedPromptSummary(id: "r3", text: "Three"),
+        ]
+        var nextID = 4
+        service.initialPlannerQueue = serverQueue
+        service.plannerCancelHandler = { id in
+            serverQueue.removeAll { $0.id == id }
+            if id == "r3" {
+                store.setLocked(true)
+            }
+        }
+        service.plannerEnqueueHandler = { text in
+            let entry = NativeQueuedPromptSummary(id: "r\(nextID)", text: text)
+            nextID += 1
+            serverQueue.append(entry)
+            return serverQueue
+        }
+
+        await store.open(target: target, profile: profile)
+        await store.moveQueuedPrompt(itemID: "r3", direction: .up, profile: profile)
+
+        #expect(serverQueue.map(\.text) == ["One", "Two", "Three"])
+        #expect(store.isLocked == true)
+        #expect(store.queuedPrompts.isEmpty)
+        #expect(store.draftText.isEmpty)
+        #expect(store.errorMessage == nil)
+        #expect(store.promptQueueStore.draftCount == 0)
+        #expect(store.promptQueueStore.queuedPrompts(for: key).isEmpty)
+
+        // Part B: Unlock and lock via NativeChatStore mid-enqueue phase of reorder.
+        store.setLocked(false)
+        serverQueue = [
+            NativeQueuedPromptSummary(id: "m1", text: "Alpha"),
+            NativeQueuedPromptSummary(id: "m2", text: "Beta"),
+            NativeQueuedPromptSummary(id: "m3", text: "Gamma"),
+        ]
+        service.initialPlannerQueue = serverQueue
+        service.plannerCancelHandler = { id in
+            serverQueue.removeAll { $0.id == id }
+        }
+        service.plannerEnqueueHandler = { text in
+            let entry = NativeQueuedPromptSummary(id: "m\(nextID)", text: text)
+            nextID += 1
+            serverQueue.append(entry)
+            if text == "Gamma" {
+                store.setLocked(true)
+            }
+            return serverQueue
+        }
+
+        await store.open(target: target, profile: profile)
+        await store.moveQueuedPrompt(itemID: "m3", direction: .up, profile: profile)
+
+        #expect(serverQueue.map(\.text) == ["Alpha", "Gamma", "Beta"])
+        #expect(store.isLocked == true)
+        #expect(store.queuedPrompts.isEmpty)
+        #expect(store.draftText.isEmpty)
+        #expect(store.promptQueueStore.draftCount == 0)
+        #expect(store.promptQueueStore.queuedPrompts(for: key).isEmpty)
+    }
+
+    @Test("NativeChatStore.setLocked(true) mid-session-server edit restores server prompt, closes socket, and retains zero local state")
+    func nativeChatStoreSetLockedMidSessionServerEditRestoresServerPrompt() async throws {
+        let profile = try ServerProfile(name: "QA", urlString: "https://server.example.com", kind: .standalone)
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "sess-lock-edit",
+            hostID: nil,
+            title: "Build",
+            agentDisplayName: "Claude Code",
+            cwd: "/repo",
+            isLive: true
+        )
+        let key = NativePromptSessionKey(profileID: profile.id, targetID: target.id)
+        let service = StubChatService()
+        let store = NativeChatStore(service: service)
+
+        await store.open(target: target, profile: profile)
+        store.applyStructuredWSFrame(.attached(
+            status: "running",
+            busy: true,
+            epoch: "ep-1",
+            replayEvents: [],
+            pendingPermissions: [],
+            replayTruncated: false
+        ))
+        store.applyStructuredWSFrame(.promptQueued(
+            promptID: "sp-lock-1",
+            position: 1,
+            treeRoot: "/repo",
+            waitingForResume: false,
+            failedReason: nil,
+            text: "Original session prompt"
+        ))
+        #expect(store.queuedPrompts.map(\.id) == ["sp-lock-1"])
+
+        service.socket.onCancelAttempt = { _ in
+            // Lock through NativeChatStore immediately after cancel action is sent.
+            store.setLocked(true)
+        }
+
+        await store.editQueuedPrompt(itemID: "sp-lock-1", newText: "Edited session prompt", profile: profile)
+
+        // Original prompt restored on server, socket closed afterward, zero local state retained.
+        #expect(service.socket.cancelledPromptIDs == ["sp-lock-1"])
+        #expect(service.socket.sentPrompts == ["Original session prompt"])
+        #expect(service.socket.closed == true)
+        #expect(store.isLocked == true)
+        #expect(store.queuedPrompts.isEmpty)
+        #expect(store.draftText.isEmpty)
+        #expect(store.errorMessage == nil)
+        #expect(store.promptQueueStore.draftCount == 0)
+        #expect(store.promptQueueStore.draft(for: key).isEmpty)
+        #expect(store.promptQueueStore.queuedPrompts(for: key).isEmpty)
+        #expect(store.promptQueueStore.lastQueueError == nil)
+    }
+
+    @Test("NativeChatStore logout and server switch mid-edit never restore server queue and wipe all local state")
+    func nativeChatStoreLogoutAndServerSwitchNeverRestoreOnCancel() async throws {
+        let profile = try ServerProfile(name: "QA", urlString: "https://server.example.com", kind: .standalone)
+        let target = FastPathTargetSelection.plannerChat(
+            chatID: "chat-logout-wipe",
+            hostID: nil,
+            title: "Pocket Agent",
+            workspaceName: "Main"
+        )
+        let key = NativePromptSessionKey(profileID: profile.id, targetID: target.id)
+
+        // 1. Logout mid-edit must NOT call enqueueServerPrompt and must wipe everything.
+        do {
+            let service = StubChatService()
+            let store = NativeChatStore(service: service)
+            var enqueuedAfterLogout: [String] = []
+            service.initialPlannerQueue = [
+                NativeQueuedPromptSummary(id: "l1", text: "One"),
+                NativeQueuedPromptSummary(id: "l2", text: "Two"),
+            ]
+            service.plannerCancelHandler = { id in
+                if id == "l2" {
+                    store.setAuthenticated(false)
+                }
+            }
+            service.plannerEnqueueHandler = { text in
+                enqueuedAfterLogout.append(text)
+                return []
+            }
+            await store.open(target: target, profile: profile)
+            await store.editQueuedPrompt(itemID: "l1", newText: "Updated", profile: profile)
+
+            #expect(enqueuedAfterLogout.isEmpty)
+            #expect(store.requiresWebLogin == true)
+            #expect(store.queuedPrompts.isEmpty)
+            #expect(store.draftText.isEmpty)
+            #expect(store.promptQueueStore.draftCount == 0)
+            #expect(store.promptQueueStore.queuedPrompts(for: key).isEmpty)
+        }
+
+        // 2. Server switch mid-edit must NOT call enqueueServerPrompt and must wipe everything.
+        do {
+            let service = StubChatService()
+            let store = NativeChatStore(service: service)
+            var enqueuedAfterSwitch: [String] = []
+            service.initialPlannerQueue = [
+                NativeQueuedPromptSummary(id: "s1", text: "One"),
+                NativeQueuedPromptSummary(id: "s2", text: "Two"),
+            ]
+            service.plannerCancelHandler = { id in
+                if id == "s2" {
+                    store.handleServerSwitched()
+                }
+            }
+            service.plannerEnqueueHandler = { text in
+                enqueuedAfterSwitch.append(text)
+                return []
+            }
+            await store.open(target: target, profile: profile)
+            await store.editQueuedPrompt(itemID: "s1", newText: "Updated", profile: profile)
+
+            #expect(enqueuedAfterSwitch.isEmpty)
+            #expect(store.queuedPrompts.isEmpty)
+            #expect(store.draftText.isEmpty)
+            #expect(store.promptQueueStore.draftCount == 0)
+            #expect(store.promptQueueStore.queuedPrompts(for: key).isEmpty)
+        }
     }
 }

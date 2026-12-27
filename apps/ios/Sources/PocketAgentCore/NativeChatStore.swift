@@ -468,6 +468,14 @@ public final class NativeChatStore: ObservableObject {
     private var lastStructuredSeq: Int = 0
     private var lastStructuredEpoch: String?
     private var hasAttachedStructuredOnce: Bool = false
+    /// Per-connection attach tracking so a reconnect NEVER flushes queued follow-ups
+    /// using stale state before the server's `.attached` frame arrives for the current socket.
+    private var attachedStructuredConnectionID: UInt64?
+    private var pendingIdleFlushConnectionID: UInt64?
+    /// Tracks an active `.sessionServer` edit socket so App Lock can detach the live
+    /// stream immediately while allowing best-effort server-side prompt restore before closing.
+    private var inFlightSessionServerEditSocket: NativeStructuredSessionSocket?
+    private var deferredCloseAfterLockRestoreSocket: NativeStructuredSessionSocket?
     private var didEnterBackground: Bool = false
     private var isNetworkOnline: Bool = true
     private var networkOnlineProvider: (@MainActor () -> Bool)?
@@ -540,6 +548,7 @@ public final class NativeChatStore: ObservableObject {
         observerTask?.cancel()
         activeTurnTask?.cancel()
         structuredSocket?.close()
+        deferredCloseAfterLockRestoreSocket?.close()
     }
 
     public var canSendCurrentDraft: Bool {
@@ -618,10 +627,19 @@ public final class NativeChatStore: ObservableObject {
     // MARK: - Lifecycle & Memory-Only Wipes
 
     public func clearAll() {
+        clearLocalState(clearPromptQueueStore: true, deferSessionEditSocketClose: false)
+    }
+
+    private func clearLocalState(
+        clearPromptQueueStore: Bool,
+        deferSessionEditSocketClose: Bool
+    ) {
         stateGeneration &+= 1
         activeConnectionID &+= 1
-        teardownActiveStreams()
-        promptQueueStore.clearAll()
+        teardownActiveStreams(deferSessionEditSocketClose: deferSessionEditSocketClose)
+        if clearPromptQueueStore {
+            promptQueueStore.clearAll()
+        }
         pendingLaunchInitialPrompt = nil
         activeProfile = nil
         target = nil
@@ -649,6 +667,8 @@ public final class NativeChatStore: ObservableObject {
         lastStructuredSeq = 0
         lastStructuredEpoch = nil
         hasAttachedStructuredOnce = false
+        attachedStructuredConnectionID = nil
+        pendingIdleFlushConnectionID = nil
         didEnterBackground = false
         isNetworkOnline = networkOnlineProvider?() ?? true
         isStreamClosedForSessionEnd = false
@@ -659,14 +679,17 @@ public final class NativeChatStore: ObservableObject {
         isLocked = locked
         promptQueueStore.setLocked(locked)
         if locked {
-            clearAll()
+            // Do not call `promptQueueStore.clearAll()` a second time here: `setLocked(true)`
+            // already wiped the queue store with `.appLock` so any in-flight server rewrite
+            // can finish best-effort server-side restore without retaining local state.
+            clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: true)
         }
     }
 
     public func setAuthenticated(_ authenticated: Bool) {
         promptQueueStore.setAuthenticated(authenticated)
         if !authenticated {
-            clearAll()
+            clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
             requiresWebLogin = true
         } else {
             requiresWebLogin = false
@@ -675,12 +698,12 @@ public final class NativeChatStore: ObservableObject {
 
     public func handleServerSwitched() {
         promptQueueStore.handleServerSwitched()
-        clearAll()
+        clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
     }
 
     public func handleServerDeleted() {
         promptQueueStore.handleServerDeleted()
-        clearAll()
+        clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
     }
 
     /// Cancels live SSE/WS streams and any scheduled reconnect when `NativeChatView`
@@ -692,6 +715,8 @@ public final class NativeChatStore: ObservableObject {
             persistActiveDraftInMemory()
         }
         activeConnectionID &+= 1
+        attachedStructuredConnectionID = nil
+        pendingIdleFlushConnectionID = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         observerTask?.cancel()
@@ -840,6 +865,8 @@ public final class NativeChatStore: ObservableObject {
         lastStructuredSeq = 0
         lastStructuredEpoch = nil
         hasAttachedStructuredOnce = false
+        attachedStructuredConnectionID = nil
+        pendingIdleFlushConnectionID = nil
         didEnterBackground = false
         isStreamClosedForSessionEnd = false
         isFlushingLocalFollowUp = false
@@ -1414,12 +1441,36 @@ public final class NativeChatStore: ObservableObject {
                     }
                 )
             case .codingSession(let sessionID, let hostID, _, _, _, _, _):
+                let editingSessionServerItem = promptQueueStore
+                    .queuedPrompts(for: key)
+                    .first(where: { $0.id == itemID })
+                    .map {
+                        if case .sessionServer = $0.origin { return true }
+                        return false
+                    } ?? false
+                let capturedSocket = structuredSocket
+                if editingSessionServerItem && capturedSocket == nil {
+                    errorMessage = NativeChatError.networkError("Session stream is not connected.").errorDescription
+                    return
+                }
+                if editingSessionServerItem {
+                    inFlightSessionServerEditSocket = capturedSocket
+                }
+                defer {
+                    if editingSessionServerItem {
+                        inFlightSessionServerEditSocket = nil
+                        if let socketToClose = deferredCloseAfterLockRestoreSocket {
+                            deferredCloseAfterLockRestoreSocket = nil
+                            socketToClose.close()
+                        }
+                    }
+                }
                 try await promptQueueStore.editQueuedPrompt(
                     itemID: itemID,
                     newText: newText,
                     for: key,
                     cancelServerPrompt: { [service, weak self] promptID in
-                        if let socket = self?.structuredSocket {
+                        if let socket = self?.structuredSocket ?? capturedSocket {
                             try await socket.sendQueuedPromptAction(promptID: promptID, action: "cancel")
                         } else {
                             try await service.cancelSessionQueuedPrompt(
@@ -1431,11 +1482,21 @@ public final class NativeChatStore: ObservableObject {
                         }
                     },
                     enqueueServerPrompt: { [weak self] text in
-                        guard let socket = self?.structuredSocket else {
+                        if let self, !self.isLocked, self.stateGeneration == capturedGen {
+                            guard let socket = self.structuredSocket else {
+                                throw NativeChatError.networkError("Session stream is not connected.")
+                            }
+                            self.lastSubmittedCodingPromptText = text
+                            try await socket.sendPrompt(text: text, attachmentIDs: [])
+                            return []
+                        }
+                        // App-Lock best-effort server-side restore: send over the captured
+                        // socket without writing any prompt text into local store properties;
+                        // the `defer` above closes the socket immediately afterward.
+                        guard let restoreSocket = capturedSocket else {
                             throw NativeChatError.networkError("Session stream is not connected.")
                         }
-                        self?.lastSubmittedCodingPromptText = text
-                        try await socket.sendPrompt(text: text, attachmentIDs: [])
+                        try await restoreSocket.sendPrompt(text: text, attachmentIDs: [])
                         return []
                     }
                 )
@@ -1606,6 +1667,7 @@ public final class NativeChatStore: ObservableObject {
     private func flushNextLocalFollowUpIfReady() {
         guard !isLocked,
               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              attachedStructuredConnectionID == activeConnectionID,
               !isStreaming,
               !isFlushingLocalFollowUp,
               pendingApprovals.isEmpty,
@@ -2038,6 +2100,13 @@ public final class NativeChatStore: ObservableObject {
     // MARK: - Structured WS Frame Handling
 
     public func applyStructuredWSFrame(_ frame: NativeStructuredWSFrame) {
+        applyStructuredWSFrame(frame, connectionID: activeConnectionID)
+    }
+
+    private func applyStructuredWSFrame(
+        _ frame: NativeStructuredWSFrame,
+        connectionID: UInt64
+    ) {
         guard !isLocked else { return }
         switch frame {
         case .attached(let status, let busy, let epoch, let replayEvents, let pending, let replayTruncated):
@@ -2090,11 +2159,22 @@ public final class NativeChatStore: ObservableObject {
                 }
             }
             hasAttachedStructuredOnce = true
+            attachedStructuredConnectionID = connectionID
 
-            // After attach completes, flush at most ONE local follow-up prompt only if
-            // the session is live, idle, and has zero pending approvals.
+            // After `.attached` completes for the CURRENT connection, flush at most ONE
+            // local follow-up prompt only if the session is live, idle, and has zero pending
+            // approvals. If `.attached` arrived before `structuredSocket` was assigned,
+            // record per-connection readiness so `startStructuredSessionStream` flushes once
+            // `structuredSocket` is set for this exact connection.
             if sessionIsLive && !busy && pendingApprovals.isEmpty {
-                flushNextLocalFollowUpIfReady()
+                if structuredSocket != nil {
+                    pendingIdleFlushConnectionID = nil
+                    flushNextLocalFollowUpIfReady()
+                } else {
+                    pendingIdleFlushConnectionID = connectionID
+                }
+            } else {
+                pendingIdleFlushConnectionID = nil
             }
 
         case .agentEvent(let seq, let event):
@@ -2347,6 +2427,8 @@ public final class NativeChatStore: ObservableObject {
 
         activeConnectionID &+= 1
         let myConnID = activeConnectionID
+        attachedStructuredConnectionID = nil
+        pendingIdleFlushConnectionID = nil
         structuredSocket?.close()
         structuredSocket = nil
 
@@ -2365,7 +2447,7 @@ public final class NativeChatStore: ObservableObject {
                               self.activeConnectionID == myConnID else {
                             return
                         }
-                        self.applyStructuredWSFrame(frame)
+                        self.applyStructuredWSFrame(frame, connectionID: myConnID)
                     }
                 },
                 onClosed: { [weak self] err in
@@ -2377,6 +2459,8 @@ public final class NativeChatStore: ObservableObject {
                             return
                         }
                         self.isConnectedStream = false
+                        self.attachedStructuredConnectionID = nil
+                        self.pendingIdleFlushConnectionID = nil
                         self.structuredSocket = nil
                         if let err {
                             if err == .unauthorized {
@@ -2406,8 +2490,12 @@ public final class NativeChatStore: ObservableObject {
                 return
             }
             structuredSocket = socket
-            if hasAttachedStructuredOnce && sessionIsLive && !isStreaming && pendingApprovals.isEmpty {
-                flushNextLocalFollowUpIfReady()
+            if pendingIdleFlushConnectionID == myConnID,
+               attachedStructuredConnectionID == myConnID {
+                pendingIdleFlushConnectionID = nil
+                if sessionIsLive && !isStreaming && pendingApprovals.isEmpty {
+                    flushNextLocalFollowUpIfReady()
+                }
             }
         } catch let err as NativeChatError where err == .unauthorized {
             guard !isLocked, stateGeneration == generation, activeConnectionID == myConnID else { return }
@@ -2547,15 +2635,25 @@ public final class NativeChatStore: ObservableObject {
         isReconnecting = false
     }
 
-    private func teardownActiveStreams() {
+    private func teardownActiveStreams(deferSessionEditSocketClose: Bool = false) {
         reconnectTask?.cancel()
         reconnectTask = nil
         observerTask?.cancel()
         observerTask = nil
         activeTurnTask?.cancel()
         activeTurnTask = nil
-        structuredSocket?.close()
-        structuredSocket = nil
+        if deferSessionEditSocketClose,
+           let currentSocket = structuredSocket,
+           let editSocket = inFlightSessionServerEditSocket,
+           currentSocket === editSocket {
+            deferredCloseAfterLockRestoreSocket = currentSocket
+            structuredSocket = nil
+        } else {
+            deferredCloseAfterLockRestoreSocket?.close()
+            deferredCloseAfterLockRestoreSocket = nil
+            structuredSocket?.close()
+            structuredSocket = nil
+        }
     }
 
     private func finishAnyOpenStreamingMessage() {
