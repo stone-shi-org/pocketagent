@@ -69,6 +69,7 @@ class OkHttpHeadlessTransport(
                         response.header(name)?.let { put(name, it) }
                     }
                 }
+                val responseMultiHeaders = response.headers.toMultimap()
                 if (SameOriginRedirectPolicy.isRedirectStatus(status)) {
                     if (redirects >= maxRedirects) {
                         throw IOException("Too many redirects")
@@ -103,6 +104,7 @@ class OkHttpHeadlessTransport(
                     statusCode = status,
                     body = bodyBytes,
                     headers = responseHeaders,
+                    multiHeaders = responseMultiHeaders,
                 )
             }
         }

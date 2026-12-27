@@ -1,55 +1,72 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- PA-384: All 4 App Icon Shortcuts (deferred in DeferredUnlockBuffer while App Lock is active). -->
     <shortcut
         android:shortcutId="native_quick_capture"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_shortcut_quick_capture"
         android:shortcutShortLabel="@string/shortcut_quick_capture_short"
         android:shortcutLongLabel="@string/shortcut_quick_capture_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.shifamily.pocketagent"
             android:targetClass="com.shifamily.pocketagent.MainActivity"
-            android:data="pocketagent://native-capture" />
+            android:data="pocketagent://native-capture">
+            <extra
+                android:name="com.shifamily.pocketagent.extra.SHORTCUT_ID"
+                android:value="native_quick_capture" />
+        </intent>
     </shortcut>
 
     <shortcut
         android:shortcutId="voice_mode"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_shortcut_voice_mode"
         android:shortcutShortLabel="@string/shortcut_voice_mode_short"
         android:shortcutLongLabel="@string/shortcut_voice_mode_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.shifamily.pocketagent"
             android:targetClass="com.shifamily.pocketagent.MainActivity"
-            android:data="pocketagent://voice-mode" />
+            android:data="pocketagent://voice-mode">
+            <extra
+                android:name="com.shifamily.pocketagent.extra.SHORTCUT_ID"
+                android:value="voice_mode" />
+        </intent>
     </shortcut>
 
     <shortcut
-        android:shortcutId="open_agents"
+        android:shortcutId="attention_inbox"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
-        android:shortcutShortLabel="@string/shortcut_agents_short"
-        android:shortcutLongLabel="@string/shortcut_agents_long">
+        android:icon="@drawable/ic_shortcut_attention_inbox"
+        android:shortcutShortLabel="@string/shortcut_inbox_short"
+        android:shortcutLongLabel="@string/shortcut_inbox_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.shifamily.pocketagent"
             android:targetClass="com.shifamily.pocketagent.MainActivity"
-            android:data="pocketagent://agents" />
+            android:data="pocketagent://inbox">
+            <extra
+                android:name="com.shifamily.pocketagent.extra.SHORTCUT_ID"
+                android:value="attention_inbox" />
+        </intent>
     </shortcut>
 
     <shortcut
-        android:shortcutId="open_notes"
+        android:shortcutId="scan_document"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
-        android:shortcutShortLabel="@string/shortcut_notes_short"
-        android:shortcutLongLabel="@string/shortcut_notes_long">
+        android:icon="@drawable/ic_shortcut_scan_document"
+        android:shortcutShortLabel="@string/shortcut_scan_document_short"
+        android:shortcutLongLabel="@string/shortcut_scan_document_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.shifamily.pocketagent"
             android:targetClass="com.shifamily.pocketagent.MainActivity"
-            android:data="pocketagent://notes" />
+            android:data="pocketagent://scan-document">
+            <extra
+                android:name="com.shifamily.pocketagent.extra.SHORTCUT_ID"
+                android:value="scan_document" />
+        </intent>
     </shortcut>
 
     <!-- Android App Actions: Create a note headlessly into PocketAgent Daily Note / Inbox / Clip. -->

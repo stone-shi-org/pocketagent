@@ -1,0 +1,1568 @@
+package com.shifamily.pocketagent.ui.inbox
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FrontHand
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.NorthEast
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.shifamily.pocketagent.core.AttentionApprovalActionOutcome
+import com.shifamily.pocketagent.core.AttentionApprovalDecision
+import com.shifamily.pocketagent.core.AttentionApprovalItem
+import com.shifamily.pocketagent.core.AttentionCIFailureItem
+import com.shifamily.pocketagent.core.AttentionCISendOutcome
+import com.shifamily.pocketagent.core.AttentionCISendState
+import com.shifamily.pocketagent.core.AttentionDigestCheckboxItem
+import com.shifamily.pocketagent.core.AttentionDigestDocument
+import com.shifamily.pocketagent.core.AttentionDigestToggleOutcome
+import com.shifamily.pocketagent.core.AttentionDueReviewItem
+import com.shifamily.pocketagent.core.AttentionInboxSection
+import com.shifamily.pocketagent.core.AttentionInboxStore
+import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
+import com.shifamily.pocketagent.core.AttentionInboxWebEventPayload
+import com.shifamily.pocketagent.core.NativeApprovalAgentKind
+import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.ui.theme.PocketColors
+import kotlinx.coroutines.launch
+
+/**
+ * Native 120 Hz Material 3 Compose Attention & Triage Inbox (PA-384, mirroring iOS PA-357).
+ *
+ * Surfaces three high-frequency mobile workflows without waiting on WebView:
+ * 1. **Pending Tool Approvals** — `SwipeToDismissBox` swipe-right **Allow** / swipe-left **Deny**
+ *    (strictly gated on `explicitUserAction == true`, zero timers, never auto-approves; HTTP 409
+ *    interactive prompts open in WebView) plus tap-to-open and explicit accessible Allow/Deny actions.
+ * 2. **Failed CI Builds** — Bamboo/Forgejo failures with **Send failure to agent** and **Open session**.
+ * 3. **Knowledge Studio Due Reviews & Daily Digest** — due learning reviews plus interactive
+ *    checkboxes for the latest `inbox/digest-*.md` note via `POST /api/notes/vaults/:id/tasks/toggle`
+ *    with `baseVersion` 409 reload.
+ *
+ * Strictly memory-only state cleared and hidden immediately on App Lock, logout, server switch,
+ * or server deletion.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AttentionInboxScreen(
+    inboxStore: AttentionInboxStore,
+    profile: ServerProfile?,
+    activeHostId: String? = null,
+    initialSection: AttentionInboxSection? = null,
+    isLocked: Boolean,
+    onOpenRoute: (String) -> Unit,
+    onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
+    onHaptic: (NativeHapticStyle) -> Unit = {},
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val uiState by inboxStore.state.collectAsState()
+    val coroutineScope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    var feedbackMessage by remember { mutableStateOf<String?>(null) }
+    var feedbackIsError by remember { mutableStateOf(false) }
+
+    fun showFeedback(message: String, isError: Boolean) {
+        feedbackMessage = message
+        feedbackIsError = isError
+    }
+
+    BackHandler(enabled = true) {
+        onDismiss()
+    }
+
+    // Clear and dismiss immediately when App Lock engages.
+    LaunchedEffect(isLocked) {
+        if (isLocked) {
+            inboxStore.setLocked(true)
+            onDismiss()
+        }
+    }
+
+    // Initial load whenever opened for an active unlocked server.
+    LaunchedEffect(profile?.id, isLocked) {
+        if (!isLocked && profile != null) {
+            inboxStore.refresh(profile = profile, activeHostId = activeHostId)
+        }
+    }
+
+    // Scroll to optional section hint once data finishes loading.
+    LaunchedEffect(initialSection, uiState.isLoading, uiState.approvals.size, uiState.ciFailures.size, uiState.dueReviews.size, uiState.digest?.path) {
+        if (initialSection == null || uiState.isLoading) return@LaunchedEffect
+        val targetKey = when (initialSection) {
+            AttentionInboxSection.APPROVALS -> "section.approvals"
+            AttentionInboxSection.CI -> "section.ci"
+            AttentionInboxSection.DIGEST -> if (uiState.dueReviews.isNotEmpty()) "section.reviews" else "section.digest"
+        }
+        val targetIndex = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == targetKey }?.index
+        if (targetIndex != null) {
+            listState.animateScrollToItem(targetIndex)
+        }
+    }
+
+    fun handleApprovalDecision(
+        item: AttentionApprovalItem,
+        decision: AttentionApprovalDecision,
+    ) {
+        if (isLocked) return
+        coroutineScope.launch {
+            val outcome = inboxStore.resolveApproval(
+                itemId = item.id,
+                decision = decision,
+                explicitUserAction = true,
+                profile = profile,
+            )
+            when (outcome) {
+                is AttentionApprovalActionOutcome.Resolved -> {
+                    onHaptic(
+                        if (outcome.decision == AttentionApprovalDecision.ALLOW) {
+                            NativeHapticStyle.SUCCESS
+                        } else {
+                            NativeHapticStyle.WARNING
+                        },
+                    )
+                    showFeedback(
+                        if (outcome.decision == AttentionApprovalDecision.ALLOW) {
+                            "Approved tool call."
+                        } else {
+                            "Denied tool call."
+                        },
+                        isError = false,
+                    )
+                    onInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind = AttentionInboxWebEventKind.APPROVAL_RESOLVED,
+                            approvalId = outcome.approvalId,
+                            hostId = item.hostId,
+                        ),
+                    )
+                }
+
+                is AttentionApprovalActionOutcome.AlreadyResolved -> {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    showFeedback("Approval was already resolved.", isError = false)
+                    onInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind = AttentionInboxWebEventKind.APPROVAL_RESOLVED,
+                            approvalId = outcome.approvalId,
+                            hostId = item.hostId,
+                        ),
+                    )
+                }
+
+                is AttentionApprovalActionOutcome.RequiresInApp -> {
+                    onHaptic(NativeHapticStyle.WARNING)
+                    onOpenRoute(outcome.route)
+                    onDismiss()
+                }
+
+                AttentionApprovalActionOutcome.NeedsReauth -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback("Sign in required to respond to approvals.", isError = true)
+                }
+
+                is AttentionApprovalActionOutcome.Failed -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback(outcome.message, isError = true)
+                }
+
+                AttentionApprovalActionOutcome.DeniedWhileLocked,
+                AttentionApprovalActionOutcome.RequiresExplicitUserAction,
+                AttentionApprovalActionOutcome.NotPending,
+                AttentionApprovalActionOutcome.StaleGeneration,
+                -> Unit
+            }
+        }
+    }
+
+    fun handleSendCIFailure(item: AttentionCIFailureItem) {
+        if (isLocked) return
+        onHaptic(NativeHapticStyle.LIGHT)
+        coroutineScope.launch {
+            when (val outcome = inboxStore.sendCIFailure(itemId = item.id, profile = profile)) {
+                is AttentionCISendOutcome.Sent -> {
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                    showFeedback(
+                        if (outcome.delivery == "queued") {
+                            "CI failure queued for agent."
+                        } else {
+                            "CI failure sent to agent."
+                        },
+                        isError = false,
+                    )
+                    onInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind = AttentionInboxWebEventKind.CI_FAILURE_SENT,
+                            watchId = outcome.watchId,
+                            hostId = item.hostId,
+                        ),
+                    )
+                }
+
+                AttentionCISendOutcome.NotFound -> {
+                    onHaptic(NativeHapticStyle.WARNING)
+                    showFeedback("CI build watch is no longer active.", isError = true)
+                }
+
+                AttentionCISendOutcome.NeedsReauth -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback("Sign in required to send CI failure logs.", isError = true)
+                }
+
+                is AttentionCISendOutcome.Failed -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback(outcome.message, isError = true)
+                }
+
+                AttentionCISendOutcome.DeniedWhileLocked,
+                AttentionCISendOutcome.StaleGeneration,
+                -> Unit
+            }
+        }
+    }
+
+    fun handleToggleDigestItem(item: AttentionDigestCheckboxItem, digest: AttentionDigestDocument) {
+        if (isLocked) return
+        onHaptic(NativeHapticStyle.SELECTION)
+        coroutineScope.launch {
+            when (
+                val outcome = inboxStore.toggleDigestCheckbox(
+                    line = item.line,
+                    profile = profile,
+                    activeHostId = activeHostId,
+                )
+            ) {
+                is AttentionDigestToggleOutcome.Toggled -> {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    onInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind = AttentionInboxWebEventKind.DIGEST_TOGGLED,
+                            hostId = digest.hostId,
+                            vaultId = digest.vaultId,
+                            path = digest.path,
+                        ),
+                    )
+                }
+
+                AttentionDigestToggleOutcome.ConflictReloaded -> {
+                    onHaptic(NativeHapticStyle.WARNING)
+                    showFeedback("Digest changed on server — reloaded latest version.", isError = false)
+                }
+
+                AttentionDigestToggleOutcome.NeedsReauth -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback("Sign in required to update digest checkboxes.", isError = true)
+                }
+
+                is AttentionDigestToggleOutcome.Failed -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback(outcome.message, isError = true)
+                }
+
+                AttentionDigestToggleOutcome.DeniedWhileLocked,
+                AttentionDigestToggleOutcome.NoActiveDigest,
+                AttentionDigestToggleOutcome.StaleGeneration,
+                -> Unit
+            }
+        }
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxSize()
+            .testTag("inbox.sheet"),
+        color = PocketColors.Elevated,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            // Top bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PocketColors.Background)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                IconButton(
+                    onClick = {
+                        if (!isLocked && !uiState.isLoading && profile != null) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            coroutineScope.launch {
+                                inboxStore.refresh(profile = profile, activeHostId = activeHostId)
+                            }
+                        }
+                    },
+                    enabled = !isLocked && !uiState.isLoading && profile != null,
+                    modifier = Modifier
+                        .testTag("inbox.refreshButton")
+                        .semantics { contentDescription = "Refresh Attention Inbox" },
+                ) {
+                    if (uiState.isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = PocketColors.Accent,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh",
+                            tint = PocketColors.Text,
+                        )
+                    }
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "Attention Inbox",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (profile != null && !isLocked) {
+                        Text(
+                            text = profile.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("inbox.doneButton"),
+                ) {
+                    Text(
+                        text = "Done",
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Accent,
+                    )
+                }
+            }
+            HorizontalDivider(color = PocketColors.Border)
+
+            if (isLocked || uiState.isLocked) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = PocketColors.TextDim,
+                            modifier = Modifier.size(34.dp),
+                        )
+                        Text(
+                            text = "Unlock PocketAgent to view your Attention Inbox.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PocketColors.TextDim,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else {
+                PullToRefreshBox(
+                    isRefreshing = uiState.isLoading && uiState.lastRefreshedAtEpochMs != null,
+                    onRefresh = {
+                        if (!isLocked && profile != null) {
+                            coroutineScope.launch {
+                                inboxStore.refresh(profile = profile, activeHostId = activeHostId)
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .widthIn(max = 680.dp)
+                                .fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            feedbackMessage?.let { msg ->
+                                item(key = "banner.feedback") {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (feedbackIsError) {
+                                            PocketColors.Danger.copy(alpha = 0.09f)
+                                        } else {
+                                            PocketColors.Ok.copy(alpha = 0.10f)
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (feedbackIsError) {
+                                                PocketColors.Danger.copy(alpha = 0.30f)
+                                            } else {
+                                                PocketColors.Ok.copy(alpha = 0.30f)
+                                            },
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("inbox.feedbackBanner"),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = if (feedbackIsError) {
+                                                    Icons.Rounded.WarningAmber
+                                                } else {
+                                                    Icons.Rounded.CheckCircle
+                                                },
+                                                contentDescription = null,
+                                                tint = if (feedbackIsError) PocketColors.Danger else PocketColors.Ok,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = msg,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = PocketColors.Text,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            IconButton(
+                                                onClick = { feedbackMessage = null },
+                                                modifier = Modifier.size(24.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Dismiss banner",
+                                                    tint = PocketColors.TextDim,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            uiState.errorMessage?.let { err ->
+                                item(key = "banner.error") {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = PocketColors.Danger.copy(alpha = 0.08f),
+                                        border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.32f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("inbox.errorBanner"),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ErrorOutline,
+                                                contentDescription = null,
+                                                tint = PocketColors.Danger,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = err,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = PocketColors.Danger,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (uiState.isLoading && uiState.isEmpty && uiState.lastRefreshedAtEpochMs == null) {
+                                item(key = "state.loading") {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = PocketColors.Background,
+                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(16.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(20.dp),
+                                                strokeWidth = 2.dp,
+                                                color = PocketColors.Accent,
+                                            )
+                                            Text(
+                                                text = "Loading approvals, CI builds, and digest…",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = PocketColors.TextDim,
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (uiState.isEmpty && uiState.errorMessage == null) {
+                                item(key = "state.empty") {
+                                    val hasWarnings = uiState.partialWarnings.isNotEmpty()
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = PocketColors.Background,
+                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag(if (hasWarnings) "inbox.offlineState" else "inbox.emptyState"),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 20.dp, vertical = 28.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = if (hasWarnings) Icons.Rounded.WifiOff else Icons.Rounded.Verified,
+                                                contentDescription = null,
+                                                tint = if (hasWarnings) PocketColors.Warn else PocketColors.Ok,
+                                                modifier = Modifier.size(36.dp),
+                                            )
+                                            Text(
+                                                text = if (hasWarnings) "Could not refresh inbox" else "All clear",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = PocketColors.Text,
+                                            )
+                                            Text(
+                                                text = if (hasWarnings) {
+                                                    "The server could not be reached. Pull down to retry once connected."
+                                                } else {
+                                                    "No blocking approvals, failed CI builds, due reviews, or unchecked digest items right now. Pull down to refresh."
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = PocketColors.TextDim,
+                                                textAlign = TextAlign.Center,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ---- Section 1: Pending Tool Approvals ----
+                            if (uiState.approvals.isNotEmpty()) {
+                                item(key = "section.approvals") {
+                                    InboxSectionHeader(
+                                        title = "Pending Tool Approvals",
+                                        icon = Icons.Rounded.FrontHand,
+                                        accent = PocketColors.Danger,
+                                        badgeText = "${uiState.approvals.size}",
+                                        testTag = "inbox.approvalsSection",
+                                    )
+                                }
+                                items(
+                                    items = uiState.approvals,
+                                    key = { "approval.${it.id}" },
+                                ) { item ->
+                                    ApprovalTriageCard(
+                                        item = item,
+                                        isBusy = item.id in uiState.inFlightApprovalIds,
+                                        isLocked = isLocked,
+                                        onOpenSession = {
+                                            if (!isLocked) {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onOpenRoute(item.route)
+                                                onDismiss()
+                                            }
+                                        },
+                                        onAllow = { handleApprovalDecision(item, AttentionApprovalDecision.ALLOW) },
+                                        onDeny = { handleApprovalDecision(item, AttentionApprovalDecision.DENY) },
+                                        modifier = Modifier.animateItem(),
+                                    )
+                                }
+                                item(key = "section.approvals.footer") {
+                                    Text(
+                                        text = "Swipe right to Allow or left to Deny, or tap a row to inspect the full session. Approvals never auto-approve or time out.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PocketColors.TextDim,
+                                        modifier = Modifier.padding(horizontal = 4.dp),
+                                    )
+                                }
+                            }
+
+                            // ---- Section 2: Failed CI Builds ----
+                            if (uiState.ciFailures.isNotEmpty()) {
+                                item(key = "section.ci") {
+                                    InboxSectionHeader(
+                                        title = "Failed CI Builds",
+                                        icon = Icons.Rounded.Cancel,
+                                        accent = PocketColors.Warn,
+                                        badgeText = "${uiState.ciFailures.size}",
+                                        testTag = "inbox.ciSection",
+                                    )
+                                }
+                                items(
+                                    items = uiState.ciFailures,
+                                    key = { "ci.${it.id}" },
+                                ) { item ->
+                                    CIFailureCard(
+                                        item = item,
+                                        isLocked = isLocked,
+                                        onSendFailure = { handleSendCIFailure(item) },
+                                        onOpenRoute = { route ->
+                                            if (!isLocked) {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onOpenRoute(route)
+                                                onDismiss()
+                                            }
+                                        },
+                                        modifier = Modifier.animateItem(),
+                                    )
+                                }
+                            }
+
+                            // ---- Section 3A: Knowledge Studio Due Learning Reviews ----
+                            if (uiState.dueReviews.isNotEmpty()) {
+                                item(key = "section.reviews") {
+                                    InboxSectionHeader(
+                                        title = "Due Learning Reviews",
+                                        icon = Icons.AutoMirrored.Rounded.MenuBook,
+                                        accent = PocketColors.Accent,
+                                        badgeText = "${uiState.dueReviews.size}",
+                                        testTag = "inbox.reviewsSection",
+                                    )
+                                }
+                                item(key = "section.reviews.card") {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = PocketColors.Background,
+                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column {
+                                            uiState.dueReviews.forEachIndexed { idx, review ->
+                                                if (idx > 0) {
+                                                    HorizontalDivider(
+                                                        color = PocketColors.Border,
+                                                        modifier = Modifier.padding(start = 52.dp),
+                                                    )
+                                                }
+                                                DueReviewRow(
+                                                    review = review,
+                                                    enabled = !isLocked,
+                                                    onClick = {
+                                                        if (!isLocked) {
+                                                            onHaptic(NativeHapticStyle.LIGHT)
+                                                            onOpenRoute(review.route)
+                                                            onDismiss()
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ---- Section 3B: Knowledge Studio Daily Digest Triage ----
+                            val digest = uiState.digest
+                            if (digest != null && digest.items.isNotEmpty()) {
+                                item(key = "section.digest") {
+                                    InboxSectionHeader(
+                                        title = "Daily Digest Triage",
+                                        icon = Icons.Rounded.Checklist,
+                                        accent = PocketColors.Text,
+                                        badgeText = "${digest.checkedCount}/${digest.items.size}",
+                                        testTag = "inbox.digestSection",
+                                    )
+                                }
+                                item(key = "section.digest.card") {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = PocketColors.Background,
+                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column {
+                                            digest.items.forEachIndexed { idx, checkboxItem ->
+                                                if (idx > 0) {
+                                                    HorizontalDivider(
+                                                        color = PocketColors.Border,
+                                                        modifier = Modifier.padding(start = 46.dp),
+                                                    )
+                                                }
+                                                DigestCheckboxRow(
+                                                    item = checkboxItem,
+                                                    isToggling = checkboxItem.line in uiState.inFlightDigestLines,
+                                                    enabled = !isLocked && uiState.inFlightDigestLines.isEmpty(),
+                                                    onClick = { handleToggleDigestItem(checkboxItem, digest) },
+                                                )
+                                            }
+                                            HorizontalDivider(color = PocketColors.Border)
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable(enabled = !isLocked) {
+                                                        if (!isLocked) {
+                                                            onHaptic(NativeHapticStyle.LIGHT)
+                                                            onOpenRoute(digest.route)
+                                                            onDismiss()
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                                                    .testTag("inbox.digest.openNoteButton"),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    modifier = Modifier.weight(1f),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Description,
+                                                        contentDescription = null,
+                                                        tint = PocketColors.Accent,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                    Text(
+                                                        text = "Open ${digest.path}",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = PocketColors.Accent,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                Icon(
+                                                    imageVector = Icons.Rounded.NorthEast,
+                                                    contentDescription = null,
+                                                    tint = PocketColors.Accent,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                item(key = "section.digest.footer") {
+                                    Text(
+                                        text = "Tap items from ${digest.path} to check them off natively. Changes save directly to your vault note.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PocketColors.TextDim,
+                                        modifier = Modifier.padding(horizontal = 4.dp),
+                                    )
+                                }
+                            }
+
+                            // ---- Partial Load Warnings ----
+                            if (uiState.partialWarnings.isNotEmpty()) {
+                                item(key = "section.warnings") {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = PocketColors.Background,
+                                        border = BorderStroke(1.dp, PocketColors.Warn.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("inbox.partialWarningsSection"),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = "PARTIAL LOAD WARNINGS",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = PocketColors.Warn,
+                                            )
+                                            for (warning in uiState.partialWarnings) {
+                                                Row(
+                                                    verticalAlignment = Alignment.Top,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.WarningAmber,
+                                                        contentDescription = null,
+                                                        tint = PocketColors.Warn,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Text(
+                                                        text = warning,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = PocketColors.Text,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            item(key = "bottom.spacer") {
+                                Spacer(modifier = Modifier.height(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InboxSectionHeader(
+    title: String,
+    icon: ImageVector,
+    accent: Color,
+    badgeText: String,
+    testTag: String,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, start = 2.dp, end = 2.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = title.uppercase(),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .background(accent.copy(alpha = 0.14f), CircleShape)
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = badgeText,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ApprovalTriageCard(
+    item: AttentionApprovalItem,
+    isBusy: Boolean,
+    isLocked: Boolean,
+    onOpenSession: () -> Unit,
+    onAllow: () -> Unit,
+    onDeny: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val canSwipe = item.canSwipeDecide && !isBusy && !isLocked
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { target ->
+            when (target) {
+                SwipeToDismissBoxValue.StartToEnd -> {
+                    if (canSwipe) onAllow()
+                    // Return false so the card snaps back with a spinner until the server confirms,
+                    // keeping HTTP 409 / failures visible cleanly.
+                    false
+                }
+
+                SwipeToDismissBoxValue.EndToStart -> {
+                    if (canSwipe) onDeny()
+                    false
+                }
+
+                SwipeToDismissBoxValue.Settled -> true
+            }
+        },
+        positionalThreshold = { totalDistance -> totalDistance * 0.42f },
+    )
+
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromStartToEnd = canSwipe,
+        enableDismissFromEndToStart = canSwipe,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .testTag("inbox.approvalSwipe.${item.sessionId}"),
+        backgroundContent = {
+            val dir = dismissState.dismissDirection
+            val bgColor = when (dir) {
+                SwipeToDismissBoxValue.StartToEnd -> PocketColors.Ok
+                SwipeToDismissBoxValue.EndToStart -> PocketColors.Danger
+                SwipeToDismissBoxValue.Settled -> PocketColors.Elevated
+            }
+            val alignment = when (dir) {
+                SwipeToDismissBoxValue.StartToEnd -> Alignment.CenterStart
+                SwipeToDismissBoxValue.EndToStart -> Alignment.CenterEnd
+                SwipeToDismissBoxValue.Settled -> Alignment.Center
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(bgColor, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 20.dp),
+                contentAlignment = alignment,
+            ) {
+                when (dir) {
+                    SwipeToDismissBoxValue.StartToEnd -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Allow",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "Allow",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+
+                    SwipeToDismissBoxValue.EndToStart -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Deny",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Cancel,
+                            contentDescription = "Deny",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+
+                    SwipeToDismissBoxValue.Settled -> Unit
+                }
+            }
+        },
+        content = {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isBusy && !isLocked, onClick = onOpenSession)
+                    .testTag("inbox.approvalRow.${item.sessionId}"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(PocketColors.Danger.copy(alpha = 0.12f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (item.agentKind == NativeApprovalAgentKind.CODING) {
+                                    Icons.Rounded.Memory
+                                } else {
+                                    Icons.Rounded.AutoAwesome
+                                },
+                                contentDescription = null,
+                                tint = PocketColors.Danger,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PocketColors.Text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                item.hostLabel?.takeIf { it.isNotEmpty() }?.let { host ->
+                                    Text(
+                                        text = host,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PocketColors.TextDim,
+                                        modifier = Modifier
+                                            .background(PocketColors.Elevated, CircleShape)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = when {
+                                    !item.canSwipeDecide ->
+                                        "${item.agentKind.shortLabel} · Tap to answer in session"
+
+                                    item.safePendingCount > 1 ->
+                                        "${item.agentKind.shortLabel} · ${item.safePendingCount} pending · Swipe or tap"
+
+                                    else ->
+                                        "${item.agentKind.shortLabel} · Swipe right Allow / left Deny · Tap to inspect"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = PocketColors.Accent,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = "Open session",
+                                tint = PocketColors.TextDim,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    if (item.canSwipeDecide) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onDeny,
+                                enabled = canSwipe,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.45f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .testTag("inbox.approval.deny.${item.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Cancel,
+                                    contentDescription = null,
+                                    tint = PocketColors.Danger,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Deny",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PocketColors.Danger,
+                                )
+                            }
+
+                            Button(
+                                onClick = onAllow,
+                                enabled = canSwipe,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PocketColors.Ok,
+                                    contentColor = Color.White,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .testTag("inbox.approval.allow.${item.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Allow",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun CIFailureCard(
+    item: AttentionCIFailureItem,
+    isLocked: Boolean,
+    onSendFailure: () -> Unit,
+    onOpenRoute: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = PocketColors.Background,
+        border = BorderStroke(1.dp, PocketColors.Border),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("inbox.ciRow.${item.watchId}"),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Cancel,
+                    contentDescription = null,
+                    tint = PocketColors.Danger,
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .size(18.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = item.repoName.ifEmpty { "CI Build" },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        item.buildKey?.takeIf { it.isNotEmpty() }?.let { key ->
+                            Text(
+                                text = key,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Danger,
+                                modifier = Modifier
+                                    .background(PocketColors.Danger.copy(alpha = 0.12f), CircleShape)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                maxLines = 1,
+                            )
+                        }
+                        item.hostLabel?.takeIf { it.isNotEmpty() }?.let { host ->
+                            Text(
+                                text = host,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                                modifier = Modifier
+                                    .background(PocketColors.Elevated, CircleShape)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "${item.branch} · ${item.chatTitle}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.TextDim,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when (val sendState = item.sendState) {
+                    AttentionCISendState.Idle -> {
+                        Button(
+                            onClick = onSendFailure,
+                            enabled = !isLocked,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PocketColors.Accent,
+                                contentColor = PocketColors.OnAccent,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .height(36.dp)
+                                .testTag("inbox.ci.sendFailure.${item.watchId}"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Send failure to agent",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
+                    AttentionCISendState.Sending -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = PocketColors.Accent,
+                            )
+                            Text(
+                                text = "Sending logs…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                    }
+
+                    is AttentionCISendState.Sent -> {
+                        OutlinedButton(
+                            onClick = { onOpenRoute(sendState.targetRoute) },
+                            enabled = !isLocked,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.Ok.copy(alpha = 0.45f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = PocketColors.Ok,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (sendState.delivery == "queued") "Queued · Open" else "Sent · Open",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Ok,
+                            )
+                        }
+                    }
+
+                    is AttentionCISendState.Failed -> {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = sendState.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.Danger,
+                            )
+                            OutlinedButton(
+                                onClick = onSendFailure,
+                                enabled = !isLocked,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) {
+                                Text(
+                                    text = "Retry Send",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PocketColors.Text,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                OutlinedButton(
+                    onClick = { onOpenRoute(item.chatRoute) },
+                    enabled = !isLocked,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .height(36.dp)
+                        .testTag("inbox.ci.openSession.${item.watchId}"),
+                ) {
+                    Text(
+                        text = "Open session",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = PocketColors.Text,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DueReviewRow(
+    review: AttentionDueReviewItem,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("inbox.reviewRow.${review.path}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .background(PocketColors.Accent.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+        ) {
+            Text(
+                text = "L${review.clampedMastery}",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = PocketColors.Accent,
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = review.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = PocketColors.Text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (review.trackTitle.isNotEmpty()) {
+                    Text(
+                        text = review.trackTitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.TextDim,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "·",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.TextDim,
+                    )
+                }
+                Text(
+                    text = if (review.clampedOverdueDays > 0) "${review.clampedOverdueDays}d overdue" else "Due today",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (review.clampedOverdueDays > 0) PocketColors.Warn else PocketColors.Accent,
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = PocketColors.TextDim,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun DigestCheckboxRow(
+    item: AttentionDigestCheckboxItem,
+    isToggling: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, role = Role.Checkbox, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp)
+            .testTag("inbox.digest.checkbox.${item.line}")
+            .semantics {
+                contentDescription = "${item.label}, ${if (item.checked) "checked" else "unchecked"}"
+            },
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 1.dp)
+                .size(22.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isToggling) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = PocketColors.Accent,
+                )
+            } else {
+                Icon(
+                    imageVector = if (item.checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                    contentDescription = null,
+                    tint = if (item.checked) PocketColors.Ok else PocketColors.TextDim,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = item.label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (item.checked) PocketColors.TextDim else PocketColors.Text,
+                textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
+            )
+            item.section?.takeIf { it.isNotEmpty() }?.let { section ->
+                Text(
+                    text = section,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PocketColors.TextDim,
+                    modifier = Modifier
+                        .background(PocketColors.Elevated, CircleShape)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}

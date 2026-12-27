@@ -135,6 +135,7 @@
     'build-failed',
     'build-passed',
   ]);
+  const ATTENTION_INBOX_SECTIONS = new Set(['approvals', 'ci', 'digest']);
   const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
   const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
   const SPOTLIGHT_MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -815,6 +816,17 @@
         ).trim();
         if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
           payload.hostLabel = cleanHost;
+        }
+      }
+      post(payload);
+    },
+    openAttentionInbox: function openAttentionInbox(options) {
+      if (!capabilities.attentionInbox) return;
+      if (!isOnAllowedMainFrame()) return;
+      const payload = { type: 'openAttentionInbox' };
+      if (options && typeof options === 'object' && typeof options.section === 'string') {
+        if (ATTENTION_INBOX_SECTIONS.has(options.section)) {
+          payload.section = options.section;
         }
       }
       post(payload);

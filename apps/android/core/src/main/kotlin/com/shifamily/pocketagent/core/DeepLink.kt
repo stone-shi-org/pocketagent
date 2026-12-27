@@ -104,7 +104,7 @@ sealed class PocketAgentDeepLink {
                     OpenSpotlightTarget(target)
                 }
 
-                "pair" -> parsePair(queryParams)
+                "pair" -> parsePair(rawUri)
                 "connect", "add" -> parsePrefill(queryParams)
                 "open" -> {
                     val rawRoute = queryParams["route"]
@@ -137,13 +137,12 @@ sealed class PocketAgentDeepLink {
             return PrefillServer(urlString = normalized, name = name)
         }
 
-        private fun parsePair(queryParams: Map<String, String>): PairServer? {
-            // Zero-secret QR pairing invariant: reject any link carrying credential-like query params.
-            if (queryParams.keys.any { it.lowercase() in forbiddenPairQueryParams }) {
-                return null
-            }
-            val prefill = parsePrefill(queryParams) ?: return null
-            return PairServer(urlString = prefill.urlString, name = prefill.name)
+        private fun parsePair(rawUri: String): PairServer? {
+            // Zero-secret QR pairing invariant (PA-384 / PA-357): delegate strictly to QRPairingParser
+            // so fragments, userinfo, non-origin paths, disallowed/duplicate keys, and secret patterns
+            // are rejected identically across QR scans and deep links.
+            val parsed = QRPairingParser.parse(rawUri).getOrNull() ?: return null
+            return PairServer(urlString = parsed.normalizedUrlString, name = parsed.name)
         }
 
         private fun parseQuickActionShorthand(raw: String): QuickAction? = when (raw.lowercase()) {

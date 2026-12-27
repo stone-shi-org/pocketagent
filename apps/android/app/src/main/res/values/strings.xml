@@ -13,9 +13,9 @@
     <string name="shortcut_quick_capture_long">Quick Capture &amp; Voice Memo</string>
     <string name="shortcut_voice_mode_short">Voice Mode</string>
     <string name="shortcut_voice_mode_long">Full-Screen Voice Mode</string>
-    <string name="shortcut_agents_short">Agents</string>
-    <string name="shortcut_agents_long">Open PocketAgent Agents</string>
-    <string name="shortcut_notes_short">Notes</string>
-    <string name="shortcut_notes_long">Open PocketAgent Notes</string>
+    <string name="shortcut_inbox_short">Attention Inbox</string>
+    <string name="shortcut_inbox_long">Open Attention &amp; Triage Inbox</string>
+    <string name="shortcut_scan_document_short">Scan Document</string>
+    <string name="shortcut_scan_document_long">Scan Document to Notes</string>
     <string name="app_actions_label">PocketAgent Actions</string>
 </resources>

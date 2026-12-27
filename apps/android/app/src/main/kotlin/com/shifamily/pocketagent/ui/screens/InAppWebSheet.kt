@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.cache.WebCacheManager
+import com.shifamily.pocketagent.core.AttentionInboxOpenRequest
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
@@ -102,6 +103,7 @@ fun InAppWebSheet(
     onBridgeMessage: (BridgeMessage) -> Unit,
     onOpenVoiceMode: (VoiceModeOpenRequest) -> Unit = {},
     onAnnounceStatusCue: (SpokenCueRequest) -> Unit = {},
+    onOpenAttentionInbox: (AttentionInboxOpenRequest) -> Unit = {},
     onDeepLink: (PocketAgentDeepLink) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -263,6 +265,10 @@ fun InAppWebSheet(
                     }
                 } else if (message is BridgeMessage.AnnounceStatusCue) {
                     onAnnounceStatusCue(message.request)
+                } else if (message is BridgeMessage.OpenAttentionInbox) {
+                    if (!isLockedProvider()) {
+                        onOpenAttentionInbox(message.request)
+                    }
                 } else {
                     onBridgeMessage(message)
                 }

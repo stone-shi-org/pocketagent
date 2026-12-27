@@ -73,6 +73,10 @@ import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.capture.NativeQuickCaptureSheet
 import com.shifamily.pocketagent.core.AppLockAction
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.AttentionInboxClient
+import com.shifamily.pocketagent.core.AttentionInboxSection
+import com.shifamily.pocketagent.core.AttentionInboxStore
+import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
@@ -81,6 +85,7 @@ import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockBuffer
 import com.shifamily.pocketagent.core.DeferredUnlockEvent
 import com.shifamily.pocketagent.core.DeviceLayoutKind
+import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
@@ -108,6 +113,7 @@ import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
+import com.shifamily.pocketagent.core.QRPairingPayload
 import com.shifamily.pocketagent.core.QuickAction
 import com.shifamily.pocketagent.core.QuickLookCancelReason
 import com.shifamily.pocketagent.core.QuickLookLimits
@@ -140,6 +146,7 @@ import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
@@ -157,6 +164,7 @@ import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.NativeNavigationRail
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
+import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
@@ -211,6 +219,17 @@ fun RootShellScreen(
         QuickLookTempStaging(File(activity.cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME))
     },
     commandPaletteStore: CommandPaletteStore = remember { CommandPaletteStore(initialLocked = appLockManager.isLocked) },
+    attentionInboxStore: AttentionInboxStore = remember(sessionCookieMirror) {
+        AttentionInboxStore(
+            service = AttentionInboxClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
     offlineNotesCoordinator: OfflineNotesCoordinator = remember(activity, store) {
         OfflineNotesCoordinator(activity, store, sessionCookieMirror)
     },
@@ -257,6 +276,9 @@ fun RootShellScreen(
     var showingCommandPalette by remember { mutableStateOf(false) }
     var showingOfflineReader by remember { mutableStateOf(false) }
     var showingQuickCapture by remember { mutableStateOf(false) }
+    var quickCaptureAutoScan by remember { mutableStateOf(false) }
+    var showingAttentionInbox by remember { mutableStateOf(false) }
+    var attentionInboxSection by remember { mutableStateOf<AttentionInboxSection?>(null) }
     val dropOverlayState = remember { NativeDropOverlayState() }
     var quickCaptureInitialHostId by remember { mutableStateOf<String?>(null) }
     var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
@@ -329,6 +351,7 @@ fun RootShellScreen(
         showingCommandPalette ||
         showingOfflineReader ||
         showingQuickCapture ||
+        showingAttentionInbox ||
         chromeStore.isVoiceModePresented ||
         inAppSheetUrl != null ||
         activeInkRequest != null ||
@@ -461,7 +484,30 @@ fun RootShellScreen(
         if (action == DeepLinkAction.NATIVE_CAPTURE) {
             if (!appLockManager.isLocked) {
                 quickCaptureInitialHostId = DeepLinkRouter.extractHostId(hashRoute)
+                quickCaptureAutoScan = false
                 showingQuickCapture = true
+            }
+            return
+        }
+
+        if (action == DeepLinkAction.SCAN_DOCUMENT) {
+            if (!appLockManager.isLocked) {
+                quickCaptureInitialHostId = DeepLinkRouter.extractHostId(hashRoute)
+                quickCaptureAutoScan = true
+                showingQuickCapture = true
+            }
+            return
+        }
+
+        if (action == DeepLinkAction.OPEN_INBOX) {
+            if (AppLockPolicy.allowsAttentionInboxPresentation(isLocked = appLockManager.isLocked)) {
+                showingSwitcher = false
+                showingShortcutHud = false
+                showingCommandPalette = false
+                showingOfflineReader = false
+                showingQuickCapture = false
+                attentionInboxSection = null
+                showingAttentionInbox = true
             }
             return
         }
@@ -483,6 +529,20 @@ fun RootShellScreen(
         }
     }
 
+    fun openAttentionInboxIfUnlocked(section: AttentionInboxSection? = null) {
+        if (!AppLockPolicy.allowsAttentionInboxPresentation(isLocked = appLockManager.isLocked)) return
+        if (latestActiveProfile == null) return
+        showingSwitcher = false
+        showingShortcutHud = false
+        showingCommandPalette = false
+        showingOfflineReader = false
+        showingQuickCapture = false
+        onboardingMode = null
+        inAppSheetUrl = null
+        attentionInboxSection = section
+        showingAttentionInbox = true
+    }
+
     fun openVoiceModeOverlay(
         profile: ServerProfile?,
         mode: NativeVoiceMode? = null,
@@ -497,6 +557,7 @@ fun RootShellScreen(
         showingCommandPalette = false
         showingOfflineReader = false
         showingQuickCapture = false
+        showingAttentionInbox = false
         onboardingMode = null
         inAppSheetUrl = null
         val effectiveHost = hostLabel ?: SpokenCuePolicy.validateHostLabel(active.name)
@@ -538,10 +599,18 @@ fun RootShellScreen(
             }
 
             is PocketAgentDeepLink.PairServer -> {
-                onboardingMode = ServerOnboardingMode.Add(
-                    prefillUrl = link.urlString,
-                    prefillName = link.name,
-                )
+                val origin = Origin.fromUrlString(link.urlString)
+                if (origin != null) {
+                    showingSwitcher = false
+                    showingAttentionInbox = false
+                    onboardingMode = ServerOnboardingMode.Pair(
+                        QRPairingPayload(
+                            normalizedUrlString = link.urlString,
+                            origin = origin,
+                            name = link.name,
+                        ),
+                    )
+                }
             }
 
             is PocketAgentDeepLink.OpenSpotlightTarget -> {
@@ -566,8 +635,21 @@ fun RootShellScreen(
                 if (link is PocketAgentDeepLink.RunQuickAction && link.action == QuickAction.NATIVE_CAPTURE) {
                     if (!appLockManager.isLocked) {
                         quickCaptureInitialHostId = link.hostId
+                        quickCaptureAutoScan = false
                         showingQuickCapture = true
                     }
+                    return
+                }
+                if (link is PocketAgentDeepLink.RunQuickAction && link.action == QuickAction.SCAN_DOCUMENT) {
+                    if (!appLockManager.isLocked) {
+                        quickCaptureInitialHostId = link.hostId
+                        quickCaptureAutoScan = true
+                        showingQuickCapture = true
+                    }
+                    return
+                }
+                if (link is PocketAgentDeepLink.RunQuickAction && link.action == QuickAction.OPEN_INBOX) {
+                    openAttentionInboxIfUnlocked(section = null)
                     return
                 }
                 if (link is PocketAgentDeepLink.RunQuickAction && link.action == QuickAction.VOICE_MODE) {
@@ -604,6 +686,10 @@ fun RootShellScreen(
             return
         }
         val safeHash = DeepLinkRouter.normalizeHashRoute(tap.hashRoute) ?: return
+        if (tap.actionOverride == DeepLinkAction.OPEN_INBOX || safeHash == "#/inbox") {
+            openAttentionInboxIfUnlocked(section = null)
+            return
+        }
         val action = tap.actionOverride ?: if (tap.kind == NativeNotificationKind.APPROVAL) {
             DeepLinkAction.APPROVAL_OPEN
         } else {
@@ -868,15 +954,18 @@ fun RootShellScreen(
                             liveUpdateNotificationManager.clearAll()
                             appSearchIndexManager.handleLogout(latestActiveProfile)
                             commandPaletteStore.handleLogout(latestActiveProfile)
+                            attentionInboxStore.setAuthenticated(false)
                             offlineNotesCoordinator.handleLogout(latestActiveProfile)
                             showingCommandPalette = false
                             showingOfflineReader = false
+                            showingAttentionInbox = false
                         } else {
                             appSearchIndexManager.handleLogin(
                                 profile = latestActiveProfile,
                                 isLocked = appLockManager.isLocked,
                             )
                             commandPaletteStore.handleLogin(latestActiveProfile)
+                            attentionInboxStore.setAuthenticated(true)
                             offlineNotesCoordinator.handleLogin(
                                 profile = latestActiveProfile,
                                 isLocked = appLockManager.isLocked,
@@ -1024,6 +1113,10 @@ fun RootShellScreen(
 
                     is BridgeMessage.AnnounceStatusCue -> {
                         spokenCueService.announce(message.request)
+                    }
+
+                    is BridgeMessage.OpenAttentionInbox -> {
+                        openAttentionInboxIfUnlocked(section = message.request.section)
                     }
 
                     is BridgeMessage.SyncLiveActivity -> {
@@ -1177,6 +1270,7 @@ fun RootShellScreen(
                         showingCommandPalette ||
                         showingOfflineReader ||
                         showingQuickCapture ||
+                        showingAttentionInbox ||
                         chromeStore.isVoiceModePresented ||
                         inAppSheetUrl != null ||
                         activeInkRequest != null ||
@@ -1265,6 +1359,10 @@ fun RootShellScreen(
             showingCommandPalette = false
             showingOfflineReader = false
             showingQuickCapture = false
+            quickCaptureAutoScan = false
+            showingAttentionInbox = false
+            attentionInboxSection = null
+            attentionInboxStore.handleServerSwitched()
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -1335,6 +1433,7 @@ fun RootShellScreen(
     LaunchedEffect(appLockState.isLocked) {
         controller.setLockedMode(appLockState.isLocked)
         chromeStore.setLocked(appLockState.isLocked)
+        attentionInboxStore.setLocked(appLockState.isLocked)
         windowTitleMachine = windowTitleMachine.withLocked(appLockState.isLocked)
         if (appLockState.isLocked) {
             toastPresenter.dismiss()
@@ -1353,6 +1452,9 @@ fun RootShellScreen(
                 )
             }
             showingQuickCapture = false
+            quickCaptureAutoScan = false
+            showingAttentionInbox = false
+            attentionInboxSection = null
             showingSwitcher = false
             showingShortcutHud = false
             showingCommandPalette = false
@@ -1389,6 +1491,7 @@ fun RootShellScreen(
         showingCommandPalette ||
         showingOfflineReader ||
         showingQuickCapture ||
+        showingAttentionInbox ||
         chromeStore.isVoiceModePresented ||
         inAppSheetUrl != null ||
         activeInkRequest != null ||
@@ -1504,6 +1607,7 @@ fun RootShellScreen(
                     showingCommandPalette ||
                     showingOfflineReader ||
                     showingQuickCapture ||
+                    showingAttentionInbox ||
                     activeInkRequest != null ||
                     activeQuickLookRequest != null
                 ) {
@@ -1539,13 +1643,7 @@ fun RootShellScreen(
                 }
             }
             val handleDockInboxTap: () -> Unit = {
-                chromeStore.dock.inboxTargetHashRoute()?.let { routeHash ->
-                    dispatchResolvedRoute(
-                        hashRoute = routeHash,
-                        action = DeepLinkAction.OPEN_INBOX,
-                        prefersAdjacentWindow = false,
-                    )
-                }
+                openAttentionInboxIfUnlocked(section = null)
             }
             val handleDockVoiceTap: () -> Unit = {
                 openVoiceModeOverlay(
@@ -1950,6 +2048,15 @@ fun RootShellScreen(
             ServerOnboardingScreen(
                 mode = ServerOnboardingMode.Initial,
                 store = store,
+                sessionCookieMirror = sessionCookieMirror,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onPairingCookiesInjected = { reloadToken += 1 },
                 onComplete = { /* activeProfile automatically switches to the newly added server */ },
             )
         }
@@ -1987,6 +2094,10 @@ fun RootShellScreen(
                 onAnnounceStatusCue = { req ->
                     spokenCueService.announce(req)
                 },
+                onOpenAttentionInbox = { req ->
+                    inAppSheetUrl = null
+                    openAttentionInboxIfUnlocked(section = req.section)
+                },
                 onDeepLink = { link ->
                     inAppSheetUrl = null
                     routeIncomingEvent(DeferredUnlockEvent.DeepLink(link))
@@ -1998,12 +2109,21 @@ fun RootShellScreen(
             )
         }
 
-        // Modal Add / Edit Server onboarding sheet when triggered from Switcher or deep link.
+        // Modal Add / Pair / Edit Server onboarding sheet when triggered from Switcher or deep link.
         val activeOnboarding = onboardingMode
         if (activeOnboarding != null && !appLockState.isLocked) {
             ServerOnboardingScreen(
                 mode = activeOnboarding,
                 store = store,
+                sessionCookieMirror = sessionCookieMirror,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onPairingCookiesInjected = { reloadToken += 1 },
                 onComplete = { saved ->
                     if (activeOnboarding is ServerOnboardingMode.Edit) {
                         val mutation = ServerLifecycleCleanupPolicy.classifyEdit(activeOnboarding.profile, saved)
@@ -2020,6 +2140,7 @@ fun RootShellScreen(
                             captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
                             appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
                             commandPaletteStore.handleServerDeleted(activeOnboarding.profile)
+                            attentionInboxStore.handleServerDeleted()
                             offlineNotesCoordinator.handleServerOriginChanged(activeOnboarding.profile, saved)
                             keepAwakeManager.handleServerDeleted(
                                 profileId = activeOnboarding.profile.id,
@@ -2122,6 +2243,7 @@ fun RootShellScreen(
                     captureQueueCoordinator.onServerDeleted(target)
                     appSearchIndexManager.handleServerDeleted(target)
                     commandPaletteStore.handleServerDeleted(target)
+                    attentionInboxStore.handleServerDeleted()
                     offlineNotesCoordinator.handleServerDeleted(target)
                     store.delete(target.id)
                     watchDataLayerBridge?.handleServerDeleted(
@@ -2242,6 +2364,7 @@ fun RootShellScreen(
                 activity = activity,
                 profile = activeProfile,
                 initialHostId = quickCaptureInitialHostId,
+                autoOpenDocumentScanner = quickCaptureAutoScan,
                 isLocked = appLockState.isLocked,
                 isOfflineHintInitial = shellState.loadError != null,
                 captureQueueCoordinator = captureQueueCoordinator,
@@ -2253,13 +2376,60 @@ fun RootShellScreen(
                         view = webControllerRef?.webView,
                     )
                 },
-                onDismiss = { showingQuickCapture = false },
+                onDismiss = {
+                    quickCaptureAutoScan = false
+                    showingQuickCapture = false
+                },
                 onCompleted = { toastMessage ->
+                    quickCaptureAutoScan = false
                     showingQuickCapture = false
                     toastPresenter.show(
                         NativeToastPayload(NativeToastKind.SUCCESS, toastMessage),
                         isLocked = appLockManager.isLocked,
                     )
+                },
+            )
+        }
+
+        if (showingAttentionInbox && activeProfile != null && !appLockState.isLocked) {
+            AttentionInboxScreen(
+                inboxStore = attentionInboxStore,
+                profile = activeProfile,
+                activeHostId = lastRouteStore.snapshot(activeProfile.id).lastHostId,
+                initialSection = attentionInboxSection,
+                isLocked = appLockState.isLocked,
+                onOpenRoute = { rawRoute ->
+                    val resolved = DeepLinkRouter.resolve(
+                        rawRoute = rawRoute,
+                        context = lastRouteStore.contextFor(activeProfile),
+                    )
+                    if (resolved != null) {
+                        dispatchResolvedRoute(
+                            hashRoute = resolved.hashRoute,
+                            action = resolved.action,
+                            prefersAdjacentWindow = resolved.prefersAdjacentWindowOnLargeScreen,
+                        )
+                    }
+                },
+                onInboxWebEvent = { payload ->
+                    controller.dispatchAttentionInboxAction(payload)
+                    if (payload.kind == AttentionInboxWebEventKind.APPROVAL_RESOLVED) {
+                        payload.approvalId?.let { id ->
+                            chromeStore.applyDismissApprovalBanner(DismissApprovalBannerPayload(approvalId = id))
+                        }
+                        widgetCoordinator.onLiveActivitySignal()
+                    }
+                },
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = {
+                    showingAttentionInbox = false
+                    attentionInboxSection = null
                 },
             )
         }

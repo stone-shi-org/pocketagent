@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.webkit.CookieManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -25,20 +26,28 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.GppBad
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.NorthWest
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,11 +61,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -72,15 +83,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.shifamily.pocketagent.BuildConfig
+import com.shifamily.pocketagent.core.DeviceAuthClient
+import com.shifamily.pocketagent.core.DeviceAuthPairingState
+import com.shifamily.pocketagent.core.DeviceAuthPairingStateMachine
+import com.shifamily.pocketagent.core.DeviceAuthSessionCookie
 import com.shifamily.pocketagent.core.HealthProbeClient
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.HealthProbeResult
 import com.shifamily.pocketagent.core.HealthProbeSuccess
+import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NsdDiscoveredServer
 import com.shifamily.pocketagent.core.NsdDiscoveryConstants
+import com.shifamily.pocketagent.core.PendingQRPairingTarget
+import com.shifamily.pocketagent.core.QRPairingPayload
+import com.shifamily.pocketagent.core.QRPairingProfileCommitter
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
@@ -92,15 +114,25 @@ import com.shifamily.pocketagent.core.TransportNoticeSeverity
 import com.shifamily.pocketagent.network.NsdBrowser
 import com.shifamily.pocketagent.network.NsdBrowserStatus
 import com.shifamily.pocketagent.network.NsdBrowserUiState
+import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
+import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.ui.onboarding.QRPairingScannerScreen
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
 sealed class ServerOnboardingMode {
     data object Initial : ServerOnboardingMode()
     data class Add(val prefillUrl: String? = null, val prefillName: String? = null) : ServerOnboardingMode()
+    data class Pair(val payload: QRPairingPayload) : ServerOnboardingMode()
     data class Edit(val profile: ServerProfile) : ServerOnboardingMode()
 }
 
@@ -121,8 +153,12 @@ private sealed class ProbeUiState {
 fun ServerOnboardingScreen(
     mode: ServerOnboardingMode,
     store: ServerStore,
-    probeClient: HealthProbeClient = remember { HealthProbeClient() },
+    probeClient: HealthProbeClient = remember { HealthProbeClient(OkHttpSameOriginTransport()) },
+    deviceAuthClient: DeviceAuthClient = remember { DeviceAuthClient(OkHttpSameOriginTransport()) },
+    sessionCookieMirror: EncryptedSessionCookieMirror? = null,
     nsdStateOverride: StateFlow<NsdBrowserUiState>? = null,
+    onHaptic: (NativeHapticStyle) -> Unit = {},
+    onPairingCookiesInjected: () -> Unit = {},
     onComplete: (ServerProfile) -> Unit,
     onCancel: (() -> Unit)? = null,
 ) {
@@ -130,11 +166,13 @@ fun ServerOnboardingScreen(
     val initialUrl = when (mode) {
         ServerOnboardingMode.Initial -> ""
         is ServerOnboardingMode.Add -> mode.prefillUrl.orEmpty()
+        is ServerOnboardingMode.Pair -> mode.payload.normalizedUrlString
         is ServerOnboardingMode.Edit -> mode.profile.urlString
     }
     val initialName = when (mode) {
         ServerOnboardingMode.Initial -> ""
         is ServerOnboardingMode.Add -> mode.prefillName.orEmpty()
+        is ServerOnboardingMode.Pair -> mode.payload.name.orEmpty()
         is ServerOnboardingMode.Edit -> mode.profile.name
     }
 
@@ -154,6 +192,23 @@ fun ServerOnboardingScreen(
     val nsdUiState by (nsdStateOverride ?: nsdBrowser?.uiState)?.collectAsState()
         ?: remember { mutableStateOf(NsdBrowserUiState()) }
 
+    var urlInput by remember(mode) { mutableStateOf(initialUrl) }
+    var nameInput by remember(mode) { mutableStateOf(initialName) }
+    var lastAutoFilledNsdName by remember(mode) { mutableStateOf<String?>(null) }
+    var validationError by remember(mode) { mutableStateOf<String?>(null) }
+    var probeState by remember(mode) { mutableStateOf<ProbeUiState>(ProbeUiState.Idle) }
+    var probeJob by remember { mutableStateOf<Job?>(null) }
+
+    // PA-384: Zero-secret QR pairing & PA-224 Device Auth state (deferred profile commit).
+    var showingQRScanner by remember(mode) { mutableStateOf(false) }
+    val pairingMachine = remember(mode) { DeviceAuthPairingStateMachine() }
+    var pairingState by remember(mode) { mutableStateOf<DeviceAuthPairingState>(DeviceAuthPairingState.Idle) }
+    var pendingPairingTarget by remember(mode) { mutableStateOf<PendingQRPairingTarget?>(null) }
+    var pairingJob by remember { mutableStateOf<Job?>(null) }
+    var countdownNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val scope = rememberCoroutineScope()
+
     DisposableEffect(nsdBrowser, hasLocalNetworkPermission) {
         if (hasLocalNetworkPermission) {
             nsdBrowser?.start()
@@ -162,16 +217,225 @@ fun ServerOnboardingScreen(
         }
         onDispose {
             nsdBrowser?.stop()
+            probeJob?.cancel()
+            pairingJob?.cancel()
+            pairingMachine.reset()
         }
     }
 
-    var urlInput by remember(mode) { mutableStateOf(initialUrl) }
-    var nameInput by remember(mode) { mutableStateOf(initialName) }
-    var lastAutoFilledNsdName by remember(mode) { mutableStateOf<String?>(null) }
-    var validationError by remember(mode) { mutableStateOf<String?>(null) }
-    var probeState by remember(mode) { mutableStateOf<ProbeUiState>(ProbeUiState.Idle) }
-    var probeJob by remember { mutableStateOf<Job?>(null) }
-    val scope = rememberCoroutineScope()
+    fun cancelQRPairingFlow() {
+        pairingJob?.cancel()
+        pairingJob = null
+        pairingMachine.reset()
+        pairingState = pairingMachine.state
+        pendingPairingTarget = null
+    }
+
+    fun beginQRPairing(payload: QRPairingPayload) {
+        pairingJob?.cancel()
+        probeJob?.cancel()
+        validationError = null
+        urlInput = payload.normalizedUrlString
+        payload.name?.takeIf { it.isNotEmpty() }?.let { nameInput = it }
+        pairingMachine.receiveScannedPayload(payload)
+        pairingState = pairingMachine.state
+        probeState = ProbeUiState.Probing
+
+        pairingJob = scope.launch {
+            when (val result = probeClient.probe(payload.normalizedUrlString)) {
+                is HealthProbeResult.Success -> {
+                    probeState = ProbeUiState.Succeeded(result.value)
+                    if (nameInput.isBlank()) {
+                        nameInput = payload.name
+                            ?: ServerURLNormalizer.defaultDisplayName(result.value.normalizedUrlString)
+                    }
+                    pairingMachine.receiveProbeSuccess(result.value)
+                    pairingState = pairingMachine.state
+                }
+
+                is HealthProbeResult.Failure -> {
+                    probeState = ProbeUiState.Failed(result.error)
+                    pairingMachine.receiveProbeFailure(result.error)
+                    pairingState = pairingMachine.state
+                }
+            }
+        }
+    }
+
+    fun injectSessionCookies(
+        originUrl: String,
+        cookies: List<DeviceAuthSessionCookie>,
+    ) {
+        val cookieManager = try {
+            CookieManager.getInstance()
+        } catch (_: Exception) {
+            null
+        }
+        if (cookieManager != null) {
+            cookieManager.setAcceptCookie(true)
+            for (cookie in cookies) {
+                cookieManager.setCookie(originUrl, cookie.toSetCookieHeaderValue())
+            }
+            cookieManager.flush()
+        }
+        val origin = com.shifamily.pocketagent.core.Origin.fromUrlString(originUrl)
+        if (origin != null && sessionCookieMirror != null) {
+            val header = cookies.joinToString("; ") { it.toCookieHeaderPair() }
+            sessionCookieMirror.putCookieHeader(origin, header)
+        }
+    }
+
+    fun startDeviceAuthPollingLoop(target: PendingQRPairingTarget) {
+        pairingJob?.cancel()
+        val baseUrlString = target.payload.normalizedUrlString
+        val userAgent = "PocketAgent-Android/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.RELEASE}; ${Build.MODEL})"
+
+        pairingJob = scope.launch {
+            try {
+                val started = deviceAuthClient.start(
+                    baseUrlString = baseUrlString,
+                    userAgent = userAgent,
+                )
+                val nowMs = System.currentTimeMillis()
+                countdownNowMs = nowMs
+                pairingMachine.receiveStartSuccess(started, nowMs = nowMs)
+                pairingState = pairingMachine.state
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                pairingMachine.receiveStartFailure(err)
+                pairingState = pairingMachine.state
+                return@launch
+            }
+
+            while (isActive) {
+                val tickNow = System.currentTimeMillis()
+                countdownNowMs = tickNow
+                pairingMachine.checkLocalExpiry(nowMs = tickNow)
+                pairingState = pairingMachine.state
+
+                val waiting = pairingMachine.state as? DeviceAuthPairingState.WaitingForApproval ?: break
+                val sleepMs = waiting.pollIntervalMs.toLong().coerceAtLeast(500L)
+                delay(sleepMs)
+
+                try {
+                    val outcome = deviceAuthClient.poll(
+                        baseUrlString = baseUrlString,
+                        deviceSecret = waiting.deviceSecret,
+                        userAgent = userAgent,
+                    )
+                    val pollNow = System.currentTimeMillis()
+                    countdownNowMs = pollNow
+                    pairingMachine.receivePollOutcome(outcome, nowMs = pollNow)
+                    pairingState = pairingMachine.state
+
+                    when (val nextState = pairingMachine.state) {
+                        is DeviceAuthPairingState.Approved -> {
+                            // 1. Inject HttpOnly cookies into CookieManager + Keystore mirror BEFORE
+                            //    committing the ServerProfile so the WebView immediately loads authenticated.
+                            withContext(Dispatchers.Main.immediate) {
+                                injectSessionCookies(
+                                    originUrl = target.payload.origin.serialized,
+                                    cookies = nextState.cookies,
+                                )
+                            }
+                            // 2. Commit and select the profile only after approval & cookie injection.
+                            val saved = try {
+                                QRPairingProfileCommitter.commit(target, store)
+                            } catch (e: ServerStoreError) {
+                                validationError = e.userMessage
+                                cancelQRPairingFlow()
+                                return@launch
+                            }
+                            pendingPairingTarget = null
+                            onHaptic(NativeHapticStyle.SUCCESS)
+                            onPairingCookiesInjected()
+                            onComplete(saved)
+                            return@launch
+                        }
+
+                        is DeviceAuthPairingState.Denied,
+                        is DeviceAuthPairingState.Failed,
+                        -> {
+                            onHaptic(NativeHapticStyle.ERROR)
+                            return@launch
+                        }
+
+                        is DeviceAuthPairingState.Expired -> {
+                            onHaptic(NativeHapticStyle.WARNING)
+                            return@launch
+                        }
+
+                        else -> Unit
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    pairingMachine.receivePollFailure(err)
+                    pairingState = pairingMachine.state
+                }
+            }
+        }
+    }
+
+    fun confirmQRServerAndStartDeviceAuth(
+        payload: QRPairingPayload,
+        probe: HealthProbeSuccess,
+    ) {
+        validationError = null
+        // Hold confirmed target strictly in local state until PA-224 approval & cookie injection
+        // succeed so fresh-install onboarding does not unmount prematurely and cancel/deny/expire
+        // never leaves a half-saved ServerProfile.
+        val target = PendingQRPairingTarget(
+            payload = payload,
+            probe = probe,
+            displayName = nameInput,
+        )
+        if (pairingMachine.confirmAndStartAuth(explicitUserConfirmation = true) == null) {
+            return
+        }
+        pairingState = pairingMachine.state
+        pendingPairingTarget = target
+        startDeviceAuthPollingLoop(target)
+    }
+
+    fun retryDeviceAuthFromTerminalState() {
+        val target = pendingPairingTarget ?: return
+        if (pairingMachine.confirmAndStartAuth(explicitUserConfirmation = true) == null) {
+            return
+        }
+        pairingState = pairingMachine.state
+        startDeviceAuthPollingLoop(target)
+    }
+
+    fun commitPendingPairingManually() {
+        val target = pendingPairingTarget
+        if (target == null) {
+            cancelQRPairingFlow()
+            return
+        }
+        validationError = null
+        try {
+            val saved = QRPairingProfileCommitter.commit(target, store)
+            cancelQRPairingFlow()
+            onComplete(saved)
+        } catch (e: ServerStoreError) {
+            validationError = e.userMessage
+        }
+    }
+
+    // Live 1 s countdown ticker while waiting for desktop PA-224 approval.
+    LaunchedEffect(pairingState is DeviceAuthPairingState.WaitingForApproval) {
+        while (pairingState is DeviceAuthPairingState.WaitingForApproval) {
+            countdownNowMs = System.currentTimeMillis()
+            pairingMachine.checkLocalExpiry(countdownNowMs)
+            if (pairingMachine.state != pairingState) {
+                pairingState = pairingMachine.state
+                break
+            }
+            delay(1_000L)
+        }
+    }
 
     val liveNormalizedUrl = remember(urlInput) {
         try {
@@ -211,10 +475,24 @@ fun ServerOnboardingScreen(
         }
     }
 
-    // Automatically probe pre-filled deep links on launch without auto-saving.
+    // Automatically probe pre-filled deep links or QR pair links on launch without auto-saving.
     LaunchedEffect(mode) {
-        if (mode is ServerOnboardingMode.Add && !mode.prefillUrl.isNullOrBlank()) {
-            runProbe()
+        when (mode) {
+            is ServerOnboardingMode.Add -> {
+                if (!mode.prefillUrl.isNullOrBlank()) {
+                    runProbe()
+                }
+            }
+
+            is ServerOnboardingMode.Pair -> {
+                if (pairingMachine.state == DeviceAuthPairingState.Idle) {
+                    beginQRPairing(mode.payload)
+                }
+            }
+
+            ServerOnboardingMode.Initial,
+            is ServerOnboardingMode.Edit,
+            -> Unit
         }
     }
 
@@ -257,6 +535,7 @@ fun ServerOnboardingScreen(
 
                 ServerOnboardingMode.Initial,
                 is ServerOnboardingMode.Add,
+                is ServerOnboardingMode.Pair,
                 -> store.add(
                     name = nameInput,
                     urlString = normalized,
@@ -298,6 +577,7 @@ fun ServerOnboardingScreen(
                         text = when (mode) {
                             ServerOnboardingMode.Initial -> "Connect to PocketAgent"
                             is ServerOnboardingMode.Add -> "Add Server"
+                            is ServerOnboardingMode.Pair -> "Pair with Desktop"
                             is ServerOnboardingMode.Edit -> "Edit Server"
                         },
                         style = MaterialTheme.typography.titleLarge,
@@ -305,7 +585,10 @@ fun ServerOnboardingScreen(
                         color = PocketColors.Text,
                     )
                     IconButton(
-                        onClick = onCancel,
+                        onClick = {
+                            cancelQRPairingFlow()
+                            onCancel()
+                        },
                         modifier = Modifier
                             .testTag("onboarding.cancelButton")
                             .semantics { contentDescription = "Close server form" },
@@ -339,6 +622,76 @@ fun ServerOnboardingScreen(
                     )
                 }
             }
+
+            if (!isEditing) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = PocketColors.Background,
+                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.34f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            showingQRScanner = true
+                        }
+                        .testTag("onboarding.scanQRButton"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .background(PocketColors.Accent.copy(alpha = 0.12f), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = null,
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Scan QR from Desktop",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Zero secrets in QR · completes with one-time desktop approval code",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = PocketColors.TextDim,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+
+            QRPairingFlowCard(
+                state = pairingState,
+                countdownNowMs = countdownNowMs,
+                hasPendingTarget = pendingPairingTarget != null,
+                onConfirmAndStart = { payload, probe ->
+                    confirmQRServerAndStartDeviceAuth(payload, probe)
+                },
+                onRetryProbe = { payload -> beginQRPairing(payload) },
+                onRetryAuth = { retryDeviceAuthFromTerminalState() },
+                onSignInManually = { commitPendingPairingManually() },
+                onCancel = { cancelQRPairingFlow() },
+            )
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -524,6 +877,7 @@ fun ServerOnboardingScreen(
                             text = when (mode) {
                                 ServerOnboardingMode.Initial -> "Connect"
                                 is ServerOnboardingMode.Add -> "Add & Connect"
+                                is ServerOnboardingMode.Pair -> "Save & Connect"
                                 is ServerOnboardingMode.Edit -> "Save Changes"
                             },
                             fontWeight = FontWeight.SemiBold,
@@ -545,6 +899,605 @@ fun ServerOnboardingScreen(
                     },
                     onSelectServer = { discovered -> selectDiscoveredServer(discovered) },
                 )
+            }
+        }
+
+        if (showingQRScanner) {
+            QRPairingScannerScreen(
+                onScanned = { payload ->
+                    showingQRScanner = false
+                    beginQRPairing(payload)
+                },
+                onCancel = { showingQRScanner = false },
+                onHaptic = onHaptic,
+            )
+        }
+    }
+}
+
+@Composable
+private fun QRPairingFlowCard(
+    state: DeviceAuthPairingState,
+    countdownNowMs: Long,
+    hasPendingTarget: Boolean,
+    onConfirmAndStart: (QRPairingPayload, HealthProbeSuccess) -> Unit,
+    onRetryProbe: (QRPairingPayload) -> Unit,
+    onRetryAuth: () -> Unit,
+    onSignInManually: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    when (state) {
+        DeviceAuthPairingState.Idle -> Unit
+
+        is DeviceAuthPairingState.Probing -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.qrProbingCard"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = PocketColors.Accent,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Verifying scanned server…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = state.payload.normalizedUrlString,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                    }
+                    TextButton(onClick = onCancel) {
+                        Text("Cancel", color = PocketColors.TextDim)
+                    }
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.AwaitingConfirmation -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Ok.copy(alpha = 0.42f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.qrConfirmCard"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            tint = PocketColors.Ok,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "Confirm Scanned Server",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "v${state.probe.version}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Ok,
+                            modifier = Modifier
+                                .background(PocketColors.Ok.copy(alpha = 0.14f), CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        state.payload.name?.takeIf { it.isNotEmpty() }?.let { label ->
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Text,
+                            )
+                        }
+                        Text(
+                            text = state.payload.normalizedUrlString,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = PocketColors.TextDim,
+                        )
+                        Text(
+                            text = "${state.probe.kind.displayName} · protocol v${state.probe.protocolRange.min}–${state.probe.protocolRange.max}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                        )
+                    }
+
+                    state.probe.transportNotice?.let { notice ->
+                        TransportNoticeCard(notice = notice)
+                    }
+
+                    Text(
+                        text = "Verify this matches your desktop PocketAgent URL. Confirming requests a one-time approval code; the server is saved once approved.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PocketColors.TextDim,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = { onConfirmAndStart(state.payload, state.probe) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PocketColors.Accent,
+                                contentColor = PocketColors.OnAccent,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("onboarding.qrConfirmButton"),
+                        ) {
+                            Text("Confirm & Get Code", fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = onCancel,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            modifier = Modifier.testTag("onboarding.qrCancelButton"),
+                        ) {
+                            Text("Cancel", color = PocketColors.Text)
+                        }
+                    }
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.ProbeFailed -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.qrProbeFailedCard"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = PocketColors.Danger,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = state.failure.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Danger,
+                            )
+                            Text(
+                                text = state.payload.normalizedUrlString,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = PocketColors.TextDim,
+                            )
+                            Text(
+                                text = state.failure.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.Text,
+                            )
+                        }
+                    }
+                    state.failure.guidance?.takeIf { it.isNotEmpty() }?.let { guidance ->
+                        Text(
+                            text = guidance,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = { onRetryProbe(state.payload) },
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Retry Probe", color = PocketColors.Text)
+                        }
+                        TextButton(onClick = onCancel) {
+                            Text("Dismiss", color = PocketColors.TextDim)
+                        }
+                    }
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.StartingAuth -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = PocketColors.Accent,
+                    )
+                    Column {
+                        Text(
+                            text = "Requesting verification code…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Text,
+                        )
+                        Text(
+                            text = state.payload.normalizedUrlString,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = PocketColors.TextDim,
+                        )
+                    }
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.WaitingForApproval -> {
+            val remainingSec = ((state.expiresAtMs - countdownNowMs) / 1_000L).coerceAtLeast(0L)
+            val mins = remainingSec / 60L
+            val secs = remainingSec % 60L
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.42f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.deviceAuthWaitingCard"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Devices,
+                                contentDescription = null,
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Approve on Desktop",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Text,
+                            )
+                        }
+                        Text(
+                            text = String.format(Locale.US, "%d:%02d", mins, secs),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Accent,
+                            modifier = Modifier
+                                .background(PocketColors.Accent.copy(alpha = 0.12f), CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+
+                    SelectionContainer {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PocketColors.Elevated, RoundedCornerShape(12.dp))
+                                .padding(vertical = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = state.userCode,
+                                fontSize = 30.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                letterSpacing = 4.sp,
+                                color = PocketColors.Text,
+                                modifier = Modifier.testTag("onboarding.deviceAuthCode"),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Enter this code on your signed-in desktop browser under Settings → Approve a device. Waiting for approval on ${state.payload.origin.host}…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PocketColors.TextDim,
+                        textAlign = TextAlign.Center,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = PocketColors.Accent,
+                        )
+                        Text(
+                            text = "Waiting for desktop approval…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onSignInManually,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            modifier = Modifier.testTag("onboarding.deviceAuthManualSignInButton"),
+                        ) {
+                            Text("Sign in manually", color = PocketColors.Text)
+                        }
+                        TextButton(
+                            onClick = onCancel,
+                            modifier = Modifier.testTag("onboarding.deviceAuthCancelButton"),
+                        ) {
+                            Text("Cancel", color = PocketColors.TextDim)
+                        }
+                    }
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.Approved -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Ok.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, PocketColors.Ok.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.deviceAuthApprovedCard"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = PocketColors.Ok,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Text(
+                        text = "Device approved! Signing in…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Text,
+                    )
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.Denied -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.deviceAuthDeniedCard"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GppBad,
+                            contentDescription = null,
+                            tint = PocketColors.Danger,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "Sign-in request was denied on desktop",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Danger,
+                        )
+                    }
+                    Text(
+                        text = "No session was granted for ${state.payload.normalizedUrlString}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PocketColors.TextDim,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onRetryAuth,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PocketColors.Accent,
+                                contentColor = PocketColors.OnAccent,
+                            ),
+                        ) {
+                            Text("Request New Code")
+                        }
+                        OutlinedButton(onClick = onSignInManually, shape = RoundedCornerShape(10.dp)) {
+                            Text("Sign in manually", color = PocketColors.Text)
+                        }
+                        TextButton(onClick = onCancel) {
+                            Text("Cancel", color = PocketColors.TextDim)
+                        }
+                    }
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.Expired -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Warn.copy(alpha = 0.40f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.deviceAuthExpiredCard"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Schedule,
+                            contentDescription = null,
+                            tint = PocketColors.Warn,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "Verification code expired",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Warn,
+                        )
+                    }
+                    Text(
+                        text = "Codes expire after 5 minutes and never auto-approve. Request a new code for ${state.payload.normalizedUrlString}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PocketColors.TextDim,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onRetryAuth,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PocketColors.Accent,
+                                contentColor = PocketColors.OnAccent,
+                            ),
+                        ) {
+                            Text("Get New Code")
+                        }
+                        OutlinedButton(onClick = onSignInManually, shape = RoundedCornerShape(10.dp)) {
+                            Text("Sign in manually", color = PocketColors.Text)
+                        }
+                        TextButton(onClick = onCancel) {
+                            Text("Cancel", color = PocketColors.TextDim)
+                        }
+                    }
+                }
+            }
+        }
+
+        is DeviceAuthPairingState.Failed -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("onboarding.deviceAuthFailedCard"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = PocketColors.Danger,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "Device sign-in could not complete",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Danger,
+                        )
+                    }
+                    Text(
+                        text = state.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PocketColors.Text,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.canRetry) {
+                            Button(
+                                onClick = onRetryAuth,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PocketColors.Accent,
+                                    contentColor = PocketColors.OnAccent,
+                                ),
+                            ) {
+                                Text("Try Again")
+                            }
+                        }
+                        if (hasPendingTarget) {
+                            OutlinedButton(onClick = onSignInManually, shape = RoundedCornerShape(10.dp)) {
+                                Text("Open Server Anyway", color = PocketColors.Text)
+                            }
+                        }
+                        TextButton(onClick = onCancel) {
+                            Text("Dismiss", color = PocketColors.TextDim)
+                        }
+                    }
+                }
             }
         }
     }

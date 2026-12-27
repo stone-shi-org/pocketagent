@@ -216,6 +216,43 @@ data class BridgeCapabilities(
             voiceMode = supportsVoiceMode,
             spokenCues = supportsSpokenCues,
         )
+
+        /**
+         * Capabilities active in Android Phase 5B (PA-384): adds native 120 Hz Attention &
+         * Triage Inbox (`attentionInbox = true`).
+         */
+        fun forAndroidPhase5B(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+            supportsDocumentScanner: Boolean = true,
+            supportsSpotlight: Boolean = true,
+            supportsQuickLook: Boolean = true,
+            supportsCommandPalette: Boolean = true,
+            supportsNativeDrop: Boolean = true,
+            supportsOfflineNotes: Boolean = true,
+            supportsVoiceMode: Boolean = true,
+            supportsSpokenCues: Boolean = true,
+            supportsAttentionInbox: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase5A(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+            supportsNativeChrome = supportsNativeChrome,
+            supportsDocumentScanner = supportsDocumentScanner,
+            supportsSpotlight = supportsSpotlight,
+            supportsQuickLook = supportsQuickLook,
+            supportsCommandPalette = supportsCommandPalette,
+            supportsNativeDrop = supportsNativeDrop,
+            supportsOfflineNotes = supportsOfflineNotes,
+            supportsVoiceMode = supportsVoiceMode,
+            supportsSpokenCues = supportsSpokenCues,
+        ).copy(
+            attentionInbox = supportsAttentionInbox,
+        )
     }
 }
 
@@ -297,6 +334,7 @@ enum class BridgeMessageKind(val wireType: String) {
     SYNC_OFFLINE_NOTE("syncOfflineNote"),
     OPEN_VOICE_MODE("openVoiceMode"),
     ANNOUNCE_STATUS_CUE("announceStatusCue"),
+    OPEN_ATTENTION_INBOX("openAttentionInbox"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -405,6 +443,10 @@ sealed class BridgeMessage {
 
     data class AnnounceStatusCue(val request: SpokenCueRequest) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.ANNOUNCE_STATUS_CUE
+    }
+
+    data class OpenAttentionInbox(val request: AttentionInboxOpenRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_ATTENTION_INBOX
     }
 }
 
@@ -929,6 +971,16 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.AnnounceStatusCue(SpokenCueRequestValidator.decode(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.OPEN_ATTENTION_INBOX.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.OpenAttentionInbox(AttentionInboxRequestValidator.decodeOpenRequest(obj)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

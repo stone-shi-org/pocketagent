@@ -8,6 +8,8 @@ import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.SpokenCueService
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.AttentionInboxClient
+import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.QuickLookLimits
@@ -18,6 +20,7 @@ import com.shifamily.pocketagent.core.VoiceMemoStagingStore
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
@@ -28,6 +31,7 @@ import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
+import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -108,6 +112,9 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var watchDataLayerBridge: WatchDataLayerBridge
+        private set
+
+    lateinit var attentionInboxStore: AttentionInboxStore
         private set
 
     override fun onCreate() {
@@ -196,6 +203,16 @@ class PocketAgentApplication : Application() {
             )
         }
         lastRouteStore = LastRouteStore()
+        attentionInboxStore = AttentionInboxStore(
+            service = AttentionInboxClient(
+                transport = OkHttpSameOriginTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+        AppShortcutsManager.syncShortcuts(this)
 
         // Sweep stale orphaned voice memo staging files, camera temp files, and Quick Look
         // preview dirs left behind if the process was killed unexpectedly.
@@ -226,6 +243,7 @@ class PocketAgentApplication : Application() {
                 widgetCoordinator.onAppLockChanged(state.isLocked)
                 appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
                 commandPaletteStore.setLocked(state.isLocked)
+                attentionInboxStore.setLocked(state.isLocked)
                 offlineNotesCoordinator.setLocked(state.isLocked, serverStore.activeProfile)
                 watchDataLayerBridge.handleAppLockChanged(state.isLocked, serverStore.activeProfile)
             }

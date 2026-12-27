@@ -49,6 +49,7 @@ import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AppSearchResyncEventPayload
 import com.shifamily.pocketagent.core.AppSearchResyncReason
 import com.shifamily.pocketagent.core.AssetPrefetcher
+import com.shifamily.pocketagent.core.AttentionInboxWebEventPayload
 import com.shifamily.pocketagent.core.BridgeBootstrapConfig
 import com.shifamily.pocketagent.core.BridgeCapabilities
 import com.shifamily.pocketagent.core.BridgeDecodeResult
@@ -628,6 +629,35 @@ class PocketWebViewController(
                 window.dispatchEvent(new CustomEvent('pocketagent:navigate', {
                   detail: $detailJson,
                   cancelable: true
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:attention-inbox-action` `CustomEvent`
+     * to the active main frame after a native Attention Inbox action mutates server state
+     * (approval resolved, CI failure sent, or digest task toggled) so the open SPA refreshes.
+     * Strictly denied while App Lock is active.
+     */
+    fun dispatchAttentionInboxAction(payload: AttentionInboxWebEventPayload): Boolean {
+        if (isDestroyed || isLockedProvider()) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true) || isCodePath(currentUrl)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:attention-inbox-action', {
+                  detail: $detailJson
                 }));
               } catch (_) {}
             })();
@@ -1307,7 +1337,7 @@ class PocketWebViewController(
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase5A(
+            capabilities = BridgeCapabilities.forAndroidPhase5B(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
@@ -1321,6 +1351,7 @@ class PocketWebViewController(
                 supportsOfflineNotes = true,
                 supportsVoiceMode = true,
                 supportsSpokenCues = true,
+                supportsAttentionInbox = true,
             ),
         )
 

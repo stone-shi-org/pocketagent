@@ -159,6 +159,7 @@ fun NativeQuickCaptureSheet(
     activity: FragmentActivity?,
     profile: ServerProfile?,
     initialHostId: String? = null,
+    autoOpenDocumentScanner: Boolean = false,
     isLocked: Boolean,
     isOfflineHintInitial: Boolean = false,
     captureQueueCoordinator: CaptureQueueCoordinator,
@@ -506,6 +507,24 @@ fun NativeQuickCaptureSheet(
     }
     val hasScannerPlayServices = remember(context) {
         DocumentScannerLauncher.isPlayServicesAvailable(context)
+    }
+
+    var didAutoLaunchScanner by remember(autoOpenDocumentScanner) { mutableStateOf(false) }
+    LaunchedEffect(autoOpenDocumentScanner, isLocked, documentScannerLauncher) {
+        if (!autoOpenDocumentScanner || didAutoLaunchScanner || isLocked) return@LaunchedEffect
+        didAutoLaunchScanner = true
+        val launcher = documentScannerLauncher
+        if (launcher == null || !hasScannerPlayServices) {
+            errorMessage = "ML Kit Document Scanner requires Google Play Services on this device. You can still attach a photo or note below."
+            return@LaunchedEffect
+        }
+        launcher.launch(
+            DocumentScanRequest(
+                requestId = "qc-shortcut-scan-${UUID.randomUUID()}",
+                outputFormat = DocumentScanOutputFormat.PDF,
+                maxPages = 10,
+            ),
+        )
     }
 
     // ---- Validation via CaptureDestinationPolicy ----

@@ -17,12 +17,14 @@ import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.DeepLinkAction
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockEvent
+import com.shifamily.pocketagent.core.HomeQuickAction
 import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.NativePushRoutingPayload
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
+import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
 import com.shifamily.pocketagent.ui.screens.RootShellScreen
 import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
@@ -95,6 +97,7 @@ class MainActivity : AppCompatActivity() {
                     sessionCookieMirror = app.sessionCookieMirror,
                     quickLookTempStaging = app.quickLookTempStaging,
                     commandPaletteStore = app.commandPaletteStore,
+                    attentionInboxStore = app.attentionInboxStore,
                     offlineNotesCoordinator = app.offlineNotesCoordinator,
                     watchDataLayerBridge = app.watchDataLayerBridge,
                     lastRouteStore = app.lastRouteStore,
@@ -234,8 +237,27 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val dataUri = intent.dataString ?: return
+        val shortcutIdExtra = intent.getStringExtra(HomeQuickAction.EXTRA_SHORTCUT_ID)
+        val dataUri = intent.dataString
+        if (!shortcutIdExtra.isNullOrBlank()) {
+            HomeQuickAction.fromShortcutId(shortcutIdExtra)?.let { action ->
+                AppShortcutsManager.reportShortcutUsed(this, action)
+            }
+            val resolvedShortcutLink = HomeQuickAction.resolveDeepLink(
+                shortcutId = shortcutIdExtra,
+                fallbackUri = dataUri,
+            ) ?: return
+            pendingIncomingEvent.value = DeferredUnlockEvent.DeepLink(resolvedShortcutLink)
+            return
+        }
+
+        if (dataUri == null) return
         val parsed = PocketAgentDeepLink.parse(dataUri) ?: return
+        if (parsed is PocketAgentDeepLink.RunQuickAction) {
+            HomeQuickAction.fromQuickAction(parsed.action)?.let { action ->
+                AppShortcutsManager.reportShortcutUsed(this, action)
+            }
+        }
         pendingIncomingEvent.value = DeferredUnlockEvent.DeepLink(parsed)
     }
 

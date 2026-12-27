@@ -167,6 +167,7 @@ object AppLockPolicy {
             is BridgeMessage.OpenDocumentScanner,
             is BridgeMessage.OpenQuickLook,
             is BridgeMessage.OpenVoiceMode,
+            is BridgeMessage.OpenAttentionInbox,
             is BridgeMessage.SyncOfflineNote,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
@@ -352,4 +353,11 @@ object AppLockPolicy {
      */
     fun allowsSpokenCue(isLocked: Boolean, allowWhileLocked: Boolean): Boolean =
         !isLocked || allowWhileLocked
+
+    /**
+     * Native 120 Hz Attention & Triage Inbox (PA-384) requires modal presentation and is
+     * strictly denied (and cleared immediately from RAM) whenever App Lock is active.
+     */
+    fun allowsAttentionInboxPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
 }

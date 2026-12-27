@@ -37,9 +37,22 @@ data class HttpResponse(
     val statusCode: Int,
     val body: ByteArray,
     val headers: Map<String, String> = emptyMap(),
+    val multiHeaders: Map<String, List<String>> = emptyMap(),
 ) {
     fun headerIgnoreCase(name: String): String? =
         headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+            ?: multiHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.firstOrNull()
+
+    fun headersIgnoreCase(name: String): List<String> {
+        val multi = multiHeaders.entries
+            .filter { it.key.equals(name, ignoreCase = true) }
+            .flatMap { it.value }
+        if (multi.isNotEmpty()) return multi
+        val single = headers.entries
+            .filter { it.key.equals(name, ignoreCase = true) }
+            .map { it.value }
+        return single
+    }
 }
 
 /** Injectable HTTP transport seam for pure JVM unit testing. */
@@ -143,6 +156,13 @@ class UrlConnectionHttpTransport(
                         }
                     }
                 }
+                val responseMultiHeaders = buildMap<String, List<String>> {
+                    for ((k, values) in connection.headerFields) {
+                        if (k != null && !values.isNullOrEmpty()) {
+                            put(k, values.toList())
+                        }
+                    }
+                }
                 if (SameOriginRedirectPolicy.isRedirectStatus(statusCode)) {
                     val location = connection.getHeaderField("Location")
                     if (redirectCount >= maxRedirects) {
@@ -179,6 +199,7 @@ class UrlConnectionHttpTransport(
                     statusCode = statusCode,
                     body = body,
                     headers = responseHeaders,
+                    multiHeaders = responseMultiHeaders,
                 )
             } finally {
                 connection.disconnect()

@@ -64,6 +64,7 @@ data class HubAgentSummaryHostDto(
     val platform: String? = null,
     val status: String = "",
     val fetchedAt: Long? = null,
+    val summary: AgentStatusSummaryDto? = null,
 )
 
 /** Mirrors `HubAgentSummaryResponse` from `GET /api/hub/agents/summary` (counts only). */

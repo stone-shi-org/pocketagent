@@ -1,0 +1,98 @@
+package com.shifamily.pocketagent.shortcuts
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import com.shifamily.pocketagent.MainActivity
+import com.shifamily.pocketagent.R
+import com.shifamily.pocketagent.core.HomeQuickAction
+
+/**
+ * Coordinates Android App Icon Shortcuts via [ShortcutManagerCompat] (PA-384).
+ *
+ * Ensures all 4 canonical launcher shortcuts are registered without colliding with
+ * static manifest shortcuts declared in `res/xml/shortcuts.xml`:
+ * 1. Quick Capture (`pocketagent://native-capture`)
+ * 2. Voice Mode (`pocketagent://voice-mode`)
+ * 3. Attention Inbox (`pocketagent://inbox`)
+ * 4. Scan Document (`pocketagent://scan-document`)
+ *
+ * Every shortcut launches [MainActivity] with its `pocketagent://` URI so `MainActivity`
+ * routes it through `DeepLinkRouter` + `DeferredUnlockBuffer` (deferred while App Lock is active).
+ */
+object AppShortcutsManager {
+
+    /**
+     * Synchronizes dynamic shortcuts via [ShortcutManagerCompat] for any of the 4 canonical
+     * [HomeQuickAction] entries not already published as static manifest shortcuts, and
+     * clears obsolete dynamic shortcuts so launcher slots stay deterministic (max 4).
+     */
+    fun syncShortcuts(context: Context) {
+        val appContext = context.applicationContext
+        try {
+            val manifestIds = ShortcutManagerCompat.getShortcuts(
+                appContext,
+                ShortcutManagerCompat.FLAG_MATCH_MANIFEST,
+            ).mapTo(LinkedHashSet()) { it.id }
+
+            val maxCount = ShortcutManagerCompat.getMaxShortcutCountPerActivity(appContext)
+                .coerceAtLeast(HomeQuickAction.entries.size)
+            val remainingSlots = (maxCount - manifestIds.size).coerceAtLeast(0)
+
+            val missingActions = HomeQuickAction.entries.filter { it.shortcutId !in manifestIds }
+            if (missingActions.isEmpty() || remainingSlots == 0) {
+                // Static shortcuts in res/xml/shortcuts.xml already cover all 4 entries;
+                // clear any stale dynamic shortcuts so they never crowd out the canonical 4.
+                ShortcutManagerCompat.setDynamicShortcuts(appContext, emptyList())
+                return
+            }
+
+            val dynamicInfos = missingActions
+                .take(remainingSlots)
+                .map { action -> buildShortcutInfo(appContext, action) }
+            ShortcutManagerCompat.setDynamicShortcuts(appContext, dynamicInfos)
+        } catch (_: Exception) {
+            // Never crash startup on OEM launchers that restrict ShortcutManager queries.
+        }
+    }
+
+    /** Returns all currently registered static + dynamic shortcuts via [ShortcutManagerCompat]. */
+    fun allRegisteredShortcuts(context: Context): List<ShortcutInfoCompat> = try {
+        ShortcutManagerCompat.getShortcuts(
+            context.applicationContext,
+            ShortcutManagerCompat.FLAG_MATCH_MANIFEST or ShortcutManagerCompat.FLAG_MATCH_DYNAMIC,
+        )
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    /** Reports invocation of a canonical shortcut to improve Android launcher ranking. */
+    fun reportShortcutUsed(context: Context, action: HomeQuickAction) {
+        try {
+            ShortcutManagerCompat.reportShortcutUsed(context.applicationContext, action.shortcutId)
+        } catch (_: Exception) {
+        }
+    }
+
+    internal fun buildShortcutInfo(context: Context, action: HomeQuickAction): ShortcutInfoCompat {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(action.deepLinkUri), context, MainActivity::class.java)
+            .putExtra(HomeQuickAction.EXTRA_SHORTCUT_ID, action.shortcutId)
+        return ShortcutInfoCompat.Builder(context, action.shortcutId)
+            .setShortLabel(action.shortLabel)
+            .setLongLabel(action.longLabel)
+            .setIcon(IconCompat.createWithResource(context, iconResFor(action)))
+            .setIntent(intent)
+            .setRank(action.rank)
+            .build()
+    }
+
+    private fun iconResFor(action: HomeQuickAction): Int = when (action) {
+        HomeQuickAction.QUICK_CAPTURE -> R.drawable.ic_shortcut_quick_capture
+        HomeQuickAction.VOICE_MODE -> R.drawable.ic_shortcut_voice_mode
+        HomeQuickAction.ATTENTION_INBOX -> R.drawable.ic_shortcut_attention_inbox
+        HomeQuickAction.SCAN_DOCUMENT -> R.drawable.ic_shortcut_scan_document
+    }
+}

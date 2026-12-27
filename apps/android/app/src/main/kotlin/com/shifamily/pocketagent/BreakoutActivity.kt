@@ -68,10 +68,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.AttentionInboxSection
+import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.BridgeMessage
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.DeepLinkRouter
+import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.DownloadValidationResult
@@ -125,6 +128,7 @@ import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
+import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.screens.ConnectionBanner
 import com.shifamily.pocketagent.ui.screens.DownloadBanner
@@ -373,6 +377,8 @@ private fun BreakoutShellScreen(
     var showingShortcutHud by remember { mutableStateOf(false) }
     var showingCommandPalette by remember { mutableStateOf(false) }
     var showingOfflineReader by remember { mutableStateOf(false) }
+    var showingAttentionInbox by remember { mutableStateOf(false) }
+    var attentionInboxSection by remember { mutableStateOf<AttentionInboxSection?>(null) }
     val dropOverlayState = remember { NativeDropOverlayState() }
     var reloadToken by remember { mutableIntStateOf(0) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
@@ -425,6 +431,7 @@ private fun BreakoutShellScreen(
             showingShortcutHud ||
             showingCommandPalette ||
             showingOfflineReader ||
+            showingAttentionInbox ||
             chromeStore.isVoiceModePresented,
     )
 
@@ -659,9 +666,11 @@ private fun BreakoutShellScreen(
                             )
                             app.appSearchIndexManager.handleLogout(profile)
                             app.commandPaletteStore.handleLogout(profile)
+                            app.attentionInboxStore.setAuthenticated(false)
                             app.offlineNotesCoordinator.handleLogout(profile)
                             showingCommandPalette = false
                             showingOfflineReader = false
+                            showingAttentionInbox = false
                         }
                     }
 
@@ -801,6 +810,16 @@ private fun BreakoutShellScreen(
 
                     is BridgeMessage.AnnounceStatusCue -> {
                         app.spokenCueService.announce(message.request)
+                    }
+
+                    is BridgeMessage.OpenAttentionInbox -> {
+                        if (AppLockPolicy.allowsAttentionInboxPresentation(isLocked = app.appLockManager.isLocked)) {
+                            showingShortcutHud = false
+                            showingCommandPalette = false
+                            showingOfflineReader = false
+                            attentionInboxSection = message.request.section
+                            showingAttentionInbox = true
+                        }
                     }
 
                     is BridgeMessage.SetAudioActive -> {
@@ -949,6 +968,7 @@ private fun BreakoutShellScreen(
                         showingShortcutHud ||
                         showingCommandPalette ||
                         showingOfflineReader ||
+                        showingAttentionInbox ||
                         chromeStore.isVoiceModePresented
                 },
                 isShowingShortcutHud = { showingShortcutHud },
@@ -1045,6 +1065,8 @@ private fun BreakoutShellScreen(
             showingShortcutHud = false
             showingCommandPalette = false
             showingOfflineReader = false
+            showingAttentionInbox = false
+            attentionInboxSection = null
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
@@ -1066,6 +1088,7 @@ private fun BreakoutShellScreen(
         showingShortcutHud,
         showingCommandPalette,
         showingOfflineReader,
+        showingAttentionInbox,
         chromeStore.isVoiceModePresented,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
@@ -1080,6 +1103,7 @@ private fun BreakoutShellScreen(
                 showingShortcutHud ||
                 showingCommandPalette ||
                 showingOfflineReader ||
+                showingAttentionInbox ||
                 chromeStore.isVoiceModePresented,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
@@ -1094,6 +1118,7 @@ private fun BreakoutShellScreen(
         showingShortcutHud,
         showingCommandPalette,
         showingOfflineReader,
+        showingAttentionInbox,
         chromeStore.isVoiceModePresented,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
@@ -1108,6 +1133,7 @@ private fun BreakoutShellScreen(
                 showingShortcutHud ||
                 showingCommandPalette ||
                 showingOfflineReader ||
+                showingAttentionInbox ||
                 chromeStore.isVoiceModePresented,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl ?: targetUrl,
@@ -1648,6 +1674,50 @@ private fun BreakoutShellScreen(
                         isLocked = app.appLockManager.isLocked,
                         view = webControllerRef?.webView,
                     )
+                },
+            )
+        }
+
+        if (showingAttentionInbox && !appLockState.isLocked) {
+            AttentionInboxScreen(
+                inboxStore = app.attentionInboxStore,
+                profile = profile,
+                activeHostId = app.lastRouteStore.snapshot(profile.id).lastHostId,
+                initialSection = attentionInboxSection,
+                isLocked = appLockState.isLocked,
+                onOpenRoute = { rawRoute ->
+                    val resolved = DeepLinkRouter.resolve(
+                        rawRoute = rawRoute,
+                        context = app.lastRouteStore.contextFor(profile),
+                    )
+                    if (resolved != null) {
+                        val dispatched = webControllerRef?.dispatchNavigateEvent(route = resolved.hashRoute) == true
+                        if (!dispatched) {
+                            DeepLinkRouter.buildUrl(profile.urlString, resolved.hashRoute)?.let {
+                                webControllerRef?.loadSameOriginUrl(it)
+                            }
+                        }
+                    }
+                },
+                onInboxWebEvent = { payload ->
+                    controller.dispatchAttentionInboxAction(payload)
+                    if (payload.kind == AttentionInboxWebEventKind.APPROVAL_RESOLVED) {
+                        payload.approvalId?.let { id ->
+                            chromeStore.applyDismissApprovalBanner(DismissApprovalBannerPayload(approvalId = id))
+                        }
+                        app.widgetCoordinator.onLiveActivitySignal()
+                    }
+                },
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = {
+                    showingAttentionInbox = false
+                    attentionInboxSection = null
                 },
             )
         }

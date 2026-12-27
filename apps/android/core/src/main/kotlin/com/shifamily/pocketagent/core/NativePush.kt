@@ -265,7 +265,28 @@ data class NativePushRoutingPayload(
     val hostId: String? = null,
     val sessionId: String? = null,
     val approvalId: String? = null,
+    val rawKindHint: String? = null,
 ) {
+    /**
+     * True when a notification specifically targets the native Attention & Triage Inbox
+     * (e.g. `pocketagent://inbox`, `pocketagent://attention`, `#/inbox`, `/#/inbox`, or
+     * raw kind `inbox` / `digest`) (PA-384 / PA-357).
+     */
+    val requestsAttentionInbox: Boolean
+        get() {
+            val lowerUrl = url?.trim()?.lowercase()
+            if (lowerUrl != null) {
+                if (lowerUrl.startsWith("pocketagent://inbox") ||
+                    lowerUrl.startsWith("pocketagent://attention") ||
+                    lowerUrl == "#/inbox" ||
+                    lowerUrl == "/#/inbox"
+                ) {
+                    return true
+                }
+            }
+            val hint = rawKindHint?.trim()?.lowercase()
+            return hint == "inbox" || hint == "digest"
+        }
     /** Resolves a canonical `#/...` hash route strictly constrained to safe PocketAgent shapes. */
     fun resolveHashRoute(allowedOrigin: Origin? = null): String? {
         val guardOrigin = allowedOrigin ?: origin
@@ -347,7 +368,7 @@ data class NativePushRoutingPayload(
     companion object {
         private val opaqueIdRegex = Regex("^[A-Za-z0-9._:-]{1,128}$")
         private val safePushUrlRegex =
-            Regex("^/(?:#/(?:(?:h/[A-Za-z0-9._~%-]+)(?:/(?:(?:s|planner|browser)/[A-Za-z0-9._~%-]+|agents|hub/agents))?/?|(?:s|planner|browser)/[A-Za-z0-9._~%-]+|agents|hub/agents)?)?$")
+            Regex("^/(?:#/(?:(?:h/[A-Za-z0-9._~%-]+)(?:/(?:(?:s|planner|browser)/[A-Za-z0-9._~%-]+|agents|hub/agents|inbox))?/?|(?:s|planner|browser)/[A-Za-z0-9._~%-]+|agents|hub/agents|inbox)?)?$")
         private val safeTagRegex = Regex("^[A-Za-z0-9._:-]{1,128}$")
 
         fun sanitizeOpaqueId(raw: String?): String? {
@@ -446,8 +467,19 @@ object NativePushSanitizer {
         serverId: String? = null,
     ): SanitizedPushNotification {
         val kind = NativePushKind.classify(event.kind, event.tag, event.title)
-        val safeHashRoute = NativePushRoutingPayload.sanitizePushHashRoute(event.url, allowedOrigin = serverOrigin)
-            ?: "#/"
+        val lowerRawUrl = event.url.trim().lowercase()
+        val rawKindLower = event.kind?.trim()?.lowercase()
+        val isInboxNotification = lowerRawUrl.startsWith("pocketagent://inbox") ||
+            lowerRawUrl.startsWith("pocketagent://attention") ||
+            lowerRawUrl == "#/inbox" ||
+            lowerRawUrl == "/#/inbox" ||
+            rawKindLower == "inbox" ||
+            rawKindLower == "digest"
+        val safeHashRoute = if (isInboxNotification) {
+            "#/inbox"
+        } else {
+            NativePushRoutingPayload.sanitizePushHashRoute(event.url, allowedOrigin = serverOrigin) ?: "#/"
+        }
         val routeHostId = DeepLinkRouter.extractHostId(safeHashRoute)
         val routeSessionId = extractSessionOrPlannerId(safeHashRoute)
         val effectiveHostId = NativePushRoutingPayload.sanitizeOpaqueId(event.hostId) ?: routeHostId
@@ -470,6 +502,7 @@ object NativePushSanitizer {
             hostId = effectiveHostId,
             sessionId = effectiveSessionId,
             approvalId = effectiveApprovalId,
+            rawKindHint = rawKindLower?.takeIf { it == "inbox" || it == "digest" },
         )
 
         val finalHashRoute = routing.resolveHashRoute(allowedOrigin = serverOrigin) ?: "#/"

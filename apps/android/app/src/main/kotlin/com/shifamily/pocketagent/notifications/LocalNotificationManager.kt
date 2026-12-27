@@ -127,17 +127,19 @@ class LocalNotificationManager(context: Context) {
         if (!hasNotificationPermission()) return false
         ensureChannels()
 
+        val tapActionOverride = when {
+            alert.routing.requestsAttentionInbox -> DeepLinkAction.OPEN_INBOX.wireName
+            alert.routing.kind.toLocalNotificationKind() == NativeNotificationKind.APPROVAL ->
+                DeepLinkAction.APPROVAL_OPEN.wireName
+            else -> null
+        }
         val tapIntent = buildOpenActivityIntent(
             hashRoute = alert.hashRoute,
             originSerialized = alert.originSerialized,
             serverId = alert.routing.serverId,
             tag = alert.routing.tag,
             kind = alert.routing.kind.toLocalNotificationKind(),
-            actionOverride = if (alert.routing.kind.toLocalNotificationKind() == NativeNotificationKind.APPROVAL) {
-                DeepLinkAction.APPROVAL_OPEN.wireName
-            } else {
-                null
-            },
+            actionOverride = tapActionOverride,
         )
         val contentPendingIntent = PendingIntent.getActivity(
             appContext,
