@@ -33,10 +33,12 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.OpenWith
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SwipeVertical
 import androidx.compose.material.icons.rounded.TouchApp
@@ -79,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeKeyEventPayload
 import com.shifamily.pocketagent.core.TerminalMacro
@@ -91,6 +94,7 @@ import com.shifamily.pocketagent.core.TerminalQuickKeySpec
 import com.shifamily.pocketagent.core.TerminalTrackpadQuantizer
 import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.TerminalTrackpadStep
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
 
 private val TerminalBarBackground = Color(0xFF0B0E13)
@@ -110,6 +114,10 @@ fun TerminalMacroBar(
     trackpadMode: TerminalTrackpadScrollMode,
     isLocked: Boolean,
     showTrackpadToggle: Boolean = true,
+    colorBadge: HostColorBadgeInfo? = null,
+    onShareRouteQr: (() -> Unit)? = null,
+    showSummarizeAction: Boolean = false,
+    onSummarizeTerminalLog: (() -> Unit)? = null,
     onToggleTrackpad: () -> Unit,
     onToggleTrackpadMode: () -> Unit,
     onTriggerMacro: (TerminalMacro) -> Unit,
@@ -134,6 +142,13 @@ fun TerminalMacroBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (colorBadge != null) {
+                HostColorBadgePill(
+                    badge = colorBadge,
+                    isDarkSurface = true,
+                    compact = true,
+                )
+            }
             if (showTrackpadToggle) {
                 Surface(
                     shape = CircleShape,
@@ -266,6 +281,78 @@ fun TerminalMacroBar(
                                 modifier = Modifier.size(11.dp),
                             )
                         }
+                    }
+                }
+            }
+
+            if (showSummarizeAction && onSummarizeTerminalLog != null && !isLocked) {
+                Surface(
+                    shape = CircleShape,
+                    color = PocketColors.Accent.copy(alpha = 0.24f),
+                    border = BorderStroke(0.5.dp, PocketColors.Accent.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onSummarizeTerminalLog()
+                        }
+                        .testTag("terminalMacroBar.summarizeLogButton")
+                        .semantics { contentDescription = "Summarize terminal output on device" },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "Summarize",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            if (onShareRouteQr != null && !isLocked) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.White.copy(alpha = 0.11f),
+                    border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.18f)),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onShareRouteQr()
+                        }
+                        .testTag("terminalMacroBar.shareQrButton")
+                        .semantics { contentDescription = "Share terminal view as QR" },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCode2,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.90f),
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "QR",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.90f),
+                            maxLines = 1,
+                        )
                     }
                 }
             }

@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
@@ -88,6 +89,7 @@ import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.OfflineMarkdownBlock
 import com.shifamily.pocketagent.core.OfflineMarkdownParser
 import com.shifamily.pocketagent.core.OfflineStudySyncStatus
+import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
 import com.shifamily.pocketagent.core.QueuedMasteryUpdate
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -118,6 +120,8 @@ fun OfflineReaderScreen(
     captureQueueCoordinator: CaptureQueueCoordinator,
     profile: ServerProfile?,
     isLocked: Boolean,
+    showSummarizeAction: Boolean = false,
+    onSummarizeNote: ((text: String, sourceTitle: String) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
@@ -290,6 +294,13 @@ fun OfflineReaderScreen(
                                     checkedLines = checklistToggles[selectedNote.id].orEmpty(),
                                     quickNoteDraft = quickNoteDraft,
                                     quickNoteStatus = quickNoteStatus,
+                                    showSummarizeAction = showSummarizeAction && !isLocked,
+                                    onSummarizeNote = onSummarizeNote?.let { cb ->
+                                        {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            cb(selectedNote.markdown, selectedNote.title)
+                                        }
+                                    },
                                     onToggleChecklistLine = { blockIdx ->
                                         onHaptic(NativeHapticStyle.SELECTION)
                                         val current = checklistToggles[selectedNote.id].orEmpty()
@@ -364,6 +375,13 @@ fun OfflineReaderScreen(
                             checkedLines = checklistToggles[selectedNote.id].orEmpty(),
                             quickNoteDraft = quickNoteDraft,
                             quickNoteStatus = quickNoteStatus,
+                            showSummarizeAction = showSummarizeAction && !isLocked,
+                            onSummarizeNote = onSummarizeNote?.let { cb ->
+                                {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    cb(selectedNote.markdown, selectedNote.title)
+                                }
+                            },
                             onToggleChecklistLine = { blockIdx ->
                                 onHaptic(NativeHapticStyle.SELECTION)
                                 val current = checklistToggles[selectedNote.id].orEmpty()
@@ -701,6 +719,8 @@ private fun NoteDetailPane(
     checkedLines: Set<Int>,
     quickNoteDraft: String,
     quickNoteStatus: String?,
+    showSummarizeAction: Boolean = false,
+    onSummarizeNote: (() -> Unit)? = null,
     onToggleChecklistLine: (Int) -> Unit,
     onSelectMastery: (level: Int, nextReview: String) -> Unit,
     onApplyMineConflict: (String) -> Unit,
@@ -760,6 +780,32 @@ private fun NoteDetailPane(
                 ) {
                     Icon(Icons.Rounded.Map, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(14.dp))
                     Text(text = trackLabel, style = MaterialTheme.typography.labelSmall, color = PocketColors.TextDim)
+                }
+            }
+            if (showSummarizeAction &&
+                onSummarizeNote != null &&
+                note.markdown.trim().length >= OnDeviceSummaryConfig.MIN_INPUT_CHARS
+            ) {
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onSummarizeNote,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("offlineReader.summarizeButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = PocketColors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Summarize on Device",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = PocketColors.Accent,
+                    )
                 }
             }
         }

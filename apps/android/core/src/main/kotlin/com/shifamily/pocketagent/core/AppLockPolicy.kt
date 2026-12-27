@@ -165,6 +165,7 @@ object AppLockPolicy {
             is PocketAgentDeepLink.RunQuickAction,
             is PocketAgentDeepLink.PrefillServer,
             is PocketAgentDeepLink.PairServer,
+            is PocketAgentDeepLink.HandoffRoute,
             is PocketAgentDeepLink.OpenDiffViewer,
             -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
@@ -850,4 +851,23 @@ object AppLockPolicy {
      * strictly refused whenever App Lock is active (never auto-approved, zero timers).
      */
     fun allowsFastPathApprovalDecision(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native prompt queue edits, reorders, cancellations, and strictly in-memory draft saves
+     * (`PA-410`) are strictly denied while App Lock is active.
+     */
+    fun allowsPromptQueueMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Cross-device zero-secret route QR handoff presentation (`PA-410`) requires modal
+     * presentation and is strictly denied while App Lock is active.
+     */
+    fun allowsRouteHandoffQR(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Opt-in on-device AI summarization via Android AICore / ML Kit GenAI (`PA-410`)
+     * is strictly denied while App Lock is active.
+     */
+    fun allowsOnDeviceSummary(isLocked: Boolean): Boolean = !isLocked
 }

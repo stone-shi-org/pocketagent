@@ -96,6 +96,7 @@ enum class HomeQuickAction(
                 is PocketAgentDeepLink.OpenRoute,
                 is PocketAgentDeepLink.OpenSpotlightTarget,
                 is PocketAgentDeepLink.OpenDiffViewer,
+                is PocketAgentDeepLink.HandoffRoute,
                 -> parsed
 
                 PocketAgentDeepLink.OpenSwitcher,

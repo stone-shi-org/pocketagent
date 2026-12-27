@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -104,11 +105,16 @@ import com.shifamily.pocketagent.core.FleetPlannerChatItem
 import com.shifamily.pocketagent.core.FleetProjectItem
 import com.shifamily.pocketagent.core.FleetSessionItem
 import com.shifamily.pocketagent.core.FleetVaultItem
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
+import com.shifamily.pocketagent.core.HostColorTag
+import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.WebViewHandoffReason
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.launch
@@ -142,12 +148,15 @@ fun NativeHomeScreen(
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcrForComposer: () -> Unit,
+    onShareRouteQr: ((FastPathTargetSelection) -> Unit)? = null,
+    onSetHostColorTag: ((hostId: String, tag: HostColorTag?) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val homeState by homeStore.state.collectAsState()
     val scope = rememberCoroutineScope()
     var confirmingStopSession by remember { mutableStateOf<FleetSessionItem?>(null) }
+    var editingHostColor by remember { mutableStateOf<FleetHostItem?>(null) }
 
     val isDualPane = layoutProfile.windowWidthDp >= 720 ||
         layoutProfile.layoutKind == DeviceLayoutKind.TABLET ||
@@ -180,6 +189,7 @@ fun NativeHomeScreen(
             onOpenDiffViewer = onOpenDiffViewer,
             onOpenVoiceMode = onOpenVoiceMode,
             onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+            onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
             onHaptic = onHaptic,
             modifier = modifier.fillMaxSize(),
         )
@@ -236,14 +246,32 @@ fun NativeHomeScreen(
                                 ),
                         )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = profile.name,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = profile.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PocketColors.Text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                val headerBadge = HostColorTagResolver.resolveBadge(
+                                    profile = profile,
+                                    hostId = homeState.selectedHostId,
+                                    hostLabel = homeState.selectedHostLabel,
+                                )
+                                if (headerBadge != null) {
+                                    HostColorBadgePill(
+                                        badge = headerBadge,
+                                        isDarkSurface = false,
+                                        compact = true,
+                                    )
+                                }
+                            }
                             val hostLabel = homeState.selectedHostLabel ?: profile.kind.displayName
                             Text(
                                 text = hostLabel,
@@ -431,6 +459,11 @@ fun NativeHomeScreen(
                         items(approvals, key = { "appr:${it.id}" }) { approval ->
                             HomePendingApprovalRow(
                                 item = approval,
+                                colorBadge = HostColorTagResolver.resolveBadge(
+                                    profile = profile,
+                                    hostId = approval.hostId,
+                                    hostLabel = approval.hostLabel,
+                                ),
                                 isBusy = approval.id in homeState.inFlightActionIds,
                                 onOpenNativeChat = { onSelectTarget(approval.nativeChatTarget) },
                                 onOpenFullView = {
@@ -465,10 +498,20 @@ fun NativeHomeScreen(
                         items(hosts, key = { "host:${it.id}" }) { host ->
                             HomeHostRow(
                                 host = host,
+                                colorBadge = HostColorTagResolver.resolveBadge(
+                                    profile = profile,
+                                    hostId = host.id,
+                                    hostLabel = host.label,
+                                ),
                                 isSelected = host.id == homeState.selectedHostId,
                                 onSelect = {
                                     scope.launch { homeStore.selectHost(host.id, profile) }
                                     onHaptic(NativeHapticStyle.SELECTION)
+                                },
+                                onEditColorTag = if (onSetHostColorTag != null) {
+                                    { editingHostColor = host }
+                                } else {
+                                    null
                                 },
                             )
                         }
@@ -656,6 +699,7 @@ fun NativeHomeScreen(
                         onOpenDiffViewer = onOpenDiffViewer,
                         onOpenVoiceMode = onOpenVoiceMode,
                         onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+                        onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
                         onHaptic = onHaptic,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -685,6 +729,21 @@ fun NativeHomeScreen(
                 }
             }
         }
+    }
+
+    // Per-Hub-host Safety Color Tag picker dialog
+    val colorTarget = editingHostColor
+    if (colorTarget != null && onSetHostColorTag != null && !isLocked) {
+        HostColorTagPickerDialog(
+            hostLabel = colorTarget.label,
+            currentTag = profile.hostColorTags[colorTarget.id],
+            serverFallbackTag = profile.colorTag,
+            onSelect = { tag ->
+                onSetHostColorTag(colorTarget.id, tag)
+                onHaptic(NativeHapticStyle.SELECTION)
+            },
+            onDismiss = { editingHostColor = null },
+        )
     }
 
     // Explicit Stop Session confirmation dialog
@@ -752,6 +811,7 @@ private fun HomeSectionHeader(
 @Composable
 private fun HomePendingApprovalRow(
     item: FleetPendingApprovalItem,
+    colorBadge: HostColorBadgeInfo? = null,
     isBusy: Boolean,
     onOpenNativeChat: () -> Unit,
     onOpenFullView: () -> Unit,
@@ -783,14 +843,27 @@ private fun HomePendingApprovalRow(
                     modifier = Modifier.size(18.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (colorBadge != null) {
+                            HostColorBadgePill(
+                                badge = colorBadge,
+                                isDarkSurface = false,
+                                compact = true,
+                            )
+                        }
+                    }
                     val meta = buildList {
                         add(item.subtitle)
                         item.toolName?.let { add(it) }
@@ -893,8 +966,10 @@ private fun HomePendingApprovalRow(
 @Composable
 private fun HomeHostRow(
     host: FleetHostItem,
+    colorBadge: HostColorBadgeInfo? = null,
     isSelected: Boolean,
     onSelect: () -> Unit,
+    onEditColorTag: (() -> Unit)? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -917,14 +992,27 @@ private fun HomeHostRow(
                 modifier = Modifier.size(18.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = host.label,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = PocketColors.Text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = host.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = PocketColors.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (colorBadge != null) {
+                        HostColorBadgePill(
+                            badge = colorBadge,
+                            isDarkSurface = false,
+                            compact = true,
+                        )
+                    }
+                }
                 val sub = buildList {
                     add(if (host.online) "Online" else "Offline")
                     host.version?.let { add("v$it") }
@@ -938,6 +1026,21 @@ private fun HomeHostRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (onEditColorTag != null) {
+                IconButton(
+                    onClick = onEditColorTag,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .testTag("fastpath.home.hostColor.${host.id}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Palette,
+                        contentDescription = "Set safety color tag for ${host.label}",
+                        tint = PocketColors.TextDim,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
             if (isSelected) {
                 Icon(

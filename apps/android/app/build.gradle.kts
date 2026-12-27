@@ -149,7 +149,9 @@ dependencies {
   implementation(libs.androidx.input.motionprediction)
   implementation(libs.mlkit.barcode.scanning)
   implementation(libs.mlkit.document.scanner)
+  implementation(libs.mlkit.genai.summarization)
   implementation(libs.mlkit.text.recognition)
+  implementation(libs.kotlinx.coroutines.guava)
   implementation(libs.okhttp)
   implementation(libs.firebase.messaging)
   implementation(libs.unifiedpush.connector) {

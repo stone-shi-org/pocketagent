@@ -43,6 +43,7 @@ enum class DeepLinkAction(val wireName: String) {
 sealed class PocketAgentDeepLink {
     data class PrefillServer(val urlString: String, val name: String?) : PocketAgentDeepLink()
     data class PairServer(val urlString: String, val name: String?) : PocketAgentDeepLink()
+    data class HandoffRoute(val payload: RouteHandoffQRPayload) : PocketAgentDeepLink()
     data object OpenSwitcher : PocketAgentDeepLink()
     data class OpenRoute(val rawRoute: String, val hostId: String?) : PocketAgentDeepLink()
     data class OpenSpotlightTarget(val target: AppSearchLaunchTarget) : PocketAgentDeepLink()
@@ -115,6 +116,7 @@ sealed class PocketAgentDeepLink {
                 }
 
                 "pair" -> parsePair(rawUri)
+                "handoff" -> parseHandoff(rawUri)
                 "connect", "add" -> parsePrefill(queryParams)
                 "open" -> {
                     val rawRoute = queryParams["route"]
@@ -153,6 +155,14 @@ sealed class PocketAgentDeepLink {
             // are rejected identically across QR scans and deep links.
             val parsed = QRPairingParser.parse(rawUri).getOrNull() ?: return null
             return PairServer(urlString = parsed.normalizedUrlString, name = parsed.name)
+        }
+
+        private fun parseHandoff(rawUri: String): HandoffRoute? {
+            // Zero-secret cross-device route handoff invariant (PA-410 / iOS PA-397):
+            // delegate strictly to RouteHandoffQRParser so tokens, cookies, prompts, fragments,
+            // /code/ paths, and disallowed query params are rejected uniformly.
+            val parsed = RouteHandoffQRParser.parse(rawUri).getOrNull() ?: return null
+            return HandoffRoute(payload = parsed)
         }
 
         private fun parseQuickActionShorthand(raw: String): QuickAction? = when (raw.lowercase()) {

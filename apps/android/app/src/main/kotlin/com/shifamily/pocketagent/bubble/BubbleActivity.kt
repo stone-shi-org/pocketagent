@@ -81,12 +81,14 @@ import com.shifamily.pocketagent.core.DeepLinkAction
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DesktopWindowInstanceState
 import com.shifamily.pocketagent.core.DesktopWindowRole
+import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -361,13 +363,32 @@ private fun BubbleOverlayScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.testTag("bubble.headerTitle"),
                             )
-                            Text(
-                                text = activeProfile.name,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            val activeBubbleBadge = remember(activeProfile, app.lastRouteStore.snapshot(activeProfile.id).lastHostId) {
+                                HostColorTagResolver.resolveBadge(
+                                    profile = activeProfile,
+                                    hostId = app.lastRouteStore.snapshot(activeProfile.id).lastHostId,
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = activeProfile.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PocketColors.TextDim,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (activeBubbleBadge != null) {
+                                    HostColorBadgePill(
+                                        badge = activeBubbleBadge,
+                                        isDarkSurface = false,
+                                        compact = true,
+                                    )
+                                }
+                            }
                         }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -490,6 +511,7 @@ private fun BubbleOverlayScreen(
                     when (activeTab) {
                         BubbleKind.APPROVAL -> {
                             BubbleApprovalList(
+                                profile = activeProfile,
                                 approvals = mergedApprovals,
                                 isLoading = inboxState.isLoading,
                                 inFlightIds = inFlightIds,
@@ -649,6 +671,7 @@ private fun BubbleNeutralDismissCard(
 
 @Composable
 private fun BubbleApprovalList(
+    profile: ServerProfile,
     approvals: List<AttentionApprovalItem>,
     isLoading: Boolean,
     inFlightIds: Set<String>,
@@ -720,14 +743,32 @@ private fun BubbleApprovalList(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = item.agentKind.bannerTitle,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = item.agentKind.bannerTitle,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PocketColors.Text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                val itemBadge = HostColorTagResolver.resolveBadge(
+                                    profile = profile,
+                                    hostId = item.hostId,
+                                    hostLabel = item.hostLabel,
+                                )
+                                if (itemBadge != null) {
+                                    HostColorBadgePill(
+                                        badge = itemBadge,
+                                        isDarkSurface = false,
+                                        compact = true,
+                                    )
+                                }
+                            }
                             val subtitle = listOfNotNull(item.hostLabel, item.title)
                                 .filter { it.isNotBlank() }
                                 .joinToString(" · ")

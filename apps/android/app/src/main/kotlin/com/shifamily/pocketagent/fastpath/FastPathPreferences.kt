@@ -193,6 +193,18 @@ private class OkHttpStructuredSessionSocket(
         ws.send(NativeChatRequestBuilder.encodeWsInterruptFrame(sessionId))
     }
 
+    override suspend fun sendQueuedPromptAction(promptId: String, action: String) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsQueuedPromptFrame(
+            sessionId = sessionId,
+            promptId = promptId,
+            action = action,
+        ) ?: return
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to update queued prompt on session stream.")
+        }
+    }
+
     override fun close() {
         if (!closedByClient.compareAndSet(false, true)) return
         val ws = webSocket

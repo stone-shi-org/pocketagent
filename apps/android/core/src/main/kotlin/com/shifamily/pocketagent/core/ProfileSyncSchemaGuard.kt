@@ -86,6 +86,8 @@ data class SyncedServerProfileRecord(
     val urlString: String,
     val kind: ServerKind = ServerKind.UNKNOWN,
     val updatedAtEpochMs: Long,
+    val colorTag: HostColorTag? = null,
+    val hostColorTags: Map<String, HostColorTag> = emptyMap(),
 ) {
     fun toServerProfile(): ServerProfile = ServerProfile.create(
         id = id,
@@ -96,6 +98,8 @@ data class SyncedServerProfileRecord(
         lastConnectedAtEpochMs = null,
         createdAtEpochMs = updatedAtEpochMs.coerceAtLeast(0L),
         updatedAtEpochMs = updatedAtEpochMs.coerceAtLeast(0L),
+        colorTag = colorTag,
+        hostColorTags = hostColorTags,
     )
 
     companion object {
@@ -106,6 +110,8 @@ data class SyncedServerProfileRecord(
             urlString: String,
             kind: ServerKind = ServerKind.UNKNOWN,
             updatedAtEpochMs: Long,
+            colorTag: HostColorTag? = null,
+            hostColorTags: Map<String, HostColorTag> = emptyMap(),
         ): SyncedServerProfileRecord {
             val cleanId = id.trim()
             if (cleanId.isEmpty() || cleanId.length > 128 || ProfileSyncSchemaGuard.containsSecretPattern(cleanId)) {
@@ -120,12 +126,15 @@ data class SyncedServerProfileRecord(
             if (ProfileSyncSchemaGuard.containsSecretPattern(cleanName)) {
                 throw ProfileSyncError.ForbiddenSecretDetected("profile.name")
             }
+            val validatedHostTags = HostColorTagValidator.validateStrictMap(hostColorTags)
             return SyncedServerProfileRecord(
                 id = cleanId,
                 name = cleanName,
                 urlString = normalizedUrl,
                 kind = kind,
                 updatedAtEpochMs = updatedAtEpochMs.coerceAtLeast(0L),
+                colorTag = colorTag,
+                hostColorTags = validatedHostTags,
             )
         }
 
@@ -137,6 +146,8 @@ data class SyncedServerProfileRecord(
                 urlString = profile.urlString,
                 kind = profile.kind,
                 updatedAtEpochMs = profile.updatedAtEpochMs,
+                colorTag = profile.colorTag,
+                hostColorTags = profile.hostColorTags,
             )
 
         private fun sanitizeName(raw: String, fallbackUrl: String): String {
@@ -291,6 +302,8 @@ object ProfileSyncSchemaGuard {
         "urlString",
         "kind",
         "updatedAtEpochMs",
+        "colorTag",
+        "hostColorTags",
     )
 
     val ALLOWED_MACRO_KEYS: Set<String> = setOf(
@@ -408,6 +421,8 @@ object ProfileSyncSchemaGuard {
                 urlString = it.urlString,
                 kind = it.kind,
                 updatedAtEpochMs = it.updatedAtEpochMs,
+                colorTag = it.colorTag,
+                hostColorTags = it.hostColorTags,
             )
         }
         val validatedMacros = payload.macros.map {
@@ -461,6 +476,8 @@ object ProfileSyncSchemaGuard {
                     urlString = it.urlString,
                     kind = it.kind,
                     updatedAtEpochMs = it.updatedAtEpochMs,
+                    colorTag = it.colorTag,
+                    hostColorTags = it.hostColorTags,
                 )
             }
 
@@ -508,19 +525,48 @@ object ProfileSyncSchemaGuard {
         } ?: throw ProfileSyncError.MalformedPayload
 
         validateObjectKeys(root, ALLOWED_ROOT_KEYS)
-        validateArrayEntries(root["profiles"], ALLOWED_PROFILE_KEYS)
-        validateArrayEntries(root["macros"], ALLOWED_MACRO_KEYS)
-        validateArrayEntries(root["profileTombstones"], ALLOWED_TOMBSTONE_KEYS)
-        validateArrayEntries(root["macroTombstones"], ALLOWED_TOMBSTONE_KEYS)
+        validateArrayEntries(root["profiles"], ALLOWED_PROFILE_KEYS, isProfileArray = true)
+        validateArrayEntries(root["macros"], ALLOWED_MACRO_KEYS, isProfileArray = false)
+        validateArrayEntries(root["profileTombstones"], ALLOWED_TOMBSTONE_KEYS, isProfileArray = false)
+        validateArrayEntries(root["macroTombstones"], ALLOWED_TOMBSTONE_KEYS, isProfileArray = false)
     }
 
-    private fun validateArrayEntries(element: JsonElement?, allowedKeys: Set<String>) {
+    private fun validateArrayEntries(
+        element: JsonElement?,
+        allowedKeys: Set<String>,
+        isProfileArray: Boolean,
+    ) {
         if (element == null) return
         val array = element as? JsonArray ?: throw ProfileSyncError.MalformedPayload
         for (item in array) {
             val obj = item as? JsonObject ?: throw ProfileSyncError.MalformedPayload
             validateObjectKeys(obj, allowedKeys)
             scanObjectValuesForSecrets(obj)
+            if (isProfileArray) {
+                validateProfileColorTagFields(obj)
+            }
+        }
+    }
+
+    private fun validateProfileColorTagFields(obj: JsonObject) {
+        val rawColorTag = obj["colorTag"]
+        if (rawColorTag != null && rawColorTag !is kotlinx.serialization.json.JsonNull) {
+            val prim = rawColorTag as? JsonPrimitive
+            if (prim == null || !prim.isString) {
+                throw ProfileSyncError.MalformedPayload
+            }
+            val str = prim.content
+            if (containsSecretPattern(str)) {
+                throw ProfileSyncError.ForbiddenSecretDetected("colorTag")
+            }
+            if (HostColorTag.entries.none { it.wireValue == str }) {
+                throw ProfileSyncError.MalformedPayload
+            }
+        }
+        val rawHostTags = obj["hostColorTags"]
+        if (rawHostTags != null && rawHostTags !is kotlinx.serialization.json.JsonNull) {
+            val mapObj = rawHostTags as? JsonObject ?: throw ProfileSyncError.MalformedPayload
+            HostColorTagValidator.validateStrictJsonObject(mapObj)
         }
     }
 
@@ -651,6 +697,8 @@ object ProfileSyncMerger {
                     urlString = candidate.urlString,
                     kind = candidate.kind,
                     updatedAtEpochMs = candidate.updatedAtEpochMs,
+                    colorTag = candidate.colorTag,
+                    hostColorTags = candidate.hostColorTags,
                 )
             } catch (_: ProfileSyncError) {
                 continue

@@ -80,6 +80,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.shifamily.pocketagent.ai.OnDeviceSummaryManager
+import com.shifamily.pocketagent.ai.OnDeviceSummarySheet
+import com.shifamily.pocketagent.ai.OnDeviceSummaryUiState
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.SpokenCueService
 import com.shifamily.pocketagent.bubble.BubbleNotificationManager
@@ -114,11 +117,19 @@ import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
 import com.shifamily.pocketagent.core.FastPathAskAgentResolution
 import com.shifamily.pocketagent.core.FastPathAskAgentRouter
+import com.shifamily.pocketagent.core.FastPathRouteBuilder
 import com.shifamily.pocketagent.core.FastPathRouter
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
+import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.OnDeviceSummaryKind
+import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
+import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
+import com.shifamily.pocketagent.core.RouteHandoffQRPayload
+import com.shifamily.pocketagent.core.RouteHandoffQRResult
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
@@ -231,6 +242,7 @@ import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.DesktopCollapsibleSidebar
 import com.shifamily.pocketagent.ui.chrome.DesktopWindowHeaderBar
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
@@ -239,6 +251,7 @@ import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
+import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
@@ -367,6 +380,7 @@ fun RootShellScreen(
             initialLocked = appLockManager.isLocked,
         )
     },
+    onDeviceSummaryManager: OnDeviceSummaryManager? = null,
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
@@ -396,6 +410,8 @@ fun RootShellScreen(
     val remotePushState by nativePushCoordinator.remotePushState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
     val fastPathState by fastPathRouter.state.collectAsState()
+    val onDeviceSummaryState by (onDeviceSummaryManager?.uiState?.collectAsState()
+        ?: remember { mutableStateOf(OnDeviceSummaryUiState()) })
     val layoutProfile = rememberDeviceLayoutProfile()
     val externalDisplayMetrics = rememberExternalDisplayMetrics(layoutProfile)
     val hasStylusHardware = rememberHasStylusHardware()
@@ -438,6 +454,8 @@ fun RootShellScreen(
     var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
     var liveTextForFastPathComposer by remember { mutableStateOf(false) }
     var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
+    var activeRouteHandoffPayload by remember { mutableStateOf<RouteHandoffQRPayload?>(null) }
+    var showingOnDeviceSummary by remember { mutableStateOf(false) }
     var showingMacroEditor by remember { mutableStateOf(false) }
     var isTrackpadEnabled by remember { mutableStateOf(false) }
     var trackpadMode by remember { mutableStateOf(TerminalTrackpadScrollMode.ARROWS) }
@@ -541,6 +559,8 @@ fun RootShellScreen(
         activeQuickLookRequest != null ||
         activeLiveTextRequest != null ||
         activeDiffViewerRequest != null ||
+        activeRouteHandoffPayload != null ||
+        showingOnDeviceSummary ||
         showingMacroEditor
     val latestHasNativeModal by rememberUpdatedState(hasNativeModalNow)
 
@@ -932,7 +952,53 @@ fun RootShellScreen(
                     showingQuickCapture = false
                     showingAttentionInbox = false
                     showingMacroEditor = false
+                    activeRouteHandoffPayload = null
+                    showingOnDeviceSummary = false
                     activeDiffViewerRequest = link.request
+                }
+            }
+
+            is PocketAgentDeepLink.HandoffRoute -> {
+                val payload = link.payload
+                val matched = store.profiles.firstOrNull { it.origin == payload.origin }
+                if (matched != null) {
+                    showingSwitcher = false
+                    showingDiagnostics = false
+                    showingShortcutHud = false
+                    showingCommandPalette = false
+                    showingOfflineReader = false
+                    showingQuickCapture = false
+                    showingAttentionInbox = false
+                    showingMacroEditor = false
+                    activeRouteHandoffPayload = null
+                    showingOnDeviceSummary = false
+                    onboardingMode = null
+                    inAppSheetUrl = null
+                    if (matched.id != store.activeProfileId) {
+                        store.select(matched.id)
+                    }
+                    if (fastPathRouter.currentState.shouldShowNativeSurface) {
+                        fastPathRouter.handoffToWebView(WebViewHandoffReason.ROUTE)
+                    }
+                    dispatchResolvedRoute(
+                        hashRoute = payload.hashRoute,
+                        action = null,
+                        prefersAdjacentWindow = false,
+                        targetProfile = matched,
+                    )
+                } else {
+                    showingSwitcher = false
+                    activeRouteHandoffPayload = null
+                    onboardingMode = ServerOnboardingMode.Add(
+                        prefillUrl = payload.normalizedOriginString,
+                    )
+                    toastPresenter.show(
+                        NativeToastPayload(
+                            NativeToastKind.INFO,
+                            "Add this server to open the handed-off view",
+                        ),
+                        isLocked = appLockManager.isLocked,
+                    )
                 }
             }
 
@@ -1296,6 +1362,9 @@ fun RootShellScreen(
                             profile = latestActiveProfile,
                         )
                         if (!message.authenticated) {
+                            activeRouteHandoffPayload = null
+                            showingOnDeviceSummary = false
+                            onDeviceSummaryManager?.clearAll()
                             latestActiveProfile?.id?.let { desktopWindowRegistry?.detachWindowsOnLogout(it) }
                         }
                         captureQueueCoordinator.onAuthenticated(
@@ -1963,6 +2032,9 @@ fun RootShellScreen(
             showingAttentionInbox = false
             attentionInboxSection = null
             activeDiffViewerRequest = null
+            activeRouteHandoffPayload = null
+            showingOnDeviceSummary = false
+            onDeviceSummaryManager?.clearAll()
             showingMacroEditor = false
             isTrackpadEnabled = false
             inAppSheetUrl = null
@@ -2090,6 +2162,9 @@ fun RootShellScreen(
             attentionInboxSection = null
             pendingInboxOpenForProfileId = null
             activeDiffViewerRequest = null
+            activeRouteHandoffPayload = null
+            showingOnDeviceSummary = false
+            onDeviceSummaryManager?.setLocked(true)
             showingMacroEditor = false
             isTrackpadEnabled = false
             diffViewerStoreRegistry.setLocked(true)
@@ -2147,6 +2222,8 @@ fun RootShellScreen(
         activeQuickLookRequest != null ||
         activeLiveTextRequest != null ||
         activeDiffViewerRequest != null ||
+        activeRouteHandoffPayload != null ||
+        showingOnDeviceSummary ||
         showingMacroEditor
     val activeOriginGuard = remember(activeProfile?.urlString) {
         activeProfile?.urlString?.let { OriginGuard.fromUrlString(it) }
@@ -2280,6 +2357,8 @@ fun RootShellScreen(
                     activeQuickLookRequest != null ||
                     activeLiveTextRequest != null ||
                     activeDiffViewerRequest != null ||
+                    activeRouteHandoffPayload != null ||
+                    showingOnDeviceSummary ||
                     showingMacroEditor
                 ) {
                     false
@@ -2366,6 +2445,113 @@ fun RootShellScreen(
                 !appLockState.isLocked &&
                 !hasNativeModal &&
                 !fastPathState.shouldShowNativeSurface
+            val isBottomDockEffectivelyVisible = chromeStore.dock.isBottomDockVisible &&
+                !hasNativeModal &&
+                !isTabletopSplitActive &&
+                !fastPathState.shouldShowNativeSurface
+            LaunchedEffect(isBottomDockEffectivelyVisible, controller) {
+                controller.syncNativeDockVisibilityAttribute(isBottomDockEffectivelyVisible)
+            }
+
+            val currentActiveHashRoute = remember(shellState.currentUrl, activeProfile.origin) {
+                shellState.currentUrl?.let {
+                    DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
+                }
+            }
+            val currentActiveHostId = remember(
+                currentActiveHashRoute,
+                activeProfile.id,
+                fastPathState.shouldShowNativeSurface,
+                fastPathState.selectedTarget,
+            ) {
+                if (fastPathState.shouldShowNativeSurface) {
+                    fastPathState.selectedTarget?.hostId
+                        ?: nativeHomeStore.currentState.selectedHostId
+                        ?: lastRouteStore.snapshot(activeProfile.id).lastHostId
+                } else {
+                    currentActiveHashRoute?.let { DeepLinkRouter.extractHostId(it) }
+                        ?: lastRouteStore.snapshot(activeProfile.id).lastHostId
+                }
+            }
+            val activeColorBadge: HostColorBadgeInfo? = remember(activeProfile, currentActiveHostId) {
+                HostColorTagResolver.resolveBadge(
+                    profile = activeProfile,
+                    hostId = currentActiveHostId,
+                )
+            }
+            val showSummarizeActionNow = onDeviceSummaryManager != null &&
+                onDeviceSummaryState.shouldShowAction(appLockState.isLocked)
+
+            fun presentRouteHandoffResult(result: RouteHandoffQRResult) {
+                if (!AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockManager.isLocked)) return
+                when (result) {
+                    is RouteHandoffQRResult.Success -> {
+                        activeRouteHandoffPayload = result.payload
+                    }
+
+                    is RouteHandoffQRResult.Failure -> {
+                        toastPresenter.show(
+                            NativeToastPayload(NativeToastKind.INFO, result.error.userMessage),
+                            isLocked = appLockManager.isLocked,
+                        )
+                    }
+                }
+            }
+
+            fun presentRouteHandoffForCurrentView() {
+                if (!AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockManager.isLocked)) return
+                val result = if (fastPathState.shouldShowNativeSurface) {
+                    val hash = fastPathState.selectedTarget?.fullWebHashRoute
+                        ?: FastPathRouteBuilder.homeHash(nativeHomeStore.currentState.selectedHostId)
+                    RouteHandoffQRBuilder.build(activeProfile, hash)
+                } else {
+                    val liveUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl
+                    if (!liveUrl.isNullOrBlank()) {
+                        RouteHandoffQRBuilder.buildFromCurrentUrl(currentUrl = liveUrl, profile = activeProfile)
+                    } else {
+                        RouteHandoffQRBuilder.build(activeProfile, "#/")
+                    }
+                }
+                presentRouteHandoffResult(result)
+            }
+
+            fun triggerOnDeviceSummaryNow(
+                rawText: String,
+                kind: OnDeviceSummaryKind,
+                sourceTitle: String,
+            ) {
+                val mgr = onDeviceSummaryManager ?: return
+                if (!mgr.current.shouldShowAction(appLockManager.isLocked)) return
+                showingOnDeviceSummary = true
+                mgr.summarize(
+                    rawText = rawText,
+                    kind = kind,
+                    sourceTitle = sourceTitle,
+                    isLocked = appLockManager.isLocked,
+                )
+            }
+
+            fun triggerTerminalLogSummaryNow() {
+                if (!showSummarizeActionNow || appLockManager.isLocked) return
+                controller.extractVisibleTerminalTextForSummary { text ->
+                    triggerOnDeviceSummaryNow(
+                        rawText = text,
+                        kind = OnDeviceSummaryKind.TERMINAL_ERROR_LOG,
+                        sourceTitle = "Terminal Output",
+                    )
+                }
+            }
+
+            val isTerminalControlsEligibleNow = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
+                isLocked = appLockState.isLocked,
+                hasActiveServer = true,
+                hasLoadError = shellState.loadError != null,
+                hasNativeModal = hasNativeModal,
+                isTerminalFocused = shellState.isTerminalFocused,
+                navRouteKind = chromeStore.dock.nav.routeKind,
+                currentUrl = shellState.currentUrl,
+                originGuard = activeOriginGuard,
+            )
             val foldingFeature = layoutProfile.foldingFeature
             val tabletopTopWeight = if (isTabletopSplitActive) {
                 if (foldingFeature != null &&
@@ -2471,6 +2657,7 @@ fun RootShellScreen(
                             chromeMode = desktopChromeMode,
                             serverName = activeProfile.name,
                             serverKindLabel = activeProfile.kind.displayName,
+                            colorBadge = activeColorBadge,
                             hasLoadError = shellState.loadError != null,
                             isAppLockEnabled = appLockState.isEnabled,
                             isLocked = appLockState.isLocked,
@@ -2590,7 +2777,15 @@ fun RootShellScreen(
                                     color = barFg,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
+                                if (activeColorBadge != null) {
+                                    HostColorBadgePill(
+                                        badge = activeColorBadge,
+                                        isDarkSurface = isDarkChrome,
+                                        compact = true,
+                                    )
+                                }
                                 Icon(
                                     imageVector = Icons.Rounded.KeyboardArrowDown,
                                     contentDescription = null,
@@ -2621,7 +2816,7 @@ fun RootShellScreen(
                         HorizontalDivider(color = barBorder)
                     }
 
-                    // PA-387: Dedicated non-overlapping "Native Home" return bar when viewing
+                    // PA-387 / PA-410: Dedicated non-overlapping "Native Home" return bar when viewing
                     // a terminal, Notes/Ink, or Full Web View handed off from Native Fast-Path.
                     if (fastPathState.canReturnToNativeHome && !isTabletopSplitActive) {
                         Row(
@@ -2629,7 +2824,8 @@ fun RootShellScreen(
                                 .fillMaxWidth()
                                 .height(38.dp)
                                 .background(if (isDarkChrome) PocketColors.Console else PocketColors.Elevated)
-                                .padding(horizontal = 10.dp),
+                                .padding(horizontal = 10.dp)
+                                .testTag("shell.nativeHomeReturnBar"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
@@ -2677,13 +2873,25 @@ fun RootShellScreen(
                                     )
                                 }
                             }
-                            Text(
-                                text = activeProfile.name,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = barSubFg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (activeColorBadge != null) {
+                                    HostColorBadgePill(
+                                        badge = activeColorBadge,
+                                        isDarkSurface = isDarkChrome,
+                                        compact = true,
+                                    )
+                                }
+                                Text(
+                                    text = activeProfile.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = barSubFg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         HorizontalDivider(color = barBorder)
                     }
@@ -2743,7 +2951,7 @@ fun RootShellScreen(
                                                 .alpha(0f)
                                                 .clearAndSetSemantics { hideFromAccessibility() }
                                         } else {
-                                            Modifier
+                                            Modifier.testTag("shell.webViewContainer")
                                         },
                                     ),
                             )
@@ -2829,21 +3037,19 @@ fun RootShellScreen(
                                         )
                                     }
                                 },
+                                onShareRouteQr = { target ->
+                                    presentRouteHandoffResult(
+                                        RouteHandoffQRBuilder.build(activeProfile, target.fullWebHashRoute),
+                                    )
+                                },
+                                onSetHostColorTag = { hostId, tag ->
+                                    store.setHostColorTag(activeProfile.id, hostId, tag)
+                                },
                                 onHaptic = triggerChromeHaptic,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
 
-                        val isTerminalControlsEligibleNow = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
-                            isLocked = appLockState.isLocked,
-                            hasActiveServer = true,
-                            hasLoadError = shellState.loadError != null,
-                            hasNativeModal = hasNativeModal,
-                            isTerminalFocused = shellState.isTerminalFocused,
-                            navRouteKind = chromeStore.dock.nav.routeKind,
-                            currentUrl = shellState.currentUrl,
-                            originGuard = activeOriginGuard,
-                        )
                         LaunchedEffect(isTerminalControlsEligibleNow) {
                             if (!isTerminalControlsEligibleNow && isTrackpadEnabled) {
                                 isTrackpadEnabled = false
@@ -2971,6 +3177,10 @@ fun RootShellScreen(
                                             additionalQueuedCount = chromeStore.additionalApprovalCount,
                                             isLocked = appLockState.isLocked,
                                             isDarkSurface = isDarkChrome,
+                                            colorBadge = HostColorTagResolver.resolveBadge(
+                                                profile = activeProfile,
+                                                hostId = banner.hostId,
+                                            ),
                                             onOpen = {
                                                 chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.OPEN)
                                                     ?.let { controller.dispatchNativeChromeAction(it) }
@@ -3044,10 +3254,7 @@ fun RootShellScreen(
 
                         // Compact floating Material 3 Bottom Dock (pixel / closed fold / narrow split-screen)
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = chromeStore.dock.isBottomDockVisible &&
-                                !hasNativeModal &&
-                                !isTabletopSplitActive &&
-                                !fastPathState.shouldShowNativeSurface,
+                            visible = isBottomDockEffectivelyVisible,
                             enter = if (reducedMotion) EnterTransition.None else slideInVertically { it } + fadeIn(),
                             exit = if (reducedMotion) ExitTransition.None else slideOutVertically { it } + fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter),
@@ -3074,22 +3281,16 @@ fun RootShellScreen(
                         }
                     }
 
-                    val isTerminalControlsEligibleBar = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
-                        isLocked = appLockState.isLocked,
-                        hasActiveServer = true,
-                        hasLoadError = shellState.loadError != null,
-                        hasNativeModal = hasNativeModal,
-                        isTerminalFocused = shellState.isTerminalFocused,
-                        navRouteKind = chromeStore.dock.nav.routeKind,
-                        currentUrl = shellState.currentUrl,
-                        originGuard = activeOriginGuard,
-                    )
-                    if (isTerminalControlsEligibleBar && !isTabletopSplitActive) {
+                    if (isTerminalControlsEligibleNow && !isTabletopSplitActive) {
                         TerminalMacroBar(
                             macroStore = terminalMacroStore,
                             isTrackpadEnabled = isTrackpadEnabled,
                             trackpadMode = trackpadMode,
                             isLocked = appLockState.isLocked,
+                            colorBadge = activeColorBadge,
+                            onShareRouteQr = { presentRouteHandoffForCurrentView() },
+                            showSummarizeAction = showSummarizeActionNow,
+                            onSummarizeTerminalLog = { triggerTerminalLogSummaryNow() },
                             onToggleTrackpad = { isTrackpadEnabled = !isTrackpadEnabled },
                             onToggleTrackpadMode = {
                                 trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
@@ -3126,8 +3327,14 @@ fun RootShellScreen(
                                 isDarkSurface = isDarkChrome,
                                 isVoiceActive = chromeStore.isVoiceHudVisible,
                                 isLocked = appLockState.isLocked,
-                                isTerminalActive = isTerminalControlsEligibleBar,
+                                isTerminalActive = isTerminalControlsEligibleNow,
                                 canOpenDiff = tabletopDiffReq != null,
+                                colorBadge = activeColorBadge,
+                                canReturnToNativeHome = fastPathState.canReturnToNativeHome,
+                                onReturnToNativeHome = { fastPathRouter.returnToNativeHome() },
+                                onShareRouteQr = { presentRouteHandoffForCurrentView() },
+                                showSummarizeTerminalLog = showSummarizeActionNow,
+                                onSummarizeTerminalLog = { triggerTerminalLogSummaryNow() },
                                 macroStore = terminalMacroStore,
                                 trackpadMode = trackpadMode,
                                 onToggleTrackpadMode = {
@@ -3252,6 +3459,19 @@ fun RootShellScreen(
 
         val activeBanner = downloadBanner
         if (activeBanner != null && !appLockState.isLocked) {
+            val isTerminalBarVisibleForBanner = activeProfile != null &&
+                !layoutProfile.isTabletopPosture &&
+                !hasNativeModal &&
+                TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
+                    isLocked = appLockState.isLocked,
+                    hasActiveServer = true,
+                    hasLoadError = shellState.loadError != null,
+                    hasNativeModal = hasNativeModal,
+                    isTerminalFocused = shellState.isTerminalFocused,
+                    navRouteKind = chromeStore.dock.nav.routeKind,
+                    currentUrl = shellState.currentUrl,
+                    originGuard = activeOriginGuard,
+                )
             DownloadBanner(
                 state = activeBanner,
                 onSaveAsSaf = { completed ->
@@ -3265,10 +3485,11 @@ fun RootShellScreen(
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(
-                        bottom = if (inAppSheetUrl == null && chromeStore.dock.isBottomDockVisible) {
-                            76.dp
-                        } else {
-                            0.dp
+                        bottom = when {
+                            inAppSheetUrl != null -> 0.dp
+                            chromeStore.dock.isBottomDockVisible && !fastPathState.shouldShowNativeSurface -> 76.dp
+                            isTerminalBarVisibleForBanner -> 52.dp
+                            else -> 0.dp
                         },
                     ),
             )
@@ -3463,6 +3684,37 @@ fun RootShellScreen(
                         }
                     }
                 },
+                onShareRouteQr = if (activeProfile != null) {
+                    {
+                        if (AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockManager.isLocked)) {
+                            val result = if (fastPathState.shouldShowNativeSurface) {
+                                val hash = fastPathState.selectedTarget?.fullWebHashRoute
+                                    ?: FastPathRouteBuilder.homeHash(nativeHomeStore.currentState.selectedHostId)
+                                RouteHandoffQRBuilder.build(activeProfile, hash)
+                            } else {
+                                val liveUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl
+                                if (!liveUrl.isNullOrBlank()) {
+                                    RouteHandoffQRBuilder.buildFromCurrentUrl(currentUrl = liveUrl, profile = activeProfile)
+                                } else {
+                                    RouteHandoffQRBuilder.build(activeProfile, "#/")
+                                }
+                            }
+                            when (result) {
+                                is RouteHandoffQRResult.Success -> activeRouteHandoffPayload = result.payload
+                                is RouteHandoffQRResult.Failure -> toastPresenter.show(
+                                    NativeToastPayload(NativeToastKind.INFO, result.error.userMessage),
+                                    isLocked = appLockManager.isLocked,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
+                onDeviceSummaryState = onDeviceSummaryState,
+                onToggleOnDeviceSummaries = { requested ->
+                    onDeviceSummaryManager?.setEnabled(requested, isLocked = appLockManager.isLocked)
+                },
                 onToggleFloatingBubbles = { requested ->
                     if (!requested) {
                         pendingEnableFloatingBubbles = false
@@ -3626,6 +3878,9 @@ fun RootShellScreen(
                     nativeHomeStore.handleServerDeleted()
                     nativeChatStore.handleServerDeleted()
                     activeDiffViewerRequest = null
+                    activeRouteHandoffPayload = null
+                    showingOnDeviceSummary = false
+                    onDeviceSummaryManager?.clearAll()
                     showingMacroEditor = false
                     isTrackpadEnabled = false
                     offlineNotesCoordinator.handleServerDeleted(target)
@@ -3915,6 +4170,20 @@ fun RootShellScreen(
                 isOfflineHintInitial = shellState.loadError != null,
                 captureQueueCoordinator = captureQueueCoordinator,
                 audioFocusManager = audioFocusManager,
+                showSummarizeAction = onDeviceSummaryManager != null &&
+                    onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
+                onSummarizeVoiceNote = { text, sourceTitle ->
+                    val mgr = onDeviceSummaryManager
+                    if (mgr != null && mgr.current.shouldShowAction(appLockManager.isLocked)) {
+                        showingOnDeviceSummary = true
+                        mgr.summarize(
+                            rawText = text,
+                            kind = OnDeviceSummaryKind.VOICE_NOTE,
+                            sourceTitle = sourceTitle,
+                            isLocked = appLockManager.isLocked,
+                        )
+                    }
+                },
                 onHaptic = { style ->
                     hapticsManager.trigger(
                         style = style,
@@ -3951,6 +4220,20 @@ fun RootShellScreen(
                 profile = activeProfile,
                 initialHostId = meetingRecorderInitialHostId,
                 initialVaultId = meetingRecorderInitialVaultId,
+                showSummarizeAction = onDeviceSummaryManager != null &&
+                    onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
+                onSummarizeVoiceNote = { text, sourceTitle ->
+                    val mgr = onDeviceSummaryManager
+                    if (mgr != null && mgr.current.shouldShowAction(appLockManager.isLocked)) {
+                        showingOnDeviceSummary = true
+                        mgr.summarize(
+                            rawText = text,
+                            kind = OnDeviceSummaryKind.VOICE_NOTE,
+                            sourceTitle = sourceTitle,
+                            isLocked = appLockManager.isLocked,
+                        )
+                    }
+                },
                 onDismiss = { showingMeetingRecorder = false },
             )
         }
@@ -4039,6 +4322,20 @@ fun RootShellScreen(
                 captureQueueCoordinator = captureQueueCoordinator,
                 profile = activeProfile,
                 isLocked = appLockState.isLocked,
+                showSummarizeAction = onDeviceSummaryManager != null &&
+                    onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
+                onSummarizeNote = { text, sourceTitle ->
+                    val mgr = onDeviceSummaryManager
+                    if (mgr != null && mgr.current.shouldShowAction(appLockManager.isLocked)) {
+                        showingOnDeviceSummary = true
+                        mgr.summarize(
+                            rawText = text,
+                            kind = OnDeviceSummaryKind.VOICE_NOTE,
+                            sourceTitle = sourceTitle,
+                            isLocked = appLockManager.isLocked,
+                        )
+                    }
+                },
                 onHaptic = { style ->
                     hapticsManager.trigger(
                         style = style,
@@ -4072,6 +4369,36 @@ fun RootShellScreen(
                 quickLookTempStaging = quickLookTempStaging,
                 cookieHeaderProvider = { origin ->
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+                colorBadge = HostColorTagResolver.resolveBadge(
+                    profile = activeProfile,
+                    hostId = diffReq.hostId,
+                ),
+                onShareRouteQr = {
+                    if (AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockManager.isLocked)) {
+                        when (val res = RouteHandoffQRBuilder.buildForDiff(activeProfile, diffReq)) {
+                            is RouteHandoffQRResult.Success -> activeRouteHandoffPayload = res.payload
+                            is RouteHandoffQRResult.Failure -> toastPresenter.show(
+                                NativeToastPayload(NativeToastKind.INFO, res.error.userMessage),
+                                isLocked = appLockManager.isLocked,
+                            )
+                        }
+                    }
+                },
+                showSummarizeAction = onDeviceSummaryManager != null &&
+                    onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
+                onSummarizeDiff = { doc ->
+                    val mgr = onDeviceSummaryManager
+                    if (mgr != null && mgr.current.shouldShowAction(appLockManager.isLocked)) {
+                        val formatted = OnDeviceSummaryPolicy.formatGitDiffForSummary(doc)
+                        showingOnDeviceSummary = true
+                        mgr.summarize(
+                            rawText = formatted,
+                            kind = OnDeviceSummaryKind.GIT_DIFF,
+                            sourceTitle = "Git Diff (${doc.files.size} file${if (doc.files.size == 1) "" else "s"})",
+                            isLocked = appLockManager.isLocked,
+                        )
+                    }
                 },
                 onAskAgent = { payload ->
                     when (
@@ -4241,6 +4568,56 @@ fun RootShellScreen(
                     )
                 },
                 onDismiss = { showingDiagnostics = false },
+            )
+        }
+
+        val handoffPayload = activeRouteHandoffPayload
+        if (handoffPayload != null && activeProfile != null && !appLockState.isLocked) {
+            val handoffHostId = DeepLinkRouter.extractHostId(handoffPayload.hashRoute)
+            RouteHandoffQRDialog(
+                payload = handoffPayload,
+                serverName = activeProfile.name,
+                colorBadge = HostColorTagResolver.resolveBadge(
+                    profile = activeProfile,
+                    hostId = handoffHostId,
+                ),
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { activeRouteHandoffPayload = null },
+            )
+        }
+
+        if (showingOnDeviceSummary && onDeviceSummaryManager != null && !appLockState.isLocked) {
+            val summaryHostId = activeProfile?.let { prof ->
+                val hash = shellState.currentUrl?.let {
+                    DeepLinkRouter.extractHashRoute(it, allowedOrigin = prof.origin)
+                }
+                hash?.let { DeepLinkRouter.extractHostId(it) }
+                    ?: lastRouteStore.snapshot(prof.id).lastHostId
+            }
+            OnDeviceSummarySheet(
+                manager = onDeviceSummaryManager,
+                colorBadge = activeProfile?.let { prof ->
+                    HostColorTagResolver.resolveBadge(profile = prof, hostId = summaryHostId)
+                },
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    hapticsManager.trigger(
+                        style = style,
+                        isLocked = appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = {
+                    showingOnDeviceSummary = false
+                    onDeviceSummaryManager.clearAll()
+                },
             )
         }
 

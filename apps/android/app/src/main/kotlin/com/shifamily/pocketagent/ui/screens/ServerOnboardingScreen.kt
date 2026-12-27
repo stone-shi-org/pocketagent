@@ -104,6 +104,7 @@ import com.shifamily.pocketagent.core.HealthProbeClient
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.HealthProbeResult
 import com.shifamily.pocketagent.core.HealthProbeSuccess
+import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.MTLSClientIdentityMetadata
 import com.shifamily.pocketagent.core.MTLSImportError
 import com.shifamily.pocketagent.core.MTLSPassphraseZeroizer
@@ -129,6 +130,7 @@ import com.shifamily.pocketagent.network.NsdBrowserUiState
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.ui.chrome.HostColorTagPicker
 import com.shifamily.pocketagent.ui.onboarding.QRPairingScannerScreen
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -211,6 +213,9 @@ fun ServerOnboardingScreen(
 
     var urlInput by remember(mode) { mutableStateOf(initialUrl) }
     var nameInput by remember(mode) { mutableStateOf(initialName) }
+    var selectedColorTag by remember(mode) {
+        mutableStateOf<HostColorTag?>((mode as? ServerOnboardingMode.Edit)?.profile?.colorTag)
+    }
     var lastAutoFilledNsdName by remember(mode) { mutableStateOf<String?>(null) }
     var validationError by remember(mode) { mutableStateOf<String?>(null) }
     var probeState by remember(mode) { mutableStateOf<ProbeUiState>(ProbeUiState.Idle) }
@@ -633,6 +638,8 @@ fun ServerOnboardingScreen(
                     urlString = normalized,
                     kind = resolvedKind,
                     lastVersion = resolvedVersion,
+                    colorTag = selectedColorTag,
+                    updateColorTag = true,
                 )
 
                 ServerOnboardingMode.Initial,
@@ -645,6 +652,7 @@ fun ServerOnboardingScreen(
                     kind = resolvedKind,
                     lastVersion = resolvedVersion,
                     select = true,
+                    colorTag = selectedColorTag,
                 )
             }
             mtlsCommitted = true
@@ -887,6 +895,11 @@ fun ServerOnboardingScreen(
                                 .semantics { contentDescription = "Display Name" },
                         )
                     }
+
+                    HostColorTagPicker(
+                        selection = selectedColorTag,
+                        onSelect = { selectedColorTag = it },
+                    )
 
                     if (validationError != null) {
                         Row(

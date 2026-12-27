@@ -835,6 +835,66 @@ class PocketWebViewController(
     }
 
     /**
+     * Extracts visible terminal text from the active allowed main frame strictly in RAM for
+     * opt-in on-device AI summarization (`PA-410`). Denied while App Lock is active, never logged,
+     * never written to disk, and bounded before returning to Kotlin.
+     */
+    fun extractVisibleTerminalTextForSummary(onResult: (String) -> Unit) {
+        if (isDestroyed || isLockedProvider()) {
+            onResult("")
+            return
+        }
+        val guard = activeOriginGuard ?: run {
+            onResult("")
+            return
+        }
+        val currentUrl = webView.url ?: run {
+            onResult("")
+            return
+        }
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) {
+            onResult("")
+            return
+        }
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top || window.location.origin !== $expectedOrigin) return '';
+                var rows = document.querySelectorAll('.xterm-rows');
+                var text = '';
+                if (rows && rows.length > 0) {
+                  for (var i = 0; i < rows.length; i++) {
+                    var t = (rows[i].innerText || rows[i].textContent || '').trim();
+                    if (t.length > text.length) text = t;
+                  }
+                }
+                if (!text) {
+                  var pre = document.querySelector('.terminal, [data-terminal], pre');
+                  if (pre) text = (pre.innerText || pre.textContent || '').trim();
+                }
+                if (text.length > 16000) text = text.slice(text.length - 16000);
+                return text;
+              } catch (_) {
+                return '';
+              }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { rawJson ->
+            if (isDestroyed || isLockedProvider() || rawJson.isNullOrBlank() || rawJson == "null") {
+                onResult("")
+                return@evaluateJavascript
+            }
+            val decoded = try {
+                Json.decodeFromString<String>(rawJson)
+            } catch (_: Exception) {
+                ""
+            }
+            onResult(decoded)
+        }
+    }
+
+    /**
      * Dispatches an `OriginGuard`-checked `pocketagent:native-ink-result` `CustomEvent`
      * to the active main frame carrying an in-memory PNG + normalized vector JSON payload
      * (or cancellation reason).

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Automated android-emu Visual & UI QA Suite for PocketAgent Android (PA-391).
+ * Automated android-emu Visual & UI QA Suite for PocketAgent Android (PA-391 + PA-410).
  *
  * Dependency-free Node ESM script (ZERO `package.json` under `apps/android/`).
  *
@@ -13,18 +13,21 @@
  * Uses `android layout`, `android screen capture`, `android-emu`, and `adb` to verify:
  *   1. Pixel & contrast invariants (`#ffffff` light structured `AgentPage` vs `#0b0e13`
  *      dark `.terminal-page--pty`, zero Notes floating selection bar / bottom dock overlap).
- *   2. Adaptive layout transitions (Phone bottom pill -> Tablet/Open-Fold NavigationRail
+ *   2. Non-empty bounding-box overlap regression assertions across `Return to Native Home` pill,
+ *      `NativeBottomDock`, `NavigationRail` / `DesktopWindowHeaderBar`, and `TabletopControlDeck`
+ *      vs WebView panes, tab strips, detached sidebars, and Notes selection bars.
+ *   3. Adaptive layout transitions (Phone bottom pill -> Tablet/Open-Fold NavigationRail
  *      -> Half-Fold Tabletop Split).
- *   3. Diagnostics secret-leak scanning (zero cookies, bearer tokens, auth tokens, PEM keys,
+ *   4. Diagnostics secret-leak scanning (zero cookies, bearer tokens, auth tokens, PEM keys,
  *      or user prompts in Diagnostics UI / exported summary).
- *   4. Deterministic JSON + PNG report written under gitignored `apps/android/build/qa-report/`.
+ *   5. Deterministic JSON + PNG report written under gitignored `apps/android/build/qa-report/`.
  *
  * Usage:
  *   node apps/android/scripts/android-emu-qa.mjs [run] [--devices=pixel,fold,tablet] [--skip-build] [--keep-emulators] [--report-dir=...]
  *   node apps/android/scripts/android-emu-qa.mjs start-server [--port=0] [--report-dir=...]
  *   node apps/android/scripts/android-emu-qa.mjs inspect-png <file.png> --expect=<light-chat|dark-terminal|light-notes|lock-screen>
  *   node apps/android/scripts/android-emu-qa.mjs check-leaks --token=<token> [--prompt=<str>] [--text=<str> | --text-file=<path>]
- *   node apps/android/scripts/android-emu-qa.mjs check-overlaps (--self-test | --layout=<layout.json> [--device=...] [--posture=...])
+ *   node apps/android/scripts/android-emu-qa.mjs check-overlaps (--self-test | --layout=<layout.json> [--mode=all] [--device=...] [--posture=...])
  *   node apps/android/scripts/android-emu-qa.mjs write-report --input=<results.json> [--output=...]
  */
 
@@ -837,30 +840,29 @@ function unionRects(rects) {
   return { left, top, right, bottom, width: right - left, height: bottom - top };
 }
 
-/**
- * Checks Android layout tree for collisions between the native Bottom Dock / NavigationRail
- * and Notes floating selection bar / floating action bars.
- */
-function checkLayoutOverlaps(
-  rawLayout,
-  {
-    device = 'unknown',
-    posture = 'default',
-    tolerancePx = 2,
-    requireNodes = false,
-    screenWidth = null,
-    screenHeight = null,
-  } = {}
-) {
-  const nodes = flattenLayoutNodes(rawLayout).filter((n) => n.bounds && !n.offScreen);
+function extractNativeControlGroups(nodes, { screenWidth = null, screenHeight = null } = {}) {
+  const nativeHomeReturn = nodes.filter((n) => {
+    const rid = n.resourceId;
+    const desc = n.contentDesc.trim();
+    const txt = n.text.trim();
+    return (
+      rid.includes('shell.nativeHomeReturnBar') ||
+      rid.includes('shell.nativeHomeReturnPill') ||
+      desc === 'Return to Native Home' ||
+      txt === 'Native Home'
+    );
+  });
 
-  const dockNodes = nodes.filter((n) => {
+  const bottomDock = nodes.filter((n) => {
     const rid = n.resourceId;
     const desc = n.contentDesc;
-    const inNativeRailOrBottomDock =
-      (!screenWidth && !screenHeight) ||
-      (screenWidth && n.bounds.right < screenWidth * 0.22) ||
-      (screenHeight && n.bounds.top > screenHeight * 0.65);
+    const inBottomBand = !screenHeight || n.bounds.top > screenHeight * 0.82;
+    const isFallbackDockIcon =
+      (desc === 'Quick capture to Notes' || desc === 'Server switcher') &&
+      inBottomBand &&
+      n.text.trim() === '' &&
+      !rid.includes('rail.') &&
+      !rid.includes('desktop.');
     return (
       rid.includes('dock.container') ||
       rid.includes('dock.tab.') ||
@@ -868,16 +870,66 @@ function checkLayoutOverlaps(
       rid.includes('dock.serverSwitcherButton') ||
       rid.includes('dock.inboxButton') ||
       rid.includes('dock.voiceButton') ||
-      ((desc === 'Quick capture to Notes' || desc === 'Server switcher') && inNativeRailOrBottomDock)
+      isFallbackDockIcon
     );
   });
 
-  const selectionNodes = nodes.filter((n) => {
+  const navigationRail = nodes.filter((n) => {
+    const rid = n.resourceId;
+    const desc = n.contentDesc;
+    const inLeftBand = !screenWidth || n.bounds.right < screenWidth * 0.35;
+    return (
+      rid.includes('rail.container') ||
+      rid.includes('rail.tab.') ||
+      rid.includes('rail.inboxButton') ||
+      rid.includes('rail.voiceButton') ||
+      rid.includes('rail.newWindowButton') ||
+      rid.includes('rail.serverSwitcherButton') ||
+      rid.includes('desktop.sidebar.collapsed') ||
+      rid.includes('desktop.sidebar.expanded') ||
+      rid.includes('rail.searchButton') ||
+      rid.includes('rail.quickCaptureButton') ||
+      (desc === 'Command Palette (Ctrl+K)' && inLeftBand) ||
+      (desc === 'Quick capture to Notes' && inLeftBand && (!screenHeight || n.bounds.top < screenHeight * 0.45))
+    );
+  });
+
+  const desktopHeader = nodes.filter((n) => {
+    const rid = n.resourceId;
+    return rid.includes('desktop.headerBar') || rid.includes('desktop.header.');
+  });
+
+  const tabletopDeck = nodes.filter((n) => {
+    const rid = n.resourceId;
+    const txt = n.text.trim();
+    const inLowerHalf = !screenHeight || n.bounds.top >= screenHeight * 0.28;
+    return (
+      rid.includes('shell.tabletopSplitDeck') ||
+      rid.includes('tabletop.postureBadge') ||
+      rid.includes('tabletop.expandFullScreenButton') ||
+      rid.includes('tabletop.terminalDeck') ||
+      rid.includes('tabletop.tab.') ||
+      ((txt === 'Tabletop Split' || txt === 'Tabletop Terminal') && inLowerHalf)
+    );
+  });
+
+  return {
+    nativeHomeReturn,
+    bottomDock,
+    navigationRail,
+    desktopHeader,
+    tabletopDeck,
+  };
+}
+
+function extractWebTargetGroups(nodes, nativeNodeSet, { screenWidth = null, screenHeight = null } = {}) {
+  const nonNative = nodes.filter((n) => !nativeNodeSet.has(n));
+
+  const notesSelection = nonNative.filter((n) => {
     const rid = n.resourceId.toLowerCase();
     const txt = n.text.trim();
     const desc = n.contentDesc.trim();
     const combined = `${txt} ${desc}`.trim();
-    if (dockNodes.includes(n)) return false;
     return (
       rid.includes('pa-selection') ||
       rid.includes('selection-bar') ||
@@ -891,20 +943,126 @@ function checkLayoutOverlaps(
     );
   });
 
-  const dockRect = unionRects(dockNodes.map((n) => n.bounds));
-  const collisions = [];
+  const webViewPane = nonNative.filter((n) => {
+    const rid = n.resourceId;
+    const cls = n.className;
+    return (
+      rid.includes('shell.webViewContainer') ||
+      rid.includes('shell.tabletopSplitTopPane') ||
+      cls.includes('WebView')
+    );
+  });
 
-  if (dockRect) {
-    for (const sel of selectionNodes) {
-      const inter = rectIntersection(dockRect, sel.bounds, tolerancePx);
+  const paneBounds = unionRects(webViewPane.map((n) => n.bounds));
+
+  const webChrome = nonNative.filter((n) => {
+    if (notesSelection.includes(n) || webViewPane.includes(n)) return false;
+    const rid = n.resourceId.toLowerCase();
+    const cls = n.className;
+    const txt = n.text.trim();
+    const desc = n.contentDesc.trim();
+    if (
+      screenWidth &&
+      screenHeight &&
+      n.bounds.width >= screenWidth * 0.92 &&
+      n.bounds.height >= screenHeight * 0.72
+    ) {
+      return false;
+    }
+    if (
+      paneBounds &&
+      n.bounds.width >= paneBounds.width * 0.92 &&
+      n.bounds.height >= paneBounds.height * 0.85
+    ) {
+      return false;
+    }
+    const isExplicitWebChrome =
+      rid.includes('tab-strip') ||
+      rid.includes('topbar') ||
+      rid.includes('sidebar') ||
+      rid.includes('pa-notes-sidebar') ||
+      rid.includes('pa-tab') ||
+      cls.includes('TabWidget');
+    const isFixedWebChromeControl =
+      (cls.includes('Button') || cls.includes('View') || cls.includes('TextView') || cls.includes('EditText')) &&
+      (!paneBounds || Boolean(rectIntersection(paneBounds, n.bounds, 0))) &&
+      n.bounds.height <= 240 &&
+      !rid.includes('shell.serverSwitcherButton') &&
+      !rid.includes('terminalMacroBar.') &&
+      !rid.includes('approvalBanner.') &&
+      !rid.includes('voiceHud.') &&
+      (/^(Search chats|New chat|Shell|Agents|Running|Pinned|Capture|Files|Search|Tags|Edit|Split|Outline|Stickers|LIVE|CX|AG|Backlinks|Remote|Notes|Pocket Agents|Workspaces)$/i.test(
+        txt
+      ) ||
+        /^(Search chats|New chat|Quick capture to Notes|Open sidebar|Close sidebar|Toggle sidebar)$/i.test(desc));
+    return isExplicitWebChrome || isFixedWebChromeControl;
+  });
+
+  return {
+    notesSelection,
+    webViewPane,
+    webChrome,
+  };
+}
+
+/**
+ * Checks Android layout tree for bounding-box collisions between floating/docked native controls
+ * (`Return to Native Home` pill, `NativeBottomDock`, `NavigationRail` / `DesktopWindowHeaderBar`,
+ * `TabletopControlDeck`) and WebView panes, tab strips, detached sidebars, or Notes selection bars.
+ *
+ * Enforces non-empty node assertions (`requireNodes = true` by default) so silent empty-tree
+ * false passes are impossible.
+ */
+function checkLayoutOverlaps(
+  rawLayout,
+  {
+    device = 'unknown',
+    posture = 'default',
+    mode = 'notes-selection',
+    tolerancePx = 2,
+    requireNodes = true,
+    screenWidth = null,
+    screenHeight = null,
+  } = {}
+) {
+  const nodes = flattenLayoutNodes(rawLayout).filter((n) => n.bounds && !n.offScreen);
+  const nativeGroups = extractNativeControlGroups(nodes, { screenWidth, screenHeight });
+  const nativeNodeSet = new Set([
+    ...nativeGroups.nativeHomeReturn,
+    ...nativeGroups.bottomDock,
+    ...nativeGroups.navigationRail,
+    ...nativeGroups.desktopHeader,
+    ...nativeGroups.tabletopDeck,
+  ]);
+  const webGroups = extractWebTargetGroups(nodes, nativeNodeSet, { screenWidth, screenHeight });
+
+  const nativeRects = {
+    nativeHomeReturn: unionRects(nativeGroups.nativeHomeReturn.map((n) => n.bounds)),
+    bottomDock: unionRects(nativeGroups.bottomDock.map((n) => n.bounds)),
+    navigationRail: unionRects(nativeGroups.navigationRail.map((n) => n.bounds)),
+    desktopHeader: unionRects(nativeGroups.desktopHeader.map((n) => n.bounds)),
+    tabletopDeck: unionRects(nativeGroups.tabletopDeck.map((n) => n.bounds)),
+  };
+
+  const collisions = [];
+  const checkedPairs = [];
+
+  function checkPair(nativeName, nativeRect, targetName, targetNodes) {
+    if (!nativeRect || targetNodes.length === 0) return;
+    checkedPairs.push({ native: nativeName, target: targetName, targetCount: targetNodes.length });
+    for (const target of targetNodes) {
+      const inter = rectIntersection(nativeRect, target.bounds, tolerancePx);
       if (inter) {
         collisions.push({
-          dockRect,
+          nativeControl: nativeName,
+          nativeRect,
+          targetGroup: targetName,
+          dockRect: nativeRect,
           selectionNode: {
-            text: sel.text,
-            contentDesc: sel.contentDesc,
-            resourceId: sel.resourceId,
-            bounds: sel.bounds,
+            text: target.text,
+            contentDesc: target.contentDesc,
+            resourceId: target.resourceId,
+            bounds: target.bounds,
           },
           overlap: inter,
         });
@@ -912,15 +1070,93 @@ function checkLayoutOverlaps(
     }
   }
 
-  const missingRequiredNodes = requireNodes && (dockNodes.length === 0 || selectionNodes.length === 0);
+  let missingNativeControls = false;
+  let missingWebTargets = false;
+
+  if (mode === 'notes-selection') {
+    const primaryNavNodes = [...nativeGroups.bottomDock, ...nativeGroups.navigationRail];
+    missingNativeControls = primaryNavNodes.length === 0;
+    missingWebTargets = webGroups.notesSelection.length === 0;
+    checkPair('bottomDock', nativeRects.bottomDock, 'notesSelection', webGroups.notesSelection);
+    checkPair('navigationRail', nativeRects.navigationRail, 'notesSelection', webGroups.notesSelection);
+    checkPair('nativeHomeReturn', nativeRects.nativeHomeReturn, 'notesSelection', webGroups.notesSelection);
+    checkPair('tabletopDeck', nativeRects.tabletopDeck, 'notesSelection', webGroups.notesSelection);
+  } else if (mode === 'native-home-return') {
+    const targets = [...webGroups.webViewPane, ...webGroups.webChrome, ...webGroups.notesSelection];
+    missingNativeControls = nativeGroups.nativeHomeReturn.length === 0;
+    missingWebTargets = targets.length === 0;
+    checkPair('nativeHomeReturn', nativeRects.nativeHomeReturn, 'webViewPane', webGroups.webViewPane);
+    checkPair('nativeHomeReturn', nativeRects.nativeHomeReturn, 'webChrome', webGroups.webChrome);
+    checkPair('nativeHomeReturn', nativeRects.nativeHomeReturn, 'notesSelection', webGroups.notesSelection);
+  } else if (mode === 'navigation-rail') {
+    const targets = [...webGroups.webViewPane, ...webGroups.webChrome, ...webGroups.notesSelection];
+    missingNativeControls = nativeGroups.navigationRail.length === 0;
+    missingWebTargets = targets.length === 0;
+    checkPair('navigationRail', nativeRects.navigationRail, 'webViewPane', webGroups.webViewPane);
+    checkPair('navigationRail', nativeRects.navigationRail, 'webChrome', webGroups.webChrome);
+    checkPair('navigationRail', nativeRects.navigationRail, 'notesSelection', webGroups.notesSelection);
+    checkPair('desktopHeader', nativeRects.desktopHeader, 'webViewPane', webGroups.webViewPane);
+    checkPair('desktopHeader', nativeRects.desktopHeader, 'webChrome', webGroups.webChrome);
+  } else if (mode === 'tabletop-deck') {
+    const targets = [...webGroups.webViewPane, ...webGroups.webChrome, ...webGroups.notesSelection];
+    missingNativeControls = nativeGroups.tabletopDeck.length === 0;
+    missingWebTargets = targets.length === 0;
+    checkPair('tabletopDeck', nativeRects.tabletopDeck, 'webViewPane', webGroups.webViewPane);
+    checkPair('tabletopDeck', nativeRects.tabletopDeck, 'webChrome', webGroups.webChrome);
+    checkPair('tabletopDeck', nativeRects.tabletopDeck, 'notesSelection', webGroups.notesSelection);
+  } else if (mode === 'bottom-dock-chrome') {
+    const targets = [...webGroups.webChrome, ...webGroups.notesSelection];
+    missingNativeControls = nativeGroups.bottomDock.length === 0;
+    missingWebTargets = targets.length === 0;
+    checkPair('bottomDock', nativeRects.bottomDock, 'webChrome', webGroups.webChrome);
+    checkPair('bottomDock', nativeRects.bottomDock, 'notesSelection', webGroups.notesSelection);
+  } else {
+    const totalNativeCount = nativeNodeSet.size;
+    const totalWebCount =
+      webGroups.notesSelection.length + webGroups.webViewPane.length + webGroups.webChrome.length;
+    missingNativeControls = totalNativeCount === 0;
+    missingWebTargets = totalWebCount === 0;
+
+    for (const [name, rect] of [
+      ['nativeHomeReturn', nativeRects.nativeHomeReturn],
+      ['navigationRail', nativeRects.navigationRail],
+      ['desktopHeader', nativeRects.desktopHeader],
+      ['tabletopDeck', nativeRects.tabletopDeck],
+    ]) {
+      checkPair(name, rect, 'webViewPane', webGroups.webViewPane);
+      checkPair(name, rect, 'webChrome', webGroups.webChrome);
+      checkPair(name, rect, 'notesSelection', webGroups.notesSelection);
+    }
+    checkPair('bottomDock', nativeRects.bottomDock, 'webChrome', webGroups.webChrome);
+    checkPair('bottomDock', nativeRects.bottomDock, 'notesSelection', webGroups.notesSelection);
+  }
+
+  const missingRequiredNodes = requireNodes && (missingNativeControls || missingWebTargets);
+  const dockRect = nativeRects.bottomDock || nativeRects.navigationRail || null;
 
   return {
     passed: collisions.length === 0 && !missingRequiredNodes,
     device,
     posture,
-    dockNodeCount: dockNodes.length,
+    mode,
+    dockNodeCount: nativeGroups.bottomDock.length,
     dockRect,
-    selectionNodeCount: selectionNodes.length,
+    selectionNodeCount: webGroups.notesSelection.length,
+    nativeControlCounts: {
+      nativeHomeReturn: nativeGroups.nativeHomeReturn.length,
+      bottomDock: nativeGroups.bottomDock.length,
+      navigationRail: nativeGroups.navigationRail.length,
+      desktopHeader: nativeGroups.desktopHeader.length,
+      tabletopDeck: nativeGroups.tabletopDeck.length,
+    },
+    webTargetCounts: {
+      notesSelection: webGroups.notesSelection.length,
+      webViewPane: webGroups.webViewPane.length,
+      webChrome: webGroups.webChrome.length,
+    },
+    checkedPairs,
+    missingNativeControls,
+    missingWebTargets,
     missingRequiredNodes,
     collisionCount: collisions.length,
     collisions,
@@ -928,12 +1164,12 @@ function checkLayoutOverlaps(
 }
 
 function runOverlapSelfTests() {
-  const cleanLayout = [
+  const cleanNotesLayout = [
     { resourceId: 'dock.container', bounds: '[40,2180][1040,2340]' },
     { text: 'Highlight', resourceId: 'pa-selection-dock', bounds: '[80,1980][320,2090]' },
     { text: 'Ask AI', resourceId: 'pa-selection-dock', bounds: '[340,1980][560,2090]' },
   ];
-  const collidingLayout = [
+  const collidingNotesLayout = [
     { resourceId: 'dock.container', bounds: '[40,2180][1040,2340]' },
     { text: 'Highlight', resourceId: 'pa-selection-dock', bounds: '[80,2160][320,2260]' },
   ];
@@ -943,32 +1179,173 @@ function runOverlapSelfTests() {
     { 'content-desc': 'Server switcher', bounds: '[698,2209][820,2335]' },
   ];
 
-  const clean = checkLayoutOverlaps(cleanLayout, { device: 'pixel', posture: 'phone', requireNodes: true });
-  const bad = checkLayoutOverlaps(collidingLayout, { device: 'pixel', posture: 'phone', requireNodes: true });
+  const cleanReturnPillLayout = [
+    { resourceId: 'shell.nativeHomeReturnBar', bounds: '[0,110][1080,214]' },
+    { resourceId: 'shell.nativeHomeReturnPill', text: 'Native Home', bounds: '[28,122][340,200]' },
+    { resourceId: 'shell.webViewContainer', className: 'android.webkit.WebView', bounds: '[0,216][1080,2340]' },
+    { resourceId: 'pa-tab-strip', className: 'android.view.View', text: 'Agents', bounds: '[0,220][1080,320]' },
+  ];
+  const collidingReturnPillLayout = [
+    { resourceId: 'shell.nativeHomeReturnPill', text: 'Native Home', bounds: '[28,180][340,260]' },
+    { resourceId: 'shell.webViewContainer', className: 'android.webkit.WebView', bounds: '[0,216][1080,2340]' },
+    { resourceId: 'pa-tab-strip', className: 'android.view.View', text: 'Agents', bounds: '[0,220][1080,320]' },
+  ];
+
+  const cleanRailLayout = [
+    { resourceId: 'rail.container', bounds: '[0,80][200,1600]' },
+    { resourceId: 'desktop.headerBar', bounds: '[200,80][2560,180]' },
+    { resourceId: 'shell.webViewContainer', className: 'android.webkit.WebView', bounds: '[202,182][2560,1600]' },
+    { resourceId: 'pa-notes-sidebar', className: 'android.view.View', text: 'Files', bounds: '[204,184][620,1580]' },
+  ];
+  const collidingRailLayout = [
+    { resourceId: 'rail.container', bounds: '[0,80][260,1600]' },
+    { resourceId: 'shell.webViewContainer', className: 'android.webkit.WebView', bounds: '[202,182][2560,1600]' },
+    { resourceId: 'pa-notes-sidebar', className: 'android.view.View', text: 'Files', bounds: '[204,184][620,1580]' },
+  ];
+
+  const cleanTabletopLayout = [
+    { resourceId: 'shell.tabletopSplitTopPane', className: 'android.webkit.WebView', bounds: '[0,80][2208,900]' },
+    { resourceId: 'shell.tabletopSplitDeck', bounds: '[0,920][2208,1840]' },
+    { resourceId: 'tabletop.postureBadge', text: 'Tabletop Split', bounds: '[40,940][340,1010]' },
+  ];
+  const collidingTabletopLayout = [
+    { resourceId: 'shell.tabletopSplitTopPane', className: 'android.webkit.WebView', bounds: '[0,80][2208,960]' },
+    { resourceId: 'shell.tabletopSplitDeck', bounds: '[0,920][2208,1840]' },
+  ];
+
+  const cleanBottomDockChrome = [
+    { resourceId: 'dock.container', bounds: '[40,2180][1040,2340]' },
+    { resourceId: 'pa-tab-strip', className: 'android.view.View', text: 'Sessions', bounds: '[0,220][1080,320]' },
+  ];
+  const collidingBottomDockChrome = [
+    { resourceId: 'dock.container', bounds: '[40,2180][1040,2340]' },
+    { resourceId: 'pa-tab-strip', className: 'android.view.View', text: 'Sessions', bounds: '[40,2150][1040,2250]' },
+  ];
+
+  const clean = checkLayoutOverlaps(cleanNotesLayout, {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'notes-selection',
+    requireNodes: true,
+  });
+  const bad = checkLayoutOverlaps(collidingNotesLayout, {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'notes-selection',
+    requireNodes: true,
+  });
   const missing = checkLayoutOverlaps(missingSelectionLayout, {
     device: 'pixel',
     posture: 'phone',
+    mode: 'notes-selection',
+    requireNodes: true,
+  });
+  const returnClean = checkLayoutOverlaps(cleanReturnPillLayout, {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'native-home-return',
+    requireNodes: true,
+  });
+  const returnBad = checkLayoutOverlaps(collidingReturnPillLayout, {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'native-home-return',
+    requireNodes: true,
+  });
+  const railClean = checkLayoutOverlaps(cleanRailLayout, {
+    device: 'tablet',
+    posture: 'tablet',
+    mode: 'navigation-rail',
+    requireNodes: true,
+  });
+  const railBad = checkLayoutOverlaps(collidingRailLayout, {
+    device: 'tablet',
+    posture: 'tablet',
+    mode: 'navigation-rail',
+    requireNodes: true,
+  });
+  const tabletopClean = checkLayoutOverlaps(cleanTabletopLayout, {
+    device: 'fold',
+    posture: 'fold-half',
+    mode: 'tabletop-deck',
+    requireNodes: true,
+  });
+  const tabletopBad = checkLayoutOverlaps(collidingTabletopLayout, {
+    device: 'fold',
+    posture: 'fold-half',
+    mode: 'tabletop-deck',
+    requireNodes: true,
+  });
+  const dockChromeClean = checkLayoutOverlaps(cleanBottomDockChrome, {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'bottom-dock-chrome',
+    requireNodes: true,
+  });
+  const dockChromeBad = checkLayoutOverlaps(collidingBottomDockChrome, {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'bottom-dock-chrome',
+    requireNodes: true,
+  });
+  const emptyRejected = checkLayoutOverlaps([], {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'all',
     requireNodes: true,
   });
   const dockDetectedWithoutResourceId = Boolean(
     hasVisibleBottomDock(flattenLayoutNodes(visibleBottomDockWithoutTestTag), 2424)
   );
+  const webCaptureButtonNotConfusedWithDock = !hasVisibleBottomDock(
+    flattenLayoutNodes([
+      { text: 'Capture', 'content-desc': 'Quick capture to Notes', bounds: '[822,1180][980,1226]' },
+    ]),
+    1600
+  );
   const dockHiddenWhenAbsent = !hasVisibleBottomDock([], 2424);
+
   const passed =
     clean.passed === true &&
     bad.passed === false &&
     bad.collisionCount === 1 &&
     missing.passed === false &&
     missing.missingRequiredNodes === true &&
+    returnClean.passed === true &&
+    returnBad.passed === false &&
+    returnBad.collisionCount >= 1 &&
+    railClean.passed === true &&
+    railBad.passed === false &&
+    railBad.collisionCount >= 1 &&
+    tabletopClean.passed === true &&
+    tabletopBad.passed === false &&
+    tabletopBad.collisionCount === 1 &&
+    dockChromeClean.passed === true &&
+    dockChromeBad.passed === false &&
+    dockChromeBad.collisionCount === 1 &&
+    emptyRejected.passed === false &&
+    emptyRejected.missingRequiredNodes === true &&
     dockDetectedWithoutResourceId === true &&
+    webCaptureButtonNotConfusedWithDock === true &&
     dockHiddenWhenAbsent === true;
+
   return {
     passed,
     cases: {
-      clean,
-      collisionDetected: !bad.passed,
-      missingNodesRejected: !missing.passed,
+      cleanNotesSelection: clean.passed,
+      collidingNotesSelectionDetected: !bad.passed,
+      missingSelectionRejected: !missing.passed,
+      cleanReturnPill: returnClean.passed,
+      collidingReturnPillDetected: !returnBad.passed,
+      cleanNavigationRail: railClean.passed,
+      collidingNavigationRailDetected: !railBad.passed,
+      cleanTabletopDeck: tabletopClean.passed,
+      collidingTabletopDeckDetected: !tabletopBad.passed,
+      cleanBottomDockChrome: dockChromeClean.passed,
+      collidingBottomDockChromeDetected: !dockChromeBad.passed,
+      emptyLayoutRejected: !emptyRejected.passed,
       dockDetectedWithoutResourceId,
+      webCaptureButtonNotConfusedWithDock,
       dockHiddenWhenAbsent,
     },
   };
@@ -1144,8 +1521,17 @@ async function waitForLayoutPredicate(serial, predicate, timeoutMs = 20_000, pol
 function hasVisibleBottomDock(nodes, screenH) {
   return (
     findNode(nodes, (n) => n.resourceId.includes('dock.container')) ||
-    findNode(nodes, (n) => n.contentDesc === 'Quick capture to Notes' && n.bounds.top > screenH * 0.65) ||
-    findNode(nodes, (n) => n.contentDesc === 'Server switcher' && n.bounds.top > screenH * 0.65)
+    findNode(nodes, (n) => n.resourceId.includes('dock.quickCaptureButton')) ||
+    findNode(nodes, (n) => n.resourceId.includes('dock.serverSwitcherButton')) ||
+    findNode(
+      nodes,
+      (n) =>
+        (n.contentDesc === 'Quick capture to Notes' || n.contentDesc === 'Server switcher') &&
+        n.text.trim() === '' &&
+        !n.resourceId.includes('rail.') &&
+        !n.resourceId.includes('desktop.') &&
+        n.bounds.top > screenH * 0.82
+    )
   );
 }
 
@@ -1365,13 +1751,26 @@ async function verifyStructuredChat(serial, deviceTag, serverInfo, reportDir, ch
 async function verifyPtyTerminal(serial, deviceTag, serverInfo, reportDir, checks, screenshots) {
   const route = encodeURIComponent(serverInfo.routes.ptyTerminal);
   openDeepLink(serial, `pocketagent://open?route=${route}`);
-  await sleep(2600);
+  await sleep(1400);
+  await waitForLayoutPredicate(
+    serial,
+    (nodes) => !findNode(nodes, (n) => /opening session/i.test(n.text)),
+    15_000,
+    800
+  );
+  await sleep(1600);
 
   const pngPath = path.join(reportDir, `${deviceTag}-pty-terminal.png`);
   captureScreenPng(serial, pngPath);
+  let pixelRes = inspectPNG(pngPath, 'dark-terminal');
+  if (!pixelRes.passed && pixelRes.regions.center.meanLuminance > 0.5) {
+    // Allow extra xterm canvas mount settle on slower wide/tablet emulators before failing.
+    await sleep(3000);
+    captureScreenPng(serial, pngPath);
+    pixelRes = inspectPNG(pngPath, 'dark-terminal');
+  }
   screenshots.push(path.relative(REPO_ROOT, pngPath));
 
-  const pixelRes = inspectPNG(pngPath, 'dark-terminal');
   const dims = getDisplayDimensions(serial);
   const layout = dumpAndroidLayout(serial);
   const dockHidden = !hasVisibleBottomDock(layout.nodes, dims.height);
@@ -1390,54 +1789,87 @@ async function verifyPtyTerminal(serial, deviceTag, serverInfo, reportDir, check
 
 async function verifyNotesAndSelectionOverlap(serial, deviceTag, serverInfo, reportDir, checks, screenshots) {
   openDeepLink(serial, `pocketagent://notes/${serverInfo.notesVaultId}/${serverInfo.notesNotePath}`);
-  const notesLayout = await waitForLayoutPredicate(
+  await waitForLayoutPredicate(
     serial,
     (nodes) =>
       Boolean(
         findNode(
           nodes,
           (n) =>
-            n.text.includes('Android Visual QA Note') ||
-            n.text.includes('Selection & Annotation Target') ||
-            n.text.includes('QA Notes Vault')
+            n.text.includes('Select any sentence') ||
+            n.text.includes('This seeded Markdown note') ||
+            n.text.includes('Selection & Annotation Target')
         )
       ),
     18_000
   );
-  await sleep(1000);
+  await sleep(1100);
 
-  // Trigger a long-press text selection inside the note body if a paragraph node is visible
-  const selectableNode = findNode(
-    notesLayout.nodes,
+  // Re-dump after layout/toolbar animations settle so paragraph bounds are exact.
+  const settledNotesLayout = dumpAndroidLayout(serial);
+  const dims = getDisplayDimensions(serial);
+  const primaryTarget = findNode(
+    settledNotesLayout.nodes,
     (n) =>
-      n.text.includes('Select any sentence') ||
       n.text.includes('This seeded Markdown note') ||
+      n.text.includes('Select any sentence') ||
       n.text.includes('Additional scrollable body')
   );
-  if (selectableNode?.bounds) {
-    // Target text near the left-quarter of the paragraph so wide tablet lines still hit words.
-    const cx = Math.round(selectableNode.bounds.left + Math.min(140, selectableNode.bounds.width * 0.25));
-    const cy = selectableNode.bounds.centerY;
-    runCmd('adb', ['-s', serial, 'shell', 'input', 'swipe', String(cx), String(cy), String(cx), String(cy), '850'], {
+  const fallbackTarget = findNode(
+    settledNotesLayout.nodes,
+    (n) => n !== primaryTarget && (n.text.includes('Select any sentence') || n.text.includes('Additional scrollable body'))
+  );
+
+  const longPressNode = async (target, xFraction, holdMs) => {
+    if (!target?.bounds) return;
+    const cx = Math.round(target.bounds.left + Math.min(180, Math.max(48, target.bounds.width * xFraction)));
+    const cy = target.bounds.centerY;
+    runCmd('adb', ['-s', serial, 'shell', 'input', 'swipe', String(cx), String(cy), String(cx), String(cy), String(holdMs)], {
       allowFail: true,
     });
-    await sleep(900);
+    await sleep(950);
+  };
+
+  await longPressNode(primaryTarget, 0.22, 850);
+  let postSelectLayout = dumpAndroidLayout(serial);
+  let overlapRes = checkLayoutOverlaps(postSelectLayout.raw, {
+    device: deviceTag,
+    posture: deviceTag,
+    mode: 'notes-selection',
+    requireNodes: true,
+    screenWidth: dims.width,
+    screenHeight: dims.height,
+  });
+
+  if (overlapRes.selectionNodeCount === 0) {
+    await longPressNode(fallbackTarget || primaryTarget, 0.35, 950);
+    postSelectLayout = dumpAndroidLayout(serial);
+    overlapRes = checkLayoutOverlaps(postSelectLayout.raw, {
+      device: deviceTag,
+      posture: deviceTag,
+      mode: 'notes-selection',
+      requireNodes: true,
+      screenWidth: dims.width,
+      screenHeight: dims.height,
+    });
   }
 
   const pngPath = path.join(reportDir, `${deviceTag}-notes.png`);
   captureScreenPng(serial, pngPath);
   screenshots.push(path.relative(REPO_ROOT, pngPath));
 
-  const dims = getDisplayDimensions(serial);
-  const postSelectLayout = dumpAndroidLayout(serial);
   const pixelRes = inspectPNG(pngPath, 'light-notes');
-  const overlapRes = checkLayoutOverlaps(postSelectLayout.raw, {
-    device: deviceTag,
-    posture: deviceTag,
-    requireNodes: true,
-    screenWidth: dims.width,
-    screenHeight: dims.height,
-  });
+  const isWide = deviceTag === 'fold-open' || deviceTag === 'tablet';
+  const railOverlapRes = isWide
+    ? checkLayoutOverlaps(postSelectLayout.raw, {
+        device: deviceTag,
+        posture: deviceTag,
+        mode: 'navigation-rail',
+        requireNodes: true,
+        screenWidth: dims.width,
+        screenHeight: dims.height,
+      })
+    : null;
 
   // Dismiss any active WebView text-selection handles & floating ActionMode cleanly by tapping
   // empty left margin (never near the floating Copy/Share/Select all popup).
@@ -1451,7 +1883,7 @@ async function verifyNotesAndSelectionOverlap(serial, deviceTag, serverInfo, rep
     await sleep(400);
   }
 
-  const passed = pixelRes.passed && overlapRes.passed;
+  const passed = pixelRes.passed && overlapRes.passed && (railOverlapRes ? railOverlapRes.passed : true);
   checks.push({
     id: `${deviceTag}.notes_surface_and_zero_selection_dock_overlap`,
     device: deviceTag,
@@ -1459,8 +1891,203 @@ async function verifyNotesAndSelectionOverlap(serial, deviceTag, serverInfo, rep
     details: {
       pixel: pixelRes,
       overlaps: overlapRes,
+      railOverlaps: railOverlapRes,
     },
   });
+}
+
+async function setFastPathToggleViaSwitcher(serial, desiredChecked) {
+  openDeepLink(serial, 'pocketagent://switch');
+  await waitForLayoutPredicate(
+    serial,
+    (nodes) => Boolean(findNode(nodes, (n) => n.text === 'Servers & Security')),
+    12_000
+  );
+  const dims = getDisplayDimensions(serial);
+  const cx = Math.round(dims.width / 2);
+
+  let toggleNode = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const layout = dumpAndroidLayout(serial);
+    toggleNode =
+      findNode(layout.nodes, (n) => n.resourceId.includes('switcher.fastPathToggle')) ||
+      findNode(layout.nodes, (n) => /^Native Fast-Path Home & Chat/i.test(n.contentDesc));
+    if (toggleNode) break;
+    runCmd('adb', [
+      '-s',
+      serial,
+      'shell',
+      'input',
+      'swipe',
+      String(cx),
+      String(Math.round(dims.height * 0.78)),
+      String(cx),
+      String(Math.round(dims.height * 0.25)),
+      '400',
+    ]);
+    await sleep(600);
+  }
+  if (!toggleNode) {
+    runCmd('adb', ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK'], { allowFail: true });
+    return false;
+  }
+  const desc = toggleNode.contentDesc || '';
+  const hasExplicitOn = /\(On\)$/i.test(desc);
+  const hasExplicitOff = /\(Off\)$/i.test(desc);
+  const currentlyChecked = hasExplicitOn
+    ? true
+    : hasExplicitOff
+      ? false
+      : toggleNode.state.some((s) => /^(checked|on)$/i.test(String(s)));
+
+  if (currentlyChecked !== desiredChecked) {
+    tapNode(serial, toggleNode);
+    await sleep(900);
+  }
+  // Turning Fast-Path OFF keeps ServerSwitcherSheet open (and scrolling down may have moved
+  // the top "Servers & Security" header off-screen). Dismiss until no switcher nodes remain.
+  const isSwitcherVisible = (nodes) =>
+    Boolean(
+      findNode(
+        nodes,
+        (n) =>
+          n.resourceId.includes('switcher.') ||
+          n.text === 'Servers & Security' ||
+          /^Native Fast-Path Home & Chat/i.test(n.text) ||
+          /^Native Fast-Path Home & Chat/i.test(n.contentDesc)
+      )
+    );
+  for (let dismissAttempt = 0; dismissAttempt < 3; dismissAttempt++) {
+    const afterToggle = dumpAndroidLayout(serial);
+    if (!isSwitcherVisible(afterToggle.nodes)) break;
+    runCmd('adb', ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK'], { allowFail: true });
+    await sleep(700);
+  }
+  if (!desiredChecked) {
+    await waitForLayoutPredicate(
+      serial,
+      (nodes) => !findNode(nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton')),
+      6_000,
+      500
+    );
+  }
+  return true;
+}
+
+async function verifyFastPathReturnPillOverlap(serial, deviceTag, serverInfo, reportDir, checks, screenshots) {
+  const toggledOn = await setFastPathToggleViaSwitcher(serial, true);
+  if (!toggledOn) {
+    checks.push({
+      id: `${deviceTag}.native_home_return_pill_zero_overlap`,
+      device: deviceTag,
+      status: 'failed',
+      details: { error: 'Could not locate Native Fast-Path toggle in ServerSwitcherSheet' },
+    });
+    return;
+  }
+
+  try {
+    const nativeHomeLayout = await waitForLayoutPredicate(
+      serial,
+      (nodes) =>
+        Boolean(
+          findNode(nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton')) ||
+            findNode(nodes, (n) => n.text.trim() === 'Web')
+        ),
+      15_000
+    );
+    const fullWebBtn =
+      findNode(nativeHomeLayout.nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton')) ||
+      findNode(nativeHomeLayout.nodes, (n) => n.text.trim() === 'Web');
+    if (!fullWebBtn) {
+      checks.push({
+        id: `${deviceTag}.native_home_return_pill_zero_overlap`,
+        device: deviceTag,
+        status: 'failed',
+        details: { error: 'Could not locate Web handoff button on NativeHomeScreen' },
+      });
+      return;
+    }
+
+    tapNode(serial, fullWebBtn);
+    const handedOffLayout = await waitForLayoutPredicate(
+      serial,
+      (nodes) =>
+        Boolean(
+          findNode(nodes, (n) => n.resourceId.includes('shell.nativeHomeReturnPill')) ||
+            findNode(nodes, (n) => n.contentDesc === 'Return to Native Home')
+        ),
+      15_000
+    );
+    await sleep(900);
+
+    const dims = getDisplayDimensions(serial);
+    const finalLayout = dumpAndroidLayout(serial);
+    const pngPath = path.join(reportDir, `${deviceTag}-fastpath-return-pill.png`);
+    captureScreenPng(serial, pngPath);
+    screenshots.push(path.relative(REPO_ROOT, pngPath));
+
+    const returnOverlap = checkLayoutOverlaps(finalLayout.raw, {
+      device: deviceTag,
+      posture: deviceTag,
+      mode: 'native-home-return',
+      requireNodes: true,
+      screenWidth: dims.width,
+      screenHeight: dims.height,
+    });
+    const isWide = deviceTag === 'fold-open' || deviceTag === 'tablet';
+    const railOverlap = isWide
+      ? checkLayoutOverlaps(finalLayout.raw, {
+          device: deviceTag,
+          posture: deviceTag,
+          mode: 'navigation-rail',
+          requireNodes: true,
+          screenWidth: dims.width,
+          screenHeight: dims.height,
+        })
+      : null;
+
+    const pillNode =
+      findNode(finalLayout.nodes, (n) => n.resourceId.includes('shell.nativeHomeReturnPill')) ||
+      findNode(finalLayout.nodes, (n) => n.contentDesc === 'Return to Native Home') ||
+      findNode(handedOffLayout.nodes, (n) => n.contentDesc === 'Return to Native Home');
+    let returnedToNativeHome = false;
+    if (pillNode) {
+      tapNode(serial, pillNode);
+      const returnedLayout = await waitForLayoutPredicate(
+        serial,
+        (nodes) =>
+          Boolean(
+            findNode(nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton')) ||
+              findNode(nodes, (n) => n.text.trim() === 'Web')
+          ),
+        8_000
+      );
+      returnedToNativeHome = Boolean(
+        findNode(returnedLayout.nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton')) ||
+          findNode(returnedLayout.nodes, (n) => n.text.trim() === 'Web')
+      );
+    }
+
+    const passed =
+      returnOverlap.passed &&
+      (railOverlap ? railOverlap.passed : true) &&
+      returnedToNativeHome;
+    checks.push({
+      id: `${deviceTag}.native_home_return_pill_zero_overlap`,
+      device: deviceTag,
+      status: passed ? 'passed' : 'failed',
+      details: {
+        returnPillOverlap: returnOverlap,
+        railOverlap,
+        returnedToNativeHome,
+      },
+    });
+  } finally {
+    await setFastPathToggleViaSwitcher(serial, false);
+    openDeepLink(serial, 'pocketagent://open?route=%23%2F');
+    await sleep(900);
+  }
 }
 
 async function verifyDiagnosticsZeroLeaks(serial, deviceTag, serverInfo, reportDir, checks, screenshots) {
@@ -1574,15 +2201,24 @@ async function runPixelSuite(serial, serverInfo, reportDir, checks, screenshots)
   screenshots.push(path.relative(REPO_ROOT, homePng));
 
   const pillCheck = hasCompactBottomPill(homeLayout.nodes, dims.height);
+  const homeDockOverlap = checkLayoutOverlaps(homeLayout.raw, {
+    device: 'pixel',
+    posture: 'phone',
+    mode: 'bottom-dock-chrome',
+    requireNodes: true,
+    screenWidth: dims.width,
+    screenHeight: dims.height,
+  });
   checks.push({
     id: 'pixel.adaptive_compact_bottom_pill',
     device: 'pixel',
-    status: pillCheck.present ? 'passed' : 'failed',
+    status: pillCheck.present && homeDockOverlap.passed ? 'passed' : 'failed',
     details: {
       display: dims,
       hasBottomPill: Boolean(pillCheck.dockAnchor),
       hasNavigationRail: Boolean(pillCheck.railSearch),
       dockBounds: pillCheck.dockAnchor?.bounds || null,
+      overlaps: homeDockOverlap,
     },
   });
 
@@ -1592,7 +2228,9 @@ async function runPixelSuite(serial, serverInfo, reportDir, checks, screenshots)
   await verifyPtyTerminal(serial, 'pixel', serverInfo, reportDir, checks, screenshots);
   // 4. Notes Vault + Zero Selection Bar / Bottom Dock Overlap
   await verifyNotesAndSelectionOverlap(serial, 'pixel', serverInfo, reportDir, checks, screenshots);
-  // 5. Diagnostics Zero-Secret Leak Scan
+  // 5. Fast-Path Return to Native Home pill zero overlap vs WebView
+  await verifyFastPathReturnPillOverlap(serial, 'pixel', serverInfo, reportDir, checks, screenshots);
+  // 6. Diagnostics Zero-Secret Leak Scan
   await verifyDiagnosticsZeroLeaks(serial, 'pixel', serverInfo, reportDir, checks, screenshots);
 }
 
@@ -1622,20 +2260,31 @@ async function runFoldSuite(serial, serverInfo, reportDir, checks, screenshots) 
     screenshots.push(path.relative(REPO_ROOT, closedPng));
 
     const closedPill = hasCompactBottomPill(closedLayout.nodes, closedDims.height);
+    const closedDockOverlap = checkLayoutOverlaps(closedLayout.raw, {
+      device: 'fold-closed',
+      posture: 'fold-closed',
+      mode: 'bottom-dock-chrome',
+      requireNodes: true,
+      screenWidth: closedDims.width,
+      screenHeight: closedDims.height,
+    });
     checks.push({
       id: 'fold-closed.adaptive_compact_bottom_pill',
       device: 'fold-closed',
-      status: closedPill.present ? 'passed' : 'failed',
+      status: closedPill.present && closedDockOverlap.passed ? 'passed' : 'failed',
       details: {
         display: closedDims,
         hasBottomPill: Boolean(closedPill.dockAnchor),
         hasNavigationRail: Boolean(closedPill.railSearch),
         dockBounds: closedPill.dockAnchor?.bounds || null,
+        overlaps: closedDockOverlap,
       },
     });
 
     // Verify Notes floating selection bar / compact Bottom Dock zero overlap on closed foldable
     await verifyNotesAndSelectionOverlap(serial, 'fold-closed', serverInfo, reportDir, checks, screenshots);
+    // Verify Return to Native Home pill zero overlap on closed foldable
+    await verifyFastPathReturnPillOverlap(serial, 'fold-closed', serverInfo, reportDir, checks, screenshots);
 
     // 2. Fold OPEN -> Persistent NavigationRail
     logStep('Transitioning fold -> open...');
@@ -1651,21 +2300,31 @@ async function runFoldSuite(serial, serverInfo, reportDir, checks, screenshots) 
     screenshots.push(path.relative(REPO_ROOT, openPng));
 
     const openRail = hasNavigationRail(openLayout.nodes, openDims.width);
+    const openRailOverlap = checkLayoutOverlaps(openLayout.raw, {
+      device: 'fold-open',
+      posture: 'fold-open',
+      mode: 'navigation-rail',
+      requireNodes: true,
+      screenWidth: openDims.width,
+      screenHeight: openDims.height,
+    });
     checks.push({
       id: 'fold-open.adaptive_navigation_rail',
       device: 'fold-open',
-      status: openRail.present ? 'passed' : 'failed',
+      status: openRail.present && openRailOverlap.passed ? 'passed' : 'failed',
       details: {
         display: openDims,
         hasNavigationRail: Boolean(openRail.railAnchor),
         hasBottomDock: Boolean(openRail.bottomDock),
         railBounds: openRail.railAnchor?.bounds || null,
+        overlaps: openRailOverlap,
       },
     });
 
-    // Verify Structured Chat & PTY Terminal on fold-open
+    // Verify Structured Chat, PTY Terminal & Notes Rail zero overlap on fold-open
     await verifyStructuredChat(serial, 'fold-open', serverInfo, reportDir, checks, screenshots);
     await verifyPtyTerminal(serial, 'fold-open', serverInfo, reportDir, checks, screenshots);
+    await verifyNotesAndSelectionOverlap(serial, 'fold-open', serverInfo, reportDir, checks, screenshots);
 
     // 3. Fold HALF (Tabletop Split) -> Horizontal hinge splits top WebView + bottom TabletopControlDeck
     logStep('Transitioning fold -> half (tabletop split)...');
@@ -1695,15 +2354,25 @@ async function runFoldSuite(serial, serverInfo, reportDir, checks, screenshots) 
     captureScreenPng(serial, halfPng);
     screenshots.push(path.relative(REPO_ROOT, halfPng));
 
+    const tabletopOverlap = checkLayoutOverlaps(halfLayout.raw, {
+      device: 'fold-half',
+      posture: 'fold-half',
+      mode: 'tabletop-deck',
+      requireNodes: true,
+      screenWidth: halfDims.width,
+      screenHeight: halfDims.height,
+    });
+
     checks.push({
       id: 'fold-half.adaptive_tabletop_split',
       device: 'fold-half',
-      status: tabletopCheck.present ? 'passed' : 'failed',
+      status: tabletopCheck.present && tabletopOverlap.passed ? 'passed' : 'failed',
       details: {
         display: halfDims,
         hasTabletopBadge: Boolean(tabletopCheck.badge),
         hasFullViewButton: Boolean(tabletopCheck.fullViewBtn),
         deckTopPx: tabletopCheck.badge?.bounds?.top || null,
+        overlaps: tabletopOverlap,
       },
     });
   } finally {
@@ -1731,15 +2400,24 @@ async function runTabletSuite(serial, serverInfo, reportDir, checks, screenshots
   screenshots.push(path.relative(REPO_ROOT, homePng));
 
   const railCheck = hasNavigationRail(homeLayout.nodes, dims.width);
+  const railOverlap = checkLayoutOverlaps(homeLayout.raw, {
+    device: 'tablet',
+    posture: 'tablet',
+    mode: 'navigation-rail',
+    requireNodes: true,
+    screenWidth: dims.width,
+    screenHeight: dims.height,
+  });
   checks.push({
     id: 'tablet.adaptive_navigation_rail',
     device: 'tablet',
-    status: railCheck.present ? 'passed' : 'failed',
+    status: railCheck.present && railOverlap.passed ? 'passed' : 'failed',
     details: {
       display: dims,
       hasNavigationRail: Boolean(railCheck.railAnchor),
       hasBottomDock: Boolean(railCheck.bottomDock),
       railBounds: railCheck.railAnchor?.bounds || null,
+      overlaps: railOverlap,
     },
   });
 
@@ -1749,7 +2427,9 @@ async function runTabletSuite(serial, serverInfo, reportDir, checks, screenshots
   await verifyPtyTerminal(serial, 'tablet', serverInfo, reportDir, checks, screenshots);
   // 4. Notes Vault + Zero Overlap
   await verifyNotesAndSelectionOverlap(serial, 'tablet', serverInfo, reportDir, checks, screenshots);
-  // 5. Diagnostics Zero-Secret Leak Scan
+  // 5. Fast-Path Return to Native Home pill + NavigationRail zero overlap vs WebView
+  await verifyFastPathReturnPillOverlap(serial, 'tablet', serverInfo, reportDir, checks, screenshots);
+  // 6. Diagnostics Zero-Secret Leak Scan
   await verifyDiagnosticsZeroLeaks(serial, 'tablet', serverInfo, reportDir, checks, screenshots);
 }
 
@@ -1765,7 +2445,7 @@ function buildAndWriteReport({ reportDir, outputPath, devices, checks, screensho
   const report = {
     schema: 1,
     suite: 'pocketagent-android-emu-qa',
-    ticket: 'PA-391',
+    ticket: 'PA-410',
     generatedAt: new Date().toISOString(),
     overall: failedCount === 0 && passedCount > 0 ? 'passed' : 'failed',
     counts: {
@@ -2002,12 +2682,14 @@ async function main() {
         break;
       }
       if (!flags.layout) {
-        throw new Error('Usage: android-emu-qa.mjs check-overlaps (--self-test | --layout=<layout.json>)');
+        throw new Error('Usage: android-emu-qa.mjs check-overlaps (--self-test | --layout=<layout.json> [--mode=all])');
       }
       const raw = JSON.parse(fs.readFileSync(path.resolve(flags.layout), 'utf8'));
       const result = checkLayoutOverlaps(raw, {
         device: flags.device || 'unknown',
         posture: flags.posture || 'default',
+        mode: flags.mode || 'all',
+        requireNodes: flags['require-nodes'] !== 'false',
       });
       console.log(JSON.stringify(result, null, 2));
       if (!result.passed) process.exitCode = 1;

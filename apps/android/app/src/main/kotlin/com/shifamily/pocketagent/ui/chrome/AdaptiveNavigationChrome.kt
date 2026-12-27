@@ -349,6 +349,7 @@ private fun DockTabItem(
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Clip,
+            modifier = Modifier.testTag("dock.tab.${tab.wireValue}.label"),
         )
     }
 }
@@ -523,6 +524,7 @@ fun NativeNavigationRail(
                                 fontSize = 11.sp,
                                 fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
+                                modifier = Modifier.testTag("rail.tab.${tab.wireValue}.label"),
                             )
                         },
                     )

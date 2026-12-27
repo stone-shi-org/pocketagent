@@ -94,6 +94,7 @@ import com.shifamily.pocketagent.core.MeetingRecorderLimits
 import com.shifamily.pocketagent.core.MeetingRecordingSession
 import com.shifamily.pocketagent.core.MeetingTranscriptStitcher
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.haptics.HapticsManager
@@ -121,6 +122,8 @@ fun MeetingRecorderScreen(
     profile: ServerProfile?,
     initialHostId: String? = null,
     initialVaultId: String? = null,
+    showSummarizeAction: Boolean = false,
+    onSummarizeVoiceNote: ((text: String, sourceTitle: String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -848,11 +851,24 @@ fun MeetingRecorderScreen(
                         }
 
                         pendingSessions.forEach { session ->
+                            val stitchedTranscript = remember(session.chunks) {
+                                session.chunks
+                                    .sortedBy { it.index }
+                                    .mapNotNull { it.transcriptText?.trim()?.takeIf { t -> t.isNotEmpty() } }
+                                    .joinToString("\n\n")
+                            }
                             PendingMeetingSessionCard(
                                 session = session,
                                 isUploading = session.id in uiState.uploadingSessionIds,
                                 progress = uiState.uploadProgressBySession[session.id],
                                 isLocked = appLockState.isLocked,
+                                showSummarizeAction = showSummarizeAction &&
+                                    onSummarizeVoiceNote != null &&
+                                    stitchedTranscript.length >= OnDeviceSummaryConfig.MIN_INPUT_CHARS,
+                                onSummarize = {
+                                    hapticsManager.trigger(NativeHapticStyle.LIGHT, isLocked = appLockState.isLocked)
+                                    onSummarizeVoiceNote?.invoke(stitchedTranscript, session.title)
+                                },
                                 onRetry = {
                                     coroutineScope.launch {
                                         coordinator.uploadSessionNow(session.id, profile)
@@ -1006,6 +1022,8 @@ private fun PendingMeetingSessionCard(
     isUploading: Boolean,
     progress: MeetingUploadProgress?,
     isLocked: Boolean,
+    showSummarizeAction: Boolean = false,
+    onSummarize: (() -> Unit)? = null,
     onRetry: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
@@ -1118,6 +1136,25 @@ private fun PendingMeetingSessionCard(
                     Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Export", style = MaterialTheme.typography.labelMedium)
+                }
+
+                if (showSummarizeAction && onSummarize != null) {
+                    OutlinedButton(
+                        onClick = onSummarize,
+                        enabled = !isUploading && !isLocked,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                        modifier = Modifier.testTag("meetingRecorder.summarize.${session.id}"),
+                    ) {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = PocketColors.Accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Summarize", style = MaterialTheme.typography.labelMedium, color = PocketColors.Accent)
+                    }
                 }
 
                 Spacer(Modifier.weight(1f))

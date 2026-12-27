@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.shifamily.pocketagent.ai.OnDeviceSummaryManager
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.SpokenCueService
 import com.shifamily.pocketagent.bubble.BubbleNotificationManager
@@ -185,6 +186,9 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var entityCoordinator: PocketAgentEntityCoordinator
+        private set
+
+    lateinit var onDeviceSummaryManager: OnDeviceSummaryManager
         private set
 
     override fun onCreate() {
@@ -406,6 +410,11 @@ class PocketAgentApplication : Application() {
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
+        onDeviceSummaryManager = OnDeviceSummaryManager(
+            context = this,
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        )
         AppShortcutsManager.syncShortcuts(this)
 
         // Sweep stale orphaned voice memo staging files, camera temp files, and Quick Look
@@ -456,6 +465,7 @@ class PocketAgentApplication : Application() {
                     fastPathRouter.setLocked(state.isLocked)
                     nativeHomeStore.setLocked(state.isLocked)
                     nativeChatStore.setLocked(state.isLocked)
+                    onDeviceSummaryManager.setLocked(state.isLocked)
                     if (state.isLocked) {
                         appScope.launch(Dispatchers.IO) {
                             File(cacheDir, "fastpath-camera").deleteRecursively()
@@ -484,6 +494,7 @@ class PocketAgentApplication : Application() {
             fastPathRouter = fastPathRouter,
             nativeHomeStore = nativeHomeStore,
             nativeChatStore = nativeChatStore,
+            onDeviceSummaryManager = onDeviceSummaryManager,
         )
 
         appScope.launch {
@@ -520,12 +531,14 @@ class PocketAgentApplication : Application() {
                         fastPathRouter.handleServerSwitched()
                         nativeHomeStore.handleServerSwitched()
                         nativeChatStore.handleServerSwitched()
+                        onDeviceSummaryManager.clearAll()
                     }
                     if (deleted) {
                         diffViewerStoreRegistry.handleServerDeleted()
                         fastPathRouter.handleServerDeleted(remainingEmpty = snapshot.profiles.isEmpty())
                         nativeHomeStore.handleServerDeleted()
                         nativeChatStore.handleServerDeleted()
+                        onDeviceSummaryManager.clearAll()
                     }
                 }
                 previousActiveId = snapshot.activeProfileId
@@ -579,6 +592,7 @@ class PocketAgentApplication : Application() {
             fastPathRouter: FastPathRouter? = null,
             nativeHomeStore: NativeHomeStore? = null,
             nativeChatStore: NativeChatStore? = null,
+            onDeviceSummaryManager: OnDeviceSummaryManager? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
@@ -587,11 +601,13 @@ class PocketAgentApplication : Application() {
                     fastPathRouter?.setLocked(true)
                     nativeHomeStore?.setLocked(true)
                     nativeChatStore?.setLocked(true)
+                    onDeviceSummaryManager?.setLocked(true)
                 } else {
                     diffViewerStoreRegistry?.setLocked(false)
                     fastPathRouter?.setLocked(false)
                     nativeHomeStore?.setLocked(false)
                     nativeChatStore?.setLocked(false)
+                    onDeviceSummaryManager?.setLocked(false)
                 }
                 entityCoordinator?.onAppLockChanged(effectivelyLocked)
                 bubbleManager?.onAppLockChanged(

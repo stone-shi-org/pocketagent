@@ -102,9 +102,12 @@ import com.shifamily.pocketagent.core.AttentionInboxWebEventPayload
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerTargetKind
 import com.shifamily.pocketagent.core.ExternalDisplayLayout
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
+import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.launch
@@ -673,6 +676,13 @@ fun AttentionInboxScreen(
                                 ) { item ->
                                     ApprovalTriageCard(
                                         item = item,
+                                        colorBadge = profile?.let {
+                                            HostColorTagResolver.resolveBadge(
+                                                profile = it,
+                                                hostId = item.hostId,
+                                                hostLabel = item.hostLabel,
+                                            )
+                                        },
                                         isBusy = item.id in uiState.inFlightApprovalIds,
                                         isLocked = isLocked,
                                         onOpenSession = {
@@ -984,6 +994,7 @@ private fun InboxSectionHeader(
 @Composable
 private fun ApprovalTriageCard(
     item: AttentionApprovalItem,
+    colorBadge: HostColorBadgeInfo? = null,
     isBusy: Boolean,
     isLocked: Boolean,
     onOpenSession: () -> Unit,
@@ -1135,16 +1146,24 @@ private fun ApprovalTriageCard(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                item.hostLabel?.takeIf { it.isNotEmpty() }?.let { host ->
-                                    Text(
-                                        text = host,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = PocketColors.TextDim,
-                                        modifier = Modifier
-                                            .background(PocketColors.Elevated, CircleShape)
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        maxLines = 1,
+                                if (colorBadge != null) {
+                                    HostColorBadgePill(
+                                        badge = colorBadge,
+                                        isDarkSurface = false,
+                                        compact = true,
                                     )
+                                } else {
+                                    item.hostLabel?.takeIf { it.isNotEmpty() }?.let { host ->
+                                        Text(
+                                            text = host,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PocketColors.TextDim,
+                                            modifier = Modifier
+                                                .background(PocketColors.Elevated, CircleShape)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                             }
                             Text(
