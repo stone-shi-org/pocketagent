@@ -649,13 +649,15 @@ public struct FleetAdminHostSummary: Identifiable, Equatable, Hashable, Sendable
 
 /// Strict closed-enum set of installable/updatable coding agent CLI identifiers.
 ///
+/// Mirrors `INSTALLABLE_AGENT_IDS` in `packages/protocol/src/agent-install.ts`
+/// (`claude`, `codex`, `opencode`, `agy`, `pi`).
+///
 /// The iOS/macOS client NEVER sends raw executable paths, argv arrays, shell
 /// snippets, npm package names, or installer URLs — only an ID from this closed
 /// enum plus an `AgentInstallAction`.
 public enum InstallableAgentCLIID: String, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
     case claude
     case codex
-    case gemini
     case opencode
     case agy
     case pi
@@ -666,7 +668,6 @@ public enum InstallableAgentCLIID: String, Codable, Equatable, Hashable, Sendabl
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
-        case .gemini: return "Gemini CLI"
         case .opencode: return "opencode"
         case .agy: return "Antigravity CLI"
         case .pi: return "pi"
@@ -926,10 +927,13 @@ public struct AgentInstallSSEParser: Sendable {
 }
 
 /// Strictly in-memory live progress state for an in-flight or recently completed
-/// agent CLI install/update job (bounded log ring; wiped on lock/logout/switch).
+/// agent CLI install/update job, scoped to a specific target host (bounded log
+/// ring; wiped on lock/logout/switch).
 public struct AgentInstallLiveJobState: Equatable, Sendable {
     public static let maxLogLines = 300
 
+    public let hostID: String?
+    public let hostLabel: String?
     public let cliID: InstallableAgentCLIID
     public let action: AgentInstallAction
     public var source: String
@@ -943,6 +947,8 @@ public struct AgentInstallLiveJobState: Equatable, Sendable {
     public var finalSetupState: AgentCLISetupState?
 
     public init(
+        hostID: String? = nil,
+        hostLabel: String? = nil,
         cliID: InstallableAgentCLIID,
         action: AgentInstallAction,
         source: String = "",
@@ -955,6 +961,8 @@ public struct AgentInstallLiveJobState: Equatable, Sendable {
         errorMessage: String? = nil,
         finalSetupState: AgentCLISetupState? = nil
     ) {
+        self.hostID = hostID
+        self.hostLabel = hostLabel
         self.cliID = cliID
         self.action = action
         self.source = source
@@ -1369,17 +1377,30 @@ public enum NativeFleetAdminRequestBuilder {
         makeGet(baseURLString: baseURLString, path: "/api/hub/agents/summary", cookieHeader: cookieHeader)
     }
 
+    /// Builds `GET /health` (standalone) or `GET /h/<hostId>/health` (Hub).
+    ///
+    /// On a Hub, `/h/<hostId>/health` proxies straight to the backend's live `/health`
+    /// endpoint (`apps/hub/src/proxy/allowlist.ts`) and requires the Hub session cookie
+    /// (`apps/hub/src/app.ts`), avoiding the Hub registry's 30 s cached `online` flag.
     public static func healthRequest(
-        baseURLString: String
+        baseURLString: String,
+        hostID: String? = nil,
+        cookieHeader: String? = nil
     ) -> URLRequest? {
-        guard let normalized = try? ServerURLNormalizer.normalize(baseURLString),
-              let url = URL(string: "\(normalized)/health") else {
+        guard let normalized = try? ServerURLNormalizer.normalize(baseURLString) else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        guard let url = URL(string: "\(normalized)\(prefix)/health") else {
             return nil
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         req.httpMethod = "GET"
         req.httpShouldHandleCookies = false
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let cookieHeader, !cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         return req
     }
 
@@ -2059,7 +2080,10 @@ public protocol NativeFleetAdminServicing: Sendable {
         hostID: String?
     ) async throws -> FleetDrainStateDTO
 
-    func probeHealth(profile: ServerProfile) async throws -> HealthPayload
+    func probeHealth(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> HealthPayload
 
     func restartHost(
         profile: ServerProfile,
@@ -2132,7 +2156,7 @@ public struct NativeFleetAdminClient: NativeFleetAdminServicing, Sendable {
         }
 
         // Standalone server: combine GET /health, GET /api/hosts, and GET /api/admin/drain-state.
-        let health = try? await probeHealth(profile: profile)
+        let health = try? await probeHealth(profile: profile, hostID: nil)
         var hostsData: Data?
         if let hostsReq = NativeFleetAdminRequestBuilder.hostsInfoRequest(
             baseURLString: profile.urlString,
@@ -2176,10 +2200,31 @@ public struct NativeFleetAdminClient: NativeFleetAdminServicing, Sendable {
         }
     }
 
-    public func probeHealth(profile: ServerProfile) async throws -> HealthPayload {
+    public func probeHealth(
+        profile: ServerProfile,
+        hostID: String? = nil
+    ) async throws -> HealthPayload {
+        let effectiveHost = try validatedHostID(for: profile, hostID: hostID)
         guard let url = URL(string: profile.urlString),
-              let originGuard = OriginGuard(allowedURL: url),
-              let req = NativeFleetAdminRequestBuilder.healthRequest(baseURLString: profile.urlString) else {
+              let originGuard = OriginGuard(allowedURL: url) else {
+            throw NativeFleetAdminError.notConfigured
+        }
+        // Hub `/h/<hostId>/health` requires a Hub session cookie (`apps/hub/src/app.ts`).
+        let cookie: String?
+        if effectiveHost != nil {
+            guard let header = await cookieProvider.cookieHeader(for: url),
+                  !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw NativeFleetAdminError.signedOut
+            }
+            cookie = header
+        } else {
+            cookie = nil
+        }
+        guard let req = NativeFleetAdminRequestBuilder.healthRequest(
+            baseURLString: profile.urlString,
+            hostID: effectiveHost,
+            cookieHeader: cookie
+        ) else {
             throw NativeFleetAdminError.notConfigured
         }
         let (data, http) = try await perform(request: req, originGuard: originGuard)
@@ -2593,6 +2638,61 @@ public struct NativeFleetAdminClient: NativeFleetAdminServicing, Sendable {
     }
 }
 
+// MARK: - Post-Restart Liveness Proof Tracker (Pure, Unit-Tested)
+
+/// Verifies that a host actually restarted into a **new** process rather than
+/// accepting a stale Hub `online` flag or the old, still-draining process.
+///
+/// Proof of a new process requires at least one of:
+/// 1. Observing a down-then-up transition (`recordProbeFailure()` followed by a
+///    subsequent `status == "ok"` `/health` response), OR
+/// 2. Observing `uptimeSeconds` strictly decrease relative to a known baseline
+///    (captured before `POST /api/admin/restart`) or an earlier post-restart probe.
+public struct FleetRestartLivenessTracker: Equatable, Sendable {
+    public private(set) var baselineUptimeSeconds: Double?
+    public private(set) var lastObservedUptimeSeconds: Double?
+    public private(set) var observedDown: Bool
+
+    public init(baselineUptimeSeconds: Double? = nil) {
+        self.baselineUptimeSeconds = baselineUptimeSeconds
+        self.lastObservedUptimeSeconds = baselineUptimeSeconds
+        self.observedDown = false
+    }
+
+    public mutating func recordProbeFailure() {
+        observedDown = true
+    }
+
+    /// Evaluates a live `GET [/h/<hostId>]/health` payload.
+    ///
+    /// Returns `true` ONLY once a new process is proven online; returns `false`
+    /// while the old, still-draining process keeps answering with monotonically
+    /// non-decreasing uptime.
+    public mutating func recordProbeSuccess(_ payload: HealthPayload) -> Bool {
+        guard payload.status == "ok" else {
+            observedDown = true
+            return false
+        }
+        if observedDown {
+            lastObservedUptimeSeconds = payload.uptimeSeconds
+            return true
+        }
+        if let priorUptime = lastObservedUptimeSeconds ?? baselineUptimeSeconds,
+           payload.uptimeSeconds < priorUptime {
+            lastObservedUptimeSeconds = payload.uptimeSeconds
+            return true
+        }
+        // Still the old process (or first observation without a pre-restart baseline):
+        // record the high-water uptime so a subsequent reset proves restart.
+        if let existing = lastObservedUptimeSeconds {
+            lastObservedUptimeSeconds = max(existing, payload.uptimeSeconds)
+        } else {
+            lastObservedUptimeSeconds = payload.uptimeSeconds
+        }
+        return false
+    }
+}
+
 // MARK: - Strictly In-Memory Store (`@MainActor`)
 
 public enum FleetHostRestartPhase: Equatable, Sendable {
@@ -2608,7 +2708,7 @@ public final class NativeFleetAdminStore: ObservableObject {
     @Published public private(set) var selectedHostID: String?
     @Published public private(set) var drainStateByHostKey: [String: FleetDrainStateDTO] = [:]
     @Published public private(set) var cliStatuses: [AgentCLIStatusItem] = []
-    @Published public private(set) var activeInstallJob: AgentInstallLiveJobState?
+    @Published public private(set) var installJobsByHostKey: [String: AgentInstallLiveJobState] = [:]
     @Published public private(set) var providersHealth: ProvidersAndMCPHealthSnapshot?
     @Published public private(set) var restartPhase: FleetHostRestartPhase = .idle
 
@@ -2623,12 +2723,24 @@ public final class NativeFleetAdminStore: ObservableObject {
     @Published public private(set) var isLocked = false
 
     private let service: NativeFleetAdminServicing
+    private let restartPollInitialDelayNs: UInt64
+    private let restartPollIntervalNs: UInt64
+    private let restartPollMaxAttempts: Int
     private var generation: UInt64 = 0
-    private var installTask: Task<Void, Never>?
+    private var hostScopeGeneration: UInt64 = 0
+    private var installTasksByHostKey: [String: Task<Void, Never>] = [:]
     private var restartPollTask: Task<Void, Never>?
 
-    public init(service: NativeFleetAdminServicing) {
+    public init(
+        service: NativeFleetAdminServicing,
+        restartPollInitialDelayNs: UInt64 = 2_500_000_000,
+        restartPollIntervalNs: UInt64 = 2_000_000_000,
+        restartPollMaxAttempts: Int = 45
+    ) {
         self.service = service
+        self.restartPollInitialDelayNs = restartPollInitialDelayNs
+        self.restartPollIntervalNs = restartPollIntervalNs
+        self.restartPollMaxAttempts = max(1, restartPollMaxAttempts)
     }
 
     public static func hostCacheKey(for hostID: String?) -> String {
@@ -2640,6 +2752,16 @@ public final class NativeFleetAdminStore: ObservableObject {
         guard let profile, profile.kind == .hub else { return false }
         let trimmed = hostID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty
+    }
+
+    /// Live or most recent CLI install/update job scoped strictly to `selectedHostID`.
+    /// Switching hosts never leaks Host A's progress or running lock onto Host B.
+    public var activeInstallJob: AgentInstallLiveJobState? {
+        installJobsByHostKey[Self.hostCacheKey(for: selectedHostID)]
+    }
+
+    public func installJob(forHostID hostID: String?) -> AgentInstallLiveJobState? {
+        installJobsByHostKey[Self.hostCacheKey(for: hostID)]
     }
 
     public var activeDrainState: FleetDrainStateDTO? {
@@ -2655,9 +2777,16 @@ public final class NativeFleetAdminStore: ObservableObject {
 
     public func selectHost(id: String?) {
         guard !isLocked else { return }
-        selectedHostID = id
+        let normalized = id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextID = (normalized?.isEmpty == false) ? normalized : nil
+        guard nextID != selectedHostID else { return }
+        hostScopeGeneration &+= 1
+        selectedHostID = nextID
         cliStatuses = []
         providersHealth = nil
+        isLoadingCLIs = false
+        isRefreshingCLIs = false
+        isLoadingProviders = false
         errorMessage = nil
     }
 
@@ -2690,20 +2819,34 @@ public final class NativeFleetAdminStore: ObservableObject {
                 }
             }
 
+            let previousSelected = selectedHostID
+            let nextSelected: String?
             if profile.kind == .hub {
                 if let preferredHostID,
                    loaded.contains(where: { $0.hubHostID == preferredHostID && $0.enabled }) {
-                    selectedHostID = preferredHostID
+                    nextSelected = preferredHostID
                 } else if let current = selectedHostID,
                           loaded.contains(where: { $0.hubHostID == current && $0.enabled }) {
-                    // keep selection
+                    nextSelected = current
                 } else {
-                    selectedHostID = loaded.first(where: { $0.isDefault && $0.enabled })?.hubHostID
+                    nextSelected = loaded.first(where: { $0.isDefault && $0.enabled })?.hubHostID
                         ?? loaded.first(where: { $0.enabled && $0.online })?.hubHostID
                         ?? loaded.first(where: { $0.enabled })?.hubHostID
                 }
             } else {
-                selectedHostID = nil
+                nextSelected = nil
+            }
+
+            if nextSelected != previousSelected {
+                hostScopeGeneration &+= 1
+                selectedHostID = nextSelected
+                cliStatuses = []
+                providersHealth = nil
+                isLoadingCLIs = false
+                isRefreshingCLIs = false
+                isLoadingProviders = false
+            } else {
+                selectedHostID = nextSelected
             }
 
             // Load drain state for the currently selected host if online.
@@ -2725,6 +2868,8 @@ public final class NativeFleetAdminStore: ObservableObject {
             return
         }
 
+        let effectiveHostID = profile.kind == .hub ? hostID : nil
+        let targetKey = Self.hostCacheKey(for: effectiveHostID)
         let opGen = generation
         isLoadingDrainState = true
         defer {
@@ -2734,16 +2879,17 @@ public final class NativeFleetAdminStore: ObservableObject {
         }
 
         do {
-            let state = try await service.fetchDrainState(profile: profile, hostID: hostID)
+            let state = try await service.fetchDrainState(profile: profile, hostID: effectiveHostID)
             guard generation == opGen, !isLocked else { return }
-            let key = Self.hostCacheKey(for: hostID)
-            drainStateByHostKey[key] = state
-            if let idx = hosts.firstIndex(where: { $0.hubHostID == hostID }) {
+            drainStateByHostKey[targetKey] = state
+            if let idx = hosts.firstIndex(where: { Self.hostCacheKey(for: $0.hubHostID) == targetKey }) {
                 hosts[idx].drainState = state
             }
         } catch {
             guard generation == opGen, !isLocked else { return }
-            errorMessage = error.localizedDescription
+            if Self.hostCacheKey(for: selectedHostID) == targetKey {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -2763,8 +2909,9 @@ public final class NativeFleetAdminStore: ObservableObject {
             return nil
         }
 
+        let effectiveHostID = profile.kind == .hub ? hostID : nil
         let gate = FleetRestartConfirmationGate.verify(
-            hostID: hostID,
+            hostID: effectiveHostID,
             targetHostName: targetHostName,
             force: force,
             isLocked: isLocked,
@@ -2790,6 +2937,13 @@ public final class NativeFleetAdminStore: ObservableObject {
             }
         }
 
+        // Capture a pre-restart live `/health` uptime baseline so post-restart
+        // polling never mistakes the old, still-draining process for a fresh boot.
+        let cachedUptime = hosts.first(where: { $0.hubHostID == effectiveHostID })?.uptimeSeconds
+        let baselineHealth = try? await service.probeHealth(profile: profile, hostID: effectiveHostID)
+        guard generation == opGen, !isLocked else { return nil }
+        let baselineUptime = baselineHealth?.uptimeSeconds ?? cachedUptime
+
         do {
             let accepted = try await service.restartHost(profile: profile, confirmation: confirmation)
             guard generation == opGen, !isLocked else { return nil }
@@ -2797,12 +2951,18 @@ public final class NativeFleetAdminStore: ObservableObject {
                 ? "Restart requested for \(confirmation.targetHostName) (forced drain, exit \(accepted.exitCode))."
                 : "Clean drain & restart requested for \(confirmation.targetHostName) (exit \(accepted.exitCode))."
             restartPhase = .restarting(hostLabel: confirmation.targetHostName)
-            startPostRestartHealthPoll(profile: profile, hostID: hostID, hostLabel: confirmation.targetHostName, opGen: opGen)
+            startPostRestartHealthPoll(
+                profile: profile,
+                hostID: effectiveHostID,
+                hostLabel: confirmation.targetHostName,
+                baselineUptimeSeconds: baselineUptime,
+                opGen: opGen
+            )
             return accepted
         } catch let err as NativeFleetAdminError {
             guard generation == opGen, !isLocked else { return nil }
             if case .drainBlocked(let message, let blockers) = err {
-                let key = Self.hostCacheKey(for: hostID)
+                let key = Self.hostCacheKey(for: effectiveHostID)
                 let existing = drainStateByHostKey[key]
                 let updated = FleetDrainStateDTO(
                     restartSupported: existing?.restartSupported ?? true,
@@ -2812,7 +2972,7 @@ public final class NativeFleetAdminStore: ObservableObject {
                     returnToConsoleSupported: existing?.returnToConsoleSupported
                 )
                 drainStateByHostKey[key] = updated
-                if let idx = hosts.firstIndex(where: { $0.hubHostID == hostID }) {
+                if let idx = hosts.firstIndex(where: { Self.hostCacheKey(for: $0.hubHostID) == key }) {
                     hosts[idx].drainState = updated
                 }
                 errorMessage = message
@@ -2841,7 +3001,19 @@ public final class NativeFleetAdminStore: ObservableObject {
             return
         }
 
+        let effectiveHostID = profile.kind == .hub ? hostID : nil
+        let targetKey = Self.hostCacheKey(for: effectiveHostID)
+        if profile.kind == .hub {
+            if selectedHostID == nil {
+                selectedHostID = effectiveHostID
+            } else if Self.hostCacheKey(for: selectedHostID) != targetKey {
+                // Request targets a non-selected host: ignore rather than clobbering active view.
+                return
+            }
+        }
+
         let opGen = generation
+        let opHostGen = hostScopeGeneration
         if probeRemote {
             isRefreshingCLIs = true
         } else {
@@ -2849,7 +3021,7 @@ public final class NativeFleetAdminStore: ObservableObject {
         }
         errorMessage = nil
         defer {
-            if generation == opGen {
+            if generation == opGen && hostScopeGeneration == opHostGen {
                 isLoadingCLIs = false
                 isRefreshingCLIs = false
             }
@@ -2858,14 +3030,24 @@ public final class NativeFleetAdminStore: ObservableObject {
         do {
             let items: [AgentCLIStatusItem]
             if probeRemote {
-                items = try await service.refreshAgentCLIs(profile: profile, hostID: hostID)
+                items = try await service.refreshAgentCLIs(profile: profile, hostID: effectiveHostID)
             } else {
-                items = try await service.fetchAgentCLIStatuses(profile: profile, hostID: hostID)
+                items = try await service.fetchAgentCLIStatuses(profile: profile, hostID: effectiveHostID)
             }
-            guard generation == opGen, !isLocked else { return }
+            guard generation == opGen,
+                  hostScopeGeneration == opHostGen,
+                  Self.hostCacheKey(for: selectedHostID) == targetKey,
+                  !isLocked else {
+                return
+            }
             cliStatuses = items
         } catch {
-            guard generation == opGen, !isLocked else { return }
+            guard generation == opGen,
+                  hostScopeGeneration == opHostGen,
+                  Self.hostCacheKey(for: selectedHostID) == targetKey,
+                  !isLocked else {
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -2888,42 +3070,69 @@ public final class NativeFleetAdminStore: ObservableObject {
             errorMessage = NativeFleetAdminError.hostSelectionRequired.localizedDescription
             return
         }
-        if activeInstallJob?.isRunning == true {
-            errorMessage = NativeFleetAdminError.conflict("An agent CLI install or update is already running.").localizedDescription
+
+        let effectiveHostID = profile.kind == .hub ? hostID : nil
+        let targetKey = Self.hostCacheKey(for: effectiveHostID)
+        if profile.kind == .hub,
+           selectedHostID != nil,
+           Self.hostCacheKey(for: selectedHostID) != targetKey {
+            return
+        }
+        if installJobsByHostKey[targetKey]?.isRunning == true {
+            errorMessage = NativeFleetAdminError.conflict("An agent CLI install or update is already running on this host.").localizedDescription
             return
         }
 
-        installTask?.cancel()
+        installTasksByHostKey[targetKey]?.cancel()
         let opGen = generation
+        let targetLabel = hosts.first(where: { Self.hostCacheKey(for: $0.hubHostID) == targetKey })?.label
+            ?? effectiveHostID
+            ?? profile.name
         errorMessage = nil
         noticeMessage = nil
-        activeInstallJob = AgentInstallLiveJobState(cliID: cliID, action: action, isRunning: true)
+        installJobsByHostKey[targetKey] = AgentInstallLiveJobState(
+            hostID: effectiveHostID,
+            hostLabel: targetLabel,
+            cliID: cliID,
+            action: action,
+            isRunning: true
+        )
 
-        installTask = Task { @MainActor [weak self] in
+        installTasksByHostKey[targetKey] = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.generation == opGen {
+                    self.installTasksByHostKey[targetKey] = nil
+                }
+            }
             do {
                 try await self.service.installOrUpdateAgentCLI(
                     profile: profile,
-                    hostID: hostID,
+                    hostID: effectiveHostID,
                     cliID: cliID,
                     action: action
                 ) { [weak self] event in
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == opGen, !self.isLocked else { return }
-                        self.activeInstallJob?.apply(event)
+                        self.installJobsByHostKey[targetKey]?.apply(event)
                     }
                 }
                 guard self.generation == opGen, !self.isLocked else { return }
-                if self.activeInstallJob?.isRunning == true {
-                    self.activeInstallJob?.isRunning = false
+                if self.installJobsByHostKey[targetKey]?.isRunning == true {
+                    self.installJobsByHostKey[targetKey]?.isRunning = false
                 }
-                await self.refreshAgentCLIs(profile: profile, hostID: hostID, probeRemote: false)
+                // Only refresh the visible CLI list if the user is still viewing this host.
+                if Self.hostCacheKey(for: self.selectedHostID) == targetKey {
+                    await self.refreshAgentCLIs(profile: profile, hostID: effectiveHostID, probeRemote: false)
+                }
             } catch {
                 guard self.generation == opGen, !self.isLocked else { return }
-                self.activeInstallJob?.isRunning = false
-                self.activeInstallJob?.finishedOK = false
-                self.activeInstallJob?.errorMessage = error.localizedDescription
-                self.errorMessage = error.localizedDescription
+                self.installJobsByHostKey[targetKey]?.isRunning = false
+                self.installJobsByHostKey[targetKey]?.finishedOK = false
+                self.installJobsByHostKey[targetKey]?.errorMessage = error.localizedDescription
+                if Self.hostCacheKey(for: self.selectedHostID) == targetKey {
+                    self.errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -2942,21 +3151,42 @@ public final class NativeFleetAdminStore: ObservableObject {
             return
         }
 
+        let effectiveHostID = profile.kind == .hub ? hostID : nil
+        let targetKey = Self.hostCacheKey(for: effectiveHostID)
+        if profile.kind == .hub {
+            if selectedHostID == nil {
+                selectedHostID = effectiveHostID
+            } else if Self.hostCacheKey(for: selectedHostID) != targetKey {
+                return
+            }
+        }
+
         let opGen = generation
+        let opHostGen = hostScopeGeneration
         isLoadingProviders = true
         errorMessage = nil
         defer {
-            if generation == opGen {
+            if generation == opGen && hostScopeGeneration == opHostGen {
                 isLoadingProviders = false
             }
         }
 
         do {
-            let snapshot = try await service.fetchProvidersAndMCPHealth(profile: profile, hostID: hostID)
-            guard generation == opGen, !isLocked else { return }
+            let snapshot = try await service.fetchProvidersAndMCPHealth(profile: profile, hostID: effectiveHostID)
+            guard generation == opGen,
+                  hostScopeGeneration == opHostGen,
+                  Self.hostCacheKey(for: selectedHostID) == targetKey,
+                  !isLocked else {
+                return
+            }
             providersHealth = snapshot
         } catch {
-            guard generation == opGen, !isLocked else { return }
+            guard generation == opGen,
+                  hostScopeGeneration == opHostGen,
+                  Self.hostCacheKey(for: selectedHostID) == targetKey,
+                  !isLocked else {
+                return
+            }
             providersHealth = nil
             errorMessage = error.localizedDescription
         }
@@ -2966,32 +3196,44 @@ public final class NativeFleetAdminStore: ObservableObject {
         profile: ServerProfile,
         hostID: String?,
         hostLabel: String,
+        baselineUptimeSeconds: Double?,
         opGen: UInt64
     ) {
         restartPollTask?.cancel()
+        let initialDelay = restartPollInitialDelayNs
+        let pollInterval = restartPollIntervalNs
+        let maxAttempts = restartPollMaxAttempts
+
         restartPollTask = Task { @MainActor [weak self] in
-            // Wait briefly for the server to exit before polling /health.
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            for _ in 0..<45 {
+            if initialDelay > 0 {
+                try? await Task.sleep(nanoseconds: initialDelay)
+            }
+            var tracker = FleetRestartLivenessTracker(baselineUptimeSeconds: baselineUptimeSeconds)
+
+            for attempt in 0..<maxAttempts {
                 guard let self, self.generation == opGen, !self.isLocked, !Task.isCancelled else { return }
-                if profile.kind == .hub {
-                    if let updatedHosts = try? await self.service.fetchFleetHosts(profile: profile),
-                       let match = updatedHosts.first(where: { $0.hubHostID == hostID }),
-                       match.online {
-                        self.hosts = updatedHosts
-                        self.restartPhase = .backOnline(hostLabel: hostLabel, version: match.version ?? "unknown")
-                        await self.refreshDrainState(profile: profile, hostID: hostID)
+                do {
+                    // Always probe live `/health` (`/h/<hostId>/health` on Hub) instead of
+                    // trusting Hub's 30 s cached `online` flag, and require proof of a new
+                    // process (uptime reset or observed down-then-up) before reporting back online.
+                    let health = try await self.service.probeHealth(profile: profile, hostID: hostID)
+                    guard self.generation == opGen, !self.isLocked, !Task.isCancelled else { return }
+                    if tracker.recordProbeSuccess(health) {
+                        self.restartPhase = .backOnline(hostLabel: hostLabel, version: health.version)
+                        await self.refreshHosts(profile: profile, preferredHostID: self.selectedHostID)
+                        if profile.kind == .hub, let hostID {
+                            await self.refreshDrainState(profile: profile, hostID: hostID)
+                        }
                         return
                     }
-                } else if let health = try? await self.service.probeHealth(profile: profile),
-                          health.status == "ok" {
-                    self.restartPhase = .backOnline(hostLabel: hostLabel, version: health.version)
-                    await self.refreshHosts(profile: profile)
-                    return
+                } catch {
+                    tracker.recordProbeFailure()
                 }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if attempt + 1 < maxAttempts, pollInterval > 0 {
+                    try? await Task.sleep(nanoseconds: pollInterval)
+                }
             }
-            guard let self, self.generation == opGen, !self.isLocked else { return }
+            guard let self, self.generation == opGen, !self.isLocked, !Task.isCancelled else { return }
             self.restartPhase = .timedOut(hostLabel: hostLabel)
         }
     }
@@ -3021,15 +3263,18 @@ public final class NativeFleetAdminStore: ObservableObject {
 
     public func clearAll() {
         generation &+= 1
-        installTask?.cancel()
-        installTask = nil
+        hostScopeGeneration &+= 1
+        for (_, task) in installTasksByHostKey {
+            task.cancel()
+        }
+        installTasksByHostKey.removeAll()
+        installJobsByHostKey.removeAll()
         restartPollTask?.cancel()
         restartPollTask = nil
         hosts = []
         selectedHostID = nil
         drainStateByHostKey = [:]
         cliStatuses = []
-        activeInstallJob = nil
         providersHealth = nil
         restartPhase = .idle
         isLoadingHosts = false

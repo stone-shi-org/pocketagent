@@ -26,7 +26,7 @@ public enum NativeFleetAdminTab: String, CaseIterable, Identifiable, Sendable {
 ///    safety badge, and 2-step destructive confirmation for `POST /api/admin/restart`
 ///    (`{ force }` ONLY).
 /// 2. **Closed-Enum Agent CLI Updater** — installed vs available versions for
-///    closed-enum CLIs (`claude`, `codex`, `gemini`, `opencode`, `agy`, `pi`) with
+///    closed-enum CLIs (`claude`, `codex`, `opencode`, `agy`, `pi`) with
 ///    live SSE progress streaming. Never sends raw executables or argv.
 /// 3. **Zero-Secret Providers & MCP Health Inspector** — read-only view of LLM
 ///    providers, custom Claude profiles, default models, and outbound MCP health.
@@ -897,7 +897,12 @@ public struct NativeFleetAdminView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(cli.hasUpdate ? PocketTheme.warn : PocketTheme.accent)
                 .controlSize(.small)
-                .disabled(appLock.isLocked || !cli.isInstallSupported || isAnyInstallRunning)
+                .disabled(
+                    appLock.isLocked
+                        || !cli.isInstallSupported
+                        || isAnyInstallRunning
+                        || adminStore.isLoadingCLIs
+                )
                 .accessibilityIdentifier("fleetAdmin.cli.action.\(cli.id.rawValue)")
 
                 if cli.hasRemovablePrefixCopy {
@@ -915,7 +920,7 @@ public struct NativeFleetAdminView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(appLock.isLocked || isAnyInstallRunning)
+                    .disabled(appLock.isLocked || isAnyInstallRunning || adminStore.isLoadingCLIs)
                 }
 
                 Spacer()
@@ -938,7 +943,10 @@ public struct NativeFleetAdminView: View {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(PocketTheme.danger)
                     }
-                    Text("\(job.action.displayLabel) \(job.cliID.defaultDisplayName)")
+                    Text(
+                        job.hostLabel.map { "\(job.action.displayLabel) \(job.cliID.defaultDisplayName) on \($0)" }
+                            ?? "\(job.action.displayLabel) \(job.cliID.defaultDisplayName)"
+                    )
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(PocketTheme.text)
                     Spacer()

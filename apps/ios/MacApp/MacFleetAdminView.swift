@@ -10,9 +10,11 @@ import SwiftUI
 /// `PocketAgentCoreMac`, enforcing every PA-224 and PA-403 invariant on macOS:
 /// - Touch ID / macOS account password (`LAContext`) required before approving/denying devices.
 /// - 2-step destructive confirmation before sending `{ force }` ONLY to `/api/admin/restart`.
-/// - Closed-enum agent CLI updater with live SSE progress.
+/// - Closed-enum agent CLI updater (`claude`, `codex`, `opencode`, `agy`, `pi`) with explicit
+///   Hub host picker, visible target host label, and live SSE progress.
 /// - Zero-secret read-only LLM provider, Custom Claude, default model, and MCP health inspector.
-/// - Strictly memory-only, wiped on server switch or window close.
+/// - Strictly memory-only: wiped immediately on logout (`appState.authLogoutSequence` /
+///   `appState.isAuthenticated == false`), server switch, server delete, or window close.
 public struct MacFleetAdminView: View {
     @ObservedObject var appState: MacAppState
     @StateObject private var deviceApprovalStore: NativeDeviceApprovalStore
@@ -56,6 +58,20 @@ public struct MacFleetAdminView: View {
         appState.serverStore.activeProfile
     }
 
+    private var enabledHubHosts: [FleetAdminHostSummary] {
+        fleetAdminStore.hosts.filter { $0.enabled && $0.hubHostID != nil }
+    }
+
+    private var targetHostDisplayName: String {
+        if let selected = fleetAdminStore.selectedHostSummary {
+            return selected.label
+        }
+        if let hostID = fleetAdminStore.selectedHostID, !hostID.isEmpty {
+            return hostID
+        }
+        return profile?.name ?? "No server selected"
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -73,26 +89,38 @@ public struct MacFleetAdminView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .help("Refresh")
-                .disabled(profile == nil)
+                .disabled(profile == nil || !appState.isAuthenticated)
             }
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch selectedSection {
-                    case .hosts:
-                        hostsContent
-                    case .clis:
-                        clisContent
-                    case .providers:
-                        providersContent
-                    case .deviceApproval:
-                        deviceApprovalContent
-                    }
+            if !appState.isAuthenticated {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Signed Out", systemImage: "lock.fill")
+                        .font(.headline)
+                    Text("Sign in to \(profile?.name ?? "your PocketAgent server") in the main window to manage hosts, agent CLIs, providers, or device approvals. All admin data has been cleared from memory.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch selectedSection {
+                        case .hosts:
+                            hostsContent
+                        case .clis:
+                            clisContent
+                        case .providers:
+                            providersContent
+                        case .deviceApproval:
+                            deviceApprovalContent
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                }
             }
         }
         .padding(12)
@@ -100,21 +128,32 @@ public struct MacFleetAdminView: View {
             nowMs = Int64(date.timeIntervalSince1970 * 1000)
         }
         .task(id: profile?.id) {
-            deviceApprovalStore.handleServerSwitched()
-            fleetAdminStore.handleServerSwitched()
-            await refreshCurrent()
+            wipeAllAdminState(reason: .serverSwitched)
+            if appState.isAuthenticated {
+                await refreshCurrent()
+            }
+        }
+        .onChange(of: appState.authLogoutSequence) { _, _ in
+            wipeAllAdminState(reason: .loggedOut)
+        }
+        .onChange(of: appState.isAuthenticated) { _, authenticated in
+            if !authenticated {
+                wipeAllAdminState(reason: .loggedOut)
+            } else {
+                Task { await refreshCurrent() }
+            }
         }
         .onChange(of: selectedSection) { _, _ in
+            guard appState.isAuthenticated else { return }
             Task { await refreshCurrent() }
         }
         .onDisappear {
-            deviceApprovalStore.clearAll()
-            fleetAdminStore.clearAll()
+            wipeAllAdminState(reason: .dismissed)
         }
         .alert(
             "Step 1 of 2: Restart \(step1RestartHost?.label ?? "")?",
             isPresented: Binding(
-                get: { step1RestartHost != nil },
+                get: { step1RestartHost != nil && appState.isAuthenticated },
                 set: { if !$0 { step1RestartHost = nil } }
             )
         ) {
@@ -136,7 +175,7 @@ public struct MacFleetAdminView: View {
         .alert(
             "Step 2 of 2: Confirm Restart of \(step2RestartHost?.label ?? "")",
             isPresented: Binding(
-                get: { step2RestartHost != nil },
+                get: { step2RestartHost != nil && appState.isAuthenticated },
                 set: { if !$0 { step2RestartHost = nil } }
             )
         ) {
@@ -164,24 +203,133 @@ public struct MacFleetAdminView: View {
         }
     }
 
+    private enum WipeReason {
+        case loggedOut
+        case serverSwitched
+        case dismissed
+    }
+
+    private func wipeAllAdminState(reason: WipeReason) {
+        switch reason {
+        case .loggedOut:
+            deviceApprovalStore.setAuthenticated(false)
+            fleetAdminStore.setAuthenticated(false)
+        case .serverSwitched:
+            deviceApprovalStore.handleServerSwitched()
+            fleetAdminStore.handleServerSwitched()
+        case .dismissed:
+            deviceApprovalStore.clearAll()
+            fleetAdminStore.clearAll()
+        }
+        biometricError = nil
+        step1RestartHost = nil
+        step2RestartHost = nil
+    }
+
     private func refreshCurrent() async {
-        guard let profile else { return }
+        guard appState.isAuthenticated, let profile else { return }
         switch selectedSection {
         case .hosts:
-            await fleetAdminStore.refreshHosts(profile: profile)
+            await fleetAdminStore.refreshHosts(profile: profile, preferredHostID: fleetAdminStore.selectedHostID)
         case .clis:
             if fleetAdminStore.hosts.isEmpty {
-                await fleetAdminStore.refreshHosts(profile: profile)
+                await fleetAdminStore.refreshHosts(profile: profile, preferredHostID: fleetAdminStore.selectedHostID)
             }
-            await fleetAdminStore.refreshAgentCLIs(profile: profile, hostID: fleetAdminStore.selectedHostID)
+            if !NativeFleetAdminStore.requiresHostSelection(for: profile, hostID: fleetAdminStore.selectedHostID) {
+                await fleetAdminStore.refreshAgentCLIs(profile: profile, hostID: fleetAdminStore.selectedHostID)
+            }
         case .providers:
             if fleetAdminStore.hosts.isEmpty {
-                await fleetAdminStore.refreshHosts(profile: profile)
+                await fleetAdminStore.refreshHosts(profile: profile, preferredHostID: fleetAdminStore.selectedHostID)
             }
-            await fleetAdminStore.refreshProvidersAndMCP(profile: profile, hostID: fleetAdminStore.selectedHostID)
+            if !NativeFleetAdminStore.requiresHostSelection(for: profile, hostID: fleetAdminStore.selectedHostID) {
+                await fleetAdminStore.refreshProvidersAndMCP(profile: profile, hostID: fleetAdminStore.selectedHostID)
+            }
         case .deviceApproval:
             await deviceApprovalStore.loadActiveSessions(profile: profile)
         }
+    }
+
+    // MARK: - Target Host Picker & Label (CLIs & Providers Tabs)
+
+    private var targetHostHeader: some View {
+        HStack(spacing: 8) {
+            let colorTag = HostColorTagResolver.resolveTag(
+                for: profile,
+                hostID: fleetAdminStore.selectedHostID
+            )
+            if let colorTag {
+                let rgb = colorTag.rgbUnit
+                Circle()
+                    .fill(Color(red: rgb.red, green: rgb.green, blue: rgb.blue))
+                    .frame(width: 8, height: 8)
+            } else {
+                Image(systemName: "server.rack")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if profile?.kind == .hub {
+                Text("Target Host:")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                if enabledHubHosts.isEmpty {
+                    Text(fleetAdminStore.isLoadingHosts ? "Loading hosts…" : "No enabled Hub hosts")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Picker(
+                        "Target Host",
+                        selection: Binding<String>(
+                            get: { fleetAdminStore.selectedHostID ?? "" },
+                            set: { newHostID in
+                                guard !newHostID.isEmpty, newHostID != fleetAdminStore.selectedHostID else { return }
+                                fleetAdminStore.selectHost(id: newHostID)
+                                Task {
+                                    guard appState.isAuthenticated else { return }
+                                    if selectedSection == .clis {
+                                        await fleetAdminStore.refreshAgentCLIs(profile: profile, hostID: newHostID)
+                                    } else if selectedSection == .providers {
+                                        await fleetAdminStore.refreshProvidersAndMCP(profile: profile, hostID: newHostID)
+                                    }
+                                }
+                            }
+                        )
+                    ) {
+                        if fleetAdminStore.selectedHostID == nil {
+                            Text("Select a host…").tag("")
+                        }
+                        ForEach(enabledHubHosts) { host in
+                            if let hubID = host.hubHostID {
+                                Text(host.online ? host.label : "\(host.label) (Offline)")
+                                    .tag(hubID)
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 220)
+                }
+
+                Spacer()
+
+                if let hostID = fleetAdminStore.selectedHostID {
+                    Text("Acting on: \(targetHostDisplayName) (\(hostID))")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            } else {
+                Text("Target Host: \(targetHostDisplayName)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: - Hosts
@@ -194,6 +342,20 @@ public struct MacFleetAdminView: View {
         if let notice = fleetAdminStore.noticeMessage {
             Text(notice).font(.caption).foregroundStyle(.green)
         }
+        if case .restarting(let label) = fleetAdminStore.restartPhase {
+            Text("Draining and restarting \(label). Waiting for live /health restart confirmation…")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        } else if case .backOnline(let label, let version) = fleetAdminStore.restartPhase {
+            Text("\(label) restarted and is back online (v\(version)).")
+                .font(.caption)
+                .foregroundStyle(.green)
+        } else if case .timedOut(let label) = fleetAdminStore.restartPhase {
+            Text("\(label) did not confirm restart via /health in time. Check supervisor restart policy.")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+
         ForEach(fleetAdminStore.hosts) { host in
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -222,6 +384,13 @@ public struct MacFleetAdminView: View {
                             .foregroundStyle(drain.isBlocked ? .orange : .green)
                     }
                     Spacer()
+                    if host.hubHostID != nil && host.enabled {
+                        Button("Inspect") {
+                            fleetAdminStore.selectHost(id: host.hubHostID)
+                            selectedSection = .clis
+                        }
+                        .controlSize(.small)
+                    }
                     if host.online && host.enabled {
                         Button("Drain & Restart…") {
                             pendingForceRestart = host.drainState?.isBlocked == true
@@ -241,42 +410,88 @@ public struct MacFleetAdminView: View {
 
     @ViewBuilder
     private var clisContent: some View {
+        targetHostHeader
+
         if let err = fleetAdminStore.errorMessage {
             Text(err).font(.caption).foregroundStyle(.red)
         }
-        ForEach(fleetAdminStore.cliStatuses) { cli in
+
+        if NativeFleetAdminStore.requiresHostSelection(for: profile, hostID: fleetAdminStore.selectedHostID) {
+            Text("Select a Hub host above to inspect and update its closed-enum agent CLIs.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(cli.displayName) (\(cli.id.rawValue))")
-                        .font(.subheadline.weight(.medium))
-                    Text("Installed: \(cli.installedVersion ?? (cli.available ? "present" : "none")) · Latest: \(cli.latestVersion ?? "—") · \(cli.setupState.displayLabel)")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                Text("Closed-enum CLIs on \(targetHostDisplayName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Button(cli.primaryAction.displayLabel) {
-                    fleetAdminStore.startAgentCLIInstallOrUpdate(
-                        profile: profile,
-                        hostID: fleetAdminStore.selectedHostID,
-                        cliID: cli.id,
-                        action: cli.primaryAction
-                    )
+                Button("Check Updates") {
+                    Task {
+                        await fleetAdminStore.refreshAgentCLIs(
+                            profile: profile,
+                            hostID: fleetAdminStore.selectedHostID,
+                            probeRemote: true
+                        )
+                    }
                 }
                 .controlSize(.small)
-                .disabled(!cli.isInstallSupported || fleetAdminStore.activeInstallJob?.isRunning == true)
+                .disabled(
+                    fleetAdminStore.isRefreshingCLIs
+                        || fleetAdminStore.isLoadingCLIs
+                        || fleetAdminStore.activeInstallJob?.isRunning == true
+                )
             }
-            .padding(8)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
-        }
-        if let job = fleetAdminStore.activeInstallJob {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("\(job.action.displayLabel) \(job.cliID.defaultDisplayName): \(job.isRunning ? "Running…" : (job.finishedOK == true ? "Done" : "Failed"))")
-                    .font(.caption.weight(.semibold))
-                if let last = job.logLines.last {
-                    Text(last).font(.caption2.monospaced()).foregroundStyle(.secondary)
+
+            if fleetAdminStore.isLoadingCLIs && fleetAdminStore.cliStatuses.isEmpty {
+                ProgressView("Loading agent CLIs for \(targetHostDisplayName)…")
+                    .controlSize(.small)
+            }
+
+            ForEach(fleetAdminStore.cliStatuses) { cli in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(cli.displayName) (\(cli.id.rawValue))")
+                            .font(.subheadline.weight(.medium))
+                        Text("Installed: \(cli.installedVersion ?? (cli.available ? "present" : "none")) · Latest: \(cli.latestVersion ?? "—") · \(cli.setupState.displayLabel)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(cli.primaryAction.displayLabel) {
+                        fleetAdminStore.startAgentCLIInstallOrUpdate(
+                            profile: profile,
+                            hostID: fleetAdminStore.selectedHostID,
+                            cliID: cli.id,
+                            action: cli.primaryAction
+                        )
+                    }
+                    .controlSize(.small)
+                    .disabled(
+                        !cli.isInstallSupported
+                            || fleetAdminStore.isLoadingCLIs
+                            || fleetAdminStore.activeInstallJob?.isRunning == true
+                    )
                 }
+                .padding(8)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
             }
-            .padding(8)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+
+            if let job = fleetAdminStore.activeInstallJob {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(
+                        "\(job.action.displayLabel) \(job.cliID.defaultDisplayName) on \(job.hostLabel ?? targetHostDisplayName): \(job.isRunning ? "Running…" : (job.finishedOK == true ? "Done" : "Failed"))"
+                    )
+                    .font(.caption.weight(.semibold))
+                    if let err = job.errorMessage, !err.isEmpty {
+                        Text(err).font(.caption2).foregroundStyle(.red)
+                    }
+                    if let last = job.logLines.last {
+                        Text(last).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(8)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+            }
         }
     }
 
@@ -284,11 +499,24 @@ public struct MacFleetAdminView: View {
 
     @ViewBuilder
     private var providersContent: some View {
-        Text("Zero-secret read-only view. API keys, bearer tokens, and webhook secrets are never displayed, cached, or logged.")
+        targetHostHeader
+
+        if let err = fleetAdminStore.errorMessage {
+            Text(err).font(.caption).foregroundStyle(.red)
+        }
+
+        Text("Zero-secret read-only view for \(targetHostDisplayName). API keys, bearer tokens, and webhook secrets are never displayed, cached, or logged.")
             .font(.caption)
             .foregroundStyle(.secondary)
 
-        if let snap = fleetAdminStore.providersHealth {
+        if NativeFleetAdminStore.requiresHostSelection(for: profile, hostID: fleetAdminStore.selectedHostID) {
+            Text("Select a Hub host above to inspect its LLM providers, default models, and outbound MCP servers.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if fleetAdminStore.isLoadingProviders && fleetAdminStore.providersHealth == nil {
+            ProgressView("Loading providers and MCP health for \(targetHostDisplayName)…")
+                .controlSize(.small)
+        } else if let snap = fleetAdminStore.providersHealth {
             if !snap.mcpServers.isEmpty {
                 Text("Outbound MCP Servers").font(.caption.weight(.semibold))
                 ForEach(snap.mcpServers) { mcp in
@@ -328,6 +556,30 @@ public struct MacFleetAdminView: View {
                         Text(c.name).font(.subheadline.weight(.medium))
                         Text("Default: \(c.defaultModel) · \(c.models.count) models · API key hidden")
                             .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+
+            if !snap.agentDefaultModels.isEmpty || !snap.models.isEmpty {
+                Text("Default Models").font(.caption.weight(.semibold))
+                ForEach(snap.agentDefaultModels) { agent in
+                    HStack {
+                        Text(agent.displayName).font(.caption.weight(.medium))
+                        Spacer()
+                        Text(agent.defaultModel ?? "CLI default")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                }
+                ForEach(snap.models) { model in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.label).font(.caption.weight(.medium))
+                        Text(model.modelId).font(.caption2.monospaced()).foregroundStyle(.secondary)
                     }
                     .padding(6)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -402,6 +654,7 @@ public struct MacFleetAdminView: View {
         _ decision: DeviceApprovalDecision,
         pending: DeviceAuthPendingRequestDTO
     ) async {
+        guard appState.isAuthenticated else { return }
         let context = LAContext()
         var err: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
@@ -416,7 +669,7 @@ public struct MacFleetAdminView: View {
             : "Deny PocketAgent sign-in for \(pending.deviceLabel) (\(pending.userCode))."
         do {
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-            guard ok else { return }
+            guard ok, appState.isAuthenticated else { return }
             if decision == .approve {
                 _ = await deviceApprovalStore.approvePending(
                     profile: profile,

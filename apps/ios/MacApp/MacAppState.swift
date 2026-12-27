@@ -166,6 +166,12 @@ public final class MacAppState: ObservableObject {
     @Published public private(set) var lastFlushMessage: String?
     @Published public private(set) var hotkeyConfiguration: MacHotkeyConfiguration
     @Published public private(set) var hotkeyErrorMessage: String?
+    /// Tracks current session authentication state so view-owned admin stores
+    /// (`MacFleetAdminView`) wipe immediately on logout and refuse stale reads.
+    @Published public private(set) var isAuthenticated: Bool = true
+    /// Monotonic counter incremented on every logout or destructive server removal
+    /// so view-owned stores wipe strictly in memory without waiting for view dismissal.
+    @Published public private(set) var authLogoutSequence: UInt64 = 0
 
     /// Strictly in-memory Command Palette index (wiped immediately on logout, server switch, or delete).
     @Published public private(set) var commandPaletteState = CommandPaletteIndexState(isLocked: false)
@@ -323,6 +329,9 @@ public final class MacAppState: ObservableObject {
         summarySnapshot = outcome.snapshot
 
         if outcome.snapshot.reachability == .online || outcome.snapshot.reachability == .degraded {
+            if !isAuthenticated {
+                isAuthenticated = true
+            }
             async let hostsTask: [MacMenuBarHostRow] = fetchHubHostRows(for: profile)
             async let inboxTask: Void = attentionInboxStore.refresh(for: profile)
             let fetchedHosts = await hostsTask
@@ -333,6 +342,10 @@ public final class MacAppState: ObservableObject {
             hubHosts = fetchedHosts
             await flushOfflineCaptures(for: profile)
         } else if outcome.snapshot.reachability == .unauthenticated {
+            if isAuthenticated {
+                isAuthenticated = false
+                authLogoutSequence &+= 1
+            }
             hubHosts = []
             attentionInboxStore.setAuthenticated(false)
         }
@@ -435,8 +448,18 @@ public final class MacAppState: ObservableObject {
     }
 
     public func handleAuthenticationChanged(_ authenticated: Bool, for profile: ServerProfile?) {
+        let affectsActiveProfile = (profile == nil) || (profile?.id == serverStore.activeProfileID)
+        if !authenticated {
+            if affectsActiveProfile {
+                isAuthenticated = false
+            }
+            authLogoutSequence &+= 1
+        }
         guard let profile else { return }
         if authenticated {
+            if affectsActiveProfile {
+                isAuthenticated = true
+            }
             commandPaletteState.handleLogin(serverID: profile.id.uuidString)
             Task { @MainActor [weak self] in
                 await self?.syncSessionCookie(for: profile)
@@ -460,6 +483,7 @@ public final class MacAppState: ObservableObject {
         guard serverStore.select(id: id) else { return }
         if let previousID, previousID != id {
             refreshGeneration &+= 1
+            isAuthenticated = true
             commandPaletteState.handleServerSwitched(fromServerID: previousID.uuidString)
             attentionInboxStore.handleServerSwitched()
             hubHosts = []
@@ -474,6 +498,7 @@ public final class MacAppState: ObservableObject {
     public func deleteServer(id: UUID) {
         guard let profile = serverStore.profile(id: id) else { return }
         refreshGeneration &+= 1
+        authLogoutSequence &+= 1
         if let origin = profile.origin {
             keychain.delete(for: origin)
         }
