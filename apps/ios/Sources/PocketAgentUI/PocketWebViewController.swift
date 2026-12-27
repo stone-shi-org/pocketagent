@@ -792,6 +792,8 @@ public final class PocketWebViewController: UIViewController {
             navigateBackSafely()
         case .newWindow:
             onRequestNewWindow?()
+        case .toggleWorkspaceInspector:
+            break
         case .openServerSwitcher:
             onOpenServerSwitcher?()
         case .lockApp:

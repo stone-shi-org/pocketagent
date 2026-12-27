@@ -83,6 +83,23 @@ public struct RootShellView: View {
     @StateObject private var docWorkspacesStore = NativeDocWorkspacesStore(
         service: NativeDocWorkspacesClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var workspaceInspectorStore = WorkspaceInspectorStore()
+    @StateObject private var inspectorDiffStore = NativeDiffViewerStore(
+        service: SessionDiffAPIClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var inspectorFileBrowserStore = NativeFileBrowserStore(
+        service: NativeFileBrowserClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var pairedTerminalStore = NativeTerminalStore(
+        service: NativeTerminalClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var worktreeManagerStore = NativeWorktreeManagerStore(
+        service: NativeWorktreeClient(cookieProvider: ZeroLoadSessionCookieProvider()),
+        launcherService: NativeSessionLauncherClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    private let workspaceLauncherService = NativeSessionLauncherClient(
+        cookieProvider: ZeroLoadSessionCookieProvider()
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -141,6 +158,12 @@ public struct RootShellView: View {
         let hostID: String?
     }
 
+    private struct WorktreeManagerRequest: Identifiable, Equatable {
+        let id = UUID()
+        let hostID: String?
+        let focusedProjectCwd: String?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -162,6 +185,7 @@ public struct RootShellView: View {
         case deviceApproval
         case fleetAdmin(FleetAdminRequest)
         case importTriage(ImportTriageRequest)
+        case worktreeManager(WorktreeManagerRequest)
     }
 
     @State private var showingSwitcher = false
@@ -188,6 +212,7 @@ public struct RootShellView: View {
     @State private var showingDeviceApproval = false
     @State private var activeFleetAdminRequest: FleetAdminRequest?
     @State private var activeImportTriageRequest: ImportTriageRequest?
+    @State private var activeWorktreeManagerRequest: WorktreeManagerRequest?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -541,6 +566,24 @@ public struct RootShellView: View {
         )
     }
 
+    private var worktreeManagerBinding: Binding<WorktreeManagerRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked)
+                    ? activeWorktreeManagerRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeWorktreeManagerRequest = nil
+                    worktreeManagerStore.clearAll()
+                } else {
+                    activeWorktreeManagerRequest = newValue
+                }
+            }
+        )
+    }
+
     private var showReturnToNativeHomeBar: Bool {
         !isShowingNativeFastPath
             && !appLock.isLocked
@@ -678,8 +721,14 @@ public struct RootShellView: View {
                                             showingDeviceApproval = false
                                             activeFleetAdminRequest = nil
                                             activeImportTriageRequest = nil
+                                            activeWorktreeManagerRequest = nil
                                             diffViewerStore.clearAll()
+                                            inspectorDiffStore.clearAll()
                                             fileBrowserStore.clearAll()
+                                            inspectorFileBrowserStore.clearAll()
+                                            pairedTerminalStore.disconnectAndWipe()
+                                            workspaceInspectorStore.clearTransientState()
+                                            worktreeManagerStore.clearAll()
                                             ciLogStore.clearAll()
                                             opsConsoleStore.clearAll()
                                             sessionLauncherStore.clearAll()
@@ -832,10 +881,15 @@ public struct RootShellView: View {
                             annotationsStore: annotationsStore,
                             docWorkspacesStore: docWorkspacesStore,
                             terminalStore: nativeTerminalStore,
+                            pairedTerminalStore: pairedTerminalStore,
+                            inspectorStore: workspaceInspectorStore,
+                            inspectorDiffStore: inspectorDiffStore,
+                            inspectorFileBrowserStore: inspectorFileBrowserStore,
                             missionControlStore: missionControlStore,
                             usageStore: usageStore,
                             macroStore: terminalMacroStore,
                             profile: activeProfile,
+                            launcherService: workspaceLauncherService,
                             isMultiWindowSupported: isMultiWindowSupported,
                             onOpenWebRoute: { hashRoute, reason in
                                 handoffFromFastPathToWebView(
@@ -852,6 +906,12 @@ public struct RootShellView: View {
                             },
                             onOpenFileBrowser: { request in
                                 openFileBrowserIfUnlocked(request)
+                            },
+                            onAskAgentFromInspector: { payload in
+                                handleDiffAskAgent(payload)
+                            },
+                            onOpenWorktreeManager: { hostID, cwd in
+                                openWorktreeManagerIfUnlocked(hostID: hostID, focusedProjectCwd: cwd)
                             },
                             onOpenOpsConsole: { tab, hostID in
                                 openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
@@ -1559,6 +1619,9 @@ public struct RootShellView: View {
                             profile: profile
                         )
                     },
+                    onOpenWorktreeManager: { hostID, cwd in
+                        openWorktreeManagerIfUnlocked(hostID: hostID, focusedProjectCwd: cwd)
+                    },
                     onDismiss: {
                         activeNewSessionRequest = nil
                         sessionLauncherStore.clearAll()
@@ -1688,6 +1751,42 @@ public struct RootShellView: View {
                     }
                 )
         )
+        .sheet(item: worktreeManagerBinding, onDismiss: {
+            worktreeManagerStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { wtReq in
+            if let profile = activeProfile {
+                NativeWorktreeManagerView(
+                    store: worktreeManagerStore,
+                    appLock: appLock,
+                    profile: profile,
+                    hostID: wtReq.hostID,
+                    focusedProjectCwd: wtReq.focusedProjectCwd,
+                    availableAgents: sessionLauncherStore.agents,
+                    onOpenSession: { target in
+                        activeWorktreeManagerRequest = nil
+                        fastPathRouter.selectNativeTarget(target)
+                    },
+                    onCreatedAndLaunched: { result in
+                        activeWorktreeManagerRequest = nil
+                        handleSessionLaunchCreated(result, profile: profile)
+                    },
+                    onLaunchNewSessionInWorktree: { cwd, hostID in
+                        openNewSessionLauncherIfUnlocked(
+                            kind: .codingSession,
+                            hostID: hostID,
+                            prefillCwd: cwd
+                        )
+                    },
+                    onDismiss: {
+                        activeWorktreeManagerRequest = nil
+                        worktreeManagerStore.clearAll()
+                    }
+                )
+                .modifier(DiffViewerSheetSizingModifier())
+                .presentationDragIndicator(.visible)
+            }
+        }
         .onChange(of: appLock.isLocked) { _, newLocked in
             chromeStore.setLocked(newLocked)
             attentionInboxStore.setLocked(newLocked)
@@ -1709,6 +1808,10 @@ public struct RootShellView: View {
             annotationsStore.setLocked(newLocked)
             importTriageStore.setLocked(newLocked)
             docWorkspacesStore.setLocked(newLocked)
+            workspaceInspectorStore.setLocked(newLocked)
+            worktreeManagerStore.setLocked(newLocked)
+            pairedTerminalStore.setLocked(newLocked)
+            inspectorFileBrowserStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1723,6 +1826,11 @@ public struct RootShellView: View {
             if newLocked {
                 toastPresenter.dismiss()
                 diffViewerStore.clearAll()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.disconnectAndWipe()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
                 SharedContainerCoordinator.shared.markWidgetLocked(for: activeProfile)
@@ -1783,6 +1891,11 @@ public struct RootShellView: View {
                 annotationsStore.clearAll()
                 importTriageStore.clearAll()
                 docWorkspacesStore.clearAll()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.disconnectAndWipe()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
                 nativeTerminalStore.disconnectAndWipe()
                 sessionLauncherStore.clearAll()
                 missionControlStore.clearAll()
@@ -1832,6 +1945,11 @@ public struct RootShellView: View {
                 annotationsStore.handleServerSwitched()
                 importTriageStore.handleServerSwitched()
                 docWorkspacesStore.handleServerSwitched()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.handleServerSwitched()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1888,6 +2006,11 @@ public struct RootShellView: View {
                 annotationsStore.handleServerDeleted()
                 importTriageStore.handleServerDeleted()
                 docWorkspacesStore.handleServerDeleted()
+                inspectorDiffStore.clearAll()
+                inspectorFileBrowserStore.clearAll()
+                pairedTerminalStore.handleServerDeleted()
+                workspaceInspectorStore.clearTransientState()
+                worktreeManagerStore.clearAll()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -2023,6 +2146,10 @@ public struct RootShellView: View {
             annotationsStore.setLocked(appLock.isLocked)
             importTriageStore.setLocked(appLock.isLocked)
             docWorkspacesStore.setLocked(appLock.isLocked)
+            workspaceInspectorStore.setLocked(appLock.isLocked)
+            worktreeManagerStore.setLocked(appLock.isLocked)
+            pairedTerminalStore.setLocked(appLock.isLocked)
+            inspectorFileBrowserStore.setLocked(appLock.isLocked)
             noteEditorStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
@@ -2419,6 +2546,7 @@ public struct RootShellView: View {
             || showingDeviceApproval
             || activeFleetAdminRequest != nil
             || activeImportTriageRequest != nil
+            || activeWorktreeManagerRequest != nil
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -2452,8 +2580,11 @@ public struct RootShellView: View {
         showingDeviceApproval = false
         activeFleetAdminRequest = nil
         activeImportTriageRequest = nil
+        activeWorktreeManagerRequest = nil
         diffViewerStore.clearAll()
+        inspectorDiffStore.clearAll()
         fileBrowserStore.clearAll()
+        inspectorFileBrowserStore.clearAll()
         ciLogStore.clearAll()
         opsConsoleStore.clearAll()
         studyDeckStore.clearAll()
@@ -2461,6 +2592,7 @@ public struct RootShellView: View {
         deviceApprovalStore.clearAll()
         fleetAdminStore.clearAll()
         importTriageStore.clearAll()
+        worktreeManagerStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -2523,6 +2655,8 @@ public struct RootShellView: View {
         case .fleetAdmin(let req) where activeFleetAdminRequest?.tab == req.tab && activeFleetAdminRequest?.hostID == req.hostID:
             return
         case .importTriage(let req) where activeImportTriageRequest?.vaultID == req.vaultID && activeImportTriageRequest?.hostID == req.hostID:
+            return
+        case .worktreeManager(let req) where activeWorktreeManagerRequest?.hostID == req.hostID && activeWorktreeManagerRequest?.focusedProjectCwd == req.focusedProjectCwd:
             return
         default:
             break
@@ -2632,6 +2766,10 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             activeImportTriageRequest = req
+        case .worktreeManager(let req):
+            guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeWorktreeManagerRequest = req
         }
     }
 
@@ -2707,6 +2845,18 @@ public struct RootShellView: View {
             kind: kind,
             hostID: hostID,
             prefillCwd: prefillCwd
+        )))
+    }
+
+    private func openWorktreeManagerIfUnlocked(
+        hostID: String?,
+        focusedProjectCwd: String?
+    ) {
+        guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.worktreeManager(WorktreeManagerRequest(
+            hostID: hostID,
+            focusedProjectCwd: focusedProjectCwd
         )))
     }
 
@@ -3244,6 +3394,11 @@ public struct RootShellView: View {
             guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
                   let profile = activeProfile else { return }
             openNewWindow(for: profile)
+        case .toggleWorkspaceInspector:
+            guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked),
+                  isShowingNativeFastPath,
+                  fastPathRouter.selectedTarget != nil else { return }
+            workspaceInspectorStore.toggleInspector(isLocked: appLock.isLocked)
         case .lockApp:
             appLock.lockIfEnabled()
         case .forwardToWeb(let payload):

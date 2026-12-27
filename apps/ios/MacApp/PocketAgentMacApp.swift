@@ -161,6 +161,17 @@ struct MacMenuCommands: Commands {
                 let route = appState.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
                 appState.openRouteInWindow(route, preferNewWindow: false)
             }
+
+            Divider()
+
+            Button("Toggle Inspector") {
+                NotificationCenter.default.post(name: .pocketAgentMacToggleInspectorActiveWindow, object: nil)
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+
+            Button("Git Worktrees…") {
+                NotificationCenter.default.post(name: .pocketAgentMacOpenWorktreesActiveWindow, object: nil)
+            }
         }
     }
 }

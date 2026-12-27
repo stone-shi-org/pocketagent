@@ -35,10 +35,10 @@ final class HardwareKeyRouterTests: XCTestCase {
             "Back",
         ])
 
-        // Verify required Window shortcut (iPad only): ⌘N
+        // Verify required Window shortcuts (iPad only): ⌘N, ⌥⌘I
         let windowPad = HardwareKeyCatalog.specs(in: .window, isPad: true, isLocked: false)
-        XCTAssertEqual(windowPad.map(\.id), ["cmd-n"])
-        XCTAssertEqual(windowPad.first?.discoverabilityTitle, "New Window")
+        XCTAssertEqual(windowPad.map(\.id), ["cmd-n", "cmd-opt-i"])
+        XCTAssertEqual(windowPad.map(\.discoverabilityTitle), ["New Window", "Toggle Inspector"])
         XCTAssertTrue(HardwareKeyCatalog.specs(in: .window, isPad: false, isLocked: false).isEmpty)
 
         // Verify required Session / Terminal shortcuts: Esc, Ctrl+C/D/Z/L/R
@@ -111,10 +111,11 @@ final class HardwareKeyRouterTests: XCTestCase {
         XCTAssertEqual(HardwareKeyCatalog.cmdKFallbackWebPayload.key, "k")
         XCTAssertTrue(HardwareKeyCatalog.cmdKFallbackWebPayload.metaKey)
 
-        // iPhone omits iPad-only New Window (⌘N).
+        // iPhone omits iPad-only Window commands (⌘N, ⌥⌘I).
         let phoneCommands = router.keyCommands(action: dummySelector, isPad: false, isLocked: false)
         XCTAssertFalse(phoneCommands.contains { ($0.propertyList as? String) == "cmd-n" })
-        XCTAssertEqual(phoneCommands.count, HardwareKeyCatalog.allSpecs.count - 1)
+        XCTAssertFalse(phoneCommands.contains { ($0.propertyList as? String) == "cmd-opt-i" })
+        XCTAssertEqual(phoneCommands.count, HardwareKeyCatalog.allSpecs.count - 2)
 
         // Grouped UIMenus expose PocketAgent, Navigation, Session, and Window cleanly.
         let menus = router.menus(

@@ -1,0 +1,489 @@
+import Combine
+import Foundation
+
+// MARK: - Docked Side-by-Side Inspector Split Pane (PA-401, Foundation-only)
+
+/// Tabs hosted inside the docked right-hand inspector pane (or compact sheet)
+/// alongside `NativeChatView` and `NativeTerminalView`.
+public enum WorkspaceInspectorTab: String, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+    case diff
+    case code
+    case terminal
+    case artifacts
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .diff: return "Diff"
+        case .code: return "Files"
+        case .terminal: return "Terminal"
+        case .artifacts: return "Artifacts"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .diff: return "doc.text.magnifyingglass"
+        case .code: return "folder"
+        case .terminal: return "terminal"
+        case .artifacts: return "doc.richtext"
+        }
+    }
+}
+
+/// Device form-factor bucket used strictly for non-secret UI layout preferences
+/// (last inspector tab and split ratio).
+public enum WorkspaceDeviceClass: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case iphone
+    case ipadPortrait
+    case ipadLandscape
+    case mac
+
+    public static func resolve(
+        isPad: Bool,
+        isMac: Bool,
+        containerWidth: Double,
+        containerHeight: Double
+    ) -> WorkspaceDeviceClass {
+        if isMac {
+            return .mac
+        }
+        guard isPad else {
+            return .iphone
+        }
+        if containerWidth > containerHeight {
+            return .ipadLandscape
+        }
+        return .ipadPortrait
+    }
+}
+
+/// Adaptive presentation mode for the inspector pane.
+public enum WorkspaceSplitPresentationMode: String, Equatable, Hashable, Sendable {
+    /// Resizable side-by-side split pane (regular-width iPad landscape/portrait wide & macOS).
+    case dockedSideBySide
+    /// Clean modal sheet presentation (compact iPhone & narrow iPad Split View / Slide Over).
+    case sheet
+}
+
+/// Resolved pixel widths for the primary pane, draggable divider, and docked inspector pane.
+public struct WorkspaceSplitPaneWidths: Equatable, Sendable {
+    public let primaryWidth: Double
+    public let dividerWidth: Double
+    public let inspectorWidth: Double
+
+    public init(primaryWidth: Double, dividerWidth: Double, inspectorWidth: Double) {
+        self.primaryWidth = primaryWidth
+        self.dividerWidth = dividerWidth
+        self.inspectorWidth = inspectorWidth
+    }
+
+    public var totalWidth: Double {
+        primaryWidth + dividerWidth + inspectorWidth
+    }
+}
+
+/// Pure, Foundation-only layout & clamping rules for `NativeWorkspaceSplitView` (PA-401).
+public enum WorkspaceSplitLayoutCalculator {
+    public static let defaultPrimaryRatio: Double = 0.54
+    public static let minPrimaryRatio: Double = 0.35
+    public static let maxPrimaryRatio: Double = 0.72
+    public static let defaultDividerWidth: Double = 10
+    /// Minimum width for the primary (Chat / Terminal) pane when docked.
+    public static let minPrimaryPaneWidth: Double = 280
+    /// Minimum width for the inspector (Diff / Files / Terminal / Artifacts) pane when docked.
+    public static let minInspectorPaneWidth: Double = 260
+    /// Minimum container width required to show a comfortable side-by-side split without
+    /// chrome overlap (`minPrimaryPaneWidth + defaultDividerWidth + minInspectorPaneWidth + margin`).
+    public static let minDockedContainerWidth: Double = 600
+
+    /// Clamps a primary-pane ratio into `[minPrimaryRatio, maxPrimaryRatio]`, falling back
+    /// to `defaultPrimaryRatio` on `NaN` or non-finite inputs.
+    public static func clampRatio(_ ratio: Double) -> Double {
+        guard ratio.isFinite else { return defaultPrimaryRatio }
+        return min(max(ratio, minPrimaryRatio), maxPrimaryRatio)
+    }
+
+    /// Determines whether the inspector should render docked side-by-side or collapse to a sheet.
+    ///
+    /// - Compact size class (iPhone, iPad narrow 1/3 Split View / Slide Over) ALWAYS collapses to `.sheet`.
+    /// - Regular-width iPad (landscape & portrait wide) and macOS dock side-by-side whenever
+    ///   `containerWidth >= minDockedContainerWidth`.
+    public static func presentationMode(
+        isRegularWidth: Bool,
+        containerWidth: Double,
+        isMac: Bool = false
+    ) -> WorkspaceSplitPresentationMode {
+        guard containerWidth.isFinite, containerWidth >= minDockedContainerWidth else {
+            return .sheet
+        }
+        if isMac || isRegularWidth {
+            return .dockedSideBySide
+        }
+        return .sheet
+    }
+
+    /// True when the user is on a regular-width iPad whose detail column is currently
+    /// narrowed below `minDockedContainerWidth` (e.g. iPad Portrait with sidebar open),
+    /// signaling that collapsing the outer `NavigationSplitView` sidebar will unlock
+    /// full-width side-by-side docking without overlap.
+    public static func shouldAutoCollapseOuterSidebarForDocking(
+        isPad: Bool,
+        isRegularWidth: Bool,
+        currentDetailWidth: Double
+    ) -> Bool {
+        guard isPad, isRegularWidth, currentDetailWidth.isFinite else { return false }
+        return currentDetailWidth > 0 && currentDetailWidth < minDockedContainerWidth
+    }
+
+    /// Resolves exact primary / divider / inspector widths that sum to `totalWidth` while
+    /// honoring both ratio bounds and minimum pane pixel widths whenever `totalWidth` permits.
+    public static func resolvePaneWidths(
+        totalWidth: Double,
+        primaryRatio: Double,
+        dividerWidth: Double = defaultDividerWidth
+    ) -> WorkspaceSplitPaneWidths {
+        let safeTotal = totalWidth.isFinite ? max(0, totalWidth) : 0
+        let safeDivider = dividerWidth.isFinite ? max(0, min(dividerWidth, safeTotal)) : 0
+        let available = max(0, safeTotal - safeDivider)
+        guard available > 0 else {
+            return WorkspaceSplitPaneWidths(primaryWidth: 0, dividerWidth: safeDivider, inspectorWidth: 0)
+        }
+
+        let clampedRatio = clampRatio(primaryRatio)
+        var primary = (available * clampedRatio).rounded()
+
+        if available >= minPrimaryPaneWidth + minInspectorPaneWidth {
+            primary = min(max(primary, minPrimaryPaneWidth), available - minInspectorPaneWidth)
+        } else {
+            // Container is smaller than both minimums combined; split proportionally without negative widths.
+            primary = min(max(primary, 0), available)
+        }
+
+        let inspector = max(0, available - primary)
+        return WorkspaceSplitPaneWidths(
+            primaryWidth: primary,
+            dividerWidth: safeDivider,
+            inspectorWidth: inspector
+        )
+    }
+
+    /// Computes a newly clamped primary ratio after dragging the split divider horizontally.
+    public static func updatedRatio(
+        startingRatio: Double,
+        dragTranslationX: Double,
+        totalWidth: Double,
+        dividerWidth: Double = defaultDividerWidth
+    ) -> Double {
+        let base = clampRatio(startingRatio)
+        guard dragTranslationX.isFinite, totalWidth.isFinite else { return base }
+        let safeDivider = dividerWidth.isFinite ? max(0, dividerWidth) : 0
+        let available = totalWidth - safeDivider
+        guard available > 0 else { return base }
+
+        let currentPrimary = available * base
+        var nextPrimary = currentPrimary + dragTranslationX
+        if available >= minPrimaryPaneWidth + minInspectorPaneWidth {
+            nextPrimary = min(max(nextPrimary, minPrimaryPaneWidth), available - minInspectorPaneWidth)
+        }
+        return clampRatio(nextPrimary / available)
+    }
+
+    /// Returns the ordered inspector tabs supported for a given primary view context.
+    public static func availableTabs(
+        hasGitDiff: Bool,
+        hasWorkspaceFiles: Bool,
+        hasPairedTerminalCwd: Bool,
+        hasArtifacts: Bool
+    ) -> [WorkspaceInspectorTab] {
+        var tabs: [WorkspaceInspectorTab] = []
+        if hasGitDiff { tabs.append(.diff) }
+        if hasWorkspaceFiles { tabs.append(.code) }
+        if hasPairedTerminalCwd { tabs.append(.terminal) }
+        if hasArtifacts { tabs.append(.artifacts) }
+        if tabs.isEmpty {
+            return [.artifacts]
+        }
+        return tabs
+    }
+
+    /// Resolves a valid active tab from a preferred tab against the current context's available tabs.
+    public static func resolveTab(
+        preferred: WorkspaceInspectorTab,
+        available: [WorkspaceInspectorTab]
+    ) -> WorkspaceInspectorTab {
+        if available.contains(preferred) {
+            return preferred
+        }
+        return available.first ?? .diff
+    }
+}
+
+/// Persists **strictly non-secret UI layout preferences** (last chosen inspector tab
+/// and split ratio per `WorkspaceDeviceClass`) in `UserDefaults`.
+///
+/// Never stores session IDs, host IDs, file paths, branch names, diffs, or prompts.
+public final class WorkspaceSplitPreferencesStore: @unchecked Sendable {
+    public static let keyPrefix = "com.shifamily.pocketagent.workspaceSplit.v1."
+
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    public func tabKey(for deviceClass: WorkspaceDeviceClass) -> String {
+        "\(Self.keyPrefix)tab.\(deviceClass.rawValue)"
+    }
+
+    public func ratioKey(for deviceClass: WorkspaceDeviceClass) -> String {
+        "\(Self.keyPrefix)ratio.\(deviceClass.rawValue)"
+    }
+
+    public func loadTab(for deviceClass: WorkspaceDeviceClass) -> WorkspaceInspectorTab {
+        guard let raw = defaults.string(forKey: tabKey(for: deviceClass)),
+              let parsed = WorkspaceInspectorTab(rawValue: raw) else {
+            return .diff
+        }
+        return parsed
+    }
+
+    public func saveTab(_ tab: WorkspaceInspectorTab, for deviceClass: WorkspaceDeviceClass) {
+        defaults.set(tab.rawValue, forKey: tabKey(for: deviceClass))
+    }
+
+    public func loadPrimaryRatio(for deviceClass: WorkspaceDeviceClass) -> Double {
+        let key = ratioKey(for: deviceClass)
+        guard defaults.object(forKey: key) != nil else {
+            return WorkspaceSplitLayoutCalculator.defaultPrimaryRatio
+        }
+        return WorkspaceSplitLayoutCalculator.clampRatio(defaults.double(forKey: key))
+    }
+
+    public func savePrimaryRatio(_ ratio: Double, for deviceClass: WorkspaceDeviceClass) {
+        let clamped = WorkspaceSplitLayoutCalculator.clampRatio(ratio)
+        defaults.set(clamped, forKey: ratioKey(for: deviceClass))
+    }
+
+    public func resetAllPreferences() {
+        for deviceClass in WorkspaceDeviceClass.allCases {
+            defaults.removeObject(forKey: tabKey(for: deviceClass))
+            defaults.removeObject(forKey: ratioKey(for: deviceClass))
+        }
+    }
+}
+
+/// Strictly in-memory paired PTY terminal binding inside the docked inspector pane.
+public struct WorkspacePairedTerminalBinding: Equatable, Hashable, Sendable {
+    public let sessionID: String
+    public let hostID: String?
+    public let cwd: String
+    public let title: String
+    public let adopted: Bool
+    public let skipPermissionsEnabled: Bool
+
+    public init(
+        sessionID: String,
+        hostID: String?,
+        cwd: String,
+        title: String,
+        adopted: Bool = false,
+        skipPermissionsEnabled: Bool = false
+    ) {
+        self.sessionID = sessionID
+        self.hostID = hostID
+        self.cwd = cwd
+        self.title = title
+        self.adopted = adopted
+        self.skipPermissionsEnabled = skipPermissionsEnabled
+    }
+}
+
+/// `@MainActor` coordinator managing inspector visibility, active tab, clamped split ratio,
+/// turn-completion auto-refresh triggers, and paired PTY terminal attachment.
+///
+/// Privacy & App Lock invariants:
+/// - Persists ONLY non-secret `WorkspaceInspectorTab` and `primaryRatio` per `WorkspaceDeviceClass`.
+/// - All session/terminal bindings, errors, and open states live strictly in memory and are
+///   wiped immediately on App Lock, logout, server switch, or server deletion.
+@MainActor
+public final class WorkspaceInspectorStore: ObservableObject {
+    @Published public private(set) var isInspectorOpen: Bool = false
+    @Published public private(set) var selectedTab: WorkspaceInspectorTab = .diff
+    @Published public private(set) var primaryRatio: Double = WorkspaceSplitLayoutCalculator.defaultPrimaryRatio
+    @Published public private(set) var activeDeviceClass: WorkspaceDeviceClass = .ipadLandscape
+    /// Incremented whenever the adjacent chat finishes a streaming turn so the embedded
+    /// Git Diff inspector automatically refreshes without manual tapping.
+    @Published public private(set) var diffAutoRefreshToken: Int = 0
+    /// Strictly memory-only paired shell attachment for the Terminal inspector tab.
+    @Published public private(set) var pairedTerminal: WorkspacePairedTerminalBinding?
+    @Published public private(set) var isStartingPairedTerminal: Bool = false
+    @Published public private(set) var pairedTerminalError: String?
+
+    private let preferences: WorkspaceSplitPreferencesStore
+    private var isLocked: Bool = false
+
+    public init(preferences: WorkspaceSplitPreferencesStore = WorkspaceSplitPreferencesStore()) {
+        self.preferences = preferences
+        self.selectedTab = preferences.loadTab(for: activeDeviceClass)
+        self.primaryRatio = preferences.loadPrimaryRatio(for: activeDeviceClass)
+    }
+
+    public func updateDeviceClass(_ deviceClass: WorkspaceDeviceClass) {
+        guard deviceClass != activeDeviceClass else { return }
+        activeDeviceClass = deviceClass
+        selectedTab = preferences.loadTab(for: deviceClass)
+        primaryRatio = preferences.loadPrimaryRatio(for: deviceClass)
+    }
+
+    public func setLocked(_ locked: Bool) {
+        isLocked = locked
+        if locked {
+            clearTransientState()
+        }
+    }
+
+    public func toggleInspector(isLocked: Bool? = nil) {
+        let locked = isLocked ?? self.isLocked
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: locked) else {
+            clearTransientState()
+            return
+        }
+        isInspectorOpen.toggle()
+    }
+
+    public func openInspector(tab: WorkspaceInspectorTab? = nil, isLocked: Bool? = nil) {
+        let locked = isLocked ?? self.isLocked
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: locked) else {
+            clearTransientState()
+            return
+        }
+        if let tab {
+            selectTab(tab)
+        }
+        isInspectorOpen = true
+    }
+
+    public func closeInspector() {
+        isInspectorOpen = false
+    }
+
+    public func selectTab(_ tab: WorkspaceInspectorTab) {
+        selectedTab = tab
+        preferences.saveTab(tab, for: activeDeviceClass)
+    }
+
+    public func setPrimaryRatio(_ ratio: Double, persist: Bool = true) {
+        let clamped = WorkspaceSplitLayoutCalculator.clampRatio(ratio)
+        primaryRatio = clamped
+        if persist {
+            preferences.savePrimaryRatio(clamped, for: activeDeviceClass)
+        }
+    }
+
+    /// Called when the adjacent `NativeChatView` completes a turn (`isStreaming`: `true -> false`).
+    /// Triggers a live refresh of the embedded Git Diff pane when the inspector is open.
+    public func notifyAdjacentTurnCompleted(isLocked: Bool? = nil) {
+        let locked = isLocked ?? self.isLocked
+        guard !locked, isInspectorOpen else { return }
+        diffAutoRefreshToken &+= 1
+    }
+
+    public func bindPairedTerminal(_ binding: WorkspacePairedTerminalBinding?) {
+        guard !isLocked else {
+            pairedTerminal = nil
+            pairedTerminalError = nil
+            return
+        }
+        pairedTerminal = binding
+        if binding != nil {
+            pairedTerminalError = nil
+        }
+    }
+
+    public func clearPairedTerminal() {
+        pairedTerminal = nil
+        pairedTerminalError = nil
+        isStartingPairedTerminal = false
+    }
+
+    /// Launches a fresh PTY shell in `cwd` (strictly `skipPermissions: false`) via the
+    /// existing `NativeSessionLauncherService` and binds it to the Terminal inspector tab.
+    public func launchPairedShell(
+        profile: ServerProfile,
+        hostID: String?,
+        cwd: String,
+        launcher: NativeSessionLauncherService
+    ) async {
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked: isLocked) else {
+            clearTransientState()
+            return
+        }
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty else {
+            pairedTerminalError = "Workspace directory is unavailable for this session."
+            return
+        }
+        isStartingPairedTerminal = true
+        pairedTerminalError = nil
+        defer { isStartingPairedTerminal = false }
+
+        let draft = NativeCodingSessionLaunchDraft(
+            hostID: hostID,
+            agent: "shell",
+            cwd: trimmedCwd,
+            transport: .terminal,
+            skipPermissions: false,
+            worktreeMode: .main
+        )
+        let shellOption = NativeLaunchAgentOption(
+            id: "shell",
+            displayName: "Shell",
+            description: "Interactive PTY shell",
+            available: true,
+            transports: [.terminal],
+            defaultTransport: .terminal,
+            supportsSkipPermissions: false,
+            forcesSkipPermissions: false
+        )
+        do {
+            let created = try await launcher.launchCodingSession(
+                profile: profile,
+                draft: draft,
+                agentOption: shellOption
+            )
+            guard !isLocked else {
+                clearTransientState()
+                return
+            }
+            pairedTerminal = WorkspacePairedTerminalBinding(
+                sessionID: created.id,
+                hostID: created.hostID,
+                cwd: created.cwd ?? trimmedCwd,
+                title: created.title,
+                adopted: created.adopted,
+                skipPermissionsEnabled: created.skipPermissionsEnabled
+            )
+            pairedTerminalError = nil
+        } catch {
+            guard !isLocked else {
+                clearTransientState()
+                return
+            }
+            pairedTerminalError = error.localizedDescription
+        }
+    }
+
+    /// Immediately closes the inspector and wipes all session-scoped transient state
+    /// (paired terminal binding, errors, refresh counters) on App Lock, logout,
+    /// server switch, or server deletion. Preserves non-secret UI preferences only.
+    public func clearTransientState() {
+        isInspectorOpen = false
+        pairedTerminal = nil
+        isStartingPairedTerminal = false
+        pairedTerminalError = nil
+        diffAutoRefreshToken = 0
+    }
+}

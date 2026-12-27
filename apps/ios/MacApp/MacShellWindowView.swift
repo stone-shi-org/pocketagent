@@ -874,10 +874,13 @@ public struct MacShellWindowView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var shellWindowID = UUID()
     @StateObject private var bridgeController = MacShellWindowBridgeController()
+    @StateObject private var inspectorStore = WorkspaceInspectorStore()
     @State private var showServerSwitcher = false
+    @State private var showWorktreeManager = false
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var dragStartRatio: Double?
 
     public init(appState: MacAppState, launchRequest: WindowLaunchRequest? = nil) {
         self.appState = appState
@@ -915,31 +918,84 @@ public struct MacShellWindowView: View {
     public var body: some View {
         ZStack(alignment: .top) {
             if let profile = activeProfile, let url = targetURL {
-                MacWebViewRepresentable(
-                    shellWindowID: shellWindowID,
-                    isBreakout: isBreakoutWindow,
-                    profile: profile,
-                    initialURL: url,
-                    appState: appState,
-                    bridgeController: bridgeController,
-                    onOpenNewWindow: { newURL in
-                        let req = WindowLaunchRequest(
-                            profileID: profile.id,
-                            urlString: newURL.absoluteString,
-                            isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                GeometryReader { proxy in
+                    let showDocked = inspectorStore.isInspectorOpen
+                        && WorkspaceSplitLayoutCalculator.presentationMode(
+                            isRegularWidth: true,
+                            containerWidth: Double(proxy.size.width),
+                            isMac: true
+                        ) == .dockedSideBySide
+                    let widths = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+                        totalWidth: Double(proxy.size.width),
+                        primaryRatio: inspectorStore.primaryRatio
+                    )
+                    HStack(spacing: 0) {
+                        MacWebViewRepresentable(
+                            shellWindowID: shellWindowID,
+                            isBreakout: isBreakoutWindow,
+                            profile: profile,
+                            initialURL: url,
+                            appState: appState,
+                            bridgeController: bridgeController,
+                            onOpenNewWindow: { newURL in
+                                let req = WindowLaunchRequest(
+                                    profileID: profile.id,
+                                    urlString: newURL.absoluteString,
+                                    isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                                )
+                                openWindow(id: WindowLaunchRequest.sceneID, value: req)
+                            },
+                            onShowServerSwitcher: {
+                                showServerSwitcher = true
+                            },
+                            onToast: { toast in
+                                showToast(toast)
+                            },
+                            onLoadError: { err in
+                                loadError = err
+                            }
                         )
-                        openWindow(id: WindowLaunchRequest.sceneID, value: req)
-                    },
-                    onShowServerSwitcher: {
-                        showServerSwitcher = true
-                    },
-                    onToast: { toast in
-                        showToast(toast)
-                    },
-                    onLoadError: { err in
-                        loadError = err
+                        .frame(
+                            width: showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width,
+                            height: proxy.size.height
+                        )
+
+                        if showDocked {
+                            Rectangle()
+                                .fill(Color(nsColor: .separatorColor))
+                                .frame(width: CGFloat(widths.dividerWidth), height: proxy.size.height)
+                                .gesture(
+                                    DragGesture(minimumDistance: 2)
+                                        .onChanged { value in
+                                            let start = dragStartRatio ?? inspectorStore.primaryRatio
+                                            if dragStartRatio == nil { dragStartRatio = start }
+                                            let next = WorkspaceSplitLayoutCalculator.updatedRatio(
+                                                startingRatio: start,
+                                                dragTranslationX: Double(value.translation.width),
+                                                totalWidth: Double(proxy.size.width)
+                                            )
+                                            inspectorStore.setPrimaryRatio(next, persist: false)
+                                        }
+                                        .onEnded { value in
+                                            let start = dragStartRatio ?? inspectorStore.primaryRatio
+                                            let finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
+                                                startingRatio: start,
+                                                dragTranslationX: Double(value.translation.width),
+                                                totalWidth: Double(proxy.size.width)
+                                            )
+                                            dragStartRatio = nil
+                                            inspectorStore.setPrimaryRatio(finalRatio, persist: true)
+                                        }
+                                )
+
+                            MacWorktreeManagerView(appState: appState)
+                                .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
+                        }
                     }
-                )
+                    .onAppear {
+                        inspectorStore.updateDeviceClass(.mac)
+                    }
+                }
             } else {
                 MacServerOnboardingView(appState: appState)
             }
@@ -1015,6 +1071,29 @@ public struct MacShellWindowView: View {
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
+        }
+        .sheet(isPresented: $showWorktreeManager) {
+            VStack(spacing: 0) {
+                MacWorktreeManagerView(appState: appState)
+                Divider()
+                HStack {
+                    Spacer()
+                    Button("Done") { showWorktreeManager = false }
+                        .keyboardShortcut(.escape, modifiers: [])
+                }
+                .padding(10)
+            }
+            .frame(width: 520, height: 440)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
+            inspectorStore.toggleInspector(isLocked: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
+            showWorktreeManager = true
+        }
+        .onChange(of: activeProfile?.id) { _, _ in
+            inspectorStore.clearTransientState()
+            showWorktreeManager = false
         }
     }
 

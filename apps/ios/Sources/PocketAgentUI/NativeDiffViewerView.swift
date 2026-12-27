@@ -193,6 +193,9 @@ public struct NativeDiffViewerView: View {
     public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
     public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
+    public let isEmbeddedInInspector: Bool
+    public let lockedTab: DiffViewerTab?
+    public let externalRefreshToken: Int
     public let onDismiss: () -> Void
 
     @State private var activeTab: DiffViewerTab
@@ -214,6 +217,9 @@ public struct NativeDiffViewerView: View {
         onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
         onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
+        isEmbeddedInInspector: Bool = false,
+        lockedTab: DiffViewerTab? = nil,
+        externalRefreshToken: Int = 0,
         onDismiss: @escaping () -> Void
     ) {
         self.diffStore = diffStore
@@ -223,12 +229,19 @@ public struct NativeDiffViewerView: View {
         self.onAskAgent = onAskAgent
         self.onOpenFileBrowser = onOpenFileBrowser
         self.onShareRouteQR = onShareRouteQR
+        self.isEmbeddedInInspector = isEmbeddedInInspector
+        self.lockedTab = lockedTab
+        self.externalRefreshToken = externalRefreshToken
         self.onDismiss = onDismiss
-        _activeTab = State(initialValue: request.initialTab)
+        _activeTab = State(initialValue: lockedTab ?? request.initialTab)
+    }
+
+    private var effectiveActiveTab: DiffViewerTab {
+        lockedTab ?? activeTab
     }
 
     private var canUseSideBySide: Bool {
-        horizontalSizeClass == .regular || UIDevice.current.userInterfaceIdiom == .pad
+        !isEmbeddedInInspector && (horizontalSizeClass == .regular || UIDevice.current.userInterfaceIdiom == .pad)
     }
 
     private var effectiveSideBySide: Bool {
@@ -240,116 +253,75 @@ public struct NativeDiffViewerView: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            Group {
-                if appLock.isLocked {
-                    lockedPlaceholderView
-                } else {
-                    VStack(spacing: 0) {
-                        if request.kind == .session {
-                            tabBarStrip
-                        }
+        Group {
+            if isEmbeddedInInspector {
+                embeddedInspectorBody
+            } else {
+                NavigationStack {
+                    mainDiffContent
+                        .navigationTitle(effectiveActiveTab == .diff ? "Git Diff" : "Artifacts")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                refreshButton
+                            }
 
-                        switch activeTab {
-                        case .diff:
-                            diffTabBody
-                        case .artifacts:
-                            artifactsTabBody
-                        }
-                    }
-                }
-            }
-            .background(PocketTheme.elevated.ignoresSafeArea())
-            .background(
-                DiffViewerPresenterBridge { controller in
-                    presenterViewController = controller
-                }
-                .frame(width: 1, height: 1)
-                .allowsHitTesting(false)
-            )
-            .navigationTitle(activeTab == .diff ? "Git Diff" : "Artifacts")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        guard !appLock.isLocked else { return }
-                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                        Task {
-                            await diffStore.load(
-                                profile: profile,
-                                request: request,
-                                isLocked: appLock.isLocked,
-                                forceRefresh: true
-                            )
-                        }
-                    } label: {
-                        if diffStore.isLoadingDiff || diffStore.isLoadingArtifacts {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(appLock.isLocked || diffStore.isLoadingDiff || diffStore.isLoadingArtifacts)
-                    .pocketPointerEffect(.highlight, in: Circle())
-                    .accessibilityLabel("Refresh diff and artifacts")
-                    .accessibilityIdentifier("diffViewer.refreshButton")
-                }
+                            ToolbarItemGroup(placement: .topBarTrailing) {
+                                if request.kind == .session, let onOpenFileBrowser {
+                                    Button {
+                                        guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked) else { return }
+                                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                        onOpenFileBrowser(FileBrowserOpenRequest(
+                                            source: .session(
+                                                sessionID: request.sessionId,
+                                                hostID: request.hostId,
+                                                title: "Workspace Files",
+                                                cwd: diffStore.cwd.isEmpty ? nil : diffStore.cwd,
+                                                transport: request.transport
+                                            )
+                                        ))
+                                    } label: {
+                                        Image(systemName: "folder")
+                                    }
+                                    .disabled(!AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked))
+                                    .pocketPointerEffect(.highlight, in: Circle())
+                                    .accessibilityLabel("Browse workspace files")
+                                    .accessibilityIdentifier("diffViewer.browseFilesButton")
+                                }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if request.kind == .session, let onOpenFileBrowser {
-                        Button {
-                            guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked) else { return }
-                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                            onOpenFileBrowser(FileBrowserOpenRequest(
-                                source: .session(
-                                    sessionID: request.sessionId,
-                                    hostID: request.hostId,
-                                    title: "Workspace Files",
-                                    cwd: diffStore.cwd.isEmpty ? nil : diffStore.cwd,
-                                    transport: request.transport
-                                )
-                            ))
-                        } label: {
-                            Image(systemName: "folder")
-                        }
-                        .disabled(!AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked))
-                        .pocketPointerEffect(.highlight, in: Circle())
-                        .accessibilityLabel("Browse workspace files")
-                        .accessibilityIdentifier("diffViewer.browseFilesButton")
-                    }
+                                if let onShareRouteQR,
+                                   let profile,
+                                   case .success(let qrPayload) = RouteHandoffQRBuilder.buildForDiff(
+                                       profile: profile,
+                                       request: request
+                                   ) {
+                                    Button {
+                                        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked) else { return }
+                                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                        let badge = HostColorTagResolver.resolveBadge(for: profile, hostID: request.hostId)
+                                        onShareRouteQR(qrPayload, profile.name, badge)
+                                    } label: {
+                                        Image(systemName: "qrcode")
+                                    }
+                                    .disabled(!AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked))
+                                    .pocketPointerEffect(.highlight, in: Circle())
+                                    .accessibilityLabel("Share View as QR")
+                                    .accessibilityIdentifier("diffViewer.shareRouteQRButton")
+                                }
 
-                    if let onShareRouteQR,
-                       let profile,
-                       case .success(let qrPayload) = RouteHandoffQRBuilder.buildForDiff(
-                           profile: profile,
-                           request: request
-                       ) {
-                        Button {
-                            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked) else { return }
-                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                            let badge = HostColorTagResolver.resolveBadge(for: profile, hostID: request.hostId)
-                            onShareRouteQR(qrPayload, profile.name, badge)
-                        } label: {
-                            Image(systemName: "qrcode")
+                                Button("Done") {
+                                    cleanupAndDismiss()
+                                }
+                                .fontWeight(.semibold)
+                                .pocketPointerEffect(.highlight, in: Capsule())
+                                .accessibilityIdentifier("diffViewer.doneButton")
+                            }
                         }
-                        .disabled(!AppLockPolicy.allowsRouteHandoffQR(isLocked: appLock.isLocked))
-                        .pocketPointerEffect(.highlight, in: Circle())
-                        .accessibilityLabel("Share View as QR")
-                        .accessibilityIdentifier("diffViewer.shareRouteQRButton")
-                    }
-
-                    Button("Done") {
-                        cleanupAndDismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .pocketPointerEffect(.highlight, in: Capsule())
-                    .accessibilityIdentifier("diffViewer.doneButton")
                 }
             }
         }
         .preferredColorScheme(.light)
-        .accessibilityIdentifier("diffViewer.sheet")
+        .accessibilityIdentifier(isEmbeddedInInspector ? "diffViewer.embedded" : "diffViewer.sheet")
         .task(id: request.id) {
             guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else {
                 cleanupAndDismiss()
@@ -363,6 +335,19 @@ public struct NativeDiffViewerView: View {
             )
             jumpToInitialPathIfPresent()
         }
+        .onChange(of: externalRefreshToken) { _, newValue in
+            guard newValue > 0, AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else {
+                return
+            }
+            Task {
+                await diffStore.load(
+                    profile: profile,
+                    request: request,
+                    isLocked: appLock.isLocked,
+                    forceRefresh: true
+                )
+            }
+        }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 showingSummarySheet = false
@@ -374,7 +359,9 @@ public struct NativeDiffViewerView: View {
             showingSummarySheet = false
             summaryManager.clearAll()
             cancelActiveQuickLook()
-            diffStore.clearAll()
+            if !isEmbeddedInInspector {
+                diffStore.clearAll()
+            }
         }
         .sheet(
             isPresented: Binding(
@@ -392,6 +379,91 @@ public struct NativeDiffViewerView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+    }
+
+    private var embeddedInspectorBody: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(effectiveActiveTab == .diff ? "Live Git Diff" : "Session Artifacts")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                if effectiveActiveTab == .diff && !diffStore.document.files.isEmpty {
+                    Text("· \(diffStore.document.files.count) file\(diffStore.document.files.count == 1 ? "" : "s")")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(PocketTheme.textDim)
+                } else if effectiveActiveTab == .artifacts && !diffStore.artifacts.isEmpty {
+                    Text("· \(diffStore.artifacts.count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(PocketTheme.textDim)
+                }
+                Spacer(minLength: 4)
+                refreshButton
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(PocketTheme.background)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+            }
+
+            mainDiffContent
+        }
+    }
+
+    private var refreshButton: some View {
+        Button {
+            guard !appLock.isLocked else { return }
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            Task {
+                await diffStore.load(
+                    profile: profile,
+                    request: request,
+                    isLocked: appLock.isLocked,
+                    forceRefresh: true
+                )
+            }
+        } label: {
+            if diffStore.isLoadingDiff || diffStore.isLoadingArtifacts {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+            }
+        }
+        .disabled(appLock.isLocked || diffStore.isLoadingDiff || diffStore.isLoadingArtifacts)
+        .pocketPointerEffect(.highlight, in: Circle())
+        .accessibilityLabel("Refresh diff and artifacts")
+        .accessibilityIdentifier("diffViewer.refreshButton")
+    }
+
+    private var mainDiffContent: some View {
+        Group {
+            if appLock.isLocked {
+                lockedPlaceholderView
+            } else {
+                VStack(spacing: 0) {
+                    if request.kind == .session && lockedTab == nil {
+                        tabBarStrip
+                    }
+
+                    switch effectiveActiveTab {
+                    case .diff:
+                        diffTabBody
+                    case .artifacts:
+                        artifactsTabBody
+                    }
+                }
+            }
+        }
+        .background(PocketTheme.elevated.ignoresSafeArea())
+        .background(
+            DiffViewerPresenterBridge { controller in
+                presenterViewController = controller
+            }
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+        )
     }
 
     // MARK: - Top Tab Switcher
@@ -1206,10 +1278,15 @@ public struct NativeDiffViewerView: View {
         let outcome = onAskAgent(payload)
         switch outcome {
         case .deliveredToNativeComposer, .dispatchedToWebView:
-            askAgentFeedback = nil
-            cancelActiveQuickLook()
-            diffStore.clearAll()
-            onDismiss()
+            if isEmbeddedInInspector {
+                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                askAgentFeedback = .copied("Pre-filled composer (not sent).")
+            } else {
+                askAgentFeedback = nil
+                cancelActiveQuickLook()
+                diffStore.clearAll()
+                onDismiss()
+            }
         case .unavailable(let reason):
             HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
             askAgentFeedback = .unavailable(reason)

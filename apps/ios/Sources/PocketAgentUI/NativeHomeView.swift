@@ -23,17 +23,24 @@ public struct NativeHomeView: View {
     @ObservedObject public var annotationsStore: NativeAnnotationsStore
     @ObservedObject public var docWorkspacesStore: NativeDocWorkspacesStore
     @ObservedObject public var terminalStore: NativeTerminalStore
+    @ObservedObject public var pairedTerminalStore: NativeTerminalStore
+    @ObservedObject public var inspectorStore: WorkspaceInspectorStore
+    @ObservedObject public var inspectorDiffStore: NativeDiffViewerStore
+    @ObservedObject public var inspectorFileBrowserStore: NativeFileBrowserStore
     @ObservedObject public var missionControlStore: NativeMissionControlStore
     @ObservedObject public var usageStore: NativeUsageStore
     @ObservedObject public var macroStore: TerminalMacroStore
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
 
     public let profile: ServerProfile
+    public let launcherService: NativeSessionLauncherService
     public let isMultiWindowSupported: Bool
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
+    public let onAskAgentFromInspector: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
+    public let onOpenWorktreeManager: (String?, String?) -> Void
     public let onOpenOpsConsole: (NativeOpsConsoleTab, String?) -> Void
     public let onOpenNewSession: (NativeSessionLaunchKind, String?, String?) -> Void
     public let onOpenUsageDetail: () -> Void
@@ -66,15 +73,22 @@ public struct NativeHomeView: View {
         annotationsStore: NativeAnnotationsStore,
         docWorkspacesStore: NativeDocWorkspacesStore,
         terminalStore: NativeTerminalStore,
+        pairedTerminalStore: NativeTerminalStore,
+        inspectorStore: WorkspaceInspectorStore,
+        inspectorDiffStore: NativeDiffViewerStore,
+        inspectorFileBrowserStore: NativeFileBrowserStore,
         missionControlStore: NativeMissionControlStore,
         usageStore: NativeUsageStore,
         macroStore: TerminalMacroStore = .shared,
         profile: ServerProfile,
+        launcherService: NativeSessionLauncherService,
         isMultiWindowSupported: Bool,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void = { _ in },
+        onAskAgentFromInspector: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome = { _ in .unavailable("Composer unavailable.") },
+        onOpenWorktreeManager: @escaping (String?, String?) -> Void = { _, _ in },
         onOpenOpsConsole: @escaping (NativeOpsConsoleTab, String?) -> Void = { _, _ in },
         onOpenNewSession: @escaping (NativeSessionLaunchKind, String?, String?) -> Void = { _, _, _ in },
         onOpenUsageDetail: @escaping () -> Void = {},
@@ -101,15 +115,22 @@ public struct NativeHomeView: View {
         self.annotationsStore = annotationsStore
         self.docWorkspacesStore = docWorkspacesStore
         self.terminalStore = terminalStore
+        self.pairedTerminalStore = pairedTerminalStore
+        self.inspectorStore = inspectorStore
+        self.inspectorDiffStore = inspectorDiffStore
+        self.inspectorFileBrowserStore = inspectorFileBrowserStore
         self.missionControlStore = missionControlStore
         self.usageStore = usageStore
         self.macroStore = macroStore
         self.profile = profile
+        self.launcherService = launcherService
         self.isMultiWindowSupported = isMultiWindowSupported
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenFileBrowser = onOpenFileBrowser
+        self.onAskAgentFromInspector = onAskAgentFromInspector
+        self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenNewSession = onOpenNewSession
         self.onOpenUsageDetail = onOpenUsageDetail
@@ -1633,6 +1654,13 @@ public struct NativeHomeView: View {
                 } label: {
                     Label("New Session Here…", systemImage: "plus.circle")
                 }
+                if project.isGitRepo {
+                    Button {
+                        onOpenWorktreeManager(project.hostID ?? homeStore.selectedHostID, project.cwd)
+                    } label: {
+                        Label("Manage Git Worktrees…", systemImage: "arrow.triangle.branch")
+                    }
+                }
                 Button {
                     onOpenFileBrowser(projectFileBrowserRequest(for: project))
                 } label: {
@@ -1751,64 +1779,233 @@ public struct NativeHomeView: View {
                 let adopted,
                 let skipPermissionsEnabled
             ):
-                NativeTerminalView(
-                    terminalStore: terminalStore,
-                    macroStore: macroStore,
-                    appLock: appLock,
-                    profile: profile,
+                let resolvedCwd = terminalStore.cwd.isEmpty ? cwd : terminalStore.cwd
+                let termContext = WorkspaceSplitContext(
+                    primaryKind: .terminal,
                     sessionID: sessionID,
                     hostID: hostID,
-                    initialTitle: title,
-                    agentDisplayName: agentDisplayName,
-                    cwd: cwd,
-                    isLive: isLive,
-                    adopted: adopted,
-                    skipPermissionsEnabled: skipPermissionsEnabled,
-                    onBack: horizontalSizeClass == .compact ? {
-                        router.selectNativeTarget(nil)
-                    } : nil,
-                    onOpenWebFallback: { hashRoute in
-                        onOpenWebRoute(hashRoute, .terminal)
-                    },
-                    onOpenDiffViewer: { diffReq in
-                        onOpenDiffViewer(diffReq)
-                    },
-                    onOpenFileBrowser: { fileReq in
-                        onOpenFileBrowser(fileReq)
-                    },
-                    onOpenMacroEditor: onOpenMacroEditor,
-                    onSummarizeTerminalLog: onSummarizeTerminalLog,
-                    onShowToast: onShowToast,
-                    onSessionStopped: {
-                        Task {
-                            await homeStore.refresh(for: profile)
-                        }
-                    },
-                    onShareRouteQR: onShareRouteQR
+                    title: title,
+                    cwd: resolvedCwd,
+                    diffRequest: target.diffViewerRequest,
+                    fileBrowserRequest: NativeChromeValidator.isValidOpaqueID(sessionID)
+                        ? FileBrowserOpenRequest(
+                            source: .session(
+                                sessionID: sessionID,
+                                hostID: hostID,
+                                title: title,
+                                cwd: resolvedCwd,
+                                transport: .terminal
+                            )
+                        )
+                        : nil,
+                    supportsArtifacts: true
                 )
-                .id(target.id)
-            case .plannerChat, .codingSession, .conversation:
-                NativeChatView(
-                    chatStore: chatStore,
+                NativeWorkspaceSplitView(
+                    inspectorStore: inspectorStore,
+                    diffStore: inspectorDiffStore,
+                    fileBrowserStore: inspectorFileBrowserStore,
+                    pairedTerminalStore: pairedTerminalStore,
+                    macroStore: macroStore,
+                    homeStore: homeStore,
                     appLock: appLock,
                     profile: profile,
-                    target: target,
-                    onOpenFullWebView: { hashRoute in
-                        onOpenWebRoute(hashRoute, .fullWebView)
-                    },
-                    onOpenDiffViewer: { diffReq in
-                        onOpenDiffViewer(diffReq)
-                    },
-                    onOpenFileBrowser: { fileReq in
-                        onOpenFileBrowser(fileReq)
-                    },
-                    onOpenVoiceMode: onOpenVoiceMode,
-                    onShareRouteQR: onShareRouteQR
-                )
+                    context: termContext,
+                    launcherService: launcherService,
+                    onAskAgent: onAskAgentFromInspector,
+                    onOpenWorktreeManager: onOpenWorktreeManager,
+                    onOpenWebRoute: onOpenWebRoute,
+                    onOpenMacroEditor: onOpenMacroEditor,
+                    onShowToast: onShowToast,
+                    onRequestCollapseOuterSidebar: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            columnVisibility = .detailOnly
+                        }
+                    }
+                ) {
+                    NativeTerminalView(
+                        terminalStore: terminalStore,
+                        macroStore: macroStore,
+                        appLock: appLock,
+                        profile: profile,
+                        sessionID: sessionID,
+                        hostID: hostID,
+                        initialTitle: title,
+                        agentDisplayName: agentDisplayName,
+                        cwd: cwd,
+                        isLive: isLive,
+                        adopted: adopted,
+                        skipPermissionsEnabled: skipPermissionsEnabled,
+                        onBack: horizontalSizeClass == .compact ? {
+                            router.selectNativeTarget(nil)
+                        } : nil,
+                        onOpenWebFallback: { hashRoute in
+                            onOpenWebRoute(hashRoute, .terminal)
+                        },
+                        onOpenDiffViewer: { diffReq in
+                            if horizontalSizeClass == .regular {
+                                inspectorStore.openInspector(tab: .diff, isLocked: appLock.isLocked)
+                            } else {
+                                onOpenDiffViewer(diffReq)
+                            }
+                        },
+                        onOpenFileBrowser: { fileReq in
+                            if horizontalSizeClass == .regular {
+                                inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
+                            } else {
+                                onOpenFileBrowser(fileReq)
+                            }
+                        },
+                        onOpenMacroEditor: onOpenMacroEditor,
+                        onSummarizeTerminalLog: onSummarizeTerminalLog,
+                        onShowToast: onShowToast,
+                        onSessionStopped: {
+                            Task {
+                                await homeStore.refresh(for: profile)
+                            }
+                        },
+                        onShareRouteQR: onShareRouteQR,
+                        isInspectorOpen: inspectorStore.isInspectorOpen,
+                        onToggleInspector: {
+                            inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                        }
+                    )
+                }
+                .id(target.id)
+            case .plannerChat, .codingSession, .conversation:
+                let chatContext = workspaceSplitContext(for: target)
+                NativeWorkspaceSplitView(
+                    inspectorStore: inspectorStore,
+                    diffStore: inspectorDiffStore,
+                    fileBrowserStore: inspectorFileBrowserStore,
+                    pairedTerminalStore: pairedTerminalStore,
+                    macroStore: macroStore,
+                    homeStore: homeStore,
+                    appLock: appLock,
+                    profile: profile,
+                    context: chatContext,
+                    launcherService: launcherService,
+                    onAskAgent: onAskAgentFromInspector,
+                    onOpenWorktreeManager: onOpenWorktreeManager,
+                    onOpenWebRoute: onOpenWebRoute,
+                    onOpenMacroEditor: onOpenMacroEditor,
+                    onShowToast: onShowToast,
+                    onRequestCollapseOuterSidebar: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            columnVisibility = .detailOnly
+                        }
+                    }
+                ) {
+                    NativeChatView(
+                        chatStore: chatStore,
+                        appLock: appLock,
+                        profile: profile,
+                        target: target,
+                        onOpenFullWebView: { hashRoute in
+                            onOpenWebRoute(hashRoute, .fullWebView)
+                        },
+                        onOpenDiffViewer: { diffReq in
+                            if horizontalSizeClass == .regular {
+                                inspectorStore.openInspector(
+                                    tab: diffReq.initialTab == .artifacts ? .artifacts : .diff,
+                                    isLocked: appLock.isLocked
+                                )
+                            } else {
+                                onOpenDiffViewer(diffReq)
+                            }
+                        },
+                        onOpenFileBrowser: { fileReq in
+                            if horizontalSizeClass == .regular {
+                                inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
+                            } else {
+                                onOpenFileBrowser(fileReq)
+                            }
+                        },
+                        onOpenVoiceMode: onOpenVoiceMode,
+                        onShareRouteQR: onShareRouteQR,
+                        isInspectorOpen: inspectorStore.isInspectorOpen,
+                        onToggleInspector: {
+                            inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                        },
+                        onTurnCompleted: {
+                            inspectorStore.notifyAdjacentTurnCompleted(isLocked: appLock.isLocked)
+                        }
+                    )
+                }
                 .id(target.id)
             }
         } else {
             detailPlaceholder
+        }
+    }
+
+    private func workspaceSplitContext(for target: FastPathTargetSelection) -> WorkspaceSplitContext {
+        switch target {
+        case .codingSession(let sid, let hid, let title, _, let cwd, _, _):
+            let fileReq: FileBrowserOpenRequest? = NativeChromeValidator.isValidOpaqueID(sid)
+                ? FileBrowserOpenRequest(
+                    source: .session(
+                        sessionID: sid,
+                        hostID: hid,
+                        title: title,
+                        cwd: cwd,
+                        transport: .structured
+                    )
+                )
+                : nil
+            return WorkspaceSplitContext(
+                primaryKind: .chat,
+                sessionID: sid,
+                hostID: hid,
+                title: title,
+                cwd: cwd,
+                diffRequest: target.diffViewerRequest,
+                fileBrowserRequest: fileReq,
+                supportsArtifacts: true
+            )
+        case .plannerChat(let cid, let hid, let title, _, _):
+            return WorkspaceSplitContext(
+                primaryKind: .chat,
+                sessionID: cid,
+                hostID: hid,
+                title: title,
+                cwd: nil,
+                diffRequest: target.diffViewerRequest,
+                fileBrowserRequest: nil,
+                supportsArtifacts: true
+            )
+        case .conversation(_, let hid, let title, _, let cwd):
+            let fileReq: FileBrowserOpenRequest? = (cwd?.isEmpty == false)
+                ? FileBrowserOpenRequest(
+                    source: .workspace(
+                        cwd: cwd!,
+                        hostID: hid,
+                        name: title,
+                        askAgentSessionID: nil,
+                        askAgentTransport: nil
+                    )
+                )
+                : nil
+            return WorkspaceSplitContext(
+                primaryKind: .chat,
+                sessionID: nil,
+                hostID: hid,
+                title: title,
+                cwd: cwd,
+                diffRequest: nil,
+                fileBrowserRequest: fileReq,
+                supportsArtifacts: false
+            )
+        case .terminalSession, .notesVault, .docWorkspace:
+            return WorkspaceSplitContext(
+                primaryKind: .chat,
+                sessionID: nil,
+                hostID: target.hostID,
+                title: target.displayTitle,
+                cwd: nil,
+                diffRequest: nil,
+                fileBrowserRequest: nil,
+                supportsArtifacts: false
+            )
         }
     }
 

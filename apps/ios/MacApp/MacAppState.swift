@@ -70,6 +70,8 @@ extension Notification.Name {
     static let pocketAgentMacReloadActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.reload")
     static let pocketAgentMacGoBackActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.goBack")
     static let pocketAgentMacAttentionAction = Notification.Name("com.shifamily.pocketagent.macos.attentionAction")
+    static let pocketAgentMacToggleInspectorActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.toggleInspector")
+    static let pocketAgentMacOpenWorktreesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openWorktrees")
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never

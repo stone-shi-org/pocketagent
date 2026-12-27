@@ -29,6 +29,9 @@ public struct NativeChatView: View {
     public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
     public let onOpenVoiceMode: () -> Void
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
+    public let isInspectorOpen: Bool
+    public let onToggleInspector: (() -> Void)?
+    public let onTurnCompleted: (() -> Void)?
 
     @State private var expandedToolIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
@@ -54,7 +57,10 @@ public struct NativeChatView: View {
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
         onOpenVoiceMode: @escaping () -> Void,
-        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
+        isInspectorOpen: Bool = false,
+        onToggleInspector: (() -> Void)? = nil,
+        onTurnCompleted: (() -> Void)? = nil
     ) {
         self.chatStore = chatStore
         self.appLock = appLock
@@ -65,6 +71,9 @@ public struct NativeChatView: View {
         self.onOpenFileBrowser = onOpenFileBrowser
         self.onOpenVoiceMode = onOpenVoiceMode
         self.onShareRouteQR = onShareRouteQR
+        self.isInspectorOpen = isInspectorOpen
+        self.onToggleInspector = onToggleInspector
+        self.onTurnCompleted = onTurnCompleted
     }
 
     private var resolvedColorBadge: HostColorBadgeInfo? {
@@ -241,6 +250,25 @@ public struct NativeChatView: View {
                     .accessibilityIdentifier("nativeChat.browseFilesButton")
                 }
 
+                if let onToggleInspector {
+                    Button {
+                        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        onToggleInspector()
+                    } label: {
+                        Label(
+                            isInspectorOpen ? "Hide Inspector" : "Show Inspector",
+                            systemImage: isInspectorOpen ? "sidebar.right" : "sidebar.trailing"
+                        )
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(isInspectorOpen ? PocketTheme.accent : PocketTheme.text)
+                    }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .disabled(!AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked))
+                    .accessibilityLabel(isInspectorOpen ? "Hide Inspector" : "Show Inspector")
+                    .accessibilityIdentifier("nativeChat.toggleInspectorButton")
+                }
+
                 if let diffRequest = target.diffViewerRequest {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -288,6 +316,11 @@ public struct NativeChatView: View {
                 onOpenFullWebView(route)
             }
             await chatStore.open(target: target, profile: profile)
+        }
+        .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
+            if wasStreaming && !isNowStreaming && !appLock.isLocked {
+                onTurnCompleted?()
+            }
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {

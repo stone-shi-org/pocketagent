@@ -46,6 +46,7 @@ public enum HardwareKeyAction: Equatable, Hashable, Sendable {
     case reload
     case navigateBack
     case newWindow
+    case toggleWorkspaceInspector
     case openServerSwitcher
     case lockApp
 }
@@ -141,6 +142,15 @@ public enum HardwareKeyCatalog {
             discoverabilityTitle: "New Window",
             menuGroup: .window,
             action: .newWindow,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-i",
+            input: .character("i"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "Toggle Inspector",
+            menuGroup: .window,
+            action: .toggleWorkspaceInspector,
             iPadOnly: true
         ),
 

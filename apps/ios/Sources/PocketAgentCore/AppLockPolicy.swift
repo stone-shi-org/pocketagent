@@ -448,6 +448,24 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Docked side-by-side Workspace Inspector split pane (`PA-401`) must stay hidden
+    /// and clear transient session/terminal state from memory while App Lock is active.
+    public static func allowsWorkspaceInspectorPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Git Worktree Manager (`PA-401`) must stay hidden and strictly wipe
+    /// worktree/repository lists and pending confirmations from memory while App Lock is active.
+    public static func allowsWorktreeManagerPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Git Worktree create/delete/delete-remote mutations and fetches are
+    /// strictly refused while App Lock is active (`PA-401`).
+    public static func allowsWorktreeMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

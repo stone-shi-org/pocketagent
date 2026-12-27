@@ -59,6 +59,20 @@ public enum NativeTerminalTheme {
     }
 }
 
+private struct NativeTerminalChromeModifier: ViewModifier {
+    let isEmbeddedInInspector: Bool
+
+    func body(content: Content) -> some View {
+        if isEmbeddedInInspector {
+            content
+        } else {
+            content
+                .preferredColorScheme(.dark)
+                .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+}
+
 // MARK: - 120 Hz Native CoreText PTY Terminal View (PA-394)
 
 /// Pure SwiftUI + CoreText 120 Hz PTY terminal view speaking directly to
@@ -105,6 +119,9 @@ public struct NativeTerminalView: View {
     public let onShowToast: (NativeToastPayload) -> Void
     public let onSessionStopped: () -> Void
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
+    public let isInspectorOpen: Bool
+    public let onToggleInspector: (() -> Void)?
+    public let isEmbeddedInInspector: Bool
 
     @State private var fontSizePt: Int
     @State private var isTrackpadEnabled: Bool = false
@@ -146,7 +163,10 @@ public struct NativeTerminalView: View {
         onSummarizeTerminalLog: ((String) -> Void)? = nil,
         onShowToast: @escaping (NativeToastPayload) -> Void,
         onSessionStopped: @escaping () -> Void = {},
-        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
+        isInspectorOpen: Bool = false,
+        onToggleInspector: (() -> Void)? = nil,
+        isEmbeddedInInspector: Bool = false
     ) {
         self.terminalStore = terminalStore
         self.macroStore = macroStore
@@ -169,6 +189,9 @@ public struct NativeTerminalView: View {
         self.onShowToast = onShowToast
         self.onSessionStopped = onSessionStopped
         self.onShareRouteQR = onShareRouteQR
+        self.isInspectorOpen = isInspectorOpen
+        self.onToggleInspector = onToggleInspector
+        self.isEmbeddedInInspector = isEmbeddedInInspector
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         _fontSizePt = State(initialValue: NativeTerminalFontPreferenceStore().loadFontSize(isPad: isPad))
     }
@@ -465,8 +488,7 @@ public struct NativeTerminalView: View {
                 }
             }
         )
-        .preferredColorScheme(.dark)
-        .toolbar(.hidden, for: .navigationBar)
+        .modifier(NativeTerminalChromeModifier(isEmbeddedInInspector: isEmbeddedInInspector))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nativeTerminal.root")
         .confirmationDialog(
@@ -702,6 +724,23 @@ public struct NativeTerminalView: View {
             guard AppLockPolicy.allowsTerminalTrackpad(isLocked: appLock.isLocked) else { return }
             HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
             isTrackpadEnabled.toggle()
+        }
+
+        // Inspector Split Pane Toggle (PA-401, Cmd+Opt+I)
+        if let onToggleInspector {
+            toolbarPillButton(
+                title: "Inspector",
+                systemImage: isInspectorOpen ? "sidebar.right" : "sidebar.trailing",
+                isActive: isInspectorOpen,
+                tint: PocketTheme.accent,
+                compactPadding: compactPadding,
+                identifier: "nativeTerminal.toggleInspectorButton"
+            ) {
+                guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked) else { return }
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                onToggleInspector()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
         }
 
         // Diff (NativeDiffViewerView)

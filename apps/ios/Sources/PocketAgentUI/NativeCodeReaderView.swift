@@ -22,6 +22,7 @@ public struct NativeFileBrowserView: View {
     public let profile: ServerProfile?
     public let request: FileBrowserOpenRequest
     public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
+    public let isEmbeddedInInspector: Bool
     public let onDismiss: () -> Void
 
     @State private var selectedFilePath: String?
@@ -32,6 +33,7 @@ public struct NativeFileBrowserView: View {
         profile: ServerProfile?,
         request: FileBrowserOpenRequest,
         onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
+        isEmbeddedInInspector: Bool = false,
         onDismiss: @escaping () -> Void
     ) {
         self.browserStore = browserStore
@@ -39,18 +41,21 @@ public struct NativeFileBrowserView: View {
         self.profile = profile
         self.request = request
         self.onAskAgent = onAskAgent
+        self.isEmbeddedInInspector = isEmbeddedInInspector
         self.onDismiss = onDismiss
         _selectedFilePath = State(initialValue: request.initialPath)
     }
 
     private var isRegularWidth: Bool {
-        horizontalSizeClass == .regular || UIDevice.current.userInterfaceIdiom == .pad
+        !isEmbeddedInInspector && (horizontalSizeClass == .regular || UIDevice.current.userInterfaceIdiom == .pad)
     }
 
     public var body: some View {
         Group {
             if appLock.isLocked {
                 lockedPlaceholder
+            } else if isEmbeddedInInspector {
+                embeddedFileBrowserBody
             } else if isRegularWidth {
                 NavigationSplitView {
                     browserColumn
@@ -84,6 +89,7 @@ public struct NativeFileBrowserView: View {
                                 filePath: path,
                                 initialLine: path == request.initialPath ? request.initialLine : nil,
                                 onAskAgent: onAskAgent,
+                                dismissOnAskAgent: !isEmbeddedInInspector,
                                 onDismissHost: cleanupAndDismiss
                             )
                             .id(path)
@@ -93,7 +99,7 @@ public struct NativeFileBrowserView: View {
         }
         .tint(PocketTheme.accent)
         .preferredColorScheme(.light)
-        .accessibilityIdentifier("fileBrowser.sheet")
+        .accessibilityIdentifier(isEmbeddedInInspector ? "fileBrowser.embedded" : "fileBrowser.sheet")
         .task(id: request.id) {
             guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked) else {
                 cleanupAndDismiss()
@@ -133,7 +139,149 @@ public struct NativeFileBrowserView: View {
             }
         }
         .onDisappear {
-            browserStore.clearAll()
+            if !isEmbeddedInInspector {
+                browserStore.clearAll()
+            }
+        }
+    }
+
+    // MARK: - Embedded Inspector Mode (No Outer Toolbar/Searchable Hoisting)
+
+    @ViewBuilder
+    private var embeddedFileBrowserBody: some View {
+        if let path = selectedFilePath {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button {
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        selectedFilePath = nil
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.caption.weight(.bold))
+                            Text("Files")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(PocketTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("fileBrowser.embeddedBackButton")
+
+                    Text((path as NSString).lastPathComponent)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(PocketTheme.background)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+                }
+
+                NativeCodeReaderView(
+                    browserStore: browserStore,
+                    appLock: appLock,
+                    profile: profile,
+                    request: request,
+                    filePath: path,
+                    initialLine: path == request.initialPath ? request.initialLine : nil,
+                    onAskAgent: onAskAgent,
+                    dismissOnAskAgent: false,
+                    onDismissHost: cleanupAndDismiss
+                )
+                .id(path)
+            }
+        } else {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                        TextField("Filter workspace files…", text: $browserStore.searchQuery)
+                            .font(.caption)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("fileBrowser.embeddedSearchField")
+                        if !browserStore.searchQuery.isEmpty {
+                            Button {
+                                browserStore.searchQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 8))
+
+                    Button {
+                        guard !appLock.isLocked else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        Task {
+                            await browserStore.loadDirectory(
+                                profile: profile,
+                                source: request.source,
+                                dirPath: browserStore.currentDirPath,
+                                forceRefresh: true
+                            )
+                        }
+                    } label: {
+                        if browserStore.isLoadingDirectory {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PocketTheme.accent)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appLock.isLocked || browserStore.isLoadingDirectory)
+                    .accessibilityLabel("Refresh files")
+                    .accessibilityIdentifier("fileBrowser.refreshButton")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(PocketTheme.background)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+                }
+
+                if browserStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    breadcrumbBar
+                }
+
+                List {
+                    if let dirError = browserStore.directoryError {
+                        Section {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(PocketTheme.danger)
+                                Text(dirError)
+                                    .font(.footnote)
+                                    .foregroundStyle(PocketTheme.danger)
+                            }
+                        }
+                        .accessibilityIdentifier("fileBrowser.errorBanner")
+                    }
+
+                    if !browserStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fuzzySearchSection
+                    } else {
+                        directoryEntriesSection
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+                .background(PocketTheme.elevated)
+                .accessibilityIdentifier("fileBrowser.list")
+            }
         }
     }
 
@@ -218,12 +366,14 @@ public struct NativeFileBrowserView: View {
                 .accessibilityIdentifier("fileBrowser.refreshButton")
             }
 
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Done") {
-                    cleanupAndDismiss()
+            if !isEmbeddedInInspector {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        cleanupAndDismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("fileBrowser.doneButton")
                 }
-                .fontWeight(.semibold)
-                .accessibilityIdentifier("fileBrowser.doneButton")
             }
         }
         .accessibilityIdentifier("fileBrowser.list")
@@ -536,6 +686,7 @@ public struct NativeCodeReaderView: View {
     public let filePath: String
     public let initialLine: Int?
     public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
+    public let dismissOnAskAgent: Bool
     public let onDismissHost: () -> Void
 
     @State private var selectedStartLine: Int?
@@ -555,6 +706,7 @@ public struct NativeCodeReaderView: View {
         filePath: String,
         initialLine: Int? = nil,
         onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
+        dismissOnAskAgent: Bool = true,
         onDismissHost: @escaping () -> Void
     ) {
         self.browserStore = browserStore
@@ -564,6 +716,7 @@ public struct NativeCodeReaderView: View {
         self.filePath = filePath
         self.initialLine = initialLine
         self.onAskAgent = onAskAgent
+        self.dismissOnAskAgent = dismissOnAskAgent
         self.onDismissHost = onDismissHost
     }
 
@@ -982,10 +1135,18 @@ public struct NativeCodeReaderView: View {
             switch outcome {
             case .deliveredToNativeComposer:
                 HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                onDismissHost()
+                if dismissOnAskAgent {
+                    onDismissHost()
+                } else {
+                    feedback = .success("Pre-filled composer (not sent).")
+                }
             case .dispatchedToWebView:
                 HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                onDismissHost()
+                if dismissOnAskAgent {
+                    onDismissHost()
+                } else {
+                    feedback = .success("Pre-filled composer (not sent).")
+                }
             case .unavailable(let reason):
                 UIPasteboard.general.string = payload.promptText
                 HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)

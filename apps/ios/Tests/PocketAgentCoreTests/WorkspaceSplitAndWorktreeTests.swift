@@ -1,0 +1,750 @@
+import Foundation
+import XCTest
+@testable import PocketAgentCore
+
+// MARK: - Mock Transport & Cookie Provider
+
+private final class WorktreeMockTransport: HeadlessHTTPTransport, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest, OriginGuard) throws -> (Data, HTTPURLResponse)
+
+    private let lock = NSLock()
+    private let handler: Handler
+    private var _recordedRequests: [URLRequest] = []
+
+    init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    var recordedRequests: [URLRequest] {
+        lock.withLock { _recordedRequests }
+    }
+
+    func data(for request: URLRequest, originGuard: OriginGuard) async throws -> (Data, HTTPURLResponse) {
+        lock.withLock { _recordedRequests.append(request) }
+        return try handler(request, originGuard)
+    }
+
+    func streamSSE(
+        for request: URLRequest,
+        originGuard: OriginGuard,
+        maxBytes: Int,
+        onLine: @Sendable (String) -> Bool
+    ) async throws -> HTTPURLResponse {
+        throw HeadlessClientError.networkUnavailable("Unexpected SSE call.")
+    }
+
+    static func makeHTTP(url: URL, status: Int) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+    }
+}
+
+private struct WorktreeMockCookies: SessionCookieProvider {
+    let header: String
+    func cookieHeader(for url: URL) async -> String? { header }
+}
+
+// MARK: - PA-401 Tests: Workspace Split Layout & Native Git Worktree Manager
+
+final class WorkspaceSplitAndWorktreeTests: XCTestCase {
+
+    // MARK: - Split-Ratio Clamping & Pane Width Resolution
+
+    func testSplitRatioClampingHandlesBoundsAndNonFiniteValues() {
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.clampRatio(0.10),
+            WorkspaceSplitLayoutCalculator.minPrimaryRatio,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.clampRatio(-5.0),
+            WorkspaceSplitLayoutCalculator.minPrimaryRatio,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.clampRatio(0.95),
+            WorkspaceSplitLayoutCalculator.maxPrimaryRatio,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.clampRatio(0.58),
+            0.58,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.clampRatio(.nan),
+            WorkspaceSplitLayoutCalculator.defaultPrimaryRatio,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.clampRatio(.infinity),
+            WorkspaceSplitLayoutCalculator.defaultPrimaryRatio,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.clampRatio(-.infinity),
+            WorkspaceSplitLayoutCalculator.defaultPrimaryRatio,
+            accuracy: 0.0001
+        )
+    }
+
+    func testPaneWidthsRespectMinimumsAndSumExactlyToTotalWidth() {
+        // iPad Landscape 1180pt wide
+        let landscape = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+            totalWidth: 1180,
+            primaryRatio: 0.54
+        )
+        XCTAssertEqual(landscape.totalWidth, 1180, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(landscape.primaryWidth, WorkspaceSplitLayoutCalculator.minPrimaryPaneWidth)
+        XCTAssertGreaterThanOrEqual(landscape.inspectorWidth, WorkspaceSplitLayoutCalculator.minInspectorPaneWidth)
+
+        // iPad Portrait 820pt wide with extreme high ratio still preserves inspector minimum
+        let portraitMax = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+            totalWidth: 820,
+            primaryRatio: 0.99
+        )
+        XCTAssertEqual(portraitMax.totalWidth, 820, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(portraitMax.inspectorWidth, WorkspaceSplitLayoutCalculator.minInspectorPaneWidth)
+
+        // Extreme low ratio still preserves primary minimum
+        let portraitMin = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+            totalWidth: 620,
+            primaryRatio: 0.01
+        )
+        XCTAssertEqual(portraitMin.totalWidth, 620, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(portraitMin.primaryWidth, WorkspaceSplitLayoutCalculator.minPrimaryPaneWidth)
+        XCTAssertGreaterThanOrEqual(portraitMin.inspectorWidth, WorkspaceSplitLayoutCalculator.minInspectorPaneWidth)
+
+        // Drag translation clamps cleanly
+        let draggedRight = WorkspaceSplitLayoutCalculator.updatedRatio(
+            startingRatio: 0.54,
+            dragTranslationX: 800,
+            totalWidth: 1000
+        )
+        XCTAssertEqual(draggedRight, WorkspaceSplitLayoutCalculator.maxPrimaryRatio, accuracy: 0.0001)
+
+        let draggedLeft = WorkspaceSplitLayoutCalculator.updatedRatio(
+            startingRatio: 0.54,
+            dragTranslationX: -800,
+            totalWidth: 1000
+        )
+        XCTAssertEqual(draggedLeft, WorkspaceSplitLayoutCalculator.minPrimaryRatio, accuracy: 0.0001)
+    }
+
+    // MARK: - Compact vs Regular Adaptive Layout Rules
+
+    func testAdaptivePresentationModeCompactVsRegularAndMac() {
+        // Compact iPhone (402pt) -> always sheet
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: false,
+                containerWidth: 402,
+                isMac: false
+            ),
+            .sheet
+        )
+
+        // iPad narrow Split View (compact size class, 375pt) -> sheet
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: false,
+                containerWidth: 375,
+                isMac: false
+            ),
+            .sheet
+        )
+
+        // Even if compact container is somehow wide (e.g. iPhone landscape 852pt compact) -> sheet
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: false,
+                containerWidth: 852,
+                isMac: false
+            ),
+            .sheet
+        )
+
+        // Regular iPad Portrait wide (820pt) -> docked side-by-side
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: true,
+                containerWidth: 820,
+                isMac: false
+            ),
+            .dockedSideBySide
+        )
+
+        // Regular iPad Landscape (1180pt) -> docked side-by-side
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: true,
+                containerWidth: 1180,
+                isMac: false
+            ),
+            .dockedSideBySide
+        )
+
+        // Regular iPad detail column squeezed by open sidebar (500pt < 600pt) -> sheet unless sidebar collapses
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: true,
+                containerWidth: 500,
+                isMac: false
+            ),
+            .sheet
+        )
+        XCTAssertTrue(
+            WorkspaceSplitLayoutCalculator.shouldAutoCollapseOuterSidebarForDocking(
+                isPad: true,
+                isRegularWidth: true,
+                currentDetailWidth: 500
+            )
+        )
+        XCTAssertFalse(
+            WorkspaceSplitLayoutCalculator.shouldAutoCollapseOuterSidebarForDocking(
+                isPad: false,
+                isRegularWidth: false,
+                currentDetailWidth: 402
+            )
+        )
+
+        // macOS window >= 600pt -> docked side-by-side; < 600pt -> sheet
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: true,
+                containerWidth: 960,
+                isMac: true
+            ),
+            .dockedSideBySide
+        )
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                isRegularWidth: true,
+                containerWidth: 520,
+                isMac: true
+            ),
+            .sheet
+        )
+    }
+
+    func testPreferencesPersistPerDeviceClassNonSecretOnly() {
+        let suiteName = "com.shifamily.pocketagent.tests.split.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = WorkspaceSplitPreferencesStore(defaults: defaults)
+        prefs.saveTab(.terminal, for: .ipadLandscape)
+        prefs.savePrimaryRatio(0.62, for: .ipadLandscape)
+        prefs.saveTab(.code, for: .ipadPortrait)
+        prefs.savePrimaryRatio(0.45, for: .ipadPortrait)
+        prefs.savePrimaryRatio(0.99, for: .mac) // should clamp
+
+        XCTAssertEqual(prefs.loadTab(for: .ipadLandscape), .terminal)
+        XCTAssertEqual(prefs.loadPrimaryRatio(for: .ipadLandscape), 0.62, accuracy: 0.0001)
+        XCTAssertEqual(prefs.loadTab(for: .ipadPortrait), .code)
+        XCTAssertEqual(prefs.loadPrimaryRatio(for: .ipadPortrait), 0.45, accuracy: 0.0001)
+        XCTAssertEqual(
+            prefs.loadPrimaryRatio(for: .mac),
+            WorkspaceSplitLayoutCalculator.maxPrimaryRatio,
+            accuracy: 0.0001
+        )
+        // Unset iPhone defaults cleanly
+        XCTAssertEqual(prefs.loadTab(for: .iphone), .diff)
+        XCTAssertEqual(
+            prefs.loadPrimaryRatio(for: .iphone),
+            WorkspaceSplitLayoutCalculator.defaultPrimaryRatio,
+            accuracy: 0.0001
+        )
+    }
+
+    // MARK: - Worktree Request Validation
+
+    func testWorktreeCreateValidationRejectsInvalidBranchNamesAndPaths() {
+        // Valid new branch
+        XCTAssertNoThrow(
+            try WorktreeRequestValidator.validateCreate(
+                cwd: "/src/my-repo",
+                branchMode: .new,
+                branchName: "feature/pa-401-split"
+            )
+        )
+        // Valid current branch mode (branchName ignored)
+        let currentReq = try? WorktreeRequestValidator.validateCreate(
+            cwd: "/src/my-repo",
+            branchMode: .current,
+            branchName: nil
+        )
+        XCTAssertEqual(currentReq?.branchMode, "current")
+        XCTAssertNil(currentReq?.branchName)
+
+        // Invalid branch names per git check-ref-format rules
+        let badBranches = [
+            "",
+            "   ",
+            "bad branch",
+            "feat..bar",
+            "-leading-dash",
+            "/leading-slash",
+            "trailing-slash/",
+            "feature.lock",
+            "foo@{bar}",
+            "a~1",
+            "a^2",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "HEAD",
+            "@",
+            String(repeating: "a", count: 201),
+        ]
+        for bad in badBranches {
+            XCTAssertThrowsError(
+                try WorktreeRequestValidator.validateCreate(
+                    cwd: "/src/my-repo",
+                    branchMode: .new,
+                    branchName: bad
+                ),
+                "Expected invalid branch name '\(bad)' to throw"
+            )
+        }
+
+        // Empty or control-char path
+        XCTAssertThrowsError(
+            try WorktreeRequestValidator.validateCreate(cwd: "   ", branchMode: .current, branchName: nil)
+        )
+        XCTAssertThrowsError(
+            try WorktreeRequestValidator.validateCreate(cwd: "/src/repo\0bad", branchMode: .current, branchName: nil)
+        )
+    }
+
+    func testWorktreeDeleteValidationEnforcesSafetyAndExactBranchConfirmation() {
+        let mainEntry = WorktreeEntryItem(
+            cwd: "/src/app",
+            name: "app",
+            workspaceLabel: "~/src/app",
+            mainRepoCwd: "/src/app",
+            isMainCheckout: true,
+            gitBranch: "main",
+            gitStatus: .clean
+        )
+        XCTAssertFalse(mainEntry.canDeleteLocally)
+        XCTAssertThrowsError(
+            try WorktreeRequestValidator.validateDelete(entry: mainEntry, confirmedBranchName: "main")
+        ) { err in
+            XCTAssertEqual(err as? NativeWorktreeError, .notAWorktree("Main repository checkout cannot be deleted as a worktree."))
+        }
+
+        // Occupied worktree blocked (one-agent-per-working-tree invariant)
+        let occupiedEntry = WorktreeEntryItem(
+            cwd: "/src/app/.worktrees/feat-1",
+            name: "feat-1",
+            workspaceLabel: "~/src/app/.worktrees/feat-1",
+            mainRepoCwd: "/src/app",
+            isMainCheckout: false,
+            gitBranch: "feature/feat-1",
+            gitStatus: .dirty,
+            dirtyFileCount: 3,
+            liveOccupants: [
+                WorktreeOccupantInfo(
+                    id: "chat:1",
+                    sessionID: "sess-1",
+                    title: "Fix split view",
+                    agentDisplayName: "Claude Code",
+                    isLive: true,
+                    isBusy: true
+                ),
+            ]
+        )
+        XCTAssertFalse(occupiedEntry.canDeleteLocally)
+        XCTAssertTrue(occupiedEntry.destructiveDeleteConfirmationMessage.contains("feature/feat-1"))
+        XCTAssertTrue(occupiedEntry.destructiveDeleteConfirmationMessage.contains("3 uncommitted change(s)"))
+        XCTAssertThrowsError(
+            try WorktreeRequestValidator.validateDelete(entry: occupiedEntry, confirmedBranchName: "feature/feat-1")
+        ) { err in
+            XCTAssertEqual(err as? NativeWorktreeError, .worktreeBusy("Stop sessions running in this worktree before deleting it."))
+        }
+
+        // Unoccupied dirty worktree requires exact branch name confirmation
+        let dirtyIdleEntry = WorktreeEntryItem(
+            cwd: "/src/app/.worktrees/feat-2",
+            name: "feat-2",
+            workspaceLabel: "~/src/app/.worktrees/feat-2",
+            mainRepoCwd: "/src/app",
+            isMainCheckout: false,
+            gitBranch: "feature/feat-2",
+            gitStatus: .dirty
+        )
+        XCTAssertTrue(dirtyIdleEntry.canDeleteLocally)
+        XCTAssertTrue(dirtyIdleEntry.destructiveDeleteConfirmationMessage.contains("WARNING"))
+        XCTAssertTrue(dirtyIdleEntry.destructiveDeleteConfirmationMessage.contains("feature/feat-2"))
+
+        // Mismatched confirmation rejected
+        XCTAssertThrowsError(
+            try WorktreeRequestValidator.validateDelete(entry: dirtyIdleEntry, confirmedBranchName: "wrong-branch")
+        )
+        // Exact match succeeds
+        let validated = try? WorktreeRequestValidator.validateDelete(
+            entry: dirtyIdleEntry,
+            confirmedBranchName: "feature/feat-2"
+        )
+        XCTAssertEqual(validated?.cwd, "/src/app/.worktrees/feat-2")
+
+        // Remote branch confirmation requires exact <remote>/<branch>
+        let remoteRef = WorktreeRemoteBranchRef(remoteName: "origin", remoteBranch: "feature/feat-2")
+        XCTAssertThrowsError(
+            try WorktreeRequestValidator.validateDeleteRemote(
+                mainCwd: "/src/app",
+                remote: remoteRef,
+                confirmedQualifiedName: "feature/feat-2"
+            )
+        )
+        let validatedRemote = try? WorktreeRequestValidator.validateDeleteRemote(
+            mainCwd: "/src/app",
+            remote: remoteRef,
+            confirmedQualifiedName: "origin/feature/feat-2"
+        )
+        XCTAssertEqual(validatedRemote?.remoteName, "origin")
+        XCTAssertEqual(validatedRemote?.remoteBranch, "feature/feat-2")
+    }
+
+    // MARK: - Worktree Client HTTP Flows, Hub Routing & Error Handling
+
+    func testWorktreeClientFetchesInventoryCreatesAndDeletesOverHubPrefix() async throws {
+        let transport = WorktreeMockTransport { req, _ in
+            guard let url = req.url else { throw URLError(.badURL) }
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Cookie"), "pa_session=tok123")
+            switch (req.httpMethod ?? "GET", url.path) {
+            case ("GET", "/h/dev01/api/workspaces"):
+                return (
+                    Data(#"{"workspaces":[{"path":"/src/app","name":"app","isRoot":true,"isGitRepo":true},{"path":"/src/notes","name":"notes","isRoot":true,"isGitRepo":false}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case ("GET", "/h/dev01/api/projects"):
+                return (
+                    Data(#"""
+                    {
+                      "projects": [
+                        {
+                          "cwd": "/src/app",
+                          "name": "app",
+                          "workspaceLabel": "~/src/app",
+                          "isGitRepo": true,
+                          "gitBranch": "main",
+                          "gitStatus": "clean",
+                          "gitCommit": "abc1234",
+                          "chats": [],
+                          "subagents": [],
+                          "queued": [],
+                          "worktrees": [
+                            {
+                              "cwd": "/src/app/.worktrees/pa-401",
+                              "name": "pa-401",
+                              "workspaceLabel": "~/src/app/.worktrees/pa-401",
+                              "isGitRepo": true,
+                              "gitBranch": "feature/pa-401",
+                              "gitStatus": "unpushed",
+                              "chats": [
+                                {
+                                  "id": "c1",
+                                  "sessionId": "s1",
+                                  "title": "Implement PA-401",
+                                  "agent": "claude",
+                                  "agentDisplayName": "Claude Code",
+                                  "transport": "structured",
+                                  "live": true,
+                                  "busySince": 1700000000
+                                }
+                              ],
+                              "subagents": [],
+                              "queued": []
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                    """#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case ("POST", "/h/dev01/api/projects/worktree"):
+                return (
+                    Data(#"{"cwd":"/src/app/.worktrees/feat-new","branch":"feature/new"}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 201)
+                )
+            case ("POST", "/h/dev01/api/projects/worktree/delete"):
+                return (
+                    Data(#"{"ok":true,"branch":"feature/new","mainCwd":"/src/app","remote":{"remoteName":"origin","remoteBranch":"feature/new"}}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case ("POST", "/h/dev01/api/projects/worktree/delete-remote"):
+                return (
+                    Data(#"{"ok":true}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            default:
+                XCTFail("Unexpected request: \(req.httpMethod ?? "") \(url.path)")
+                return (Data(), WorktreeMockTransport.makeHTTP(url: url, status: 404))
+            }
+        }
+
+        let client = NativeWorktreeClient(
+            transport: transport,
+            cookieProvider: WorktreeMockCookies(header: "pa_session=tok123")
+        )
+        let profile = try ServerProfile(name: "Hub", urlString: "https://hub.example.com", kind: .hub)
+
+        let inventory = try await client.fetchInventory(profile: profile, hostID: "dev01")
+        XCTAssertEqual(inventory.repositories.count, 1)
+        let repo = try XCTUnwrap(inventory.repositories.first)
+        XCTAssertEqual(repo.mainCheckout.gitBranch, "main")
+        XCTAssertEqual(repo.worktrees.count, 1)
+        XCTAssertTrue(repo.worktrees[0].isOccupied)
+        XCTAssertTrue(repo.worktrees[0].hasBusyAgent)
+        XCTAssertEqual(repo.worktrees[0].aheadBehindLabel, "↑ Unpushed")
+
+        let created = try await client.createWorktree(
+            profile: profile,
+            hostID: "dev01",
+            request: ValidatedWorktreeCreateRequest(cwd: "/src/app", branchMode: "new", branchName: "feature/new")
+        )
+        XCTAssertEqual(created.cwd, "/src/app/.worktrees/feat-new")
+        XCTAssertEqual(created.branch, "feature/new")
+
+        let deleted = try await client.deleteWorktree(
+            profile: profile,
+            hostID: "dev01",
+            request: ValidatedWorktreeDeleteRequest(cwd: created.cwd)
+        )
+        XCTAssertTrue(deleted.ok)
+        XCTAssertEqual(deleted.remote?.qualifiedDisplayName, "origin/feature/new")
+
+        try await client.deleteRemoteBranch(
+            profile: profile,
+            hostID: "dev01",
+            request: ValidatedDeleteRemoteBranchRequest(
+                cwd: deleted.mainCwd,
+                remoteName: "origin",
+                remoteBranch: "feature/new"
+            )
+        )
+    }
+
+    func testWorktreeClientMapsServerErrorsAndRefusesCrossOriginRedirects() async throws {
+        // 409 dirty worktree
+        let dirtyTransport = WorktreeMockTransport { req, _ in
+            (
+                Data(#"{"error":{"code":"dirty","message":"Worktree has uncommitted changes."}}"#.utf8),
+                WorktreeMockTransport.makeHTTP(url: req.url!, status: 409)
+            )
+        }
+        let dirtyClient = NativeWorktreeClient(
+            transport: dirtyTransport,
+            cookieProvider: WorktreeMockCookies(header: "pa_session=ok")
+        )
+        let profile = try ServerProfile(name: "Srv", urlString: "https://srv.example.com", kind: .standalone)
+
+        do {
+            _ = try await dirtyClient.deleteWorktree(
+                profile: profile,
+                hostID: nil,
+                request: ValidatedWorktreeDeleteRequest(cwd: "/src/app/.worktrees/dirty")
+            )
+            XCTFail("Expected worktreeDirty error")
+        } catch let err as NativeWorktreeError {
+            XCTAssertEqual(err, .worktreeDirty("Worktree has uncommitted changes."))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // Cross-origin redirect refusal
+        let evilTransport = WorktreeMockTransport { _, _ in
+            let evilURL = URL(string: "https://evil.example.net/steal")!
+            return (Data(), WorktreeMockTransport.makeHTTP(url: evilURL, status: 200))
+        }
+        let evilClient = NativeWorktreeClient(
+            transport: evilTransport,
+            cookieProvider: WorktreeMockCookies(header: "pa_session=ok")
+        )
+        do {
+            _ = try await evilClient.createWorktree(
+                profile: profile,
+                hostID: nil,
+                request: ValidatedWorktreeCreateRequest(cwd: "/src/app", branchMode: "current")
+            )
+            XCTFail("Expected crossOriginRedirectRefused")
+        } catch let err as NativeWorktreeError {
+            XCTAssertEqual(err, .crossOriginRedirectRefused)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    // MARK: - App Lock Memory Wipe & Security Invariants
+
+    @MainActor
+    func testAppLockWipesInspectorAndWorktreeManagerStoresAndRefusesOperations() async throws {
+        let suiteName = "com.shifamily.pocketagent.tests.lock.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. WorkspaceInspectorStore wipes transient state on App Lock and refuses opening while locked.
+        let inspector = WorkspaceInspectorStore(
+            preferences: WorkspaceSplitPreferencesStore(defaults: defaults)
+        )
+        inspector.openInspector(tab: .terminal, isLocked: false)
+        inspector.bindPairedTerminal(WorkspacePairedTerminalBinding(
+            sessionID: "shell-1",
+            hostID: nil,
+            cwd: "/src/app",
+            title: "Shell"
+        ))
+        inspector.notifyAdjacentTurnCompleted(isLocked: false)
+
+        XCTAssertTrue(inspector.isInspectorOpen)
+        XCTAssertNotNil(inspector.pairedTerminal)
+        XCTAssertEqual(inspector.diffAutoRefreshToken, 1)
+
+        inspector.setLocked(true)
+        XCTAssertFalse(inspector.isInspectorOpen)
+        XCTAssertNil(inspector.pairedTerminal)
+        XCTAssertNil(inspector.pairedTerminalError)
+        XCTAssertEqual(inspector.diffAutoRefreshToken, 0)
+
+        // Opening while locked is strictly refused
+        inspector.toggleInspector(isLocked: true)
+        XCTAssertFalse(inspector.isInspectorOpen)
+        inspector.openInspector(tab: .diff, isLocked: true)
+        XCTAssertFalse(inspector.isInspectorOpen)
+
+        // 2. NativeWorktreeManagerStore wipes repo inventory & pending confirmations on App Lock.
+        let transport = WorktreeMockTransport { req, _ in
+            guard let url = req.url else { throw URLError(.badURL) }
+            switch url.path {
+            case "/api/workspaces":
+                return (
+                    Data(#"{"workspaces":[{"path":"/src/app","name":"app","isRoot":true,"isGitRepo":true}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/api/projects":
+                return (
+                    Data(#"{"projects":[{"cwd":"/src/app","name":"app","workspaceLabel":"~/src/app","isGitRepo":true,"gitBranch":"main","gitStatus":"clean","chats":[],"subagents":[],"queued":[],"worktrees":[{"cwd":"/src/app/.worktrees/wt1","name":"wt1","workspaceLabel":"~/src/app/.worktrees/wt1","isGitRepo":true,"gitBranch":"feat/wt1","gitStatus":"clean","chats":[],"subagents":[],"queued":[]}]}]}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            case "/api/projects/worktree/delete":
+                return (
+                    Data(#"{"ok":true,"branch":"feat/wt1","mainCwd":"/src/app","remote":{"remoteName":"origin","remoteBranch":"feat/wt1"}}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 200)
+                )
+            default:
+                return (Data(), WorktreeMockTransport.makeHTTP(url: url, status: 404))
+            }
+        }
+        let wtClient = NativeWorktreeClient(
+            transport: transport,
+            cookieProvider: WorktreeMockCookies(header: "pa_session=ok")
+        )
+        let wtStore = NativeWorktreeManagerStore(service: wtClient)
+        let profile = try ServerProfile(name: "Local", urlString: "http://127.0.0.1:8787", kind: .standalone)
+
+        await wtStore.refresh(profile: profile, hostID: nil)
+        XCTAssertEqual(wtStore.repositories.count, 1)
+        let wt = try XCTUnwrap(wtStore.repositories.first?.worktrees.first)
+
+        // Request delete confirmation -> sets pending target without deleting yet
+        wtStore.requestDeleteConfirmation(for: wt)
+        XCTAssertEqual(wtStore.entryPendingDeleteConfirmation?.cwd, wt.cwd)
+
+        // Confirm local delete -> surfaces remote offer without auto-deleting remote
+        let deleted = await wtStore.confirmDeleteWorktree(
+            entry: wt,
+            confirmedBranchName: "feat/wt1",
+            profile: profile,
+            hostID: nil
+        )
+        XCTAssertTrue(deleted)
+        XCTAssertNotNil(wtStore.pendingRemoteBranchOffer)
+        XCTAssertFalse(
+            transport.recordedRequests.contains(where: { $0.url?.path.hasSuffix("/delete-remote") == true }),
+            "Remote branch must NEVER be auto-deleted without explicit user confirmation"
+        )
+
+        // App Lock wipes everything in memory immediately
+        wtStore.setLocked(true)
+        XCTAssertTrue(wtStore.repositories.isEmpty)
+        XCTAssertNil(wtStore.entryPendingDeleteConfirmation)
+        XCTAssertNil(wtStore.pendingRemoteBranchOffer)
+        XCTAssertNil(wtStore.statusMessage)
+        XCTAssertNil(wtStore.errorMessage)
+
+        // Refresh while locked makes zero network calls
+        let countBefore = transport.recordedRequests.count
+        await wtStore.refresh(profile: profile, hostID: nil)
+        XCTAssertEqual(transport.recordedRequests.count, countBefore)
+
+        // AppLockPolicy helpers return false while locked
+        XCTAssertFalse(AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: true))
+        XCTAssertFalse(AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: true))
+        XCTAssertFalse(AppLockPolicy.allowsWorktreeMutation(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: false))
+        XCTAssertTrue(AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: false))
+        XCTAssertTrue(AppLockPolicy.allowsWorktreeMutation(isLocked: false))
+    }
+
+    @MainActor
+    func testCreateWorktreeAndLaunchSessionInOneFlowEnforcesSkipPermissionsFalse() async throws {
+        let transport = WorktreeMockTransport { req, _ in
+            guard let url = req.url else { throw URLError(.badURL) }
+            switch (req.httpMethod ?? "GET", url.path) {
+            case ("POST", "/api/projects/worktree"):
+                return (
+                    Data(#"{"cwd":"/src/app/.worktrees/pa-401-flow","branch":"feature/pa-401-flow"}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 201)
+                )
+            case ("POST", "/api/sessions"):
+                let body = req.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                XCTAssertEqual(body["cwd"] as? String, "/src/app/.worktrees/pa-401-flow")
+                XCTAssertEqual(body["agent"] as? String, "claude")
+                XCTAssertEqual(body["skipPermissions"] as? Bool, false)
+                return (
+                    Data(#"{"id":"sess-wt-99","title":"PA-401 Session","agent":"claude","agentDisplayName":"Claude Code","cwd":"/src/app/.worktrees/pa-401-flow","transport":"structured","skipPermissionsEnabled":false}"#.utf8),
+                    WorktreeMockTransport.makeHTTP(url: url, status: 201)
+                )
+            case ("GET", "/api/workspaces"):
+                return (Data(#"{"workspaces":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            case ("GET", "/api/projects"):
+                return (Data(#"{"projects":[]}"#.utf8), WorktreeMockTransport.makeHTTP(url: url, status: 200))
+            default:
+                return (Data(), WorktreeMockTransport.makeHTTP(url: url, status: 404))
+            }
+        }
+        let cookies = WorktreeMockCookies(header: "pa_session=ok")
+        let wtClient = NativeWorktreeClient(transport: transport, cookieProvider: cookies)
+        let launcherClient = NativeSessionLauncherClient(transport: transport, cookieProvider: cookies)
+        let store = NativeWorktreeManagerStore(service: wtClient, launcherService: launcherClient)
+        let profile = try ServerProfile(name: "Local", urlString: "http://127.0.0.1:8787", kind: .standalone)
+        let claude = NativeLaunchAgentOption(
+            id: "claude",
+            displayName: "Claude Code",
+            available: true,
+            transports: [.structured, .terminal],
+            defaultTransport: .structured,
+            supportsSkipPermissions: true,
+            forcesSkipPermissions: false
+        )
+
+        let outcome = await store.createWorktree(
+            profile: profile,
+            hostID: nil,
+            projectCwd: "/src/app",
+            branchMode: .new,
+            branchName: "feature/pa-401-flow",
+            launchAgent: claude,
+            launchTransport: .structured
+        )
+        let unwrapped = try XCTUnwrap(outcome)
+        XCTAssertEqual(unwrapped.worktree.cwd, "/src/app/.worktrees/pa-401-flow")
+        XCTAssertEqual(unwrapped.launchedSession?.id, "sess-wt-99")
+        XCTAssertEqual(unwrapped.launchedSession?.cwd, "/src/app/.worktrees/pa-401-flow")
+        XCTAssertEqual(unwrapped.launchedSession?.skipPermissionsEnabled, false)
+    }
+}
