@@ -789,6 +789,9 @@ export class BridgeServer {
     let removeNavListener: (() => void) | null = null;
     let readyBrowser: ManagedBrowserInstance | null = null;
     let closed = false;
+    let pointerDownStart: { x: number; y: number } | null = null;
+    let pointerLastPos: { x: number; y: number } | null = null;
+    let pointerMoved = false;
     const pendingMessages: string[] = [];
     const MAX_PENDING_WS_MESSAGES = 32;
     let actionChain: Promise<void> = Promise.resolve();
@@ -796,6 +799,20 @@ export class BridgeServer {
     const cleanup = async (): Promise<void> => {
       closed = true;
       pendingMessages.length = 0;
+      const releasePos = pointerLastPos;
+      const hadPointerDown = pointerDownStart !== null;
+      pointerDownStart = null;
+      pointerLastPos = null;
+      pointerMoved = false;
+      if (
+        hadPointerDown &&
+        releasePos &&
+        readyBrowser &&
+        !readyBrowser.isClosed() &&
+        typeof readyBrowser.pointerUp === 'function'
+      ) {
+        await readyBrowser.pointerUp(releasePos.x, releasePos.y).catch(() => undefined);
+      }
       if (removeNavListener) {
         const off = removeNavListener;
         removeNavListener = null;
@@ -863,6 +880,64 @@ export class BridgeServer {
           await browser.tap(msg.x, msg.y);
           send({ type: 'url', url: browser.getCurrentUrl() });
           if (typeof browser.isFocusedEditable === 'function') {
+            const editable = await browser.isFocusedEditable().catch(() => false);
+            send({ type: 'editable', editable });
+          }
+          await sendFreshFrame(browser);
+        } else if (
+          type === 'pointerDown' &&
+          typeof msg.x === 'number' &&
+          typeof msg.y === 'number' &&
+          Number.isFinite(msg.x) &&
+          Number.isFinite(msg.y) &&
+          typeof browser.pointerDown === 'function'
+        ) {
+          if (pointerDownStart && pointerLastPos && typeof browser.pointerUp === 'function') {
+            await browser.pointerUp(pointerLastPos.x, pointerLastPos.y).catch(() => undefined);
+          }
+          pointerDownStart = { x: msg.x, y: msg.y };
+          pointerLastPos = { x: msg.x, y: msg.y };
+          pointerMoved = false;
+          await browser.pointerDown(msg.x, msg.y);
+        } else if (
+          type === 'pointerMove' &&
+          typeof msg.x === 'number' &&
+          typeof msg.y === 'number' &&
+          Number.isFinite(msg.x) &&
+          Number.isFinite(msg.y) &&
+          typeof browser.pointerMove === 'function'
+        ) {
+          if (!pointerDownStart) return;
+          if (Math.hypot(msg.x - pointerDownStart.x, msg.y - pointerDownStart.y) > 8) {
+            pointerMoved = true;
+          }
+          pointerLastPos = { x: msg.x, y: msg.y };
+          await browser.pointerMove(msg.x, msg.y);
+        } else if (
+          type === 'pointerUp' &&
+          typeof msg.x === 'number' &&
+          typeof msg.y === 'number' &&
+          Number.isFinite(msg.x) &&
+          Number.isFinite(msg.y) &&
+          typeof browser.pointerUp === 'function'
+        ) {
+          if (!pointerDownStart) return;
+          const wasDrag =
+            pointerMoved ||
+            Math.hypot(msg.x - pointerDownStart.x, msg.y - pointerDownStart.y) > 8;
+          if (
+            pointerLastPos &&
+            typeof browser.pointerMove === 'function' &&
+            (Math.abs(msg.x - pointerLastPos.x) >= 1 || Math.abs(msg.y - pointerLastPos.y) >= 1)
+          ) {
+            await browser.pointerMove(msg.x, msg.y);
+          }
+          pointerDownStart = null;
+          pointerLastPos = null;
+          pointerMoved = false;
+          await browser.pointerUp(msg.x, msg.y);
+          send({ type: 'url', url: browser.getCurrentUrl() });
+          if (!wasDrag && typeof browser.isFocusedEditable === 'function') {
             const editable = await browser.isFocusedEditable().catch(() => false);
             send({ type: 'editable', editable });
           }

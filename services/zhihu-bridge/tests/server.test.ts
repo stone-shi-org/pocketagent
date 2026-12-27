@@ -52,6 +52,8 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
   let wsBaseUrl: string;
   let navigatedUrls: string[];
   let typedTexts: string[];
+  let pointerEvents: Array<[string, number, number]>;
+  let screenshotCount: number;
   let mediaImgKey: string;
   let mediaGifKey: string;
 
@@ -60,6 +62,8 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     db = BridgeDatabase.openInDataDir(tmpDir);
     navigatedUrls = [];
     typedTexts = [];
+    pointerEvents = [];
+    screenshotCount = 0;
 
     // Seed two collections and 5 items (including CDATA ]]> edge case).
     db.upsertCollections([
@@ -160,18 +164,31 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
       reload: async () => undefined,
       goBack: async () => undefined,
       tap: async () => undefined,
+      pointerDown: async (x, y) => {
+        pointerEvents.push(['down', x, y]);
+      },
+      pointerMove: async (x, y) => {
+        pointerEvents.push(['move', x, y]);
+      },
+      pointerUp: async (x, y) => {
+        pointerEvents.push(['up', x, y]);
+      },
+      isFocusedEditable: async () => true,
       scroll: async () => undefined,
       typeText: async (t) => {
         typedTexts.push(t);
       },
       pressKey: async () => undefined,
       startScreencast: async () => async () => undefined,
-      captureScreenshot: async () => ({
-        data: Buffer.from('jpeg-bytes').toString('base64'),
-        width: 412,
-        height: 820,
-        timestamp: Date.now(),
-      }),
+      captureScreenshot: async () => {
+        screenshotCount += 1;
+        return {
+          data: Buffer.from('jpeg-bytes').toString('base64'),
+          width: 412,
+          height: 820,
+          timestamp: Date.now(),
+        };
+      },
       closeGracefully: async () => undefined,
       isClosed: () => false,
     };
@@ -496,6 +513,92 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
       slowDb.close();
       fs.rmSync(slowDataDir, { recursive: true, force: true });
     }
+  });
+
+  it('forwards /auth/ws pointer drag events, skips editable after drag, and releases on disconnect', async () => {
+    const loginRes = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: ADMIN_TOKEN }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookiePair = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+
+    // Authenticated /auth HTML exposes drag mode toggle with valid inline script.
+    const authRes = await fetch(`${baseUrl}/auth`, { headers: { Cookie: cookiePair } });
+    expect(authRes.status).toBe(200);
+    const html = await authRes.text();
+    expect(html).toContain('id="dragModeBtn"');
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1] ?? '');
+    expect(scripts).toHaveLength(1);
+    expect(() => new Function(scripts[0]!)).not.toThrow();
+
+    // Drag sequence: ignores stray move/up, flushes final move on pointerUp, skips editable,
+    // and only captures one fresh screenshot (plus the initial frame).
+    const editableEvents: boolean[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/auth/ws`, {
+        headers: { Cookie: cookiePair, Origin: baseUrl },
+      });
+      let frames = 0;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.type === 'editable') editableEvents.push(Boolean(msg.editable));
+        if (msg.type === 'frame') {
+          frames += 1;
+          if (frames === 1) {
+            ws.send(JSON.stringify({ type: 'pointerMove', x: 10, y: 10 }));
+            ws.send(JSON.stringify({ type: 'pointerUp', x: 10, y: 10 }));
+            ws.send(JSON.stringify({ type: 'pointerDown', x: 20, y: 100 }));
+            ws.send(JSON.stringify({ type: 'pointerMove', x: 80, y: 102 }));
+            ws.send(JSON.stringify({ type: 'pointerUp', x: 140, y: 102 }));
+          } else if (frames === 2) {
+            // Short press/release counts as a tap and reports editable state.
+            ws.send(JSON.stringify({ type: 'pointerDown', x: 200, y: 200 }));
+            ws.send(JSON.stringify({ type: 'pointerUp', x: 202, y: 201 }));
+          } else if (frames === 3) {
+            ws.close();
+          }
+        }
+      });
+      ws.once('close', () => resolve());
+      ws.once('error', reject);
+    });
+
+    expect(pointerEvents).toEqual([
+      ['down', 20, 100],
+      ['move', 80, 102],
+      ['move', 140, 102],
+      ['up', 140, 102],
+      ['down', 200, 200],
+      ['move', 202, 201],
+      ['up', 202, 201],
+    ]);
+    expect(screenshotCount).toBe(3);
+    expect(editableEvents).toEqual([true]);
+
+    // Disconnect mid-drag releases the held pointer at its last known position.
+    pointerEvents = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/auth/ws`, {
+        headers: { Cookie: cookiePair, Origin: baseUrl },
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.type === 'frame') {
+          ws.send(JSON.stringify({ type: 'pointerDown', x: 30, y: 50 }));
+          ws.send(JSON.stringify({ type: 'pointerMove', x: 75, y: 55 }));
+          setTimeout(() => ws.close(), 25);
+        }
+      });
+      ws.once('close', () => setTimeout(resolve, 25));
+      ws.once('error', reject);
+    });
+    expect(pointerEvents).toEqual([
+      ['down', 30, 50],
+      ['move', 75, 55],
+      ['up', 75, 55],
+    ]);
   });
 
   it('serves paginated JSON Feed 1.1 with next_url, tags, _bridge metadata, and auth_required header', async () => {

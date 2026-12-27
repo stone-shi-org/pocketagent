@@ -19,6 +19,9 @@ export interface InteractiveBrowserSession {
   reload(): Promise<void>;
   goBack(): Promise<void>;
   tap(x: number, y: number): Promise<void>;
+  pointerDown?(x: number, y: number): Promise<void>;
+  pointerMove?(x: number, y: number): Promise<void>;
+  pointerUp?(x: number, y: number): Promise<void>;
   scroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void>;
   typeText(text: string): Promise<void>;
   pressKey(key: string): Promise<void>;
@@ -42,7 +45,7 @@ export interface ManagedBrowserInstance extends InteractiveBrowserSession {
 export type BrowserLauncher = (profileDir: string) => Promise<ManagedBrowserInstance>;
 
 const DEFAULT_VIEWPORT = { width: 412, height: 820 };
-const FRAME_MIN_INTERVAL_MS = 120;
+const FRAME_MIN_INTERVAL_MS = 50;
 const CLOSE_GRACE_MS = 5000;
 const CHROME_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36';
@@ -210,6 +213,14 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
     await this.page.goBack({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => undefined);
   }
 
+  private clampCoords(x: number, y: number): { clampedX: number; clampedY: number } {
+    const scale = this.lastPageScaleFactor > 0 ? this.lastPageScaleFactor : 1;
+    return {
+      clampedX: Math.max(0, Math.min(this.viewportWidth, Math.round(x / scale))),
+      clampedY: Math.max(0, Math.min(this.viewportHeight, Math.round(y / scale))),
+    };
+  }
+
   async tap(x: number, y: number): Promise<void> {
     const cdp = await this.ensureCdp();
     const scale = this.lastPageScaleFactor > 0 ? this.lastPageScaleFactor : 1;
@@ -234,6 +245,53 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
       x: clampedX,
       y: clampedY,
       button: 'left',
+      clickCount: 1,
+    });
+  }
+
+  async pointerDown(x: number, y: number): Promise<void> {
+    const cdp = await this.ensureCdp();
+    const { clampedX, clampedY } = this.clampCoords(x, y);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: clampedX,
+      y: clampedY,
+      button: 'none',
+      buttons: 0,
+      clickCount: 0,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+  }
+
+  async pointerMove(x: number, y: number): Promise<void> {
+    const cdp = await this.ensureCdp();
+    const { clampedX, clampedY } = this.clampCoords(x, y);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      buttons: 1,
+      clickCount: 0,
+    });
+  }
+
+  async pointerUp(x: number, y: number): Promise<void> {
+    const cdp = await this.ensureCdp();
+    const { clampedX, clampedY } = this.clampCoords(x, y);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      buttons: 0,
       clickCount: 1,
     });
   }
