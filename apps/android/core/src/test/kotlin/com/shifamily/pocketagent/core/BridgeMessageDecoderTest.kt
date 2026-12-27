@@ -248,5 +248,21 @@ class BridgeMessageDecoderTest {
         assertTrue(json.contains("\"audioSession\":true"))
         assertTrue(json.contains("\"pencilKit\":true"))
         assertTrue(json.contains("\"nativeChrome\":false"))
+
+        val phase5CConfig = BridgeBootstrapConfig(
+            platform = BridgePlatform.ANDROID_TABLET,
+            appVersion = "0.1.0",
+            allowedOrigin = "https://hub.example.com",
+            serverId = "srv-1",
+            capabilities = BridgeCapabilities.forAndroidPhase5C(
+                supportsMultiWindow = true,
+                supportsNativeInk = true,
+                supportsLiveTextScanner = true,
+                supportsPiPStatusMonitor = true,
+            ),
+        )
+        val phase5CJson = phase5CConfig.toJson()
+        assertTrue(phase5CJson.contains("\"liveTextScanner\":true"))
+        assertTrue(phase5CJson.contains("\"pipStatusMonitor\":true"))
     }
 }

@@ -81,6 +81,11 @@ import com.shifamily.pocketagent.core.DownloadValidationResult
 import com.shifamily.pocketagent.core.DropEligibilityPolicy
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
+import com.shifamily.pocketagent.core.LiveTextScanCancelReason
+import com.shifamily.pocketagent.core.LiveTextScanRequest
+import com.shifamily.pocketagent.core.LiveTextScanResultPayload
+import com.shifamily.pocketagent.core.LiveTextScannerPolicy
 import com.shifamily.pocketagent.core.NativeApprovalBannerDecision
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
@@ -123,13 +128,17 @@ import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.offline.OfflineReaderScreen
 import com.shifamily.pocketagent.palette.CommandPaletteDialog
+import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
+import com.shifamily.pocketagent.scanner.LiveTextScannerScreen
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
+import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
+import com.shifamily.pocketagent.ui.layout.rememberExternalDisplayMetrics
 import com.shifamily.pocketagent.ui.screens.ConnectionBanner
 import com.shifamily.pocketagent.ui.screens.DownloadBanner
 import com.shifamily.pocketagent.ui.screens.KeyboardShortcutHudOverlay
@@ -148,6 +157,7 @@ import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.SystemBarSurfaceSyncEffect
 import com.shifamily.pocketagent.ui.theme.WindowTitleSyncEffect
 import com.shifamily.pocketagent.ui.theme.applyWindowTaskTitle
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import com.shifamily.pocketagent.ui.voice.VoiceModeScreen
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
@@ -353,6 +363,7 @@ private fun BreakoutShellScreen(
     val coroutineScope = rememberCoroutineScope()
     val appLockState by app.appLockManager.uiState.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
+    val externalDisplayMetrics = rememberExternalDisplayMetrics(layoutProfile)
     val hasStylusHardware = rememberHasStylusHardware()
     val supportsNativeInk = remember(layoutProfile, hasStylusHardware) {
         NativeInkDeviceSupportPolicy.supportsNativeInk(layoutProfile, hasStylusHardware)
@@ -374,6 +385,7 @@ private fun BreakoutShellScreen(
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
+    var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
     var showingShortcutHud by remember { mutableStateOf(false) }
     var showingCommandPalette by remember { mutableStateOf(false) }
     var showingOfflineReader by remember { mutableStateOf(false) }
@@ -428,6 +440,7 @@ private fun BreakoutShellScreen(
     val latestHasNativeModal by rememberUpdatedState(
         activeInkRequest != null ||
             activeQuickLookRequest != null ||
+            activeLiveTextRequest != null ||
             showingShortcutHud ||
             showingCommandPalette ||
             showingOfflineReader ||
@@ -720,6 +733,7 @@ private fun BreakoutShellScreen(
 
                             activeInkRequest != null ||
                                 activeQuickLookRequest != null ||
+                                activeLiveTextRequest != null ||
                                 showingShortcutHud ||
                                 showingCommandPalette ||
                                 showingOfflineReader ||
@@ -738,6 +752,48 @@ private fun BreakoutShellScreen(
                         }
                     }
 
+                    is BridgeMessage.OpenLiveTextScanner -> {
+                        val req = message.request
+                        val isBusy = activeInkRequest != null ||
+                            activeQuickLookRequest != null ||
+                            activeLiveTextRequest != null ||
+                            showingShortcutHud ||
+                            showingCommandPalette ||
+                            showingOfflineReader ||
+                            showingAttentionInbox ||
+                            chromeStore.isVoiceModePresented ||
+                            documentScannerLauncher.isActive
+                        when (
+                            val decision = LiveTextScannerPolicy.evaluateLaunch(
+                                isLocked = app.appLockManager.isLocked,
+                                isBusyWithOtherModal = isBusy,
+                                hasCameraHardware = LiveTextScannerCapabilityHelper.hasCameraHardware(activity),
+                            )
+                        ) {
+                            LiveTextPostAuthDecision.Present -> {
+                                activeLiveTextRequest = req
+                            }
+
+                            is LiveTextPostAuthDecision.Cancel -> {
+                                webControllerRef?.dispatchNativeLiveTextResult(
+                                    LiveTextScanResultPayload.cancelled(req.requestId, decision.reason),
+                                )
+                            }
+
+                            LiveTextPostAuthDecision.DropStale -> Unit
+                        }
+                    }
+
+                    is BridgeMessage.SetPiPMonitor -> {
+                        if (!app.appLockManager.isLocked || !message.active) {
+                            app.pipStatusCoordinator.requestExplicitPiP(message.active)
+                        }
+                    }
+
+                    is BridgeMessage.SyncPiPStatus -> {
+                        app.pipStatusCoordinator.applyStatus(message.payload)
+                    }
+
                     is BridgeMessage.OpenQuickLook -> {
                         val req = message.request
                         when {
@@ -752,6 +808,7 @@ private fun BreakoutShellScreen(
 
                             activeInkRequest != null ||
                                 activeQuickLookRequest != null ||
+                                activeLiveTextRequest != null ||
                                 showingShortcutHud ||
                                 showingCommandPalette ||
                                 showingOfflineReader ||
@@ -772,6 +829,11 @@ private fun BreakoutShellScreen(
 
                     is BridgeMessage.SyncNavState -> {
                         chromeStore.applyNavState(message.payload)
+                        app.pipStatusCoordinator.applyNavCounts(
+                            runningAgents = message.payload.runningAgents,
+                            pendingApprovals = message.payload.pendingApprovals,
+                            isHub = message.payload.isHub,
+                        )
                     }
 
                     is BridgeMessage.ShowApprovalBanner -> {
@@ -793,6 +855,11 @@ private fun BreakoutShellScreen(
 
                     is BridgeMessage.SyncVoiceState -> {
                         chromeStore.applyVoiceState(message.payload)
+                        app.pipStatusCoordinator.applyVoiceState(
+                            active = message.payload.active,
+                            muted = message.payload.muted,
+                            supportsMute = message.payload.mode?.supportsMute != false,
+                        )
                     }
 
                     is BridgeMessage.OpenVoiceMode -> {
@@ -965,6 +1032,7 @@ private fun BreakoutShellScreen(
                 isShowingNativeModal = {
                     activeInkRequest != null ||
                         activeQuickLookRequest != null ||
+                        activeLiveTextRequest != null ||
                         showingShortcutHud ||
                         showingCommandPalette ||
                         showingOfflineReader ||
@@ -1060,6 +1128,13 @@ private fun BreakoutShellScreen(
             if (openQl != null) {
                 controller.dispatchNativeQuickLookResult(
                     QuickLookResultPayload.cancelled(openQl.requestId, QuickLookCancelReason.LOCKED),
+                )
+            }
+            val openLt = activeLiveTextRequest
+            activeLiveTextRequest = null
+            if (openLt != null) {
+                controller.dispatchNativeLiveTextResult(
+                    LiveTextScanResultPayload.cancelled(openLt.requestId, LiveTextScanCancelReason.LOCKED),
                 )
             }
             showingShortcutHud = false
@@ -1193,6 +1268,7 @@ private fun BreakoutShellScreen(
         label = "breakoutSurfaceBackground",
     )
 
+    ExternalDisplayScaleWrapper(metrics = externalDisplayMetrics) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1200,6 +1276,7 @@ private fun BreakoutShellScreen(
             .onPreviewKeyEvent { keyEvent ->
                 if (activeInkRequest != null ||
                     activeQuickLookRequest != null ||
+                    activeLiveTextRequest != null ||
                     showingShortcutHud ||
                     showingCommandPalette ||
                     showingOfflineReader ||
@@ -1267,7 +1344,13 @@ private fun BreakoutShellScreen(
                     IconButton(
                         onClick = { reloadToken += 1 },
                         enabled = !appLockState.isLocked,
-                        modifier = Modifier.testTag("breakout.reloadButton"),
+                        modifier = Modifier
+                            .pocketHoverAndFocusRing(
+                                shape = androidx.compose.foundation.shape.CircleShape,
+                                isDarkSurface = isDarkChrome,
+                                enabled = !appLockState.isLocked,
+                            )
+                            .testTag("breakout.reloadButton"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
@@ -1278,7 +1361,12 @@ private fun BreakoutShellScreen(
                     }
                     IconButton(
                         onClick = onCloseWindow,
-                        modifier = Modifier.testTag("breakout.closeButton"),
+                        modifier = Modifier
+                            .pocketHoverAndFocusRing(
+                                shape = androidx.compose.foundation.shape.CircleShape,
+                                isDarkSurface = isDarkChrome,
+                            )
+                            .testTag("breakout.closeButton"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -1446,6 +1534,7 @@ private fun BreakoutShellScreen(
                                     },
                                     onHideLocally = { chromeStore.dismissCurrentApprovalLocally() },
                                     onHaptic = triggerChromeHaptic,
+                                    windowWidthDp = layoutProfile.windowWidthDp,
                                 )
                             }
                         }
@@ -1587,6 +1676,27 @@ private fun BreakoutShellScreen(
             )
         }
 
+        val liveTextRequest = activeLiveTextRequest
+        if (liveTextRequest != null && !appLockState.isLocked) {
+            LiveTextScannerScreen(
+                request = liveTextRequest,
+                isLocked = appLockState.isLocked,
+                onComplete = { payload ->
+                    if (activeLiveTextRequest?.requestId == liveTextRequest.requestId) {
+                        activeLiveTextRequest = null
+                        controller.dispatchNativeLiveTextResult(payload)
+                    }
+                },
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+            )
+        }
+
         if (showingCommandPalette && !appLockState.isLocked) {
             CommandPaletteDialog(
                 paletteStore = app.commandPaletteStore,
@@ -1596,6 +1706,8 @@ private fun BreakoutShellScreen(
                 hasOfflineNotes = offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0,
                 isLocked = appLockState.isLocked,
                 isDarkSurface = effectiveSurface.prefersLightStatusBarContent,
+                windowWidthDp = layoutProfile.windowWidthDp,
+                windowHeightDp = layoutProfile.windowHeightDp,
                 audioFocusManager = app.audioFocusManager,
                 onSelectItem = { item, openInNewWindow ->
                     handleCommandPaletteSelection(item, openInNewWindow)
@@ -1685,6 +1797,7 @@ private fun BreakoutShellScreen(
                 activeHostId = app.lastRouteStore.snapshot(profile.id).lastHostId,
                 initialSection = attentionInboxSection,
                 isLocked = appLockState.isLocked,
+                windowWidthDp = layoutProfile.windowWidthDp,
                 onOpenRoute = { rawRoute ->
                     val resolved = DeepLinkRouter.resolve(
                         rawRoute = rawRoute,
@@ -1727,6 +1840,7 @@ private fun BreakoutShellScreen(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 isAppLockEnabled = appLockState.isEnabled,
                 isLocked = appLockState.isLocked,
+                windowWidthDp = layoutProfile.windowWidthDp,
                 onDismiss = { showingShortcutHud = false },
             )
         }
@@ -1737,5 +1851,6 @@ private fun BreakoutShellScreen(
                 onUnlockClick = { app.appLockManager.requestUnlock(activity) },
             )
         }
+    }
     }
 }

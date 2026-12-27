@@ -72,6 +72,7 @@ import com.shifamily.pocketagent.display.KeepAwakeUiState
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -1016,6 +1017,10 @@ private fun SwitcherActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .pocketHoverAndFocusRing(
+                shape = RoundedCornerShape(10.dp),
+                enabled = enabled,
+            )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 14.dp)
             .testTag(testTag),

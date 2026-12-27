@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -43,6 +44,7 @@ import com.shifamily.pocketagent.core.LiveStatusPillCorner
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeLiveStatusPillStateMachine
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlin.math.roundToInt
 
 /**
@@ -60,6 +62,8 @@ fun LiveStatusPill(
     onOpenAgents: () -> Unit,
     onToggleCollapsed: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
+    canStartPiP: Boolean = false,
+    onPopOutPiP: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -134,6 +138,11 @@ fun LiveStatusPill(
                     Row(
                         modifier = Modifier
                             .clip(CircleShape)
+                            .pocketHoverAndFocusRing(
+                                shape = CircleShape,
+                                isDarkSurface = isDarkSurface,
+                                enabled = !state.isLocked,
+                            )
                             .clickable(enabled = !state.isLocked, role = Role.Button) {
                                 if (!state.isLocked) {
                                     onHaptic(NativeHapticStyle.SELECTION)
@@ -170,6 +179,11 @@ fun LiveStatusPill(
                         Row(
                             modifier = Modifier
                                 .clip(CircleShape)
+                                .pocketHoverAndFocusRing(
+                                    shape = CircleShape,
+                                    isDarkSurface = isDarkSurface,
+                                    enabled = !state.isLocked,
+                                )
                                 .clickable(enabled = !state.isLocked, role = Role.Button) {
                                     if (!state.isLocked) {
                                         onHaptic(NativeHapticStyle.LIGHT)
@@ -204,11 +218,46 @@ fun LiveStatusPill(
                             )
                         }
 
+                        if (canStartPiP && onPopOutPiP != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(subtleFill)
+                                    .pocketHoverAndFocusRing(
+                                        shape = CircleShape,
+                                        isDarkSurface = isDarkSurface,
+                                        enabled = !state.isLocked,
+                                    )
+                                    .clickable(enabled = !state.isLocked, role = Role.Button) {
+                                        if (!state.isLocked) {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            onPopOutPiP()
+                                        }
+                                    }
+                                    .testTag("liveStatusPill.pipButton")
+                                    .semantics { contentDescription = "Pop out Picture-in-Picture status monitor" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PictureInPictureAlt,
+                                    contentDescription = null,
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .size(26.dp)
                                 .clip(CircleShape)
                                 .background(subtleFill)
+                                .pocketHoverAndFocusRing(
+                                    shape = CircleShape,
+                                    isDarkSurface = isDarkSurface,
+                                    enabled = !state.isLocked,
+                                )
                                 .clickable(enabled = !state.isLocked, role = Role.Button) {
                                     if (!state.isLocked) {
                                         onHaptic(NativeHapticStyle.SELECTION)

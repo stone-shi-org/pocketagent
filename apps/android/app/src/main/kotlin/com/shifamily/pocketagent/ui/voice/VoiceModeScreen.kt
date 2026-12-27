@@ -66,13 +66,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeVoiceCaptionRole
 import com.shifamily.pocketagent.core.NativeVoiceMode
 import com.shifamily.pocketagent.core.NativeVoicePhase
-import com.shifamily.pocketagent.core.VoiceModeCaptionLayout
 import com.shifamily.pocketagent.core.VoiceModeState
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -137,7 +138,7 @@ fun VoiceModeScreen(
     }
 
     val maxCaptionWidth = remember(windowWidthDp) {
-        VoiceModeCaptionLayout.maxCaptionWidthDp(windowWidthDp).dp
+        ExternalDisplayLayout.voiceModeCaptionMaxWidthDp(windowWidthDp).dp
     }
 
     val backdropBrush = remember(phaseColor, state.visualEnergy, reducedMotion) {
@@ -245,6 +246,10 @@ fun VoiceModeScreen(
                         .size(42.dp)
                         .clip(CircleShape)
                         .background(Color.White.copy(alpha = 0.14f))
+                        .pocketHoverAndFocusRing(
+                            shape = CircleShape,
+                            isDarkSurface = true,
+                        )
                         .clickable(role = Role.Button) {
                             onHaptic(NativeHapticStyle.LIGHT)
                             onMinimize()
@@ -466,6 +471,11 @@ fun VoiceModeScreen(
                                         else -> Color.White.copy(alpha = 0.16f)
                                     },
                                 )
+                                .pocketHoverAndFocusRing(
+                                    shape = CircleShape,
+                                    isDarkSurface = true,
+                                    enabled = muteEnabled,
+                                )
                                 .clickable(enabled = muteEnabled, role = Role.Button) {
                                     onHaptic(NativeHapticStyle.SELECTION)
                                     onToggleMute()
@@ -502,6 +512,11 @@ fun VoiceModeScreen(
                             .shadow(elevation = 14.dp, shape = CircleShape, ambientColor = phaseColor, spotColor = phaseColor)
                             .clip(CircleShape)
                             .background(phaseColor)
+                            .pocketHoverAndFocusRing(
+                                shape = CircleShape,
+                                isDarkSurface = true,
+                                enabled = !state.isLocked,
+                            )
                             .clickable(enabled = !state.isLocked, role = Role.Button) {
                                 onHaptic(NativeHapticStyle.LIGHT)
                                 onPrimaryTap()
@@ -549,6 +564,11 @@ fun VoiceModeScreen(
                             .size(68.dp)
                             .clip(CircleShape)
                             .background(PocketColors.Danger)
+                            .pocketHoverAndFocusRing(
+                                shape = CircleShape,
+                                isDarkSurface = true,
+                                enabled = !state.isLocked,
+                            )
                             .clickable(enabled = !state.isLocked, role = Role.Button) {
                                 onHaptic(NativeHapticStyle.MEDIUM)
                                 onEnd()

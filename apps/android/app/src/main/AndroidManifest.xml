@@ -46,6 +46,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize">
 
             <intent-filter>
@@ -131,6 +132,11 @@
         <!-- PA-372: Non-exported receiver tracking user swipe-dismissal of Live Update notifications. -->
         <receiver
             android:name=".notifications.LiveUpdateDismissReceiver"
+            android:exported="false" />
+
+        <!-- PA-385: Non-exported receiver for Android PiP RemoteActions (Toggle Voice only; never Approve/Deny). -->
+        <receiver
+            android:name=".pip.PiPActionReceiver"
             android:exported="false" />
 
         <!-- PA-378: Scoped FileProvider for artifact viewer Share / Open-With and camera capture temp files. -->

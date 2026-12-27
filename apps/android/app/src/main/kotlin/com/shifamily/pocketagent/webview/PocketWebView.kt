@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.net.Uri
@@ -66,6 +67,8 @@ import com.shifamily.pocketagent.core.DropPayloadValidator
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
+import com.shifamily.pocketagent.core.LiveTextScanCancelReason
+import com.shifamily.pocketagent.core.LiveTextScanResultPayload
 import com.shifamily.pocketagent.core.LocalNetworkClassifier
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
@@ -90,6 +93,7 @@ import com.shifamily.pocketagent.core.TerminalPinchQuantizer
 import com.shifamily.pocketagent.core.TerminalZoomEventPayload
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -798,6 +802,34 @@ class PocketWebViewController(
     }
 
     /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-live-text-result` `CustomEvent`
+     * to the active main frame carrying sanitized in-memory OCR / barcode text (or cancel reason).
+     * Never writes recognized text to disk or logs.
+     */
+    fun dispatchNativeLiveTextResult(payload: LiveTextScanResultPayload): Boolean {
+        if (isDestroyed) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-live-text-result', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
      * Dispatches an `OriginGuard`-checked `pocketagent:native-quicklook-result` `CustomEvent`
      * to the active main frame carrying an in-memory marked-up PDF/image (`<= 12 MiB`) or
      * cancellation reason (PA-378).
@@ -1331,13 +1363,19 @@ class PocketWebViewController(
         if (originGuard == null) return
 
         val allowedOrigins = originGuard.allowedOriginRules()
+        val supportsLiveText = LiveTextScannerCapabilityHelper.shouldAdvertise(appContext)
+        val supportsPiP = try {
+            appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        } catch (_: Exception) {
+            false
+        }
         val config = BridgeBootstrapConfig(
             platform = layoutProfile.bridgePlatform,
             appVersion = BuildConfig.VERSION_NAME,
             allowedOrigin = originGuard.allowedOrigin.serialized,
             serverId = profile.id,
             posture = layoutProfile.layoutKind.wireValue,
-            capabilities = BridgeCapabilities.forAndroidPhase5B(
+            capabilities = BridgeCapabilities.forAndroidPhase5C(
                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                 supportsNativeInk = supportsNativeInk,
                 supportsLiveActivities = true,
@@ -1352,6 +1390,8 @@ class PocketWebViewController(
                 supportsVoiceMode = true,
                 supportsSpokenCues = true,
                 supportsAttentionInbox = true,
+                supportsLiveTextScanner = supportsLiveText,
+                supportsPiPStatusMonitor = supportsPiP,
             ),
         )
 
@@ -1433,6 +1473,14 @@ class PocketWebViewController(
                             DocumentScanResultPayload.cancelled(
                                 requestId = decodedMessage.request.requestId,
                                 reason = DocumentScanCancelReason.LOCKED,
+                            ),
+                        )
+                    } else if (decodedMessage is BridgeMessage.OpenLiveTextScanner) {
+                        // Resolve the caller's pending Promise cleanly without opening camera OCR while locked.
+                        dispatchNativeLiveTextResult(
+                            LiveTextScanResultPayload.cancelled(
+                                requestId = decodedMessage.request.requestId,
+                                reason = LiveTextScanCancelReason.LOCKED,
                             ),
                         )
                     } else if (decodedMessage is BridgeMessage.OpenQuickLook) {

@@ -26,6 +26,7 @@ import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.notifications.NativePushCoordinator
 import com.shifamily.pocketagent.offline.OfflineNotesCoordinator
 import com.shifamily.pocketagent.palette.CommandPaletteStore
+import com.shifamily.pocketagent.pip.PiPStatusCoordinator
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
@@ -117,6 +118,9 @@ class PocketAgentApplication : Application() {
     lateinit var attentionInboxStore: AttentionInboxStore
         private set
 
+    lateinit var pipStatusCoordinator: PiPStatusCoordinator
+        private set
+
     override fun onCreate() {
         super.onCreate()
         webCacheManager = WebCacheManager(this)
@@ -128,6 +132,11 @@ class PocketAgentApplication : Application() {
             baseDirectory = File(cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME),
         )
         appLockManager = AppLockManager(this)
+        pipStatusCoordinator = PiPStatusCoordinator(
+            context = this,
+            initialLocked = appLockManager.isLocked,
+            initialAppLockEnabled = appLockManager.isEnabled,
+        )
         keepAwakeManager = KeepAwakeManager(
             initialState = KeepAwakeState(isLocked = appLockManager.isLocked),
         )
@@ -239,6 +248,10 @@ class PocketAgentApplication : Application() {
                 }
                 keepAwakeManager.setLocked(state.isLocked)
                 spokenCueService.setLocked(state.isLocked)
+                pipStatusCoordinator.setAppLockState(
+                    isEnabled = state.isEnabled,
+                    isLocked = state.isLocked,
+                )
                 nativePushCoordinator.onAppLockChanged(state.isLocked)
                 widgetCoordinator.onAppLockChanged(state.isLocked)
                 appSearchIndexManager.setLocked(state.isLocked, serverStore.profiles)
@@ -251,6 +264,7 @@ class PocketAgentApplication : Application() {
 
         appScope.launch {
             widgetCoordinator.effectiveSnapshotState.collect { snapshot ->
+                pipStatusCoordinator.applyWidgetSummarySnapshot(snapshot)
                 watchDataLayerBridge.handleSummarySnapshotUpdated(
                     snapshot = snapshot,
                     profile = serverStore.activeProfile,

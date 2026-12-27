@@ -1,6 +1,7 @@
 package com.shifamily.pocketagent
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
@@ -46,6 +47,7 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private val pendingIncomingEvent = mutableStateOf<DeferredUnlockEvent?>(null)
+    private val isInPiPModeState = mutableStateOf(false)
     private var webViewController: PocketWebViewController? = null
     private var shellHooks: ShellActivityHooks? = null
     private val hardwareKeyRouter = HardwareKeyRouter()
@@ -71,6 +73,27 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     app.keepAwakeManager.uiState.collect { state ->
                         applyKeepScreenOn(state.shouldKeepScreenOn)
+                    }
+                }
+                launch {
+                    app.pipStatusCoordinator.state.collect { pipState ->
+                        syncPictureInPictureParams(pipState)
+                        if (pipState.shouldExitPiP && isInPictureInPictureMode) {
+                            if (pipState.isLocked) {
+                                applyFlagSecure(true)
+                                applyWindowTaskTitle(this@MainActivity, WindowTitlePayload.DEFAULT)
+                            }
+                            webViewController?.onPause()
+                            try {
+                                moveTaskToBack(true)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+                launch {
+                    app.pipStatusCoordinator.enterPiPRequests.collect {
+                        enterPictureInPictureIfAllowed(requireAutoEnterAllowed = false)
                     }
                 }
             }
@@ -100,6 +123,8 @@ class MainActivity : AppCompatActivity() {
                     attentionInboxStore = app.attentionInboxStore,
                     offlineNotesCoordinator = app.offlineNotesCoordinator,
                     watchDataLayerBridge = app.watchDataLayerBridge,
+                    pipStatusCoordinator = app.pipStatusCoordinator,
+                    isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
                     incomingEvent = pendingIncomingEvent.value,
@@ -183,31 +208,105 @@ class MainActivity : AppCompatActivity() {
         data.addAll(groups)
     }
 
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPiPModeState.value = isInPictureInPictureMode
+        app.pipStatusCoordinator.setInPictureInPictureMode(isInPictureInPictureMode)
+        if (!isInPictureInPictureMode) {
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                webViewController?.onResume()
+            }
+            applyFlagSecure(
+                app.appLockManager.uiState.value.shouldSetFlagSecure ||
+                    app.pipStatusCoordinator.state.value.isLocked,
+            )
+        } else {
+            val pipState = app.pipStatusCoordinator.state.value
+            syncPictureInPictureParams(pipState)
+            if (pipState.shouldExitPiP) {
+                if (pipState.isLocked) {
+                    applyFlagSecure(true)
+                    applyWindowTaskTitle(this, WindowTitlePayload.DEFAULT)
+                }
+                webViewController?.onPause()
+                try {
+                    moveTaskToBack(true)
+                } catch (_: Exception) {
+                }
+            } else if (!app.appLockManager.isLocked) {
+                // On API 31+ auto-PiP, onPause() can run right before isInPictureInPictureMode flips
+                // true; resume WebView so live SSE/WebSocket syncPiPStatus updates (including idle
+                // transitions and live count changes) keep driving the PiP mini-monitor while visible.
+                webViewController?.onResume()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         app.appLockManager.refreshAvailability()
         applyFlagSecure(app.appLockManager.uiState.value.shouldSetFlagSecure)
         applyKeepScreenOn(app.keepAwakeManager.shouldKeepScreenOn)
+        syncPictureInPictureParams(app.pipStatusCoordinator.state.value)
         webViewController?.onResume()
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         // Protect the OS Recents snapshot and task label captured right as the user leaves when App Lock is enabled.
+        // Never bypass App Lock's FLAG_SECURE / background locking by auto-entering PiP while App Lock is enabled.
         if (AppLockPolicy.shouldLockOnBackground(app.appLockManager.isEnabled)) {
             applyFlagSecure(true)
             applyWindowTaskTitle(this, WindowTitlePayload.DEFAULT)
+            return
         }
+        enterPictureInPictureIfAllowed(requireAutoEnterAllowed = true)
     }
 
     override fun onPause() {
-        webViewController?.onPause()
+        webViewController?.flushCookies()
+        if (!isInPictureInPictureMode) {
+            webViewController?.onPause()
+        }
         super.onPause()
     }
 
     override fun onStop() {
+        webViewController?.onPause()
         webViewController?.flushCookies()
         super.onStop()
+    }
+
+    private fun syncPictureInPictureParams(
+        pipState: com.shifamily.pocketagent.core.PiPStatusStateMachine,
+    ) {
+        if (!app.pipStatusCoordinator.isPiPSupportedOnDevice) return
+        try {
+            setPictureInPictureParams(
+                app.pipStatusCoordinator.buildPictureInPictureParams(this, pipState),
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun enterPictureInPictureIfAllowed(requireAutoEnterAllowed: Boolean) {
+        if (!app.pipStatusCoordinator.isPiPSupportedOnDevice || isInPictureInPictureMode) return
+        val pipState = app.pipStatusCoordinator.state.value
+        val allowed = if (requireAutoEnterAllowed) {
+            pipState.canAutoEnterOnUserLeave
+        } else {
+            pipState.canEnterPiP
+        }
+        if (!allowed) return
+        try {
+            enterPictureInPictureMode(
+                app.pipStatusCoordinator.buildPictureInPictureParams(this, pipState),
+            )
+        } catch (_: Exception) {
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {

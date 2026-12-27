@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -47,10 +48,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HardwareKeyHudEntry
 import com.shifamily.pocketagent.core.HardwareKeyHudSection
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
 /**
  * In-app Tablet / Foldable / DeX Keyboard Shortcut Discoverability HUD overlay.
@@ -65,6 +68,7 @@ fun KeyboardShortcutHudOverlay(
     supportsMultiWindow: Boolean,
     isAppLockEnabled: Boolean,
     isLocked: Boolean,
+    windowWidthDp: Int = 800,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -119,6 +123,9 @@ fun KeyboardShortcutHudOverlay(
                 .testTag("shortcutHud.scrim"),
         )
 
+        val dialogMaxWidth = remember(windowWidthDp) {
+            ExternalDisplayLayout.shortcutHudMaxWidthDp(windowWidthDp).dp
+        }
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = PocketColors.Background,
@@ -129,7 +136,7 @@ fun KeyboardShortcutHudOverlay(
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 24.dp)
-                .widthIn(max = 760.dp)
+                .widthIn(max = dialogMaxWidth)
                 .fillMaxWidth()
                 .heightIn(max = 640.dp)
                 .pointerInput(Unit) { detectTapGestures {} }
@@ -174,6 +181,7 @@ fun KeyboardShortcutHudOverlay(
                     IconButton(
                         onClick = onDismiss,
                         modifier = Modifier
+                            .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = false)
                             .testTag("shortcutHud.closeButton")
                             .semantics { contentDescription = "Close Keyboard Shortcuts" },
                     ) {

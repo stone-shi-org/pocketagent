@@ -253,6 +253,48 @@ data class BridgeCapabilities(
         ).copy(
             attentionInbox = supportsAttentionInbox,
         )
+
+        /**
+         * Capabilities active in Android Phase 5C (PA-385): adds ML Kit Live Text camera OCR
+         * (`liveTextScanner`) and first-class Android Picture-in-Picture mini-monitor
+         * (`pipStatusMonitor`).
+         */
+        fun forAndroidPhase5C(
+            supportsMultiWindow: Boolean,
+            supportsNativeInk: Boolean = false,
+            supportsLiveActivities: Boolean = true,
+            supportsHaptics: Boolean = true,
+            supportsNativeChrome: Boolean = true,
+            supportsDocumentScanner: Boolean = true,
+            supportsSpotlight: Boolean = true,
+            supportsQuickLook: Boolean = true,
+            supportsCommandPalette: Boolean = true,
+            supportsNativeDrop: Boolean = true,
+            supportsOfflineNotes: Boolean = true,
+            supportsVoiceMode: Boolean = true,
+            supportsSpokenCues: Boolean = true,
+            supportsAttentionInbox: Boolean = true,
+            supportsLiveTextScanner: Boolean = true,
+            supportsPiPStatusMonitor: Boolean = true,
+        ): BridgeCapabilities = forAndroidPhase5B(
+            supportsMultiWindow = supportsMultiWindow,
+            supportsNativeInk = supportsNativeInk,
+            supportsLiveActivities = supportsLiveActivities,
+            supportsHaptics = supportsHaptics,
+            supportsNativeChrome = supportsNativeChrome,
+            supportsDocumentScanner = supportsDocumentScanner,
+            supportsSpotlight = supportsSpotlight,
+            supportsQuickLook = supportsQuickLook,
+            supportsCommandPalette = supportsCommandPalette,
+            supportsNativeDrop = supportsNativeDrop,
+            supportsOfflineNotes = supportsOfflineNotes,
+            supportsVoiceMode = supportsVoiceMode,
+            supportsSpokenCues = supportsSpokenCues,
+            supportsAttentionInbox = supportsAttentionInbox,
+        ).copy(
+            liveTextScanner = supportsLiveTextScanner,
+            pipStatusMonitor = supportsPiPStatusMonitor,
+        )
     }
 }
 
@@ -335,6 +377,9 @@ enum class BridgeMessageKind(val wireType: String) {
     OPEN_VOICE_MODE("openVoiceMode"),
     ANNOUNCE_STATUS_CUE("announceStatusCue"),
     OPEN_ATTENTION_INBOX("openAttentionInbox"),
+    OPEN_LIVE_TEXT_SCANNER("openLiveTextScanner"),
+    SET_PIP_MONITOR("setPiPMonitor"),
+    SYNC_PIP_STATUS("syncPiPStatus"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -447,6 +492,18 @@ sealed class BridgeMessage {
 
     data class OpenAttentionInbox(val request: AttentionInboxOpenRequest) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_ATTENTION_INBOX
+    }
+
+    data class OpenLiveTextScanner(val request: LiveTextScanRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_LIVE_TEXT_SCANNER
+    }
+
+    data class SetPiPMonitor(val active: Boolean) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SET_PIP_MONITOR
+    }
+
+    data class SyncPiPStatus(val payload: PiPStatusSyncPayload) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.SYNC_PIP_STATUS
     }
 }
 
@@ -981,6 +1038,36 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.OpenAttentionInbox(AttentionInboxRequestValidator.decodeOpenRequest(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.OPEN_LIVE_TEXT_SCANNER.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.OpenLiveTextScanner(LiveTextScannerPolicy.decodeRequest(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SET_PIP_MONITOR.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SetPiPMonitor(PiPStatusValidator.decodeToggle(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.SYNC_PIP_STATUS.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.SyncPiPStatus(PiPStatusValidator.decodeSync(obj)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

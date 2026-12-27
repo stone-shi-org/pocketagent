@@ -51,6 +51,11 @@ import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
+import com.shifamily.pocketagent.core.LiveTextScanCancelReason
+import com.shifamily.pocketagent.core.LiveTextScanRequest
+import com.shifamily.pocketagent.core.LiveTextScanResultPayload
+import com.shifamily.pocketagent.core.LiveTextScannerPolicy
 import com.shifamily.pocketagent.core.NativeInkCancelReason
 import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
@@ -73,6 +78,8 @@ import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
+import com.shifamily.pocketagent.scanner.LiveTextScannerScreen
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -118,6 +125,7 @@ fun InAppWebSheet(
     var reloadToken by remember(targetUrl) { mutableIntStateOf(0) }
     var activeInkRequest by remember(targetUrl) { mutableStateOf<NativeInkRequest?>(null) }
     var activeQuickLookRequest by remember(targetUrl) { mutableStateOf<QuickLookRequest?>(null) }
+    var activeLiveTextRequest by remember(targetUrl) { mutableStateOf<LiveTextScanRequest?>(null) }
     var sheetControllerRef by remember(targetUrl) { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember(targetUrl) { mutableStateOf<PredictiveBackProgressState?>(null) }
     var navRouteKind by remember(targetUrl) { mutableStateOf(NativeNavRouteKind.OTHER) }
@@ -128,7 +136,9 @@ fun InAppWebSheet(
         QuickLookTempStaging(File(context.cacheDir, QuickLookLimits.TEMP_DIRECTORY_NAME))
     }
     val sheetCookieMirror = remember(context) { EncryptedSessionCookieMirror(context) }
-    val latestHasNativeModal by rememberUpdatedState(activeInkRequest != null || activeQuickLookRequest != null)
+    val latestHasNativeModal by rememberUpdatedState(
+        activeInkRequest != null || activeQuickLookRequest != null || activeLiveTextRequest != null,
+    )
     val hostActivity = context as? FragmentActivity
     val documentScannerLauncher = if (hostActivity != null) {
         rememberDocumentScannerLauncher(
@@ -205,7 +215,10 @@ fun InAppWebSheet(
                             )
                         }
 
-                        activeInkRequest != null || activeQuickLookRequest != null || launcher.isActive -> {
+                        activeInkRequest != null ||
+                            activeQuickLookRequest != null ||
+                            activeLiveTextRequest != null ||
+                            launcher.isActive -> {
                             sheetControllerRef?.dispatchNativeScanResult(
                                 DocumentScanResultPayload.cancelled(req.requestId, DocumentScanCancelReason.BUSY),
                             )
@@ -214,6 +227,30 @@ fun InAppWebSheet(
                         else -> {
                             launcher.launch(req)
                         }
+                    }
+                } else if (message is BridgeMessage.OpenLiveTextScanner) {
+                    val req = message.request
+                    when (
+                        val decision = LiveTextScannerPolicy.evaluateLaunch(
+                            isLocked = isLockedProvider(),
+                            isBusyWithOtherModal = activeInkRequest != null ||
+                                activeQuickLookRequest != null ||
+                                activeLiveTextRequest != null ||
+                                documentScannerLauncher?.isActive == true,
+                            hasCameraHardware = LiveTextScannerCapabilityHelper.hasCameraHardware(context),
+                        )
+                    ) {
+                        LiveTextPostAuthDecision.Present -> {
+                            activeLiveTextRequest = req
+                        }
+
+                        is LiveTextPostAuthDecision.Cancel -> {
+                            sheetControllerRef?.dispatchNativeLiveTextResult(
+                                LiveTextScanResultPayload.cancelled(req.requestId, decision.reason),
+                            )
+                        }
+
+                        LiveTextPostAuthDecision.DropStale -> Unit
                     }
                 } else if (message is BridgeMessage.OpenQuickLook) {
                     val req = message.request
@@ -288,6 +325,7 @@ fun InAppWebSheet(
             sheetControllerRef = null
             activeInkRequest = null
             activeQuickLookRequest = null
+            activeLiveTextRequest = null
             sheetController.destroy()
         }
     }
@@ -503,6 +541,27 @@ fun InAppWebSheet(
                                 activeQuickLookRequest = null
                                 sheetController.dispatchNativeQuickLookResult(payload)
                             }
+                        },
+                    )
+                }
+
+                val liveTextRequest = activeLiveTextRequest
+                if (liveTextRequest != null && !isLockedProvider()) {
+                    LiveTextScannerScreen(
+                        request = liveTextRequest,
+                        isLocked = isLockedProvider(),
+                        onComplete = { payload ->
+                            if (activeLiveTextRequest?.requestId == liveTextRequest.requestId) {
+                                activeLiveTextRequest = null
+                                sheetController.dispatchNativeLiveTextResult(payload)
+                            }
+                        },
+                        onHaptic = { style ->
+                            effectiveHaptics.trigger(
+                                style = style,
+                                isLocked = isLockedProvider(),
+                                view = sheetControllerRef?.webView,
+                            )
                         },
                     )
                 }

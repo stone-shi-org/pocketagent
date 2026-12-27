@@ -145,6 +145,9 @@ object AppLockPolicy {
             is BridgeMessage.SetKeepAwake ->
                 if (bridgeMessage.active) AppLockAction.DEFER_UNTIL_UNLOCKED else AppLockAction.ALLOW
 
+            is BridgeMessage.SetPiPMonitor ->
+                if (bridgeMessage.active) AppLockAction.DENY else AppLockAction.ALLOW
+
             is BridgeMessage.Notify,
             is BridgeMessage.SetAuthenticated,
             is BridgeMessage.SetThemeSurface,
@@ -154,6 +157,7 @@ object AppLockPolicy {
             is BridgeMessage.DismissApprovalBanner,
             is BridgeMessage.SyncVoiceState,
             is BridgeMessage.AnnounceStatusCue,
+            is BridgeMessage.SyncPiPStatus,
             -> AppLockAction.ALLOW
 
             is BridgeMessage.ShowApprovalBanner,
@@ -168,6 +172,7 @@ object AppLockPolicy {
             is BridgeMessage.OpenQuickLook,
             is BridgeMessage.OpenVoiceMode,
             is BridgeMessage.OpenAttentionInbox,
+            is BridgeMessage.OpenLiveTextScanner,
             is BridgeMessage.SyncOfflineNote,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
@@ -360,4 +365,18 @@ object AppLockPolicy {
      */
     fun allowsAttentionInboxPresentation(isLocked: Boolean): Boolean =
         allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * ML Kit Live Text camera OCR (PA-385) requires both modal presentation and camera
+     * media capture permissions and is strictly denied whenever App Lock is active.
+     */
+    fun allowsLiveTextScanner(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked) &&
+            allows(AppLockGatedEvent.MEDIA_CAPTURE, isLocked = isLocked)
+
+    /**
+     * Android Picture-in-Picture mini-monitor (PA-385) is strictly denied (and redacted/exited
+     * immediately) whenever App Lock is active.
+     */
+    fun allowsPiPMonitor(isLocked: Boolean): Boolean = !isLocked
 }

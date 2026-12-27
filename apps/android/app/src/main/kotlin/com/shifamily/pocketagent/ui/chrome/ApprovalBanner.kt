@@ -34,8 +34,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.core.ApprovalBannerPayload
+import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
 /**
  * Top Material 3 elevated Approval Banner (PA-375) surfaced when a tool approval
@@ -59,6 +61,7 @@ fun ApprovalBanner(
     onDeny: () -> Unit,
     onHideLocally: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
+    windowWidthDp: Int = 412,
     modifier: Modifier = Modifier,
 ) {
     val containerColor = if (isDarkSurface) Color(0xF2171B22) else Color(0xF7FFFFFF)
@@ -66,6 +69,7 @@ fun ApprovalBanner(
     val primaryText = if (isDarkSurface) Color.White else PocketColors.Text
     val secondaryText = if (isDarkSurface) Color.White.copy(alpha = 0.72f) else PocketColors.TextDim
     val subtleFill = if (isDarkSurface) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f)
+    val maxBannerWidth = ExternalDisplayLayout.approvalBannerMaxWidthDp(windowWidthDp).dp
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -75,7 +79,7 @@ fun ApprovalBanner(
         shadowElevation = 10.dp,
         modifier = modifier
             .padding(horizontal = 14.dp)
-            .widthIn(max = 460.dp)
+            .widthIn(max = maxBannerWidth)
             .fillMaxWidth()
             .testTag("approvalBanner.container"),
     ) {
@@ -130,6 +134,11 @@ fun ApprovalBanner(
                         .size(28.dp)
                         .clip(CircleShape)
                         .background(subtleFill)
+                        .pocketHoverAndFocusRing(
+                            shape = CircleShape,
+                            isDarkSurface = isDarkSurface,
+                            enabled = !isLocked,
+                        )
                         .clickable(enabled = !isLocked, role = Role.Button) {
                             if (!isLocked) {
                                 onHaptic(NativeHapticStyle.LIGHT)
@@ -215,6 +224,11 @@ private fun BannerActionPill(
             .heightIn(min = 38.dp)
             .clip(CircleShape)
             .background(backgroundColor)
+            .pocketHoverAndFocusRing(
+                shape = CircleShape,
+                isDarkSurface = contentColor == Color.White,
+                enabled = enabled,
+            )
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .testTag(testTag)
             .semantics { contentDescription = label },

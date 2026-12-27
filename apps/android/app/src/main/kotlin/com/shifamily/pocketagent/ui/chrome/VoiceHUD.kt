@@ -46,6 +46,7 @@ import com.shifamily.pocketagent.core.NativeVoiceHUDStateMachine
 import com.shifamily.pocketagent.core.NativeVoiceMode
 import com.shifamily.pocketagent.core.VoiceStateSyncPayload
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
 /**
  * Floating Material 3 Voice HUD (PA-375) rendered while Gemini Live, Live Listen,
@@ -152,6 +153,11 @@ fun VoiceHUD(
                             .size(34.dp)
                             .clip(CircleShape)
                             .background(subtleFill)
+                            .pocketHoverAndFocusRing(
+                                shape = CircleShape,
+                                isDarkSurface = isDarkSurface,
+                                enabled = !isLocked,
+                            )
                             .clickable(enabled = !isLocked, role = Role.Button) {
                                 if (!isLocked) {
                                     onHaptic(NativeHapticStyle.LIGHT)
@@ -209,6 +215,11 @@ fun VoiceHUD(
                                 .height(40.dp)
                                 .clip(CircleShape)
                                 .background(if (voice.muted) PocketColors.Warn else subtleFill)
+                                .pocketHoverAndFocusRing(
+                                    shape = CircleShape,
+                                    isDarkSurface = isDarkSurface || voice.muted,
+                                    enabled = !isLocked,
+                                )
                                 .clickable(enabled = !isLocked, role = Role.Button) {
                                     if (!isLocked) {
                                         onHaptic(NativeHapticStyle.SELECTION)
@@ -247,6 +258,11 @@ fun VoiceHUD(
                             .height(40.dp)
                             .clip(CircleShape)
                             .background(PocketColors.Danger)
+                            .pocketHoverAndFocusRing(
+                                shape = CircleShape,
+                                isDarkSurface = true,
+                                enabled = !isLocked,
+                            )
                             .clickable(enabled = !isLocked, role = Role.Button) {
                                 if (!isLocked) {
                                     onHaptic(NativeHapticStyle.MEDIUM)
@@ -352,6 +368,11 @@ fun VoiceHUD(
                     .size(32.dp)
                     .clip(CircleShape)
                     .background(subtleFill)
+                    .pocketHoverAndFocusRing(
+                        shape = CircleShape,
+                        isDarkSurface = isDarkSurface,
+                        enabled = !isLocked,
+                    )
                     .clickable(enabled = !isLocked, role = Role.Button) {
                         if (!isLocked) {
                             onHaptic(NativeHapticStyle.LIGHT)
@@ -377,6 +398,11 @@ fun VoiceHUD(
                         .size(32.dp)
                         .clip(CircleShape)
                         .background(if (voice.muted) PocketColors.Warn else subtleFill)
+                        .pocketHoverAndFocusRing(
+                            shape = CircleShape,
+                            isDarkSurface = isDarkSurface || voice.muted,
+                            enabled = !isLocked,
+                        )
                         .clickable(enabled = !isLocked, role = Role.Button) {
                             if (!isLocked) {
                                 onHaptic(NativeHapticStyle.SELECTION)
@@ -404,6 +430,11 @@ fun VoiceHUD(
                     .size(32.dp)
                     .clip(CircleShape)
                     .background(PocketColors.Danger)
+                    .pocketHoverAndFocusRing(
+                        shape = CircleShape,
+                        isDarkSurface = true,
+                        enabled = !isLocked,
+                    )
                     .clickable(enabled = !isLocked, role = Role.Button) {
                         if (!isLocked) {
                             onHaptic(NativeHapticStyle.MEDIUM)

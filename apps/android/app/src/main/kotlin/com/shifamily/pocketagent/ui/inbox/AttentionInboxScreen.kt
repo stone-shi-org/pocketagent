@@ -98,10 +98,12 @@ import com.shifamily.pocketagent.core.AttentionInboxSection
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.AttentionInboxWebEventPayload
+import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.launch
 
 /**
@@ -127,6 +129,7 @@ fun AttentionInboxScreen(
     activeHostId: String? = null,
     initialSection: AttentionInboxSection? = null,
     isLocked: Boolean,
+    windowWidthDp: Int = 800,
     onOpenRoute: (String) -> Unit,
     onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
     onHaptic: (NativeHapticStyle) -> Unit = {},
@@ -377,6 +380,10 @@ fun AttentionInboxScreen(
                     },
                     enabled = !isLocked && !uiState.isLoading && profile != null,
                     modifier = Modifier
+                        .pocketHoverAndFocusRing(
+                            shape = CircleShape,
+                            enabled = !isLocked && !uiState.isLoading && profile != null,
+                        )
                         .testTag("inbox.refreshButton")
                         .semantics { contentDescription = "Refresh Attention Inbox" },
                 ) {
@@ -420,7 +427,9 @@ fun AttentionInboxScreen(
 
                 TextButton(
                     onClick = onDismiss,
-                    modifier = Modifier.testTag("inbox.doneButton"),
+                    modifier = Modifier
+                        .pocketHoverAndFocusRing(shape = RoundedCornerShape(10.dp))
+                        .testTag("inbox.doneButton"),
                 ) {
                     Text(
                         text = "Done",
@@ -472,10 +481,13 @@ fun AttentionInboxScreen(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.TopCenter,
                     ) {
+                        val maxInboxWidth = remember(windowWidthDp) {
+                            ExternalDisplayLayout.attentionInboxMaxWidthDp(windowWidthDp).dp
+                        }
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
-                                .widthIn(max = 680.dp)
+                                .widthIn(max = maxInboxWidth)
                                 .fillMaxSize(),
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),

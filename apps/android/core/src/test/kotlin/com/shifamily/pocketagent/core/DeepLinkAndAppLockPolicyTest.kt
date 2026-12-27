@@ -134,6 +134,24 @@ class DeepLinkAndAppLockPolicyTest {
         assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(BridgeMessage.SetAuthenticated(false), isLocked = true))
         assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(BridgeMessage.SetThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT), isLocked = true))
 
+        // Phase 5C (PA-385): Live Text OCR and PiP monitor App Lock gates
+        assertEquals(
+            AppLockAction.DENY,
+            AppLockPolicy.evaluate(BridgeMessage.OpenLiveTextScanner(LiveTextScanRequest("lt_lock_1")), isLocked = true),
+        )
+        assertEquals(
+            AppLockAction.ALLOW,
+            AppLockPolicy.evaluate(BridgeMessage.OpenLiveTextScanner(LiveTextScanRequest("lt_lock_1")), isLocked = false),
+        )
+        assertFalse(AppLockPolicy.allowsLiveTextScanner(isLocked = true))
+        assertTrue(AppLockPolicy.allowsLiveTextScanner(isLocked = false))
+
+        assertEquals(AppLockAction.DENY, AppLockPolicy.evaluate(BridgeMessage.SetPiPMonitor(true), isLocked = true))
+        assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(BridgeMessage.SetPiPMonitor(false), isLocked = true))
+        assertEquals(AppLockAction.ALLOW, AppLockPolicy.evaluate(BridgeMessage.SyncPiPStatus(PiPStatusSyncPayload.IDLE), isLocked = true))
+        assertFalse(AppLockPolicy.allowsPiPMonitor(isLocked = true))
+        assertTrue(AppLockPolicy.allowsPiPMonitor(isLocked = false))
+
         // Toggle auth requirements
         assertEquals(AppLockAuthRequirement.NO_CHANGE, AppLockPolicy.authenticationRequirement(true, true))
         assertEquals(AppLockAuthRequirement.REQUIRE_AUTHENTICATION, AppLockPolicy.authenticationRequirement(false, true))

@@ -69,6 +69,7 @@ import com.shifamily.pocketagent.core.NativeDockStateMachine
 import com.shifamily.pocketagent.core.NativeDockTab
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
 /**
  * Floating Material 3 pill Bottom Dock (PA-375) rendered on compact screens (`pixel`,
@@ -227,6 +228,11 @@ fun NativeBottomDock(
             modifier = Modifier
                 .size(48.dp)
                 .clip(CircleShape)
+                .pocketHoverAndFocusRing(
+                    shape = CircleShape,
+                    isDarkSurface = true,
+                    enabled = !state.isLocked,
+                )
                 .clickable(enabled = !state.isLocked, role = Role.Button) {
                     if (!state.isLocked) {
                         onHaptic(NativeHapticStyle.LIGHT)
@@ -279,6 +285,11 @@ private fun DockTabItem(
             .heightIn(min = 42.dp)
             .clip(CircleShape)
             .background(if (isActive) activeBg else Color.Transparent)
+            .pocketHoverAndFocusRing(
+                shape = CircleShape,
+                isDarkSurface = isDarkSurface,
+                enabled = enabled,
+            )
             .clickable(
                 enabled = enabled,
                 role = Role.Tab,
@@ -356,6 +367,11 @@ private fun DockIconAction(
         modifier = Modifier
             .size(width = 32.dp, height = 40.dp)
             .clip(CircleShape)
+            .pocketHoverAndFocusRing(
+                shape = CircleShape,
+                isDarkSurface = false,
+                enabled = enabled,
+            )
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .testTag(testTag)
             .semantics { contentDescription = contentDesc },
@@ -434,6 +450,11 @@ fun NativeNavigationRail(
                     modifier = Modifier
                         .padding(top = 8.dp, bottom = 4.dp)
                         .size(48.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(16.dp),
+                            isDarkSurface = true,
+                            enabled = !state.isLocked,
+                        )
                         .testTag("rail.quickCaptureButton")
                         .semantics { contentDescription = "Quick capture to Notes" },
                 ) {
@@ -466,7 +487,13 @@ fun NativeNavigationRail(
                         },
                         enabled = !state.isLocked,
                         colors = itemColors,
-                        modifier = Modifier.testTag("rail.tab.${tab.wireValue}"),
+                        modifier = Modifier
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(14.dp),
+                                isDarkSurface = isDarkSurface,
+                                enabled = !state.isLocked,
+                            )
+                            .testTag("rail.tab.${tab.wireValue}"),
                         icon = {
                             BadgedBox(
                                 badge = {
@@ -518,7 +545,13 @@ fun NativeNavigationRail(
                     },
                     enabled = !state.isLocked,
                     colors = itemColors,
-                    modifier = Modifier.testTag("rail.inboxButton"),
+                    modifier = Modifier
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(14.dp),
+                            isDarkSurface = isDarkSurface,
+                            enabled = !state.isLocked,
+                        )
+                        .testTag("rail.inboxButton"),
                     icon = {
                         BadgedBox(
                             badge = {
@@ -554,7 +587,13 @@ fun NativeNavigationRail(
                     },
                     enabled = !state.isLocked,
                     colors = itemColors,
-                    modifier = Modifier.testTag("rail.voiceButton"),
+                    modifier = Modifier
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(14.dp),
+                            isDarkSurface = isDarkSurface,
+                            enabled = !state.isLocked,
+                        )
+                        .testTag("rail.voiceButton"),
                     icon = {
                         Icon(
                             imageVector = Icons.Rounded.GraphicEq,
@@ -579,6 +618,11 @@ fun NativeNavigationRail(
                     enabled = !state.isLocked,
                     colors = itemColors,
                     modifier = Modifier
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(14.dp),
+                            isDarkSurface = isDarkSurface,
+                            enabled = !state.isLocked,
+                        )
                         .testTag("rail.searchButton")
                         .semantics { contentDescription = "Command Palette (Ctrl+K)" },
                     icon = {
@@ -612,6 +656,11 @@ fun NativeNavigationRail(
                 enabled = !state.isLocked,
                 modifier = Modifier
                     .padding(bottom = 8.dp)
+                    .pocketHoverAndFocusRing(
+                        shape = CircleShape,
+                        isDarkSurface = isDarkSurface,
+                        enabled = !state.isLocked,
+                    )
                     .testTag("rail.serverSwitcherButton")
                     .semantics { contentDescription = "Server switcher" },
             ) {

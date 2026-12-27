@@ -93,9 +93,11 @@ import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
 import com.shifamily.pocketagent.core.CommandPaletteBuiltInAction
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.CommandPaletteItemKind
+import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
 /**
  * Native Compose `Ctrl+K` / `Meta+K` Command Palette overlay (`PA-379`).
@@ -119,6 +121,8 @@ fun CommandPaletteDialog(
     hasOfflineNotes: Boolean,
     isLocked: Boolean,
     isDarkSurface: Boolean = false,
+    windowWidthDp: Int = 600,
+    windowHeightDp: Int = 800,
     audioFocusManager: AudioFocusManager? = null,
     onSelectItem: (item: CommandPaletteItem, openInNewWindow: Boolean) -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit = {},
@@ -231,6 +235,14 @@ fun CommandPaletteDialog(
         }
     }
 
+    val paletteMetrics = remember(windowWidthDp, windowHeightDp, isMultiWindowSupported) {
+        ExternalDisplayLayout.commandPaletteMetrics(
+            windowWidthDp = windowWidthDp,
+            windowHeightDp = windowHeightDp,
+            isCompactWidth = !isMultiWindowSupported && windowWidthDp < ExternalDisplayLayout.COMPACT_WIDTH_DP,
+        )
+    }
+
     val cardBg = if (isDarkSurface) Color(0xF5151921) else PocketColors.Background
     val cardBorder = if (isDarkSurface) Color.White.copy(alpha = 0.14f) else PocketColors.BorderStrong
     val primaryFg = if (isDarkSurface) Color.White else PocketColors.Text
@@ -250,7 +262,10 @@ fun CommandPaletteDialog(
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 16.dp, vertical = 24.dp)
+            .padding(
+                horizontal = paletteMetrics.horizontalPaddingDp.dp,
+                vertical = paletteMetrics.topPaddingDp.dp,
+            )
             .onPreviewKeyEvent { keyEvent ->
                 val native = keyEvent.nativeKeyEvent
                 if (native.action != AndroidKeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
@@ -296,8 +311,7 @@ fun CommandPaletteDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 620.dp)
-                .padding(top = 12.dp)
+                .widthIn(max = paletteMetrics.maxWidthDp.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -414,6 +428,10 @@ fun CommandPaletteDialog(
                         color = elevatedBg,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(6.dp),
+                                isDarkSurface = isDarkSurface,
+                            )
                             .clickable(role = Role.Button, onClick = ::dismissPalette)
                             .testTag("commandPalette.closeButton")
                             .semantics { contentDescription = "Close command palette" },
@@ -562,7 +580,7 @@ fun CommandPaletteDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false)
-                            .heightIn(max = 380.dp),
+                            .heightIn(max = paletteMetrics.maxListHeightDp.dp),
                     ) {
                         itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
                             val isSelected = index == clampedSelectedIndex
@@ -664,6 +682,10 @@ private fun CommandPaletteResultRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(rowBg)
+            .pocketHoverAndFocusRing(
+                shape = RoundedCornerShape(12.dp),
+                isDarkSurface = isDarkSurface,
+            )
             .clickable(role = Role.Button, onClick = onSelect)
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .testTag("commandPalette.row.$index")
