@@ -841,12 +841,26 @@ function unionRects(rects) {
  * Checks Android layout tree for collisions between the native Bottom Dock / NavigationRail
  * and Notes floating selection bar / floating action bars.
  */
-function checkLayoutOverlaps(rawLayout, { device = 'unknown', posture = 'default', tolerancePx = 2 } = {}) {
+function checkLayoutOverlaps(
+  rawLayout,
+  {
+    device = 'unknown',
+    posture = 'default',
+    tolerancePx = 2,
+    requireNodes = false,
+    screenWidth = null,
+    screenHeight = null,
+  } = {}
+) {
   const nodes = flattenLayoutNodes(rawLayout).filter((n) => n.bounds && !n.offScreen);
 
   const dockNodes = nodes.filter((n) => {
     const rid = n.resourceId;
     const desc = n.contentDesc;
+    const inNativeRailOrBottomDock =
+      (!screenWidth && !screenHeight) ||
+      (screenWidth && n.bounds.right < screenWidth * 0.22) ||
+      (screenHeight && n.bounds.top > screenHeight * 0.65);
     return (
       rid.includes('dock.container') ||
       rid.includes('dock.tab.') ||
@@ -854,8 +868,7 @@ function checkLayoutOverlaps(rawLayout, { device = 'unknown', posture = 'default
       rid.includes('dock.serverSwitcherButton') ||
       rid.includes('dock.inboxButton') ||
       rid.includes('dock.voiceButton') ||
-      desc === 'Quick capture to Notes' ||
-      desc === 'Server switcher'
+      ((desc === 'Quick capture to Notes' || desc === 'Server switcher') && inNativeRailOrBottomDock)
     );
   });
 
@@ -869,8 +882,12 @@ function checkLayoutOverlaps(rawLayout, { device = 'unknown', posture = 'default
       rid.includes('pa-selection') ||
       rid.includes('selection-bar') ||
       rid.includes('selection-dock') ||
-      /^(Highlight|Annotate|Comment|Remark|Callout|\+?\s*Sketch|Ask(\s+AI)?|Explain|Quote|Add note)$/i.test(txt) ||
-      /^(Highlight|Annotate|Comment|Remark|Callout|\+?\s*Sketch|Ask(\s+AI)?|Explain|Quote)$/i.test(combined)
+      /^(Highlight|Annotate|Comment|Remark|Callout|\+?\s*Sketch|Ask(\s+AI)?|AI\s+Chat|Explain|Quote|Add note)$/i.test(
+        txt
+      ) ||
+      /^(Highlight|Annotate|Comment|Remark|Callout|\+?\s*Sketch|Ask(\s+AI)?|AI\s+Chat|Explain|Quote)$/i.test(
+        combined
+      )
     );
   });
 
@@ -895,13 +912,16 @@ function checkLayoutOverlaps(rawLayout, { device = 'unknown', posture = 'default
     }
   }
 
+  const missingRequiredNodes = requireNodes && (dockNodes.length === 0 || selectionNodes.length === 0);
+
   return {
-    passed: collisions.length === 0,
+    passed: collisions.length === 0 && !missingRequiredNodes,
     device,
     posture,
     dockNodeCount: dockNodes.length,
     dockRect,
     selectionNodeCount: selectionNodes.length,
+    missingRequiredNodes,
     collisionCount: collisions.length,
     collisions,
   };
@@ -917,11 +937,41 @@ function runOverlapSelfTests() {
     { resourceId: 'dock.container', bounds: '[40,2180][1040,2340]' },
     { text: 'Highlight', resourceId: 'pa-selection-dock', bounds: '[80,2160][320,2260]' },
   ];
+  const missingSelectionLayout = [{ resourceId: 'dock.container', bounds: '[40,2180][1040,2340]' }];
+  const visibleBottomDockWithoutTestTag = [
+    { 'content-desc': 'Quick capture to Notes', bounds: '[840,2209][966,2335]' },
+    { 'content-desc': 'Server switcher', bounds: '[698,2209][820,2335]' },
+  ];
 
-  const clean = checkLayoutOverlaps(cleanLayout, { device: 'pixel', posture: 'phone' });
-  const bad = checkLayoutOverlaps(collidingLayout, { device: 'pixel', posture: 'phone' });
-  const passed = clean.passed === true && bad.passed === false && bad.collisionCount === 1;
-  return { passed, cases: { clean, collisionDetected: !bad.passed } };
+  const clean = checkLayoutOverlaps(cleanLayout, { device: 'pixel', posture: 'phone', requireNodes: true });
+  const bad = checkLayoutOverlaps(collidingLayout, { device: 'pixel', posture: 'phone', requireNodes: true });
+  const missing = checkLayoutOverlaps(missingSelectionLayout, {
+    device: 'pixel',
+    posture: 'phone',
+    requireNodes: true,
+  });
+  const dockDetectedWithoutResourceId = Boolean(
+    hasVisibleBottomDock(flattenLayoutNodes(visibleBottomDockWithoutTestTag), 2424)
+  );
+  const dockHiddenWhenAbsent = !hasVisibleBottomDock([], 2424);
+  const passed =
+    clean.passed === true &&
+    bad.passed === false &&
+    bad.collisionCount === 1 &&
+    missing.passed === false &&
+    missing.missingRequiredNodes === true &&
+    dockDetectedWithoutResourceId === true &&
+    dockHiddenWhenAbsent === true;
+  return {
+    passed,
+    cases: {
+      clean,
+      collisionDetected: !bad.passed,
+      missingNodesRejected: !missing.passed,
+      dockDetectedWithoutResourceId,
+      dockHiddenWhenAbsent,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,11 +1141,16 @@ async function waitForLayoutPredicate(serial, predicate, timeoutMs = 20_000, pol
   return lastLayout;
 }
 
-function hasCompactBottomPill(nodes, screenH) {
-  const dockAnchor =
+function hasVisibleBottomDock(nodes, screenH) {
+  return (
     findNode(nodes, (n) => n.resourceId.includes('dock.container')) ||
     findNode(nodes, (n) => n.contentDesc === 'Quick capture to Notes' && n.bounds.top > screenH * 0.65) ||
-    findNode(nodes, (n) => n.contentDesc === 'Server switcher' && n.bounds.top > screenH * 0.65);
+    findNode(nodes, (n) => n.contentDesc === 'Server switcher' && n.bounds.top > screenH * 0.65)
+  );
+}
+
+function hasCompactBottomPill(nodes, screenH) {
+  const dockAnchor = hasVisibleBottomDock(nodes, screenH);
   const railSearch = findNode(
     nodes,
     (n) =>
@@ -1291,8 +1346,9 @@ async function verifyStructuredChat(serial, deviceTag, serverInfo, reportDir, ch
   screenshots.push(path.relative(REPO_ROOT, pngPath));
 
   const pixelRes = inspectPNG(pngPath, 'light-chat');
+  const dims = getDisplayDimensions(serial);
   const layout = dumpAndroidLayout(serial);
-  const dockHidden = !findNode(layout.nodes, (n) => n.resourceId.includes('dock.container'));
+  const dockHidden = !hasVisibleBottomDock(layout.nodes, dims.height);
 
   const passed = pixelRes.passed && dockHidden;
   checks.push({
@@ -1316,8 +1372,9 @@ async function verifyPtyTerminal(serial, deviceTag, serverInfo, reportDir, check
   screenshots.push(path.relative(REPO_ROOT, pngPath));
 
   const pixelRes = inspectPNG(pngPath, 'dark-terminal');
+  const dims = getDisplayDimensions(serial);
   const layout = dumpAndroidLayout(serial);
-  const dockHidden = !findNode(layout.nodes, (n) => n.resourceId.includes('dock.container'));
+  const dockHidden = !hasVisibleBottomDock(layout.nodes, dims.height);
 
   const passed = pixelRes.passed && dockHidden;
   checks.push({
@@ -1358,7 +1415,8 @@ async function verifyNotesAndSelectionOverlap(serial, deviceTag, serverInfo, rep
       n.text.includes('Additional scrollable body')
   );
   if (selectableNode?.bounds) {
-    const cx = selectableNode.bounds.centerX;
+    // Target text near the left-quarter of the paragraph so wide tablet lines still hit words.
+    const cx = Math.round(selectableNode.bounds.left + Math.min(140, selectableNode.bounds.width * 0.25));
     const cy = selectableNode.bounds.centerY;
     runCmd('adb', ['-s', serial, 'shell', 'input', 'swipe', String(cx), String(cy), String(cx), String(cy), '850'], {
       allowFail: true,
@@ -1370,16 +1428,19 @@ async function verifyNotesAndSelectionOverlap(serial, deviceTag, serverInfo, rep
   captureScreenPng(serial, pngPath);
   screenshots.push(path.relative(REPO_ROOT, pngPath));
 
+  const dims = getDisplayDimensions(serial);
   const postSelectLayout = dumpAndroidLayout(serial);
   const pixelRes = inspectPNG(pngPath, 'light-notes');
   const overlapRes = checkLayoutOverlaps(postSelectLayout.raw, {
     device: deviceTag,
     posture: deviceTag,
+    requireNodes: true,
+    screenWidth: dims.width,
+    screenHeight: dims.height,
   });
 
   // Dismiss any active WebView text-selection handles & floating ActionMode cleanly by tapping
   // empty left margin (never near the floating Copy/Share/Select all popup).
-  const dims = getDisplayDimensions(serial);
   runCmd('adb', ['-s', serial, 'shell', 'input', 'tap', '24', String(Math.round(dims.height * 0.65))], {
     allowFail: true,
   });

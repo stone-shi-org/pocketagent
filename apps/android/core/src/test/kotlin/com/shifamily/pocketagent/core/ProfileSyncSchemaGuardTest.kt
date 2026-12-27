@@ -485,4 +485,354 @@ class ProfileSyncSchemaGuardTest {
         val rewritten = requireNotNull(sharedBackend.peekRawPayload())
         ProfileSyncSchemaGuard.decodeAndValidate(rewritten)
     }
+
+    @Test
+    fun excludedLocalMacrosSurviveSyncAndEncryptedImportPreservingOrder() = runTest {
+        val backend = InMemoryProfileSyncBackend()
+        val engineA = ProfileSyncEngine(InMemoryProfileSyncStatePersistence(), backend)
+        val engineB = ProfileSyncEngine(InMemoryProfileSyncStatePersistence(), backend)
+        assertTrue(engineA.setEnabled(true, isLocked = false))
+        assertTrue(engineB.setEnabled(true, isLocked = false))
+
+        var clockA = 1_000L
+        val macrosA = TerminalMacroStore(InMemoryTerminalMacroPersistence(), clockMs = { clockA })
+
+        // Save legitimate commands rejected by the stricter sync zero-secret filter:
+        // 1) `openssl pkcs12 -info -in x.p12`
+        // 2) a 64-hex container image digest (`docker pull img@sha256:...`)
+        clockA = 2_000L
+        val p12Macro = macrosA.add(
+            label = "Inspect P12",
+            sequence = "openssl pkcs12 -info -in x.p12",
+            sendEnter = true,
+            id = "custom.openssl-p12",
+        )
+        clockA = 2_100L
+        val digestHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val dockerMacro = macrosA.add(
+            label = "Pull Pinned Image",
+            sequence = "docker pull ghcr.io/org/app@sha256:$digestHex",
+            sendEnter = true,
+            id = "custom.docker-digest",
+        )
+        // Reorder so the two excluded macros sit at explicit positions (indices 1 and 2)
+        // between default macros, and verify that exact order is preserved across sync & import.
+        clockA = 3_000L
+        macrosA.move(macrosA.macros.indexOfFirst { it.id == p12Macro.id }, 1)
+        clockA = 3_100L
+        macrosA.move(macrosA.macros.indexOfFirst { it.id == dockerMacro.id }, 2)
+        val expectedLocalOrderBeforeSync = macrosA.macros.map { it.id }
+        assertEquals(p12Macro.id, expectedLocalOrderBeforeSync[1])
+        assertEquals(dockerMacro.id, expectedLocalOrderBeforeSync[2])
+
+        // Device B pushes a new remote macro to the shared backend.
+        val remotePayload = ProfileSyncPayload(
+            updatedAtEpochMs = 4_000L,
+            macros = listOf(
+                SyncedTerminalMacroRecord.createValidated(
+                    id = "custom.remote-tail",
+                    label = "Tail Logs",
+                    sequence = "journalctl -f",
+                    sendEnter = true,
+                    updatedAtEpochMs = 4_000L,
+                    sortOrder = 99,
+                    orderUpdatedAtEpochMs = 4_000L,
+                ),
+            ),
+        )
+        backend.writePayload(ProfileSyncSchemaGuard.encodeAndValidate(remotePayload))
+
+        // Sync Device A with backend: excluded macros stay OUT of wire payload, STAY IN local store in order!
+        val syncResult = engineA.syncWithBackend(
+            localProfiles = emptyList(),
+            localMacros = macrosA.macros,
+            isLocked = false,
+            nowEpochMs = 5_000L,
+        )
+        assertEquals(setOf(p12Macro.id, dockerMacro.id), syncResult.excludedLocalMacroIds.toSet())
+        assertFalse(syncResult.payload.macros.any { it.id == p12Macro.id || it.id == dockerMacro.id })
+        val wireText = requireNotNull(backend.peekRawPayload()).toString(Charsets.UTF_8)
+        assertFalse("Wire payload must never contain pkcs12 command", wireText.contains("pkcs12"))
+        assertFalse("Wire payload must never contain 64-hex digest", wireText.contains(digestHex))
+
+        macrosA.importSnapshot(
+            TerminalMacroCatalogSnapshot(
+                schemaVersion = TerminalMacroLimits.SCHEMA_VERSION,
+                updatedAtEpochMs = syncResult.syncedAtEpochMs,
+                macros = syncResult.mergedMacros,
+            ),
+        )
+        assertEquals(expectedLocalOrderBeforeSync + "custom.remote-tail", macrosA.macros.map { it.id })
+        assertEquals("openssl pkcs12 -info -in x.p12", macrosA.macros[1].sequence)
+        assertEquals("docker pull ghcr.io/org/app@sha256:$digestHex", macrosA.macros[2].sequence)
+
+        // Encrypted backup export/import from Device B must also preserve excluded local macros & order.
+        val macrosB = TerminalMacroStore(InMemoryTerminalMacroPersistence(), clockMs = { 6_000L })
+        macrosB.add(
+            label = "Build All",
+            sequence = "pnpm build",
+            sendEnter = true,
+            id = "custom.from-backup",
+        )
+        val backupPass = "macro-backup-pass".toCharArray()
+        val (bundle, _) = engineB.exportEncryptedBackup(
+            localProfiles = emptyList(),
+            localMacros = macrosB.macros.filter { it.id == "custom.from-backup" }.map { it.copy(sortOrder = 100) },
+            passphrase = backupPass,
+            isLocked = false,
+            nowEpochMs = 6_000L,
+        )
+        val importPass = "macro-backup-pass".toCharArray()
+        val importResult = engineA.importEncryptedBackup(
+            bundleBytes = bundle,
+            passphrase = importPass,
+            localProfiles = emptyList(),
+            localMacros = macrosA.macros,
+            isLocked = false,
+            nowEpochMs = 7_000L,
+        )
+        macrosA.importSnapshot(
+            TerminalMacroCatalogSnapshot(
+                schemaVersion = TerminalMacroLimits.SCHEMA_VERSION,
+                updatedAtEpochMs = importResult.syncedAtEpochMs,
+                macros = importResult.mergedMacros,
+            ),
+        )
+        assertEquals(
+            expectedLocalOrderBeforeSync + listOf("custom.remote-tail", "custom.from-backup"),
+            macrosA.macros.map { it.id },
+        )
+        assertEquals(p12Macro.id, macrosA.macros[1].id)
+        assertEquals(dockerMacro.id, macrosA.macros[2].id)
+    }
+
+    @Test
+    fun excludedLocalServerProfileSurvivesSyncAndImportWithoutCleaningUpMtlsCookiesOrOfflineData() = runTest {
+        val backend = InMemoryProfileSyncBackend()
+        val engineA = ProfileSyncEngine(InMemoryProfileSyncStatePersistence(), backend)
+        val engineB = ProfileSyncEngine(InMemoryProfileSyncStatePersistence(), backend)
+        assertTrue(engineA.setEnabled(true, isLocked = false))
+        assertTrue(engineB.setEnabled(true, isLocked = false))
+
+        var clockA = 1_000L
+        val storeA = ServerStore(InMemoryServerStorePersistence(), clockMs = { clockA })
+        val p1 = storeA.add(name = "Alpha", urlString = "https://z.example.com", kind = ServerKind.HUB, lastVersion = "1.0.0")
+        clockA = 2_000L
+        val p2Excluded = storeA.add(
+            name = "pkcs12 gateway",
+            urlString = "https://m.example.com",
+            kind = ServerKind.STANDALONE,
+            lastVersion = "2.1.0",
+        )
+        clockA = 3_000L
+        val p3 = storeA.add(name = "Beta", urlString = "https://a.example.com", kind = ServerKind.HUB, lastVersion = "1.1.0")
+        // Make the excluded profile the active server and bind an mTLS identity to it.
+        assertTrue(storeA.select(p2Excluded.id))
+        assertEquals(p2Excluded.id, storeA.activeProfileId)
+
+        val identityStore = ClientIdentityStore(InMemoryClientIdentityKeystoreBackend())
+        val p12Bytes = TestPkcs12Fixture.buildRsaPkcs12(
+            commonName = "excluded-gw-client",
+            passphrase = "secret-p12-pass".toCharArray(),
+        )
+        identityStore.importPkcs12(
+            pkcs12Bytes = p12Bytes,
+            passphraseChars = "secret-p12-pass".toCharArray(),
+            profileId = p2Excluded.id,
+            origin = requireNotNull(p2Excluded.origin),
+        )
+        assertTrue(identityStore.hasIdentityForProfile(p2Excluded.id))
+
+        // Remote backend has an additional server profile P4.
+        val remotePayload = ProfileSyncPayload(
+            updatedAtEpochMs = 4_000L,
+            profiles = listOf(
+                SyncedServerProfileRecord.createValidated(
+                    id = "remote-srv-4",
+                    name = "Remote Homesrv",
+                    urlString = "https://homesrv.example.com",
+                    kind = ServerKind.STANDALONE,
+                    updatedAtEpochMs = 4_000L,
+                ),
+            ),
+        )
+        backend.writePayload(ProfileSyncSchemaGuard.encodeAndValidate(remotePayload))
+
+        var cleanupInvocations = 0
+        val syncResult = engineA.syncWithBackend(
+            localProfiles = storeA.profiles,
+            localMacros = emptyList(),
+            isLocked = false,
+            nowEpochMs = 5_000L,
+        )
+        assertEquals(listOf(p2Excluded.id), syncResult.excludedLocalProfileIds)
+        assertFalse(
+            "Excluded profile must never enter synced wire payload",
+            syncResult.payload.profiles.any { it.id == p2Excluded.id || it.urlString == p2Excluded.urlString },
+        )
+        val wireText = requireNotNull(backend.peekRawPayload()).toString(Charsets.UTF_8)
+        assertFalse(wireText.contains("pkcs12"))
+
+        val diffAfterSync = storeA.applyMergedProfiles(syncResult.mergedProfiles)
+        if (diffAfterSync.hasLifecycleChanges) {
+            cleanupInvocations += 1
+            for (removed in diffAfterSync.removedProfiles) {
+                identityStore.handleServerDeleted(removed)
+            }
+        }
+        assertEquals(0, cleanupInvocations)
+        assertFalse(diffAfterSync.hasLifecycleChanges)
+        assertTrue(diffAfterSync.removedProfiles.isEmpty())
+        assertTrue(diffAfterSync.originChangedProfiles.isEmpty())
+        assertFalse(diffAfterSync.activeProfileWasRemoved)
+        assertEquals(listOf(p1.id, p2Excluded.id, p3.id, "remote-srv-4"), storeA.profiles.map { it.id })
+        assertEquals(p2Excluded.id, storeA.activeProfileId)
+        assertEquals("2.1.0", storeA.profile(p2Excluded.id)?.lastVersion)
+        assertTrue("mTLS identity for excluded profile must remain intact", identityStore.hasIdentityForProfile(p2Excluded.id))
+
+        // Importing an encrypted backup must equally preserve the excluded active profile, order, and mTLS identity.
+        val backupProfile = ServerProfile.create(
+            id = "backup-srv-5",
+            name = "Backup Server",
+            urlString = "https://backup.example.com",
+            kind = ServerKind.HUB,
+            createdAtEpochMs = 6_000L,
+            updatedAtEpochMs = 6_000L,
+        )
+        val (bundle, _) = engineB.exportEncryptedBackup(
+            localProfiles = listOf(backupProfile),
+            localMacros = emptyList(),
+            passphrase = "profile-backup-pass".toCharArray(),
+            isLocked = false,
+            nowEpochMs = 6_000L,
+        )
+        val importResult = engineA.importEncryptedBackup(
+            bundleBytes = bundle,
+            passphrase = "profile-backup-pass".toCharArray(),
+            localProfiles = storeA.profiles,
+            localMacros = emptyList(),
+            isLocked = false,
+            nowEpochMs = 7_000L,
+        )
+        val diffAfterImport = storeA.applyMergedProfiles(importResult.mergedProfiles)
+        if (diffAfterImport.hasLifecycleChanges) {
+            cleanupInvocations += 1
+            for (removed in diffAfterImport.removedProfiles) {
+                identityStore.handleServerDeleted(removed)
+            }
+        }
+        assertEquals(0, cleanupInvocations)
+        assertFalse(diffAfterImport.hasLifecycleChanges)
+        assertEquals(
+            listOf(p1.id, p2Excluded.id, p3.id, "remote-srv-4", "backup-srv-5"),
+            storeA.profiles.map { it.id },
+        )
+        assertEquals(p2Excluded.id, storeA.activeProfileId)
+        assertTrue("mTLS identity must remain intact after backup import", identityStore.hasIdentityForProfile(p2Excluded.id))
+    }
+
+    @Test
+    fun tombstonesAndNewerRemoteEditsStillRemoveOrSupersedeExcludedLocalItems() = runTest {
+        val sharedBackend = InMemoryProfileSyncBackend()
+        val engineA = ProfileSyncEngine(InMemoryProfileSyncStatePersistence(), sharedBackend)
+        val engineB = ProfileSyncEngine(InMemoryProfileSyncStatePersistence(), sharedBackend)
+        assertTrue(engineA.setEnabled(true, isLocked = false))
+        assertTrue(engineB.setEnabled(true, isLocked = false))
+
+        var clockA = 1_000L
+        var clockB = 1_500L
+        val storeA = ServerStore(InMemoryServerStorePersistence(), clockMs = { clockA })
+        val storeB = ServerStore(InMemoryServerStorePersistence(), clockMs = { clockB })
+        val macrosA = TerminalMacroStore(InMemoryTerminalMacroPersistence(), clockMs = { clockA })
+        val macrosB = TerminalMacroStore(InMemoryTerminalMacroPersistence(), clockMs = { clockB })
+
+        // Both devices initially sync the same server URL (establishing a canonical alias on Device A)
+        // and the same macro IDs.
+        val localA = storeA.add(name = "Gateway", urlString = "https://gw.example.com", kind = ServerKind.HUB)
+        val localB = storeB.add(name = "Gateway", urlString = "https://gw.example.com", kind = ServerKind.HUB)
+        val keptNormal = storeA.add(name = "Keep Me", urlString = "https://keep.example.com", kind = ServerKind.HUB)
+        macrosA.add(label = "Cert Check", sequence = "openssl x509 -text", sendEnter = true, id = "custom.cert")
+        macrosA.add(label = "Update Target", sequence = "echo v1", sendEnter = true, id = "custom.lww")
+
+        engineB.syncWithBackend(storeB.profiles, macrosB.macros, isLocked = false, nowEpochMs = 2_000L)
+        val initialSyncA = engineA.syncWithBackend(storeA.profiles, macrosA.macros, isLocked = false, nowEpochMs = 2_500L)
+        storeA.applyMergedProfiles(initialSyncA.mergedProfiles)
+
+        // Device A edits server name and macros locally so they now match the sync secret filter.
+        clockA = 3_000L
+        storeA.update(id = localA.id, name = "pkcs12 gateway", urlString = "https://gw.example.com")
+        macrosA.update(id = "custom.cert", label = "Cert Check", sequence = "openssl pkcs12 -info -in x.p12", sendEnter = true)
+        macrosA.update(id = "custom.lww", label = "Update Target", sequence = "openssl pkcs12 -nodes", sendEnter = true)
+        // Reorder custom.cert later than the upcoming tombstone to verify order timestamps still never resurrect it.
+        clockA = 9_000L
+        macrosA.move(macrosA.macros.indexOfFirst { it.id == "custom.cert" }, 0)
+
+        // Device B deletes the server and `custom.cert` at t = 5_000 (> content updatedAt = 3_000),
+        // AND pushes a newer clean edit to `custom.lww` at t = 6_000 (real LWW merge win).
+        clockB = 5_000L
+        storeB.delete(localB.id)
+        engineB.recordProfileDeleted(localB.id, atEpochMs = 5_000L)
+        engineB.recordMacrosDeleted(listOf("custom.cert"), atEpochMs = 5_000L)
+        clockB = 6_000L
+        macrosB.add(label = "Clean Remote", sequence = "echo clean-remote", sendEnter = true, id = "custom.lww")
+        engineB.syncWithBackend(storeB.profiles, macrosB.macros, isLocked = false, nowEpochMs = 6_000L)
+
+        // Device A syncs:
+        // - Tombstoned excluded server `localA` MUST be removed (and trigger cleanup diff).
+        // - Tombstoned excluded macro `custom.cert` MUST be removed (despite newer order timestamp).
+        // - `custom.lww` lost LWW to newer remote clean edit -> remote clean edit wins!
+        // - Non-tombstoned `keptNormal` stays intact.
+        val syncAfterDeletes = engineA.syncWithBackend(
+            localProfiles = storeA.profiles,
+            localMacros = macrosA.macros,
+            isLocked = false,
+            nowEpochMs = 10_000L,
+        )
+        val diff = storeA.applyMergedProfiles(syncAfterDeletes.mergedProfiles)
+        assertEquals(listOf(localA.id), diff.removedProfiles.map { it.id })
+        assertTrue(diff.hasLifecycleChanges)
+        assertEquals(listOf(keptNormal.id), storeA.profiles.map { it.id })
+
+        assertFalse(
+            "Tombstoned excluded macro must be removed even with newer order timestamp",
+            syncAfterDeletes.mergedMacros.any { it.id == "custom.cert" },
+        )
+        val mergedLww = syncAfterDeletes.mergedMacros.first { it.id == "custom.lww" }
+        assertEquals("Clean Remote", mergedLww.label)
+        assertEquals("echo clean-remote", mergedLww.sequence)
+
+        // Conversely, a NEWER excluded local edit must NOT be clobbered by an OLDER remote record,
+        // while the outbound synced payload remains strictly free of secret-matching patterns.
+        clockA = 12_000L
+        storeA.update(id = keptNormal.id, name = "pkcs12 keep-local", urlString = "https://keep.example.com")
+        macrosA.importSnapshot(
+            TerminalMacroCatalogSnapshot(
+                schemaVersion = TerminalMacroLimits.SCHEMA_VERSION,
+                updatedAtEpochMs = 12_000L,
+                macros = syncAfterDeletes.mergedMacros,
+            ),
+        )
+        macrosA.update(
+            id = "custom.lww",
+            label = "Local P12",
+            sequence = "openssl pkcs12 -info -in local.p12",
+            sendEnter = true,
+        )
+        val syncKeepNewerLocal = engineA.syncWithBackend(
+            localProfiles = storeA.profiles,
+            localMacros = macrosA.macros,
+            isLocked = false,
+            nowEpochMs = 13_000L,
+        )
+        val diffKeepNewer = storeA.applyMergedProfiles(syncKeepNewerLocal.mergedProfiles)
+        assertFalse(diffKeepNewer.hasLifecycleChanges)
+        assertEquals("pkcs12 keep-local", storeA.profile(keptNormal.id)?.name)
+        assertEquals(
+            "openssl pkcs12 -info -in local.p12",
+            syncKeepNewerLocal.mergedMacros.first { it.id == "custom.lww" }.sequence,
+        )
+        val rawAfterNewerLocal = requireNotNull(sharedBackend.peekRawPayload())
+        ProfileSyncSchemaGuard.decodeAndValidate(rawAfterNewerLocal)
+        assertFalse(rawAfterNewerLocal.toString(Charsets.UTF_8).contains("pkcs12"))
+    }
 }

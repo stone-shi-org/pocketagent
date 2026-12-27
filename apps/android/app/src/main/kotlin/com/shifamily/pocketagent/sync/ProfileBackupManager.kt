@@ -408,12 +408,16 @@ class ProfileBackupManager(
                     isLocked = isLockedProvider(),
                 )
             }
-            applyMergeResult(result, onMergeCleanup)
+            val applyWarning = applyMergeResult(result, onMergeCleanup)
+            val allWarnings = buildList {
+                addAll(result.warnings)
+                if (applyWarning != null) add(applyWarning)
+            }
             _uiState.value = _uiState.value.copy(
                 isBusy = false,
                 lastSyncedAtEpochMs = result.syncedAtEpochMs,
                 lastStatusMessage = "Imported ${result.mergedProfiles.size} server(s) & ${result.mergedMacros.size} macro(s).",
-                lastWarningMessage = result.warnings.takeIf { it.isNotEmpty() }?.joinToString(" "),
+                lastWarningMessage = allWarnings.takeIf { it.isNotEmpty() }?.joinToString(" "),
             )
             true
         } catch (e: ProfileSyncError) {
@@ -448,12 +452,16 @@ class ProfileBackupManager(
                 localMacros = macroStore.macros,
                 isLocked = isLockedProvider(),
             )
-            applyMergeResult(result, onMergeCleanup)
+            val applyWarning = applyMergeResult(result, onMergeCleanup)
+            val allWarnings = buildList {
+                addAll(result.warnings)
+                if (applyWarning != null) add(applyWarning)
+            }
             _uiState.value = _uiState.value.copy(
                 isBusy = false,
                 lastSyncedAtEpochMs = result.syncedAtEpochMs,
                 lastStatusMessage = "Synced via ${backend.displayName} (${result.mergedProfiles.size} server(s), ${result.mergedMacros.size} macro(s)).",
-                lastWarningMessage = result.warnings.takeIf { it.isNotEmpty() }?.joinToString(" "),
+                lastWarningMessage = allWarnings.takeIf { it.isNotEmpty() }?.joinToString(" "),
             )
             true
         } catch (e: ProfileSyncError) {
@@ -471,13 +479,16 @@ class ProfileBackupManager(
     private fun applyMergeResult(
         result: com.shifamily.pocketagent.core.ProfileSyncResult,
         onMergeCleanup: (ServerStoreMergeDiff) -> Unit,
-    ) {
+    ): String? {
+        // `result.mergedProfiles` and `result.mergedMacros` preserve local-only profiles/macros
+        // skipped by the zero-secret outbound sync filter (and their order & active selection)
+        // unless genuinely removed by a tombstone or superseded by a newer clean remote edit.
         val diff = serverStore.applyMergedProfiles(result.mergedProfiles)
         if (diff.hasLifecycleChanges) {
             onMergeCleanup(diff)
         }
         if (macroStore.macros != result.mergedMacros) {
-            runCatching {
+            val importErr = runCatching {
                 macroStore.importSnapshot(
                     TerminalMacroCatalogSnapshot(
                         schemaVersion = TerminalMacroLimits.SCHEMA_VERSION,
@@ -485,7 +496,11 @@ class ProfileBackupManager(
                         macros = result.mergedMacros,
                     ),
                 )
+            }.exceptionOrNull()
+            if (importErr != null) {
+                return "Could not apply merged macros: ${importErr.message ?: "validation error"}"
             }
         }
+        return null
     }
 }

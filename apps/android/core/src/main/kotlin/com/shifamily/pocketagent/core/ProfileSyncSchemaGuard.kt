@@ -996,6 +996,7 @@ data class ProfileSyncResult(
     val payload: ProfileSyncPayload,
     val serializedByteCount: Int,
     val syncedAtEpochMs: Long,
+    val excludedLocalProfileIds: List<String> = emptyList(),
     val excludedLocalMacroIds: List<String> = emptyList(),
     val warnings: List<String> = emptyList(),
 )
@@ -1097,9 +1098,9 @@ class ProfileSyncEngine(
         if (!isEnabled) {
             throw ProfileSyncError.SyncDisabled
         }
-        val (localPayload, _, warnings) = buildLocalPayload(localProfiles, localMacros, nowEpochMs)
-        val encrypted = ProfileBackupCrypto.encrypt(localPayload, pass)
-        encrypted to warnings
+        val built = buildLocalPayload(localProfiles, localMacros, nowEpochMs)
+        val encrypted = ProfileBackupCrypto.encrypt(built.payload, pass)
+        encrypted to built.warnings
     }
 
     /**
@@ -1172,34 +1173,43 @@ class ProfileSyncEngine(
         return result.copy(serializedByteCount = encoded.size)
     }
 
+    private data class LocalPayloadBuildResult(
+        val payload: ProfileSyncPayload,
+        val excludedLocalProfiles: List<ServerProfile>,
+        val excludedLocalMacros: List<TerminalMacro>,
+        val warnings: List<String>,
+    )
+
     private fun buildLocalPayload(
         localProfiles: List<ServerProfile>,
         localMacros: List<TerminalMacro>,
         nowEpochMs: Long,
-    ): Triple<ProfileSyncPayload, List<String>, List<String>> {
+    ): LocalPayloadBuildResult {
         val state = synchronized(lock) { statePersistence.load() }
         val aliases = state.localToCanonicalProfileIds
         val warnings = ArrayList<String>()
 
         val syncedProfiles = ArrayList<SyncedServerProfileRecord>()
+        val excludedProfiles = ArrayList<ServerProfile>()
         for (profile in localProfiles) {
             val canonicalId = aliases[profile.id] ?: profile.id
             try {
                 syncedProfiles.add(SyncedServerProfileRecord.fromProfile(profile, canonicalId = canonicalId))
             } catch (e: ProfileSyncError) {
-                warnings.add("Skipped server \"${profile.urlString}\": ${e.userMessage}")
+                excludedProfiles.add(profile)
+                warnings.add("Skipped syncing server \"${profile.urlString}\" (kept locally): ${e.userMessage}")
             }
         }
 
         val syncedMacros = ArrayList<SyncedTerminalMacroRecord>()
-        val excludedMacroIds = ArrayList<String>()
+        val excludedMacros = ArrayList<TerminalMacro>()
         for (macro in localMacros) {
             try {
                 syncedMacros.add(SyncedTerminalMacroRecord.fromMacro(macro))
             } catch (e: ProfileSyncError) {
-                excludedMacroIds.add(macro.id)
+                excludedMacros.add(macro)
                 val safeLabel = if (ProfileSyncSchemaGuard.containsSecretPattern(macro.label)) macro.id else macro.label
-                warnings.add("Skipped macro \"$safeLabel\": ${e.userMessage}")
+                warnings.add("Skipped syncing macro \"$safeLabel\" (kept locally): ${e.userMessage}")
             }
         }
 
@@ -1211,7 +1221,12 @@ class ProfileSyncEngine(
             macros = syncedMacros,
             macroTombstones = state.macroTombstones,
         )
-        return Triple(payload, excludedMacroIds, warnings)
+        return LocalPayloadBuildResult(
+            payload = payload,
+            excludedLocalProfiles = excludedProfiles,
+            excludedLocalMacros = excludedMacros,
+            warnings = warnings,
+        )
     }
 
     private fun mergeWithRemotePayload(
@@ -1222,10 +1237,10 @@ class ProfileSyncEngine(
     ): ProfileSyncResult {
         val state = synchronized(lock) { statePersistence.load() }
         val aliases = state.localToCanonicalProfileIds
-        val (localPayload, excludedMacroIds, warnings) = buildLocalPayload(localProfiles, localMacros, nowEpochMs)
+        val built = buildLocalPayload(localProfiles, localMacros, nowEpochMs)
 
         val merged = ProfileSyncMerger.merge(
-            local = localPayload,
+            local = built.payload,
             remote = remotePayload,
             nowEpochMs = nowEpochMs,
         )
@@ -1233,9 +1248,13 @@ class ProfileSyncEngine(
 
         // Reconcile canonical IDs back to local IDs so same-URL deduplication acts as a
         // non-destructive rename preserving mTLS identities, cookies, captures, and offline notes.
+        // Also retain local profiles excluded by the zero-secret sync filter unless removed by a
+        // newer/equal tombstone or superseded by a newer clean remote edit (real LWW merge loss).
         val localById = localProfiles.associateBy { it.id }
         val localByUrl = localProfiles.associateBy { it.urlString }
+        val excludedProfileById = built.excludedLocalProfiles.associateBy { it.id }
         val mergedCanonicalIds = merged.profiles.map { it.id }.toSet()
+        val profileTombstoneMap = merged.profileTombstones.associate { it.id.lowercase() to it.deletedAtEpochMs }
 
         val localIdByCanonical = HashMap<String, String>()
         for ((localId, canonicalId) in aliases) {
@@ -1245,7 +1264,8 @@ class ProfileSyncEngine(
         }
 
         val nextAliases = LinkedHashMap<String, String>()
-        val profilesOut = ArrayList<ServerProfile>()
+        val reconciledLocalProfiles = LinkedHashMap<String, ServerProfile>()
+        val newRemoteProfiles = ArrayList<ServerProfile>()
         val usedLocalIds = HashSet<String>()
 
         for (record in merged.profiles) {
@@ -1258,12 +1278,35 @@ class ProfileSyncEngine(
             val sameUrlLocal = localByUrl[record.urlString]
             if (mappedLocalId != null && usedLocalIds.add(mappedLocalId)) {
                 val localExisting = localById[mappedLocalId]
-                profile = profile.copy(
-                    id = mappedLocalId,
-                    createdAtEpochMs = localExisting?.createdAtEpochMs ?: profile.createdAtEpochMs,
-                )
+                val isExcludedLocal = excludedProfileById.containsKey(mappedLocalId)
+                if (isExcludedLocal && localExisting != null && localExisting.updatedAtEpochMs > record.updatedAtEpochMs) {
+                    reconciledLocalProfiles[mappedLocalId] = localExisting
+                } else {
+                    profile = profile.copy(
+                        id = mappedLocalId,
+                        createdAtEpochMs = minOf(
+                            localExisting?.createdAtEpochMs ?: profile.createdAtEpochMs,
+                            profile.createdAtEpochMs,
+                        ),
+                    )
+                    reconciledLocalProfiles[mappedLocalId] = profile
+                }
                 if (mappedLocalId != record.id) {
                     nextAliases[mappedLocalId] = record.id
+                }
+            } else if (localById.containsKey(record.id) && usedLocalIds.add(record.id)) {
+                val localExisting = localById[record.id]
+                val isExcludedLocal = excludedProfileById.containsKey(record.id)
+                if (isExcludedLocal && localExisting != null && localExisting.updatedAtEpochMs > record.updatedAtEpochMs) {
+                    reconciledLocalProfiles[record.id] = localExisting
+                } else {
+                    profile = profile.copy(
+                        createdAtEpochMs = minOf(
+                            localExisting?.createdAtEpochMs ?: profile.createdAtEpochMs,
+                            profile.createdAtEpochMs,
+                        ),
+                    )
+                    reconciledLocalProfiles[record.id] = profile
                 }
             } else if (!localById.containsKey(record.id) &&
                 sameUrlLocal != null &&
@@ -1272,15 +1315,130 @@ class ProfileSyncEngine(
                 sameUrlLocal.urlString == profile.urlString &&
                 usedLocalIds.add(sameUrlLocal.id)
             ) {
-                profile = profile.copy(
-                    id = sameUrlLocal.id,
-                    createdAtEpochMs = sameUrlLocal.createdAtEpochMs,
-                )
+                val isExcludedLocal = excludedProfileById.containsKey(sameUrlLocal.id)
+                if (isExcludedLocal && sameUrlLocal.updatedAtEpochMs > record.updatedAtEpochMs) {
+                    reconciledLocalProfiles[sameUrlLocal.id] = sameUrlLocal
+                } else {
+                    profile = profile.copy(
+                        id = sameUrlLocal.id,
+                        createdAtEpochMs = minOf(sameUrlLocal.createdAtEpochMs, profile.createdAtEpochMs),
+                    )
+                    reconciledLocalProfiles[sameUrlLocal.id] = profile
+                }
                 nextAliases[sameUrlLocal.id] = record.id
             } else {
                 usedLocalIds.add(profile.id)
+                newRemoteProfiles.add(profile)
             }
-            profilesOut.add(profile)
+        }
+
+        // Keep local profiles skipped from sync/backup unless tombstoned or superseded by a newer remote record.
+        for (excluded in built.excludedLocalProfiles) {
+            if (excluded.id in usedLocalIds) continue
+            val canonicalId = aliases[excluded.id] ?: excluded.id
+            val deletedAt = listOfNotNull(
+                profileTombstoneMap[excluded.id.lowercase()],
+                profileTombstoneMap[canonicalId.lowercase()],
+            ).maxOrNull()
+            if (deletedAt != null && deletedAt >= excluded.updatedAtEpochMs) {
+                continue
+            }
+            val conflictingRemoteIdx = newRemoteProfiles.indexOfFirst { it.urlString == excluded.urlString }
+            if (conflictingRemoteIdx >= 0) {
+                val remoteProfile = newRemoteProfiles.removeAt(conflictingRemoteIdx)
+                if (remoteProfile.updatedAtEpochMs >= excluded.updatedAtEpochMs) {
+                    reconciledLocalProfiles[excluded.id] = remoteProfile.copy(
+                        id = excluded.id,
+                        createdAtEpochMs = minOf(excluded.createdAtEpochMs, remoteProfile.createdAtEpochMs),
+                    )
+                } else {
+                    reconciledLocalProfiles[excluded.id] = excluded
+                }
+                usedLocalIds.add(excluded.id)
+                if (remoteProfile.id != excluded.id) {
+                    nextAliases[excluded.id] = remoteProfile.id
+                }
+                continue
+            }
+            usedLocalIds.add(excluded.id)
+            reconciledLocalProfiles[excluded.id] = excluded
+            if (canonicalId != excluded.id) {
+                nextAliases[excluded.id] = canonicalId
+            }
+        }
+
+        // Preserve existing local order for all surviving local profiles (including excluded local-only
+        // profiles), then append newly discovered remote profiles in deterministic merged order.
+        val profilesOut = ArrayList<ServerProfile>(reconciledLocalProfiles.size + newRemoteProfiles.size)
+        for (local in localProfiles) {
+            val surviving = reconciledLocalProfiles.remove(local.id)
+            if (surviving != null) {
+                profilesOut.add(surviving)
+            }
+        }
+        profilesOut.addAll(newRemoteProfiles)
+
+        // Retain local macros skipped from sync/backup unless removed by a newer/equal content
+        // tombstone or superseded by a newer clean remote edit (real LWW merge loss).
+        val macroTombstoneMap = merged.macroTombstones.associate { it.id to it.deletedAtEpochMs }
+        val mergedMacrosById = LinkedHashMap<String, TerminalMacro>(merged.macros.size + built.excludedLocalMacros.size)
+        for (record in merged.macros) {
+            mergedMacrosById[record.id] = record.toTerminalMacro()
+        }
+        val localMacroIndexById = localMacros.withIndex().associate { (idx, macro) -> macro.id to idx }
+        val survivingExcludedMacroIds = HashSet<String>()
+
+        for (excluded in built.excludedLocalMacros) {
+            val deletedAt = macroTombstoneMap[excluded.id]
+            // Compare tombstones strictly against content `updatedAtEpochMs` so reordering
+            // never resurrects a deleted macro.
+            if (deletedAt != null && deletedAt >= excluded.updatedAtEpochMs) {
+                continue
+            }
+            val remoteMacro = mergedMacrosById[excluded.id]
+            if (remoteMacro != null) {
+                val exOrderTs = if (excluded.orderUpdatedAtEpochMs > 0L) excluded.orderUpdatedAtEpochMs else excluded.updatedAtEpochMs
+                val remOrderTs = if (remoteMacro.orderUpdatedAtEpochMs > 0L) remoteMacro.orderUpdatedAtEpochMs else remoteMacro.updatedAtEpochMs
+                val orderWinner = when {
+                    remOrderTs > exOrderTs -> remoteMacro
+                    exOrderTs > remOrderTs -> excluded
+                    remoteMacro.sortOrder < excluded.sortOrder -> remoteMacro
+                    else -> excluded
+                }
+                if (remoteMacro.updatedAtEpochMs > excluded.updatedAtEpochMs) {
+                    mergedMacrosById[excluded.id] = remoteMacro.copy(
+                        sortOrder = orderWinner.sortOrder,
+                        orderUpdatedAtEpochMs = orderWinner.orderUpdatedAtEpochMs,
+                    )
+                } else {
+                    mergedMacrosById[excluded.id] = excluded.copy(
+                        sortOrder = orderWinner.sortOrder,
+                        orderUpdatedAtEpochMs = orderWinner.orderUpdatedAtEpochMs,
+                    )
+                    survivingExcludedMacroIds.add(excluded.id)
+                }
+            } else {
+                mergedMacrosById[excluded.id] = excluded
+                survivingExcludedMacroIds.add(excluded.id)
+            }
+        }
+
+        val macroOrderComparator = compareBy<TerminalMacro> { it.sortOrder }
+            .thenBy { it.orderUpdatedAtEpochMs }
+            .thenBy { localMacroIndexById[it.id] ?: Int.MAX_VALUE }
+            .thenBy { it.id }
+        val allSortedMacros = mergedMacrosById.values.sortedWith(macroOrderComparator)
+        val macrosOut = if (allSortedMacros.size <= TerminalMacroLimits.MAX_MACROS) {
+            allSortedMacros
+        } else {
+            val excludedKept = allSortedMacros
+                .filter { it.id in survivingExcludedMacroIds }
+                .take(TerminalMacroLimits.MAX_MACROS)
+            val remainingSlots = (TerminalMacroLimits.MAX_MACROS - excludedKept.size).coerceAtLeast(0)
+            val syncedKept = allSortedMacros
+                .filter { it.id !in survivingExcludedMacroIds }
+                .take(remainingSlots)
+            (excludedKept + syncedKept).sortedWith(macroOrderComparator)
         }
 
         synchronized(lock) {
@@ -1297,12 +1455,13 @@ class ProfileSyncEngine(
 
         return ProfileSyncResult(
             mergedProfiles = profilesOut,
-            mergedMacros = merged.macros.map { it.toTerminalMacro() },
+            mergedMacros = macrosOut,
             payload = merged,
             serializedByteCount = encoded.size,
             syncedAtEpochMs = nowEpochMs,
-            excludedLocalMacroIds = excludedMacroIds,
-            warnings = warnings,
+            excludedLocalProfileIds = built.excludedLocalProfiles.map { it.id },
+            excludedLocalMacroIds = built.excludedLocalMacros.map { it.id },
+            warnings = built.warnings,
         )
     }
 }
