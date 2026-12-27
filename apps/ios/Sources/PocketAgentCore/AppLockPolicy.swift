@@ -364,6 +364,42 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Native PA-224 Pending Device Approval sheet (`PA-403`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsDeviceApprovalPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// PA-224 device lookup, approval, denial, and session revocation are strictly
+    /// refused while App Lock is active (`PA-403`).
+    public static func allowsDeviceApprovalAction(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Fleet Admin Console (`PA-403`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsFleetAdminPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native Fleet Admin host health, drain state, CLI catalog, and provider/MCP
+    /// fetches are strictly refused while App Lock is active (`PA-403`).
+    public static func allowsFleetAdminNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native Fleet Admin destructive/state-changing actions (drain/restart, CLI
+    /// install/update) are strictly refused while App Lock is active (`PA-403`).
+    public static func allowsFleetAdminMutation(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Zero-Secret Providers, Models & MCP Health Inspector (`PA-403`) must stay
+    /// hidden and strictly wiped from memory while App Lock is active.
+    public static func allowsProvidersHealthPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
     /// Custom terminal macro pill dispatch via `pocketagent:native-key` is strictly
     /// denied while App Lock is active (PA-362).
     public static func allowsTerminalMacroDispatch(isLocked: Bool) -> Bool {

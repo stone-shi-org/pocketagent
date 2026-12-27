@@ -65,6 +65,12 @@ public struct RootShellView: View {
     @StateObject private var usageStore = NativeUsageStore(
         service: NativeUsageClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var deviceApprovalStore = NativeDeviceApprovalStore(
+        service: NativeDeviceApprovalClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var fleetAdminStore = NativeFleetAdminStore(
+        service: NativeFleetAdminClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -110,6 +116,12 @@ public struct RootShellView: View {
         let prefillCwd: String?
     }
 
+    private struct FleetAdminRequest: Identifiable, Equatable {
+        let id = UUID()
+        let tab: NativeFleetAdminTab
+        let hostID: String?
+    }
+
     private enum PendingNativeSheet: Equatable {
         case switcher
         case offlineReader
@@ -128,6 +140,8 @@ public struct RootShellView: View {
         case flashcardStudy(FlashcardStudyRequest)
         case newSession(NewSessionSheetRequest)
         case usageDetail
+        case deviceApproval
+        case fleetAdmin(FleetAdminRequest)
     }
 
     @State private var showingSwitcher = false
@@ -151,6 +165,8 @@ public struct RootShellView: View {
     @State private var activeFlashcardStudyRequest: FlashcardStudyRequest?
     @State private var activeNewSessionRequest: NewSessionSheetRequest?
     @State private var showingUsageDetail = false
+    @State private var showingDeviceApproval = false
+    @State private var activeFleetAdminRequest: FleetAdminRequest?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingNextSheet: PendingNativeSheet?
     @State private var didAttemptAutoUnlock = false
@@ -452,6 +468,40 @@ public struct RootShellView: View {
         )
     }
 
+    private var deviceApprovalBinding: Binding<Bool> {
+        Binding(
+            get: {
+                showingDeviceApproval && AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked)
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked) || !newValue {
+                    showingDeviceApproval = false
+                    deviceApprovalStore.clearAll()
+                } else {
+                    showingDeviceApproval = true
+                }
+            }
+        )
+    }
+
+    private var fleetAdminBinding: Binding<FleetAdminRequest?> {
+        Binding(
+            get: {
+                AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked)
+                    ? activeFleetAdminRequest
+                    : nil
+            },
+            set: { newValue in
+                if !AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked) || newValue == nil {
+                    activeFleetAdminRequest = nil
+                    fleetAdminStore.clearAll()
+                } else {
+                    activeFleetAdminRequest = newValue
+                }
+            }
+        )
+    }
+
     private var showReturnToNativeHomeBar: Bool {
         !isShowingNativeFastPath
             && !appLock.isLocked
@@ -565,6 +615,8 @@ public struct RootShellView: View {
                                         sessionLauncherStore.setAuthenticated(authenticated)
                                         missionControlStore.setAuthenticated(authenticated)
                                         usageStore.setAuthenticated(authenticated)
+                                        deviceApprovalStore.setAuthenticated(authenticated)
+                                        fleetAdminStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
                                             OnDeviceSummaryManager.shared.clearAll()
@@ -580,6 +632,8 @@ public struct RootShellView: View {
                                             activeFlashcardStudyRequest = nil
                                             activeNewSessionRequest = nil
                                             showingUsageDetail = false
+                                            showingDeviceApproval = false
+                                            activeFleetAdminRequest = nil
                                             diffViewerStore.clearAll()
                                             fileBrowserStore.clearAll()
                                             ciLogStore.clearAll()
@@ -587,6 +641,8 @@ public struct RootShellView: View {
                                             sessionLauncherStore.clearAll()
                                             missionControlStore.clearAll()
                                             usageStore.clearAll()
+                                            deviceApprovalStore.clearAll()
+                                            fleetAdminStore.clearAll()
                                         } else if fastPathRouter.shouldShowNativeSurface {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
@@ -999,6 +1055,14 @@ public struct RootShellView: View {
                         ?? nativeHomeStore.selectedHostID
                     openOpsConsoleIfUnlocked(tab: .cron, hostID: hostID)
                 },
+                onOpenFleetAdmin: {
+                    let hostID = activeProfile.flatMap { lastRouteStore.lastHostID(for: $0.id) }
+                        ?? nativeHomeStore.selectedHostID
+                    openFleetAdminIfUnlocked(tab: .hosts, hostID: hostID)
+                },
+                onOpenDeviceApproval: {
+                    openDeviceApprovalIfUnlocked()
+                },
                 onShareRouteQR: { payload, serverName, badge in
                     openRouteHandoffQRIfUnlocked(
                         payload: payload,
@@ -1160,6 +1224,9 @@ public struct RootShellView: View {
                 },
                 onOpenOpsConsole: { tab, hostID in
                     openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
+                },
+                onOpenDeviceApproval: {
+                    openDeviceApprovalIfUnlocked()
                 },
                 onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
                     openFlashcardStudyIfUnlocked(
@@ -1440,6 +1507,43 @@ public struct RootShellView: View {
                 .presentationDragIndicator(.visible)
             }
         }
+        .sheet(isPresented: deviceApprovalBinding, onDismiss: {
+            deviceApprovalStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) {
+            NativeDeviceApprovalView(
+                approvalStore: deviceApprovalStore,
+                appLock: appLock,
+                profile: activeProfile,
+                onDismiss: {
+                    showingDeviceApproval = false
+                    deviceApprovalStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: fleetAdminBinding, onDismiss: {
+            fleetAdminStore.clearAll()
+            promotePendingNextSheetIfAllowed()
+        }) { adminRequest in
+            NativeFleetAdminView(
+                adminStore: fleetAdminStore,
+                appLock: appLock,
+                profile: activeProfile,
+                initialHostID: adminRequest.hostID,
+                initialTab: adminRequest.tab,
+                onOpenDeviceApproval: {
+                    openDeviceApprovalIfUnlocked()
+                },
+                onDismiss: {
+                    activeFleetAdminRequest = nil
+                    fleetAdminStore.clearAll()
+                }
+            )
+            .modifier(DiffViewerSheetSizingModifier())
+            .presentationDragIndicator(.visible)
+        }
         .onOpenURL { url in
             handleDeepLink(url)
         }
@@ -1484,6 +1588,8 @@ public struct RootShellView: View {
             sessionLauncherStore.setLocked(newLocked)
             missionControlStore.setLocked(newLocked)
             usageStore.setLocked(newLocked)
+            deviceApprovalStore.setLocked(newLocked)
+            fleetAdminStore.setLocked(newLocked)
             OnDeviceSummaryManager.shared.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpokenCueService.shared.setLocked(newLocked)
@@ -1587,6 +1693,8 @@ public struct RootShellView: View {
                 sessionLauncherStore.handleServerSwitched()
                 missionControlStore.handleServerSwitched()
                 usageStore.handleServerSwitched()
+                deviceApprovalStore.handleServerSwitched()
+                fleetAdminStore.handleServerSwitched()
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -1637,6 +1745,8 @@ public struct RootShellView: View {
                 sessionLauncherStore.handleServerDeleted()
                 missionControlStore.handleServerDeleted()
                 usageStore.handleServerDeleted()
+                deviceApprovalStore.handleServerDeleted()
+                fleetAdminStore.handleServerDeleted()
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -1766,6 +1876,8 @@ public struct RootShellView: View {
             sessionLauncherStore.setLocked(appLock.isLocked)
             missionControlStore.setLocked(appLock.isLocked)
             usageStore.setLocked(appLock.isLocked)
+            deviceApprovalStore.setLocked(appLock.isLocked)
+            fleetAdminStore.setLocked(appLock.isLocked)
             nativeHomeStore.onUnauthorized = {
                 fastPathRouter.handleUnauthorizedHandoff()
             }
@@ -2146,6 +2258,8 @@ public struct RootShellView: View {
             || activeFlashcardStudyRequest != nil
             || activeNewSessionRequest != nil
             || showingUsageDetail
+            || showingDeviceApproval
+            || activeFleetAdminRequest != nil
     }
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
@@ -2176,12 +2290,16 @@ public struct RootShellView: View {
         activeFlashcardStudyRequest = nil
         activeNewSessionRequest = nil
         showingUsageDetail = false
+        showingDeviceApproval = false
+        activeFleetAdminRequest = nil
         diffViewerStore.clearAll()
         fileBrowserStore.clearAll()
         ciLogStore.clearAll()
         opsConsoleStore.clearAll()
         studyDeckStore.clearAll()
         sessionLauncherStore.clearAll()
+        deviceApprovalStore.clearAll()
+        fleetAdminStore.clearAll()
         onboardingSheetMode = nil
         if !preservePendingNextSheet {
             pendingNextSheet = nil
@@ -2238,6 +2356,10 @@ public struct RootShellView: View {
         case .newSession(let req) where activeNewSessionRequest?.kind == req.kind && activeNewSessionRequest?.prefillCwd == req.prefillCwd:
             return
         case .usageDetail where showingUsageDetail:
+            return
+        case .deviceApproval where showingDeviceApproval:
+            return
+        case .fleetAdmin(let req) where activeFleetAdminRequest?.tab == req.tab && activeFleetAdminRequest?.hostID == req.hostID:
             return
         default:
             break
@@ -2335,7 +2457,27 @@ public struct RootShellView: View {
             guard AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked),
                   activeProfile != nil else { return }
             showingUsageDetail = true
+        case .deviceApproval:
+            guard AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            showingDeviceApproval = true
+        case .fleetAdmin(let req):
+            guard AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked),
+                  activeProfile != nil else { return }
+            activeFleetAdminRequest = req
         }
+    }
+
+    private func openDeviceApprovalIfUnlocked() {
+        guard AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.deviceApproval)
+    }
+
+    private func openFleetAdminIfUnlocked(tab: NativeFleetAdminTab = .hosts, hostID: String? = nil) {
+        guard AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        presentNativeSheet(.fleetAdmin(FleetAdminRequest(tab: tab, hostID: hostID)))
     }
 
     private func openNewSessionLauncherIfUnlocked(

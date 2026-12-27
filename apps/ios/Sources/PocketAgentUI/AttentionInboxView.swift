@@ -27,6 +27,7 @@ public struct AttentionInboxView: View {
     public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public let onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)?
     public let onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)?
+    public let onOpenDeviceApproval: (() -> Void)?
     public let onStartFlashcardStudy: ((String, String, String?, String?) -> Void)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
@@ -44,6 +45,7 @@ public struct AttentionInboxView: View {
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)? = nil,
         onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Void)? = nil,
+        onOpenDeviceApproval: (() -> Void)? = nil,
         onStartFlashcardStudy: ((String, String, String?, String?) -> Void)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
@@ -57,6 +59,7 @@ public struct AttentionInboxView: View {
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenCiLogViewer = onOpenCiLogViewer
         self.onOpenOpsConsole = onOpenOpsConsole
+        self.onOpenDeviceApproval = onOpenDeviceApproval
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
@@ -97,6 +100,19 @@ public struct AttentionInboxView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onOpenDeviceApproval {
+                        Button {
+                            guard AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked) else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            onOpenDeviceApproval()
+                        } label: {
+                            Image(systemName: "person.badge.key")
+                        }
+                        .disabled(appLock.isLocked || profile == nil)
+                        .accessibilityLabel("Approve Device (PA-224)")
+                        .accessibilityIdentifier("inbox.approveDeviceButton")
+                    }
+
                     if let onOpenOpsConsole {
                         Button {
                             guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked) else { return }

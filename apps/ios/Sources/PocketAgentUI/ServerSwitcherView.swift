@@ -30,6 +30,8 @@ public struct ServerSwitcherView: View {
     public let onOpenDiagnostics: (() -> Void)?
     public let onOpenMeetingRecorder: (() -> Void)?
     public let onOpenOpsConsole: (() -> Void)?
+    public let onOpenFleetAdmin: (() -> Void)?
+    public let onOpenDeviceApproval: (() -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let fastPathRouter: FastPathRouter?
 
@@ -54,6 +56,8 @@ public struct ServerSwitcherView: View {
         onOpenDiagnostics: (() -> Void)? = nil,
         onOpenMeetingRecorder: (() -> Void)? = nil,
         onOpenOpsConsole: (() -> Void)? = nil,
+        onOpenFleetAdmin: (() -> Void)? = nil,
+        onOpenDeviceApproval: (() -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         fastPathRouter: FastPathRouter? = nil
     ) {
@@ -70,6 +74,8 @@ public struct ServerSwitcherView: View {
         self.onOpenDiagnostics = onOpenDiagnostics
         self.onOpenMeetingRecorder = onOpenMeetingRecorder
         self.onOpenOpsConsole = onOpenOpsConsole
+        self.onOpenFleetAdmin = onOpenFleetAdmin
+        self.onOpenDeviceApproval = onOpenDeviceApproval
         self.onShareRouteQR = onShareRouteQR
         self.fastPathRouter = fastPathRouter
     }
@@ -227,6 +233,46 @@ public struct ServerSwitcherView: View {
                             }
                             .disabled(!AppLockPolicy.allowsOpsConsolePresentation(isLocked: appLock.isLocked))
                             .accessibilityIdentifier("switcher.opsConsoleButton")
+                        }
+
+                        if let onOpenFleetAdmin {
+                            Button {
+                                guard AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked) else {
+                                    return
+                                }
+                                onOpenFleetAdmin()
+                            } label: {
+                                HStack {
+                                    Label("Fleet Admin Console", systemImage: "server.rack")
+                                        .foregroundStyle(PocketTheme.text)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsFleetAdminPresentation(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.fleetAdminButton")
+                        }
+
+                        if let onOpenDeviceApproval {
+                            Button {
+                                guard AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked) else {
+                                    return
+                                }
+                                onOpenDeviceApproval()
+                            } label: {
+                                HStack {
+                                    Label("Approve Device (PA-224)", systemImage: "person.badge.key")
+                                        .foregroundStyle(PocketTheme.text)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(!AppLockPolicy.allowsDeviceApprovalPresentation(isLocked: appLock.isLocked))
+                            .accessibilityIdentifier("switcher.approveDeviceButton")
                         }
 
                         if let onOpenDiagnostics {
