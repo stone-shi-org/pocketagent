@@ -116,6 +116,8 @@ fun ServerSwitcherSheet(
     floatingBubblesEnabled: Boolean = false,
     osBubblesAllowed: Boolean = true,
     onToggleFloatingBubbles: (Boolean) -> Unit = {},
+    fastPathEnabled: Boolean = false,
+    onToggleFastPath: (Boolean) -> Unit = {},
     onOpenFloatingBubbleNow: (() -> Unit)? = null,
     onOpenBubbleSettings: (() -> Unit)? = null,
     onOpenNewWindow: (() -> Unit)? = null,
@@ -920,6 +922,43 @@ fun ServerSwitcherSheet(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Native Fast-Path Home & Chat",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Off by default. Launch straight into a 120 Hz native Compose Home/Fleet browser and streaming Chat while silently pre-warming WebView off-screen for 1-tap handoff to terminals, Notes/Ink, and Full View. Strictly memory-only (only this toggle is saved) and wiped immediately on App Lock or logout.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = fastPathEnabled,
+                            onCheckedChange = { requested -> onToggleFastPath(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.fastPathToggle")
+                                .semantics { contentDescription = "Native Fast-Path Home & Chat" },
+                        )
+                    }
+                    HorizontalDivider(color = PocketColors.Border)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,

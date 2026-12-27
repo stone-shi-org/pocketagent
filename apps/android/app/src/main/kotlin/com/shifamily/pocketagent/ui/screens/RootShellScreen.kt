@@ -36,8 +36,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -109,6 +112,12 @@ import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerStore
+import com.shifamily.pocketagent.core.FastPathRouter
+import com.shifamily.pocketagent.core.NativeChatClient
+import com.shifamily.pocketagent.core.NativeChatStore
+import com.shifamily.pocketagent.core.NativeFleetClient
+import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.DocumentScanCancelReason
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
@@ -225,7 +234,9 @@ import com.shifamily.pocketagent.ui.chrome.NativeBottomDock
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
+import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
+import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
@@ -330,6 +341,30 @@ fun RootShellScreen(
             initialLocked = appLockManager.isLocked,
         )
     },
+    fastPathRouter: FastPathRouter = remember { FastPathRouter(initialLocked = appLockManager.isLocked) },
+    nativeHomeStore: NativeHomeStore = remember(sessionCookieMirror) {
+        NativeHomeStore(
+            service = NativeFleetClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeChatStore: NativeChatStore = remember(sessionCookieMirror) {
+        NativeChatStore(
+            service = NativeChatClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                webSocketFactory = FastPathNetworkFactory.createStructuredWebSocketFactory(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
     hardwareKeyRouter: HardwareKeyRouter,
@@ -358,6 +393,7 @@ fun RootShellScreen(
     val liveConnectionState by nativePushCoordinator.liveConnectionState.collectAsState()
     val remotePushState by nativePushCoordinator.remotePushState.collectAsState()
     val captureQueueCounts by captureQueueCoordinator.queueCounts.collectAsState()
+    val fastPathState by fastPathRouter.state.collectAsState()
     val layoutProfile = rememberDeviceLayoutProfile()
     val externalDisplayMetrics = rememberExternalDisplayMetrics(layoutProfile)
     val hasStylusHardware = rememberHasStylusHardware()
@@ -398,6 +434,7 @@ fun RootShellScreen(
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
     var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
+    var liveTextForFastPathComposer by remember { mutableStateOf(false) }
     var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
     var showingMacroEditor by remember { mutableStateOf(false) }
     var isTrackpadEnabled by remember { mutableStateOf(false) }
@@ -1290,6 +1327,9 @@ fun RootShellScreen(
                             offlineNotesCoordinator.handleLogout(latestActiveProfile)
                             externalAutomationManager.handleLogout()
                             diffViewerStore.handleLogout()
+                            fastPathRouter.handleAuthenticatedChanged(false)
+                            nativeHomeStore.setAuthenticated(false)
+                            nativeChatStore.setAuthenticated(false)
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
@@ -1297,6 +1337,7 @@ fun RootShellScreen(
                             showingOfflineReader = false
                             showingAttentionInbox = false
                         } else {
+                            latestActiveProfile?.origin?.let { sessionCookieMirror.syncFromCookieManager(it) }
                             appSearchIndexManager.handleLogin(
                                 profile = latestActiveProfile,
                                 isLocked = appLockManager.isLocked,
@@ -1307,6 +1348,9 @@ fun RootShellScreen(
                                 profile = latestActiveProfile,
                                 isLocked = appLockManager.isLocked,
                             )
+                            nativeHomeStore.setAuthenticated(true)
+                            nativeChatStore.setAuthenticated(true)
+                            fastPathRouter.handleAuthenticatedChanged(true)
                         }
                     }
 
@@ -1760,6 +1804,47 @@ fun RootShellScreen(
     LaunchedEffect(connectivityObserver, controller) {
         connectivityObserver.networkChangeEvents.collect { payload ->
             controller.handleNetworkChange(payload)
+            nativeChatStore.handleNetworkPathChanged(
+                isOnline = payload.online,
+                profile = latestActiveProfile,
+            )
+        }
+    }
+
+    // PA-387: Silently pre-warm Chromium WebView off-screen AFTER frame 1 when cold-starting
+    // in Native Fast-Path mode so frame 0 paints pure Compose with zero WebView overhead.
+    LaunchedEffect(activeProfile?.id, fastPathState.shouldShowNativeSurface, appLockState.isLocked) {
+        if (activeProfile != null && fastPathState.shouldShowNativeSurface && !appLockState.isLocked) {
+            withFrameNanos { }
+            fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile = true)
+        }
+    }
+
+    LaunchedEffect(shellState.hasFinishedInitialPaint) {
+        if (shellState.hasFinishedInitialPaint) {
+            fastPathRouter.markWebViewReady()
+        }
+    }
+
+    DisposableEffect(nativeChatStore, fastPathRouter) {
+        nativeChatStore.onRequiresFullView = { route ->
+            fastPathRouter.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+            dispatchResolvedRoute(
+                hashRoute = route,
+                action = null,
+                prefersAdjacentWindow = false,
+            )
+        }
+        nativeChatStore.onApprovalHaptic = { style ->
+            hapticsManager.trigger(
+                style = style,
+                isLocked = appLockManager.isLocked,
+                view = webControllerRef?.webView,
+            )
+        }
+        onDispose {
+            nativeChatStore.onRequiresFullView = null
+            nativeChatStore.onApprovalHaptic = null
         }
     }
 
@@ -1861,9 +1946,13 @@ fun RootShellScreen(
             val openLt = activeLiveTextRequest
             if (openLt != null) {
                 activeLiveTextRequest = null
-                controller.dispatchNativeLiveTextResult(
-                    LiveTextScanResultPayload.cancelled(openLt.requestId, LiveTextScanCancelReason.DISMISSED),
-                )
+                val wasForComposer = liveTextForFastPathComposer
+                liveTextForFastPathComposer = false
+                if (!wasForComposer) {
+                    controller.dispatchNativeLiveTextResult(
+                        LiveTextScanResultPayload.cancelled(openLt.requestId, LiveTextScanCancelReason.DISMISSED),
+                    )
+                }
             }
             showingCommandPalette = false
             showingOfflineReader = false
@@ -1878,6 +1967,9 @@ fun RootShellScreen(
             appLockManager.clearExpectedExternalActivityLease()
             attentionInboxStore.handleServerSwitched()
             diffViewerStore.handleServerSwitched()
+            fastPathRouter.handleServerSwitched()
+            nativeHomeStore.handleServerSwitched()
+            nativeChatStore.handleServerSwitched()
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -1982,7 +2074,9 @@ fun RootShellScreen(
             }
             val openLt = activeLiveTextRequest
             activeLiveTextRequest = null
-            if (openLt != null) {
+            val wasForComposer = liveTextForFastPathComposer
+            liveTextForFastPathComposer = false
+            if (openLt != null && !wasForComposer) {
                 controller.dispatchNativeLiveTextResult(
                     LiveTextScanResultPayload.cancelled(openLt.requestId, LiveTextScanCancelReason.LOCKED),
                 )
@@ -1997,6 +2091,9 @@ fun RootShellScreen(
             showingMacroEditor = false
             isTrackpadEnabled = false
             diffViewerStore.setLocked(true)
+            fastPathRouter.setLocked(true)
+            nativeHomeStore.setLocked(true)
+            nativeChatStore.setLocked(true)
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -2057,6 +2154,7 @@ fun RootShellScreen(
         activeProfile,
         shellState.loadError,
         hasNativeModal,
+        fastPathState.shouldShowNativeSurface,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         activeOriginGuard,
@@ -2065,7 +2163,7 @@ fun RootShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = activeProfile != null,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = hasNativeModal,
+            hasNativeModal = hasNativeModal || fastPathState.shouldShowNativeSurface,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl,
             originGuard = activeOriginGuard,
@@ -2076,6 +2174,7 @@ fun RootShellScreen(
         activeProfile,
         shellState.loadError,
         hasNativeModal,
+        fastPathState.shouldShowNativeSurface,
         shellState.swipeBackEnabled,
         shellState.currentUrl,
         activeOriginGuard,
@@ -2084,7 +2183,7 @@ fun RootShellScreen(
             isLocked = appLockState.isLocked,
             hasActiveServer = activeProfile != null,
             hasLoadError = shellState.loadError != null,
-            hasNativeModal = hasNativeModal,
+            hasNativeModal = hasNativeModal || fastPathState.shouldShowNativeSurface,
             swipeBackEnabledFromWeb = shellState.swipeBackEnabled,
             currentUrl = shellState.currentUrl,
             originGuard = activeOriginGuard,
@@ -2106,12 +2205,19 @@ fun RootShellScreen(
         shellState.loadError,
         shellState.themeSurface,
         chromeStore.isVoiceModePresented,
+        fastPathState.shouldShowNativeSurface,
     ) {
         if (chromeStore.isVoiceModePresented && !appLockState.isLocked) {
             ThemeSurfacePayload(
                 surface = NativeThemeSurfaceKind.DARK,
                 backgroundHex = "#0a0f1c",
                 rgb = ThemeSurfaceRgb(10, 15, 28),
+            )
+        } else if (fastPathState.shouldShowNativeSurface) {
+            ThemeSurfacePayload(
+                surface = NativeThemeSurfaceKind.LIGHT,
+                backgroundHex = "#ffffff",
+                rgb = ThemeSurfaceRgb(255, 255, 255),
             )
         } else {
             ShellSurfacePolicy.effectiveThemeSurface(
@@ -2256,7 +2362,8 @@ fun RootShellScreen(
             val isTabletopSplitActive = layoutProfile.isTabletopPosture &&
                 !tabletopExpandedFullScreen &&
                 !appLockState.isLocked &&
-                !hasNativeModal
+                !hasNativeModal &&
+                !fastPathState.shouldShowNativeSurface
             val foldingFeature = layoutProfile.foldingFeature
             val tabletopTopWeight = if (isTabletopSplitActive) {
                 if (foldingFeature != null &&
@@ -2291,7 +2398,10 @@ fun RootShellScreen(
             ) {
                 // Expanded screens (tablet / unfolded fold / DeX / ChromeOS): persistent collapsible desktop sidebar
                 AnimatedVisibility(
-                    visible = chromeStore.dock.isNavigationRailVisible && !hasNativeModal && !isTabletopSplitActive,
+                    visible = chromeStore.dock.isNavigationRailVisible &&
+                        !hasNativeModal &&
+                        !isTabletopSplitActive &&
+                        !fastPathState.shouldShowNativeSurface,
                     enter = if (reducedMotion) EnterTransition.None else expandHorizontally() + fadeIn(),
                     exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally() + fadeOut(),
                 ) {
@@ -2345,7 +2455,10 @@ fun RootShellScreen(
                         .weight(1f)
                         .fillMaxHeight(),
                 ) {
-                    if (desktopChromeMode != DesktopChromeMode.COMPACT && !isTabletopSplitActive) {
+                    if (desktopChromeMode != DesktopChromeMode.COMPACT &&
+                        !isTabletopSplitActive &&
+                        !fastPathState.shouldShowNativeSurface
+                    ) {
                         DesktopWindowHeaderBar(
                             chromeMode = desktopChromeMode,
                             serverName = activeProfile.name,
@@ -2417,7 +2530,10 @@ fun RootShellScreen(
                             },
                             onHaptic = triggerChromeHaptic,
                         )
-                    } else if (chromeStore.dock.shouldShowTopServerBar && !isTabletopSplitActive) {
+                    } else if (chromeStore.dock.shouldShowTopServerBar &&
+                        !isTabletopSplitActive &&
+                        !fastPathState.shouldShowNativeSurface
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2489,6 +2605,73 @@ fun RootShellScreen(
                         HorizontalDivider(color = barBorder)
                     }
 
+                    // PA-387: Dedicated non-overlapping "Native Home" return bar when viewing
+                    // a terminal, Notes/Ink, or Full Web View handed off from Native Fast-Path.
+                    if (fastPathState.canReturnToNativeHome && !isTabletopSplitActive) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(38.dp)
+                                .background(if (isDarkChrome) PocketColors.Console else PocketColors.Elevated)
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            androidx.compose.material3.Surface(
+                                shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
+                                color = if (isDarkChrome) Color.White.copy(alpha = 0.14f) else PocketColors.Background,
+                                border = androidx.compose.foundation.BorderStroke(
+                                    1.dp,
+                                    if (isDarkChrome) Color.White.copy(alpha = 0.18f) else PocketColors.BorderStrong,
+                                ),
+                                onClick = {
+                                    fastPathRouter.returnToNativeHome()
+                                    hapticsManager.trigger(
+                                        style = NativeHapticStyle.LIGHT,
+                                        isLocked = appLockManager.isLocked,
+                                        view = webControllerRef?.webView,
+                                    )
+                                },
+                                modifier = Modifier
+                                    .testTag("shell.nativeHomeReturnPill")
+                                    .semantics { contentDescription = "Return to Native Home" },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = null,
+                                        tint = barFg,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.Home,
+                                        contentDescription = null,
+                                        tint = PocketColors.Accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = "Native Home",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = barFg,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = activeProfile.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = barSubFg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        HorizontalDivider(color = barBorder)
+                    }
+
                     Box(
                         modifier = Modifier
                             .weight(tabletopTopWeight)
@@ -2529,14 +2712,108 @@ fun RootShellScreen(
                                 },
                             ),
                     ) {
-                        PocketWebViewHost(
-                            controller = controller,
-                            profile = activeProfile,
-                            layoutProfile = layoutProfile,
-                            reloadToken = reloadToken,
-                            supportsNativeInk = supportsNativeInk,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        if (fastPathState.shouldMountWebView) {
+                            PocketWebViewHost(
+                                controller = controller,
+                                profile = activeProfile,
+                                layoutProfile = layoutProfile,
+                                reloadToken = reloadToken,
+                                supportsNativeInk = supportsNativeInk,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(
+                                        if (fastPathState.isPrewarmingOffscreen) {
+                                            Modifier
+                                                .alpha(0f)
+                                                .clearAndSetSemantics { hideFromAccessibility() }
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            )
+                        }
+
+                        if (fastPathState.shouldShowNativeSurface) {
+                            NativeHomeScreen(
+                                activity = activity,
+                                homeStore = nativeHomeStore,
+                                chatStore = nativeChatStore,
+                                profile = activeProfile,
+                                selectedTarget = fastPathState.selectedTarget,
+                                layoutProfile = layoutProfile,
+                                isLocked = appLockState.isLocked,
+                                audioFocusManager = audioFocusManager,
+                                onSelectTarget = { target ->
+                                    fastPathRouter.selectNativeTarget(target)
+                                },
+                                onOpenServerSwitcher = {
+                                    if (!appLockManager.isLocked) {
+                                        showingSwitcher = true
+                                    }
+                                },
+                                onOpenInbox = {
+                                    openAttentionInboxIfUnlocked(section = null, profile = activeProfile)
+                                },
+                                onOpenWebViewRoute = { hashRoute, reason ->
+                                    fastPathRouter.handoffToWebView(reason)
+                                    dispatchResolvedRoute(
+                                        hashRoute = hashRoute,
+                                        action = null,
+                                        prefersAdjacentWindow = false,
+                                        targetProfile = activeProfile,
+                                    )
+                                },
+                                onOpenAdjacentWindow = { hashRoute ->
+                                    val fullUrl = DeepLinkRouter.buildUrl(activeProfile.urlString, hashRoute)
+                                    val guard = webControllerRef?.currentOriginGuard
+                                        ?: OriginGuard.fromUrlString(activeProfile.urlString)
+                                    if (fullUrl != null) {
+                                        val launched = MultiWindowLauncher.launchAdjacentWindow(
+                                            activity = activity,
+                                            request = WindowLaunchRequest(
+                                                profileId = activeProfile.id,
+                                                urlString = fullUrl,
+                                                isBreakout = true,
+                                            ),
+                                            originGuard = guard,
+                                            isLocked = appLockManager.isLocked,
+                                        )
+                                        if (!launched) {
+                                            fastPathRouter.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+                                            dispatchResolvedRoute(
+                                                hashRoute = hashRoute,
+                                                action = null,
+                                                prefersAdjacentWindow = false,
+                                                targetProfile = activeProfile,
+                                            )
+                                        }
+                                    }
+                                },
+                                onOpenDiffViewer = { diffReq ->
+                                    if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = appLockManager.isLocked)) {
+                                        activeDiffViewerRequest = diffReq
+                                    }
+                                },
+                                onOpenVoiceMode = {
+                                    openVoiceModeOverlay(
+                                        profile = activeProfile,
+                                        triggerWebStart = !chromeStore.voice.voice.active,
+                                    )
+                                },
+                                onRequestLiveTextOcrForComposer = {
+                                    if (AppLockPolicy.allowsLiveTextScanner(isLocked = appLockManager.isLocked) &&
+                                        LiveTextScannerCapabilityHelper.hasCameraHardware(activity)
+                                    ) {
+                                        liveTextForFastPathComposer = true
+                                        activeLiveTextRequest = LiveTextScanRequest(
+                                            requestId = "fastpath-ocr-${UUID.randomUUID()}",
+                                        )
+                                    }
+                                },
+                                onHaptic = triggerChromeHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
 
                         val isTerminalControlsEligibleNow = TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
                             isLocked = appLockState.isLocked,
@@ -2580,7 +2857,7 @@ fun RootShellScreen(
                             modifier = Modifier.fillMaxSize(),
                         )
 
-                        if (!appLockState.isLocked && shellState.loadError == null) {
+                        if (!appLockState.isLocked && shellState.loadError == null && !fastPathState.shouldShowNativeSurface) {
                             LaunchSkeletonOverlay(
                                 visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
                                     hasActiveProfile = true,
@@ -2593,7 +2870,11 @@ fun RootShellScreen(
                             )
                         }
 
-                        if (shellState.isLoading && shellState.hasFinishedInitialPaint && !appLockState.isLocked) {
+                        if (shellState.isLoading &&
+                            shellState.hasFinishedInitialPaint &&
+                            !appLockState.isLocked &&
+                            !fastPathState.shouldShowNativeSurface
+                        ) {
                             LinearProgressIndicator(
                                 progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
                                 color = PocketColors.Accent,
@@ -2606,7 +2887,7 @@ fun RootShellScreen(
                         }
 
                         val loadError = shellState.loadError
-                        if (loadError != null && !appLockState.isLocked) {
+                        if (loadError != null && !appLockState.isLocked && !fastPathState.shouldShowNativeSurface) {
                             ConnectionBanner(
                                 failure = loadError,
                                 serverName = activeProfile.name,
@@ -2744,7 +3025,10 @@ fun RootShellScreen(
 
                         // Compact floating Material 3 Bottom Dock (pixel / closed fold / narrow split-screen)
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = chromeStore.dock.isBottomDockVisible && !hasNativeModal && !isTabletopSplitActive,
+                            visible = chromeStore.dock.isBottomDockVisible &&
+                                !hasNativeModal &&
+                                !isTabletopSplitActive &&
+                                !fastPathState.shouldShowNativeSurface,
                             enter = if (reducedMotion) EnterTransition.None else slideInVertically { it } + fadeIn(),
                             exit = if (reducedMotion) ExitTransition.None else slideOutVertically { it } + fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter),
@@ -3146,6 +3430,16 @@ fun RootShellScreen(
                 mtlsProfileIds = mtlsProfileIds,
                 floatingBubblesEnabled = bubbleState.isEnabled,
                 osBubblesAllowed = bubbleNotificationManager?.areOsBubblesAllowed() != false,
+                fastPathEnabled = fastPathState.isFastPathEnabled,
+                onToggleFastPath = { requested ->
+                    if (!appLockManager.isLocked) {
+                        activeProfile?.origin?.let { sessionCookieMirror.syncFromCookieManager(it) }
+                        fastPathRouter.setFastPathEnabled(requested)
+                        if (requested) {
+                            showingSwitcher = false
+                        }
+                    }
+                },
                 onToggleFloatingBubbles = { requested ->
                     if (!requested) {
                         pendingEnableFloatingBubbles = false
@@ -3305,6 +3599,9 @@ fun RootShellScreen(
                     commandPaletteStore.handleServerDeleted(target)
                     attentionInboxStore.handleServerDeleted()
                     diffViewerStore.handleServerDeleted()
+                    fastPathRouter.handleServerDeleted(remainingEmpty = store.profiles.size <= 1)
+                    nativeHomeStore.handleServerDeleted()
+                    nativeChatStore.handleServerDeleted()
                     activeDiffViewerRequest = null
                     showingMacroEditor = false
                     isTrackpadEnabled = false
@@ -3563,7 +3860,16 @@ fun RootShellScreen(
                 onComplete = { payload ->
                     if (activeLiveTextRequest?.requestId == liveTextRequest.requestId) {
                         activeLiveTextRequest = null
-                        controller.dispatchNativeLiveTextResult(payload)
+                        val forComposer = liveTextForFastPathComposer
+                        liveTextForFastPathComposer = false
+                        if (forComposer) {
+                            val extracted = payload.text?.trim()
+                            if (payload.status == "ok" && !extracted.isNullOrEmpty() && !appLockManager.isLocked) {
+                                nativeChatStore.appendCapturedText(extracted)
+                            }
+                        } else {
+                            controller.dispatchNativeLiveTextResult(payload)
+                        }
                     }
                 },
                 onHaptic = { style ->
@@ -3734,13 +4040,19 @@ fun RootShellScreen(
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
                 onAskAgent = { payload ->
-                    val dispatched = controller.dispatchDiffAskAgent(payload)
-                    if (dispatched) {
-                        DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView
+                    val nativeTarget = nativeChatStore.currentState.target
+                    if (fastPathState.shouldShowNativeSurface && nativeTarget != null && !appLockManager.isLocked) {
+                        nativeChatStore.appendCapturedText(payload.promptText)
+                        DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer
                     } else {
-                        DiffViewerAskAgentDeliveryOutcome.Unavailable(
-                            "Session composer is not open right now — copy the line or open the session first.",
-                        )
+                        val dispatched = controller.dispatchDiffAskAgent(payload)
+                        if (dispatched) {
+                            DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView
+                        } else {
+                            DiffViewerAskAgentDeliveryOutcome.Unavailable(
+                                "Session composer is not open right now — copy the line or open the session first.",
+                            )
+                        }
                     }
                 },
                 onHaptic = { style ->

@@ -1,0 +1,1515 @@
+package com.shifamily.pocketagent.core
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import java.io.IOException
+
+// ---- Native Home / Fleet Browser Models (PA-387, Strictly In-Memory) ----
+
+sealed class NativeFleetError(val userMessage: String) : IOException(userMessage) {
+    data object AppLocked : NativeFleetError("Unlock PocketAgent to view your hosts and sessions.")
+    data object NotConfigured : NativeFleetError("No PocketAgent server is configured.")
+    data object Unauthorized : NativeFleetError("Sign in required to load hosts and sessions.")
+    data object CrossOriginRedirectRefused :
+        NativeFleetError("Refused an unexpected cross-origin redirect from the server.")
+
+    data class ServerError(val statusCode: Int, val detail: String = "") :
+        NativeFleetError(detail.ifBlank { "Server returned HTTP $statusCode." })
+
+    data class NetworkError(val detail: String = "") :
+        NativeFleetError(detail.ifBlank { "Could not reach your PocketAgent server." })
+
+    data class DecodingError(val detail: String = "") :
+        NativeFleetError(detail.ifBlank { "Unexpected server response format." })
+}
+
+enum class FleetSessionTransport(val wireValue: String) {
+    STRUCTURED("structured"),
+    TERMINAL("terminal");
+
+    companion object {
+        fun fromWire(raw: String?): FleetSessionTransport? =
+            entries.firstOrNull { it.wireValue == raw }
+    }
+}
+
+data class FleetHostItem(
+    val id: String,
+    val label: String,
+    val baseUrl: String = "",
+    val enabled: Boolean = true,
+    val isDefault: Boolean = false,
+    val online: Boolean,
+    val version: String? = null,
+    val error: String? = null,
+    val runningCount: Int = 0,
+    val pendingApprovalsCount: Int = 0,
+) {
+    val safeRunningCount: Int = maxOf(0, runningCount)
+    val safePendingApprovalsCount: Int = maxOf(0, pendingApprovalsCount)
+}
+
+/**
+ * Pending approval row surfaced at the top of `NativeHomeScreen`.
+ * Fail-closed: `isPreviewLoaded` defaults to `false` so un-enriched, failed-enrichment,
+ * over-budget, truncated, or multi-question rows strictly disable inline Allow
+ * (leaving only Deny + Full View).
+ */
+data class FleetPendingApprovalItem(
+    val approvalId: String?,
+    val sessionId: String,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val agentKind: NativeApprovalAgentKind,
+    val title: String,
+    val subtitle: String,
+    val route: String,
+    val pendingCount: Int = 1,
+    val toolName: String? = null,
+    val inputPreview: String? = null,
+    val isPreviewLoaded: Boolean = false,
+    val isInputTruncated: Boolean = false,
+    val inputTotalChars: Int? = null,
+    val hasQuestions: Boolean = false,
+) {
+    val id: String = "${hostId ?: "local"}:${agentKind.wireValue}:$sessionId:${approvalId ?: "prompt"}"
+    val safePendingCount: Int = maxOf(1, pendingCount)
+
+    val canDecideDirectly: Boolean
+        get() = approvalId != null
+
+    /**
+     * True ONLY when an inline Allow button is safe:
+     * actionable `approvalId`, loaded inline preview, zero interactive multi-choice questions,
+     * and non-truncated tool input. Never allows approving an unseen command.
+     */
+    val allowsInlineApproval: Boolean
+        get() = canDecideDirectly && isPreviewLoaded && !hasQuestions && !isInputTruncated
+
+    val decisionTarget: ApprovalDecisionTarget?
+        get() {
+            val safeApproval = approvalId ?: return null
+            return when (agentKind) {
+                NativeApprovalAgentKind.CODING -> ApprovalDecisionTarget.Session(
+                    sessionId = sessionId,
+                    approvalId = safeApproval,
+                    hostId = hostId,
+                )
+
+                NativeApprovalAgentKind.POCKET -> ApprovalDecisionTarget.Planner(
+                    chatId = sessionId,
+                    approvalId = safeApproval,
+                    hostId = hostId,
+                )
+            }
+        }
+
+    val nativeChatTarget: FastPathTargetSelection
+        get() = when (agentKind) {
+            NativeApprovalAgentKind.CODING -> FastPathTargetSelection.CodingSession(
+                sessionId = sessionId,
+                hostId = hostId,
+                title = title,
+                agentDisplayName = subtitle,
+                cwd = null,
+                isLive = true,
+            )
+
+            NativeApprovalAgentKind.POCKET -> FastPathTargetSelection.PlannerChat(
+                chatId = sessionId,
+                hostId = hostId,
+                title = title,
+                workspaceName = subtitle,
+            )
+        }
+}
+
+data class FleetSessionItem(
+    val sessionId: String,
+    val conversationId: String? = null,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val title: String,
+    val agent: String,
+    val agentDisplayName: String,
+    val cwd: String,
+    val workspaceLabel: String,
+    val transport: FleetSessionTransport,
+    val status: String,
+    val isLive: Boolean,
+    val isBusy: Boolean,
+    val awaitingApproval: Boolean = false,
+    val pendingApprovalsCount: Int = 0,
+    val pendingApprovalId: String? = null,
+    val unread: Boolean = false,
+    val pinned: Boolean = false,
+    val skipPermissionsEnabled: Boolean = false,
+    val model: String? = null,
+    val adopted: Boolean = false,
+    val updatedAtMs: Long = 0L,
+) {
+    val id: String = "${hostId ?: "local"}:session:$sessionId"
+    val effectiveAwaitingApproval: Boolean = awaitingApproval || pendingApprovalsCount > 0
+
+    val isTerminal: Boolean
+        get() = transport == FleetSessionTransport.TERMINAL || agent == "shell" || adopted
+
+    val displayTitle: String
+        get() = title.trim().ifEmpty { agentDisplayName }
+
+    val hashRoute: String
+        get() = FastPathRouteBuilder.sessionHash(sessionId = sessionId, hostId = hostId)
+
+    /** Structured sessions open in `NativeChatScreen`; raw PTY terminals hand off to WebView. */
+    val nativeChatTarget: FastPathTargetSelection?
+        get() = if (isTerminal) {
+            null
+        } else {
+            FastPathTargetSelection.CodingSession(
+                sessionId = sessionId,
+                hostId = hostId,
+                title = displayTitle,
+                agentDisplayName = agentDisplayName,
+                cwd = cwd.ifEmpty { null },
+                isLive = isLive,
+                skipPermissionsEnabled = skipPermissionsEnabled,
+            )
+        }
+
+    val diffViewerRequest: DiffViewerOpenRequest?
+        get() {
+            if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+            val safeHost = hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+            return DiffViewerOpenRequest(
+                sessionId = sessionId,
+                hostId = safeHost,
+                kind = DiffViewerTargetKind.SESSION,
+                initialTab = DiffViewerTab.DIFF,
+                transport = if (isTerminal) DiffViewerSessionTransport.TERMINAL else DiffViewerSessionTransport.STRUCTURED,
+            )
+        }
+}
+
+data class FleetPlannerChatItem(
+    val chatId: String,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val workspaceId: String? = null,
+    val workspaceName: String,
+    val title: String? = null,
+    val lastModelId: String? = null,
+    val isBusy: Boolean = false,
+    val awaitingApproval: Boolean = false,
+    val pendingApprovalId: String? = null,
+    val unread: Boolean = false,
+    val pinned: Boolean = false,
+    val skipToolApprovalsEnabled: Boolean = false,
+    val lastActivityAtMs: Long = 0L,
+) {
+    val id: String = "${hostId ?: "local"}:planner:$chatId"
+
+    val displayTitle: String
+        get() {
+            val trimmed = title?.trim()
+            if (!trimmed.isNullOrEmpty()) return trimmed
+            return workspaceName.ifEmpty { "Untitled Pocket Chat" }
+        }
+
+    val hashRoute: String
+        get() = FastPathRouteBuilder.plannerChatHash(chatId = chatId, hostId = hostId)
+
+    val nativeChatTarget: FastPathTargetSelection
+        get() = FastPathTargetSelection.PlannerChat(
+            chatId = chatId,
+            hostId = hostId,
+            title = displayTitle,
+            workspaceName = workspaceName,
+            skipToolApprovalsEnabled = skipToolApprovalsEnabled,
+        )
+
+    val diffViewerRequest: DiffViewerOpenRequest?
+        get() {
+            if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+            val safeHost = hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+            return DiffViewerOpenRequest(
+                sessionId = chatId,
+                hostId = safeHost,
+                kind = DiffViewerTargetKind.PLANNER_CHAT,
+                initialTab = DiffViewerTab.ARTIFACTS,
+            )
+        }
+}
+
+data class FleetProjectChatRef(
+    val rawId: String,
+    val sessionId: String? = null,
+    val conversationId: String? = null,
+    val hostId: String? = null,
+    val title: String,
+    val agentDisplayName: String,
+    val transport: FleetSessionTransport? = null,
+    val isLive: Boolean = false,
+    val isBusy: Boolean = false,
+    val awaitingApproval: Boolean = false,
+    val unread: Boolean = false,
+    val pinned: Boolean = false,
+    val cwd: String,
+    val updatedAtMs: Long = 0L,
+) {
+    val id: String = "${hostId ?: "local"}:projchat:$rawId"
+
+    val isTerminal: Boolean
+        get() = transport == FleetSessionTransport.TERMINAL
+
+    val hashRoute: String
+        get() = when {
+            sessionId != null -> FastPathRouteBuilder.sessionHash(sessionId, hostId)
+            conversationId != null -> FastPathRouteBuilder.conversationHash(conversationId, hostId)
+            else -> FastPathRouteBuilder.composeHash(cwd, hostId)
+        }
+
+    val nativeChatTarget: FastPathTargetSelection?
+        get() {
+            if (isTerminal) return null
+            if (sessionId != null) {
+                return FastPathTargetSelection.CodingSession(
+                    sessionId = sessionId,
+                    hostId = hostId,
+                    title = title,
+                    agentDisplayName = agentDisplayName,
+                    cwd = cwd,
+                    isLive = isLive,
+                )
+            }
+            if (conversationId != null) {
+                return FastPathTargetSelection.Conversation(
+                    conversationId = conversationId,
+                    hostId = hostId,
+                    title = title,
+                    agentDisplayName = agentDisplayName,
+                    cwd = cwd,
+                )
+            }
+            return null
+        }
+
+    val diffViewerRequest: DiffViewerOpenRequest?
+        get() {
+            val sid = sessionId ?: return null
+            if (!NativeChromeValidator.isValidOpaqueId(sid)) return null
+            val safeHost = hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+            return DiffViewerOpenRequest(
+                sessionId = sid,
+                hostId = safeHost,
+                kind = DiffViewerTargetKind.SESSION,
+                initialTab = DiffViewerTab.DIFF,
+                transport = if (isTerminal) DiffViewerSessionTransport.TERMINAL else DiffViewerSessionTransport.STRUCTURED,
+            )
+        }
+}
+
+data class FleetProjectItem(
+    val cwd: String,
+    val name: String,
+    val workspaceLabel: String,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val isGitRepo: Boolean = false,
+    val gitBranch: String? = null,
+    val gitStatus: String? = null,
+    val isWorkspace: Boolean = true,
+    val chats: List<FleetProjectChatRef> = emptyList(),
+    val worktrees: List<FleetProjectItem> = emptyList(),
+) {
+    val id: String = "${hostId ?: "local"}:project:$cwd"
+
+    val liveChatCount: Int
+        get() = chats.count { it.isLive } + worktrees.sumOf { it.liveChatCount }
+
+    val totalChatCount: Int
+        get() = chats.size + worktrees.sumOf { it.totalChatCount }
+
+    val composeHashRoute: String
+        get() = FastPathRouteBuilder.composeHash(cwd = cwd, hostId = hostId)
+}
+
+data class FleetVaultItem(
+    val vaultId: String,
+    val name: String,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val pinned: Boolean = false,
+) {
+    val id: String = "${hostId ?: "local"}:vault:$vaultId"
+
+    val hashRoute: String
+        get() = FastPathRouteBuilder.notesVaultHash(vaultId = vaultId, hostId = hostId)
+}
+
+data class NativeFleetSnapshot(
+    val hosts: List<FleetHostItem> = emptyList(),
+    val selectedHostId: String? = null,
+    val pendingApprovals: List<FleetPendingApprovalItem> = emptyList(),
+    val sessions: List<FleetSessionItem> = emptyList(),
+    val shells: List<FleetSessionItem> = emptyList(),
+    val plannerChats: List<FleetPlannerChatItem> = emptyList(),
+    val projects: List<FleetProjectItem> = emptyList(),
+    val vaults: List<FleetVaultItem> = emptyList(),
+    val partialWarnings: List<String> = emptyList(),
+)
+
+enum class NativeFleetPinKind(val wireValue: String) {
+    SESSION("session"),
+    CONVERSATION("conversation"),
+    PLANNER("planner"),
+    VAULT("vault"),
+}
+
+// ---- Pure Request Builders ----
+
+object NativeFleetRequestBuilder {
+    fun hubHostsRequest(baseUrlString: String, cookieHeader: String): HttpRequest? =
+        makeGet(baseUrlString, "/api/hub/hosts", cookieHeader)
+
+    fun hubAgentsSummaryRequest(baseUrlString: String, cookieHeader: String): HttpRequest? =
+        makeGet(baseUrlString, "/api/hub/agents/summary", cookieHeader)
+
+    fun projectsRequest(baseUrlString: String, hostId: String?, cookieHeader: String): HttpRequest? =
+        makeGet(baseUrlString, "${FastPathRouteBuilder.hostPrefix(hostId)}/api/projects", cookieHeader)
+
+    fun sessionsRequest(baseUrlString: String, hostId: String?, cookieHeader: String): HttpRequest? =
+        makeGet(baseUrlString, "${FastPathRouteBuilder.hostPrefix(hostId)}/api/sessions", cookieHeader)
+
+    fun plannerChatsRequest(baseUrlString: String, hostId: String?, cookieHeader: String): HttpRequest? =
+        makeGet(baseUrlString, "${FastPathRouteBuilder.hostPrefix(hostId)}/api/planner/chats", cookieHeader)
+
+    fun vaultsRequest(baseUrlString: String, hostId: String?, cookieHeader: String): HttpRequest? =
+        makeGet(baseUrlString, "${FastPathRouteBuilder.hostPrefix(hostId)}/api/notes/vaults", cookieHeader)
+
+    fun setPinRequest(
+        baseUrlString: String,
+        hostId: String?,
+        kind: NativeFleetPinKind,
+        id: String,
+        pinned: Boolean,
+        sessionId: String? = null,
+        conversationId: String? = null,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (id.isBlank()) return null
+        val body = buildJsonObject {
+            put("kind", kind.wireValue)
+            put("id", id)
+            put("pinned", pinned)
+            if (sessionId != null) put("sessionId", sessionId)
+            if (conversationId != null) put("conversationId", conversationId)
+        }
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/chats/pin",
+            bodyJson = Json.encodeToString(body),
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun stopSessionRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+        val normalized = try {
+            ServerURLNormalizer.normalize(baseUrlString)
+        } catch (_: Exception) {
+            return null
+        }
+        val origin = Origin.fromUrlString(normalized) ?: return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(sessionId)
+        return HttpRequest(
+            url = "$normalized$prefix/api/sessions/$enc",
+            method = "DELETE",
+            headers = mapOf(
+                "Accept" to "application/json",
+                "Origin" to origin.serialized,
+                "Cookie" to cookieHeader,
+            ),
+        )
+    }
+
+    fun interruptPlannerChatRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/planner/chats/$enc/interrupt",
+            bodyJson = "{}",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun markChatReadRequest(
+        baseUrlString: String,
+        hostId: String?,
+        kind: String,
+        id: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if ((kind != "session" && kind != "planner") || id.isBlank()) return null
+        val body = buildJsonObject {
+            put("kind", kind)
+            put("id", id)
+        }
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/chats/read",
+            bodyJson = Json.encodeToString(body),
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    private fun makeGet(baseUrlString: String, path: String, cookieHeader: String): HttpRequest? {
+        val normalized = try {
+            ServerURLNormalizer.normalize(baseUrlString)
+        } catch (_: Exception) {
+            return null
+        }
+        return HttpRequest(
+            url = "$normalized$path",
+            method = "GET",
+            headers = mapOf(
+                "Accept" to "application/json",
+                "Cookie" to cookieHeader,
+            ),
+        )
+    }
+
+    private fun makeJsonPost(
+        baseUrlString: String,
+        path: String,
+        bodyJson: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val normalized = try {
+            ServerURLNormalizer.normalize(baseUrlString)
+        } catch (_: Exception) {
+            return null
+        }
+        val origin = Origin.fromUrlString(normalized) ?: return null
+        return HttpRequest(
+            url = "$normalized$path",
+            method = "POST",
+            headers = mapOf(
+                "Content-Type" to "application/json; charset=utf-8",
+                "Accept" to "application/json",
+                "Origin" to origin.serialized,
+                "Cookie" to cookieHeader,
+            ),
+            body = bodyJson.toByteArray(Charsets.UTF_8),
+        )
+    }
+}
+
+// ---- Service Contract & Wire DTOs ----
+
+interface NativeFleetService {
+    suspend fun fetchHomeSnapshot(
+        profile: ServerProfile,
+        selectedHostId: String? = null,
+    ): NativeFleetSnapshot
+
+    suspend fun setPinned(
+        profile: ServerProfile,
+        hostId: String?,
+        kind: NativeFleetPinKind,
+        id: String,
+        pinned: Boolean,
+        sessionId: String? = null,
+        conversationId: String? = null,
+    ): Boolean
+
+    suspend fun stopSession(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionId: String,
+    )
+
+    suspend fun resolvePendingApproval(
+        profile: ServerProfile,
+        item: FleetPendingApprovalItem,
+        allow: Boolean,
+    ): AttentionApprovalActionOutcome
+}
+
+@Serializable
+private data class FleetHubHostsResponseDto(
+    val hosts: List<EntryDto> = emptyList(),
+) {
+    @Serializable
+    data class StatusDto(
+        val online: Boolean = false,
+        val version: String? = null,
+        val error: String? = null,
+    )
+
+    @Serializable
+    data class EntryDto(
+        val id: String,
+        val label: String,
+        val baseUrl: String? = null,
+        val enabled: Boolean? = null,
+        val isDefault: Boolean? = null,
+        val status: StatusDto? = null,
+    )
+}
+
+@Serializable
+private data class FleetHubAgentsSummaryResponseDto(
+    val hosts: List<HostDto> = emptyList(),
+) {
+    @Serializable
+    data class SummaryDto(
+        val running: Int? = null,
+        val needYou: Int? = null,
+        val unread: Int? = null,
+        val queued: Int? = null,
+    )
+
+    @Serializable
+    data class HostDto(
+        val hostId: String,
+        val label: String = "",
+        val online: Boolean = false,
+        val status: String? = null,
+        val summary: SummaryDto? = null,
+    )
+}
+
+@Serializable
+private data class FleetProjectsResponseDto(
+    val projects: List<ProjectDto> = emptyList(),
+    val shells: List<ShellDto>? = null,
+) {
+    @Serializable
+    data class ChatDto(
+        val id: String,
+        val sessionId: String? = null,
+        val conversationId: String? = null,
+        val title: String? = null,
+        val agent: String? = null,
+        val agentDisplayName: String? = null,
+        val transport: String? = null,
+        val status: String? = null,
+        val live: Boolean? = null,
+        val updatedAt: Long? = null,
+        val busySince: Long? = null,
+        val awaitingApproval: Boolean? = null,
+        val unread: Boolean? = null,
+        val pinned: Boolean? = null,
+    )
+
+    @Serializable
+    data class ShellDto(
+        val id: String,
+        val sessionId: String? = null,
+        val conversationId: String? = null,
+        val title: String? = null,
+        val agent: String? = null,
+        val agentDisplayName: String? = null,
+        val transport: String? = null,
+        val status: String? = null,
+        val live: Boolean? = null,
+        val updatedAt: Long? = null,
+        val busySince: Long? = null,
+        val awaitingApproval: Boolean? = null,
+        val unread: Boolean? = null,
+        val pinned: Boolean? = null,
+        val cwd: String? = null,
+        val cwdLabel: String? = null,
+        val adopted: Boolean? = null,
+    )
+
+    @Serializable
+    data class ProjectDto(
+        val cwd: String,
+        val name: String,
+        val workspaceLabel: String? = null,
+        val isGitRepo: Boolean? = null,
+        val gitBranch: String? = null,
+        val gitStatus: String? = null,
+        val hidden: Boolean? = null,
+        val isWorkspace: Boolean? = null,
+        val chats: List<ChatDto>? = null,
+        val worktrees: List<ProjectDto>? = null,
+    )
+}
+
+@Serializable
+private data class FleetSessionsResponseDto(
+    val sessions: List<SessionDto> = emptyList(),
+) {
+    @Serializable
+    data class SessionDto(
+        val id: String,
+        val title: String? = null,
+        val agent: String? = null,
+        val agentDisplayName: String? = null,
+        val cwd: String? = null,
+        val workspaceLabel: String? = null,
+        val status: String? = null,
+        val transport: String? = null,
+        val agentSessionId: String? = null,
+        val busy: Boolean? = null,
+        val busySince: Long? = null,
+        val createdAt: Long? = null,
+        val startedAt: Long? = null,
+        val lastActivityAt: Long? = null,
+        val pendingApprovalsCount: Int? = null,
+        val pendingApprovalId: String? = null,
+        val unread: Boolean? = null,
+        val skipPermissionsEnabled: Boolean? = null,
+        val model: String? = null,
+        val adopted: Boolean? = null,
+    )
+}
+
+@Serializable
+private data class FleetPlannerChatsResponseDto(
+    val chats: List<ChatDto> = emptyList(),
+) {
+    @Serializable
+    data class ChatDto(
+        val id: String,
+        val workspaceId: String? = null,
+        val workspaceName: String? = null,
+        val title: String? = null,
+        val lastModelId: String? = null,
+        val createdAt: Long? = null,
+        val lastActivityAt: Long? = null,
+        val skipToolApprovalsEnabled: Boolean? = null,
+        val busy: Boolean? = null,
+        val awaitingApproval: Boolean? = null,
+        val pendingApprovalId: String? = null,
+        val unread: Boolean? = null,
+        val pinned: Boolean? = null,
+    )
+}
+
+@Serializable
+private data class FleetVaultsResponseDto(
+    val vaults: List<VaultDto> = emptyList(),
+) {
+    @Serializable
+    data class VaultDto(
+        val id: String,
+        val name: String,
+        val pinned: Boolean? = null,
+    )
+}
+
+@Serializable
+private data class FleetPinResponseDto(
+    val ok: Boolean = true,
+    val pinned: Boolean = false,
+)
+
+/**
+ * Origin-scoped, cookie-authenticated Home/Fleet client (`PA-387`, mirroring iOS PA-361).
+ *
+ * Enforces [OriginGuard], [SameOriginRedirectPolicy] (via [HeadlessHttpTransport]),
+ * Hub `/h/<hostId>/` prefixing, HTTP `401 -> NativeFleetError.Unauthorized` handoff,
+ * and fail-closed pending approval preview enrichment.
+ */
+class NativeFleetClient(
+    private val transport: HeadlessHttpTransport,
+    private val cookieHeaderProvider: (Origin) -> String?,
+) : NativeFleetService {
+
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    override suspend fun fetchHomeSnapshot(
+        profile: ServerProfile,
+        selectedHostId: String?,
+    ): NativeFleetSnapshot {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+
+        var hosts = emptyList<FleetHostItem>()
+        var activeHostId: String? = null
+        var activeHostLabel: String? = null
+        val warnings = mutableListOf<String>()
+        val approvalScanHosts = mutableListOf<Pair<String, String>>()
+
+        if (profile.kind == ServerKind.HUB) {
+            val hostsReq = NativeFleetRequestBuilder.hubHostsRequest(normalized, cookieHeader)
+                ?: throw NativeFleetError.NotConfigured
+            val hostsResp = perform(hostsReq, originGuard)
+            val decodedHosts = try {
+                json.decodeFromString<FleetHubHostsResponseDto>(hostsResp.body.toString(Charsets.UTF_8))
+            } catch (_: Exception) {
+                throw NativeFleetError.DecodingError("Could not decode Hub hosts list (HTTP ${hostsResp.statusCode}).")
+            }
+
+            val countsByHostId = mutableMapOf<String, Pair<Int, Int>>()
+            val summaryReq = NativeFleetRequestBuilder.hubAgentsSummaryRequest(normalized, cookieHeader)
+            if (summaryReq != null) {
+                try {
+                    val sumResp = perform(summaryReq, originGuard)
+                    val sumDto = json.decodeFromString<FleetHubAgentsSummaryResponseDto>(
+                        sumResp.body.toString(Charsets.UTF_8),
+                    )
+                    for (entry in sumDto.hosts) {
+                        val running = entry.summary?.running ?: 0
+                        val needYou = entry.summary?.needYou ?: 0
+                        countsByHostId[entry.hostId] = running to needYou
+                        if (entry.online && needYou > 0) {
+                            approvalScanHosts.add(entry.hostId to entry.label)
+                        }
+                    }
+                } catch (err: NativeFleetError) {
+                    if (err == NativeFleetError.Unauthorized || err == NativeFleetError.CrossOriginRedirectRefused) {
+                        throw err
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            hosts = decodedHosts.hosts.map { entry ->
+                val counts = countsByHostId[entry.id]
+                FleetHostItem(
+                    id = entry.id,
+                    label = entry.label,
+                    baseUrl = entry.baseUrl.orEmpty(),
+                    enabled = entry.enabled ?: true,
+                    isDefault = entry.isDefault ?: false,
+                    online = entry.status?.online ?: false,
+                    version = entry.status?.version,
+                    error = entry.status?.error,
+                    runningCount = counts?.first ?: 0,
+                    pendingApprovalsCount = counts?.second ?: 0,
+                )
+            }
+
+            val enabledHosts = hosts.filter { it.enabled }
+            val chosen = enabledHosts.firstOrNull { selectedHostId != null && it.id == selectedHostId }
+                ?: enabledHosts.firstOrNull { it.isDefault && it.online }
+                ?: enabledHosts.firstOrNull { it.online }
+                ?: enabledHosts.firstOrNull { it.isDefault }
+                ?: enabledHosts.firstOrNull()
+
+            if (chosen == null) {
+                return NativeFleetSnapshot(hosts = hosts)
+            }
+            activeHostId = chosen.id
+            activeHostLabel = chosen.label
+        }
+
+        val resolvedHostId = activeHostId
+        val resolvedHostLabel = activeHostLabel
+
+        val (projectsOutcome, sessionsOutcome, chatsOutcome, vaultsOutcome) = coroutineScope {
+            val pDeferred = async { fetchOptionalProjects(normalized, resolvedHostId, cookieHeader, originGuard) }
+            val sDeferred = async { fetchOptionalSessions(normalized, resolvedHostId, cookieHeader, originGuard) }
+            val cDeferred = async { fetchOptionalPlannerChats(normalized, resolvedHostId, cookieHeader, originGuard) }
+            val vDeferred = async { fetchOptionalVaults(normalized, resolvedHostId, cookieHeader, originGuard) }
+            Quad(pDeferred.await(), sDeferred.await(), cDeferred.await(), vDeferred.await())
+        }
+
+        projectsOutcome.second?.let { warnings.add(it) }
+        sessionsOutcome.second?.let { warnings.add(it) }
+        chatsOutcome.second?.let { warnings.add(it) }
+
+        if (projectsOutcome.first == null &&
+            sessionsOutcome.first == null &&
+            chatsOutcome.first == null &&
+            warnings.isNotEmpty() &&
+            hosts.isEmpty()
+        ) {
+            throw NativeFleetError.NetworkError(warnings.first())
+        }
+
+        val pinnedSessionIds = mutableSetOf<String>()
+        val pinnedConversationIds = mutableSetOf<String>()
+        projectsOutcome.first?.let { projDto ->
+            collectPinnedIds(projDto.projects, pinnedSessionIds, pinnedConversationIds)
+            projDto.shells.orEmpty().filter { it.pinned == true }.forEach { shell ->
+                shell.sessionId?.let { pinnedSessionIds.add(it) }
+                shell.conversationId?.let { pinnedConversationIds.add(it) }
+            }
+        }
+
+        val codingSessions = mutableListOf<FleetSessionItem>()
+        val shellSessions = mutableListOf<FleetSessionItem>()
+        val pendingApprovals = mutableListOf<FleetPendingApprovalItem>()
+
+        sessionsOutcome.first?.sessions?.forEach { row ->
+            val transport = FleetSessionTransport.fromWire(row.transport) ?: FleetSessionTransport.STRUCTURED
+            val status = row.status ?: "running"
+            val isLive = status == "running" || status == "starting"
+            val pendingCount = maxOf(0, row.pendingApprovalsCount ?: 0)
+            val isPinned = row.id in pinnedSessionIds ||
+                (row.agentSessionId != null && row.agentSessionId in pinnedConversationIds)
+            val updatedAt = row.lastActivityAt ?: row.startedAt ?: row.createdAt ?: 0L
+            val item = FleetSessionItem(
+                sessionId = row.id,
+                conversationId = row.agentSessionId,
+                hostId = resolvedHostId,
+                hostLabel = resolvedHostLabel,
+                title = row.title ?: row.agentDisplayName ?: row.agent ?: "Session",
+                agent = row.agent ?: "claude",
+                agentDisplayName = row.agentDisplayName ?: row.agent ?: "Agent",
+                cwd = row.cwd.orEmpty(),
+                workspaceLabel = row.workspaceLabel.orEmpty(),
+                transport = transport,
+                status = status,
+                isLive = isLive,
+                isBusy = row.busy ?: (row.busySince != null),
+                awaitingApproval = pendingCount > 0,
+                pendingApprovalsCount = pendingCount,
+                pendingApprovalId = row.pendingApprovalId,
+                unread = row.unread ?: false,
+                pinned = isPinned,
+                skipPermissionsEnabled = row.skipPermissionsEnabled ?: false,
+                model = row.model,
+                adopted = row.adopted ?: false,
+                updatedAtMs = updatedAt,
+            )
+            if (item.isTerminal) {
+                shellSessions.add(item)
+            } else {
+                codingSessions.add(item)
+            }
+            if (pendingCount > 0) {
+                pendingApprovals.add(
+                    FleetPendingApprovalItem(
+                        approvalId = row.pendingApprovalId,
+                        sessionId = row.id,
+                        hostId = resolvedHostId,
+                        hostLabel = resolvedHostLabel,
+                        agentKind = NativeApprovalAgentKind.CODING,
+                        title = item.displayTitle,
+                        subtitle = item.agentDisplayName,
+                        route = item.hashRoute,
+                        pendingCount = pendingCount,
+                    ),
+                )
+            }
+        }
+
+        val knownShellIds = shellSessions.map { it.sessionId }.toSet()
+        projectsOutcome.first?.shells.orEmpty().forEach { row ->
+            val sid = row.sessionId ?: row.id
+            if (sid in knownShellIds) return@forEach
+            val status = row.status ?: if (row.live == true) "running" else "exited"
+            shellSessions.add(
+                FleetSessionItem(
+                    sessionId = sid,
+                    conversationId = row.conversationId,
+                    hostId = resolvedHostId,
+                    hostLabel = resolvedHostLabel,
+                    title = row.title ?: row.agentDisplayName ?: "Shell",
+                    agent = row.agent ?: "shell",
+                    agentDisplayName = row.agentDisplayName ?: "Shell",
+                    cwd = row.cwd.orEmpty(),
+                    workspaceLabel = row.cwdLabel.orEmpty(),
+                    transport = FleetSessionTransport.TERMINAL,
+                    status = status,
+                    isLive = row.live ?: false,
+                    isBusy = row.busySince != null,
+                    awaitingApproval = row.awaitingApproval ?: false,
+                    unread = row.unread ?: false,
+                    pinned = row.pinned ?: false,
+                    adopted = row.adopted ?: false,
+                    updatedAtMs = row.updatedAt ?: 0L,
+                ),
+            )
+        }
+
+        val plannerChats = mutableListOf<FleetPlannerChatItem>()
+        chatsOutcome.first?.chats?.forEach { row ->
+            val item = FleetPlannerChatItem(
+                chatId = row.id,
+                hostId = resolvedHostId,
+                hostLabel = resolvedHostLabel,
+                workspaceId = row.workspaceId,
+                workspaceName = row.workspaceName ?: "Pocket Agent",
+                title = row.title,
+                lastModelId = row.lastModelId,
+                isBusy = row.busy ?: false,
+                awaitingApproval = row.awaitingApproval ?: false,
+                pendingApprovalId = row.pendingApprovalId,
+                unread = row.unread ?: false,
+                pinned = row.pinned ?: false,
+                skipToolApprovalsEnabled = row.skipToolApprovalsEnabled ?: false,
+                lastActivityAtMs = row.lastActivityAt ?: row.createdAt ?: 0L,
+            )
+            plannerChats.add(item)
+            if (item.awaitingApproval) {
+                pendingApprovals.add(
+                    FleetPendingApprovalItem(
+                        approvalId = row.pendingApprovalId,
+                        sessionId = row.id,
+                        hostId = resolvedHostId,
+                        hostLabel = resolvedHostLabel,
+                        agentKind = NativeApprovalAgentKind.POCKET,
+                        title = item.displayTitle,
+                        subtitle = item.workspaceName,
+                        route = item.hashRoute,
+                        pendingCount = 1,
+                    ),
+                )
+            }
+        }
+
+        if (profile.kind == ServerKind.HUB) {
+            val siblingHosts = approvalScanHosts.filter { it.first != resolvedHostId }
+            for ((siblingHostId, siblingLabel) in siblingHosts) {
+                pendingApprovals.addAll(
+                    fetchPendingApprovalsForHost(
+                        baseUrlString = normalized,
+                        hostId = siblingHostId,
+                        hostLabel = siblingLabel,
+                        cookieHeader = cookieHeader,
+                        originGuard = originGuard,
+                    ),
+                )
+            }
+        }
+
+        val enrichedApprovals = enrichPendingApprovalsWithToolPreview(
+            items = pendingApprovals,
+            baseUrlString = normalized,
+            cookieHeader = cookieHeader,
+            originGuard = originGuard,
+        )
+
+        val mappedProjects = projectsOutcome.first?.projects.orEmpty()
+            .filter { it.hidden != true }
+            .map { mapProject(it, resolvedHostId, resolvedHostLabel) }
+
+        val mappedVaults = vaultsOutcome.first?.vaults.orEmpty().map { row ->
+            FleetVaultItem(
+                vaultId = row.id,
+                name = row.name,
+                hostId = resolvedHostId,
+                hostLabel = resolvedHostLabel,
+                pinned = row.pinned ?: false,
+            )
+        }
+
+        return NativeFleetSnapshot(
+            hosts = hosts,
+            selectedHostId = resolvedHostId,
+            pendingApprovals = enrichedApprovals,
+            sessions = sortSessions(codingSessions),
+            shells = sortSessions(shellSessions),
+            plannerChats = sortPlannerChats(plannerChats),
+            projects = mappedProjects,
+            vaults = mappedVaults,
+            partialWarnings = warnings,
+        )
+    }
+
+    override suspend fun setPinned(
+        profile: ServerProfile,
+        hostId: String?,
+        kind: NativeFleetPinKind,
+        id: String,
+        pinned: Boolean,
+        sessionId: String?,
+        conversationId: String?,
+    ): Boolean {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeFleetRequestBuilder.setPinRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            kind = kind,
+            id = id,
+            pinned = pinned,
+            sessionId = sessionId,
+            conversationId = conversationId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeFleetError.NotConfigured
+        val resp = perform(req, originGuard)
+        return try {
+            json.decodeFromString<FleetPinResponseDto>(resp.body.toString(Charsets.UTF_8)).pinned
+        } catch (_: Exception) {
+            pinned
+        }
+    }
+
+    override suspend fun stopSession(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionId: String,
+    ) {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeFleetRequestBuilder.stopSessionRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            sessionId = sessionId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeFleetError.NotConfigured
+        perform(req, originGuard)
+    }
+
+    override suspend fun resolvePendingApproval(
+        profile: ServerProfile,
+        item: FleetPendingApprovalItem,
+        allow: Boolean,
+    ): AttentionApprovalActionOutcome {
+        val target = item.decisionTarget
+        val approvalId = item.approvalId
+        if (target == null || approvalId == null) {
+            return AttentionApprovalActionOutcome.RequiresInApp(item.route)
+        }
+        val normalized = try {
+            ServerURLNormalizer.normalize(profile.urlString)
+        } catch (_: Exception) {
+            return AttentionApprovalActionOutcome.Failed("Invalid server URL.")
+        }
+        val originGuard = OriginGuard.fromUrlString(normalized)
+            ?: return AttentionApprovalActionOutcome.Failed("Invalid server origin.")
+        val cookieHeader = cookieHeaderProvider(originGuard.allowedOrigin)?.trim()
+        if (cookieHeader.isNullOrEmpty()) {
+            return AttentionApprovalActionOutcome.NeedsReauth
+        }
+
+        val req = HttpRequest(
+            url = "$normalized${target.endpointPath()}",
+            method = "POST",
+            headers = mapOf(
+                "Content-Type" to "application/json; charset=utf-8",
+                "Accept" to if (target.expectsStreamingResponse) "text/event-stream, application/json" else "application/json",
+                "Origin" to originGuard.allowedOrigin.serialized,
+                "Cookie" to cookieHeader,
+            ),
+            body = target.requestBodyJson(allow).toByteArray(Charsets.UTF_8),
+        )
+
+        val statusCode = try {
+            if (target.expectsStreamingResponse) {
+                transport.streamSse(req, originGuard, maxBytes = 32 * 1024, onLine = { false })
+            } else {
+                transport.execute(req, originGuard).statusCode
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: HeadlessClientError) {
+            return if (err == HeadlessClientError.CrossOriginRedirectRefused) {
+                AttentionApprovalActionOutcome.Failed("Refused unexpected cross-origin redirect.")
+            } else {
+                AttentionApprovalActionOutcome.Failed(err.userMessage)
+            }
+        } catch (_: SameOriginRedirectException) {
+            return AttentionApprovalActionOutcome.Failed("Refused unexpected cross-origin redirect.")
+        } catch (err: Exception) {
+            return AttentionApprovalActionOutcome.Failed(err.message ?: "Approval request failed.")
+        }
+
+        return when (statusCode) {
+            in 200..299 -> AttentionApprovalActionOutcome.Resolved(
+                approvalId = approvalId,
+                decision = if (allow) AttentionApprovalDecision.ALLOW else AttentionApprovalDecision.DENY,
+            )
+            401, 403 -> AttentionApprovalActionOutcome.NeedsReauth
+            404 -> AttentionApprovalActionOutcome.AlreadyResolved(approvalId)
+            409 -> AttentionApprovalActionOutcome.RequiresInApp(item.route)
+            else -> AttentionApprovalActionOutcome.Failed("Server returned HTTP $statusCode.")
+        }
+    }
+
+    // ---- Internal Helpers ----
+
+    private fun authenticatedContext(profile: ServerProfile): Triple<String, OriginGuard, String> {
+        val normalized = try {
+            ServerURLNormalizer.normalize(profile.urlString)
+        } catch (_: Exception) {
+            throw NativeFleetError.NotConfigured
+        }
+        val originGuard = OriginGuard.fromUrlString(normalized) ?: throw NativeFleetError.NotConfigured
+        val cookieHeader = cookieHeaderProvider(originGuard.allowedOrigin)?.trim()
+        if (cookieHeader.isNullOrEmpty()) {
+            throw NativeFleetError.Unauthorized
+        }
+        return Triple(normalized, originGuard, cookieHeader)
+    }
+
+    private suspend fun perform(request: HttpRequest, originGuard: OriginGuard): HttpResponse {
+        val resp = try {
+            transport.execute(request, originGuard)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: HeadlessClientError) {
+            throw when (err) {
+                HeadlessClientError.CrossOriginRedirectRefused -> NativeFleetError.CrossOriginRedirectRefused
+                HeadlessClientError.SignedOut -> NativeFleetError.Unauthorized
+                else -> NativeFleetError.NetworkError(err.userMessage)
+            }
+        } catch (_: SameOriginRedirectException) {
+            throw NativeFleetError.CrossOriginRedirectRefused
+        } catch (err: Exception) {
+            throw NativeFleetError.NetworkError(err.message.orEmpty())
+        }
+
+        if (resp.statusCode == 401) {
+            throw NativeFleetError.Unauthorized
+        }
+        if (resp.statusCode !in 200..299) {
+            val msg = extractErrorMessage(resp.body) ?: "Server returned HTTP ${resp.statusCode}."
+            throw NativeFleetError.ServerError(resp.statusCode, msg)
+        }
+        return resp
+    }
+
+    private fun extractErrorMessage(body: ByteArray): String? = try {
+        val root = json.parseToJsonElement(body.toString(Charsets.UTF_8)) as? JsonObject
+        val errObj = root?.get("error") as? JsonObject
+        (errObj?.get("message") as? JsonPrimitive)?.contentOrNull
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun fetchOptionalProjects(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard,
+    ): Pair<FleetProjectsResponseDto?, String?> {
+        val req = NativeFleetRequestBuilder.projectsRequest(baseUrlString, hostId, cookieHeader)
+            ?: return null to "Invalid projects URL."
+        return try {
+            val resp = perform(req, originGuard)
+            json.decodeFromString<FleetProjectsResponseDto>(resp.body.toString(Charsets.UTF_8)) to null
+        } catch (err: NativeFleetError) {
+            if (err == NativeFleetError.Unauthorized || err == NativeFleetError.CrossOriginRedirectRefused) throw err
+            null to "Projects unavailable: ${err.userMessage}"
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            null to "Projects unavailable: ${err.message.orEmpty()}"
+        }
+    }
+
+    private suspend fun fetchOptionalSessions(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard,
+    ): Pair<FleetSessionsResponseDto?, String?> {
+        val req = NativeFleetRequestBuilder.sessionsRequest(baseUrlString, hostId, cookieHeader)
+            ?: return null to "Invalid sessions URL."
+        return try {
+            val resp = perform(req, originGuard)
+            json.decodeFromString<FleetSessionsResponseDto>(resp.body.toString(Charsets.UTF_8)) to null
+        } catch (err: NativeFleetError) {
+            if (err == NativeFleetError.Unauthorized || err == NativeFleetError.CrossOriginRedirectRefused) throw err
+            null to "Sessions unavailable: ${err.userMessage}"
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            null to "Sessions unavailable: ${err.message.orEmpty()}"
+        }
+    }
+
+    private suspend fun fetchOptionalPlannerChats(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard,
+    ): Pair<FleetPlannerChatsResponseDto?, String?> {
+        val req = NativeFleetRequestBuilder.plannerChatsRequest(baseUrlString, hostId, cookieHeader)
+            ?: return null to "Invalid Pocket Agents URL."
+        return try {
+            val resp = perform(req, originGuard)
+            json.decodeFromString<FleetPlannerChatsResponseDto>(resp.body.toString(Charsets.UTF_8)) to null
+        } catch (err: NativeFleetError) {
+            if (err == NativeFleetError.Unauthorized || err == NativeFleetError.CrossOriginRedirectRefused) throw err
+            null to "Pocket Agents unavailable: ${err.userMessage}"
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            null to "Pocket Agents unavailable: ${err.message.orEmpty()}"
+        }
+    }
+
+    private suspend fun fetchOptionalVaults(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+        originGuard: OriginGuard,
+    ): Pair<FleetVaultsResponseDto?, String?> {
+        val req = NativeFleetRequestBuilder.vaultsRequest(baseUrlString, hostId, cookieHeader)
+            ?: return null to null
+        return try {
+            val resp = perform(req, originGuard)
+            json.decodeFromString<FleetVaultsResponseDto>(resp.body.toString(Charsets.UTF_8)) to null
+        } catch (err: NativeFleetError) {
+            if (err == NativeFleetError.Unauthorized || err == NativeFleetError.CrossOriginRedirectRefused) throw err
+            null to null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null to null
+        }
+    }
+
+    private suspend fun fetchPendingApprovalsForHost(
+        baseUrlString: String,
+        hostId: String,
+        hostLabel: String,
+        cookieHeader: String,
+        originGuard: OriginGuard,
+    ): List<FleetPendingApprovalItem> {
+        val found = mutableListOf<FleetPendingApprovalItem>()
+        NativeFleetRequestBuilder.sessionsRequest(baseUrlString, hostId, cookieHeader)?.let { req ->
+            try {
+                val resp = perform(req, originGuard)
+                val dto = json.decodeFromString<FleetSessionsResponseDto>(resp.body.toString(Charsets.UTF_8))
+                for (row in dto.sessions) {
+                    val count = row.pendingApprovalsCount ?: 0
+                    if (count > 0) {
+                        found.add(
+                            FleetPendingApprovalItem(
+                                approvalId = row.pendingApprovalId,
+                                sessionId = row.id,
+                                hostId = hostId,
+                                hostLabel = hostLabel,
+                                agentKind = NativeApprovalAgentKind.CODING,
+                                title = row.title ?: row.agentDisplayName ?: "Coding Session",
+                                subtitle = row.agentDisplayName ?: row.agent ?: "Coding Agent",
+                                route = FastPathRouteBuilder.sessionHash(row.id, hostId),
+                                pendingCount = count,
+                            ),
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        NativeFleetRequestBuilder.plannerChatsRequest(baseUrlString, hostId, cookieHeader)?.let { req ->
+            try {
+                val resp = perform(req, originGuard)
+                val dto = json.decodeFromString<FleetPlannerChatsResponseDto>(resp.body.toString(Charsets.UTF_8))
+                for (row in dto.chats) {
+                    if (row.awaitingApproval == true) {
+                        val title = row.title?.trim()?.ifEmpty { null } ?: row.workspaceName ?: "Pocket Agent"
+                        found.add(
+                            FleetPendingApprovalItem(
+                                approvalId = row.pendingApprovalId,
+                                sessionId = row.id,
+                                hostId = hostId,
+                                hostLabel = hostLabel,
+                                agentKind = NativeApprovalAgentKind.POCKET,
+                                title = title,
+                                subtitle = row.workspaceName ?: "Pocket Agent",
+                                route = FastPathRouteBuilder.plannerChatHash(row.id, hostId),
+                                pendingCount = 1,
+                            ),
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return found
+    }
+
+    /**
+     * Best-effort enrichment of pending approvals (capped to [MAX_INLINE_APPROVAL_ENRICHMENTS]
+     * items per refresh) via `GET [/h/<hostId>]/api/sessions/:id/permissions` for coding sessions
+     * and `GET [/h/<hostId>]/api/planner/chats/:id/history` for Pocket Agent chats.
+     * Any row beyond the budget or failing enrichment keeps `isPreviewLoaded == false`, which
+     * fail-closed disables inline Allow and leaves only Deny + Full View.
+     */
+    private suspend fun enrichPendingApprovalsWithToolPreview(
+        items: List<FleetPendingApprovalItem>,
+        baseUrlString: String,
+        cookieHeader: String,
+        originGuard: OriginGuard,
+    ): List<FleetPendingApprovalItem> {
+        if (items.isEmpty()) return items
+        val enriched = items.toMutableList()
+        var budget = MAX_INLINE_APPROVAL_ENRICHMENTS
+        for (idx in enriched.indices) {
+            if (budget <= 0) break
+            val item = enriched[idx]
+            if (item.isPreviewLoaded) continue
+            budget -= 1
+
+            val matched: NativeChatApprovalRequest? = when (item.agentKind) {
+                NativeApprovalAgentKind.CODING -> {
+                    val permReq = NativeChatRequestBuilder.sessionPermissionsRequest(
+                        baseUrlString = baseUrlString,
+                        hostId = item.hostId,
+                        sessionId = item.sessionId,
+                        cookieHeader = cookieHeader,
+                    )
+                    if (permReq != null) {
+                        try {
+                            val resp = perform(permReq, originGuard)
+                            val perms = NativeChatEventParser.parsePendingPermissionsResponse(
+                                resp.body.toString(Charsets.UTF_8),
+                            )
+                            item.approvalId?.let { targetId -> perms.firstOrNull { it.id == targetId } }
+                                ?: perms.firstOrNull { !it.hasQuestions }
+                                ?: perms.firstOrNull()
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                }
+
+                NativeApprovalAgentKind.POCKET -> {
+                    val histReq = NativeChatRequestBuilder.plannerHistoryRequest(
+                        baseUrlString = baseUrlString,
+                        hostId = item.hostId,
+                        chatId = item.sessionId,
+                        cookieHeader = cookieHeader,
+                    )
+                    if (histReq != null) {
+                        try {
+                            val resp = perform(histReq, originGuard)
+                            val events = NativeChatEventParser.parseHistoryResponse(
+                                resp.body.toString(Charsets.UTF_8),
+                            )
+                            findPendingApproval(events, item.approvalId)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                }
+            }
+
+            if (matched != null) {
+                enriched[idx] = item.copy(
+                    approvalId = item.approvalId ?: matched.id,
+                    toolName = matched.displayName ?: matched.toolName,
+                    inputPreview = matched.inputSummary,
+                    isPreviewLoaded = true,
+                    isInputTruncated = matched.isInputTruncated,
+                    inputTotalChars = matched.inputTotalChars,
+                    hasQuestions = matched.hasQuestions,
+                )
+            }
+        }
+        return enriched
+    }
+
+    private fun findPendingApproval(
+        events: List<NativeChatEvent>,
+        approvalId: String?,
+    ): NativeChatApprovalRequest? {
+        val resolvedIds = mutableSetOf<String>()
+        val pending = mutableListOf<NativeChatApprovalRequest>()
+        for (ev in events) {
+            when (ev) {
+                is NativeChatEvent.PermissionRequest -> pending.add(ev.request)
+                is NativeChatEvent.PermissionResolved -> resolvedIds.add(ev.id)
+                else -> Unit
+            }
+        }
+        val unresolved = pending.filter { it.id !in resolvedIds }
+        if (approvalId != null) {
+            unresolved.lastOrNull { it.id == approvalId }?.let { return it }
+        }
+        return unresolved.lastOrNull()
+    }
+
+    private fun collectPinnedIds(
+        projects: List<FleetProjectsResponseDto.ProjectDto>,
+        sessions: MutableSet<String>,
+        conversations: MutableSet<String>,
+    ) {
+        for (proj in projects) {
+            proj.chats.orEmpty().filter { it.pinned == true }.forEach { chat ->
+                chat.sessionId?.let { sessions.add(it) }
+                chat.conversationId?.let { conversations.add(it) }
+            }
+            proj.worktrees?.let { collectPinnedIds(it, sessions, conversations) }
+        }
+    }
+
+    private fun mapProject(
+        dto: FleetProjectsResponseDto.ProjectDto,
+        hostId: String?,
+        hostLabel: String?,
+    ): FleetProjectItem {
+        val chats = dto.chats.orEmpty().map { chat ->
+            FleetProjectChatRef(
+                rawId = chat.id,
+                sessionId = chat.sessionId,
+                conversationId = chat.conversationId,
+                hostId = hostId,
+                title = chat.title ?: chat.agentDisplayName ?: "Chat",
+                agentDisplayName = chat.agentDisplayName ?: chat.agent ?: "Agent",
+                transport = FleetSessionTransport.fromWire(chat.transport),
+                isLive = chat.live ?: false,
+                isBusy = chat.busySince != null,
+                awaitingApproval = chat.awaitingApproval ?: false,
+                unread = chat.unread ?: false,
+                pinned = chat.pinned ?: false,
+                cwd = dto.cwd,
+                updatedAtMs = chat.updatedAt ?: 0L,
+            )
+        }
+        val worktrees = dto.worktrees.orEmpty()
+            .filter { it.hidden != true }
+            .map { mapProject(it, hostId, hostLabel) }
+        return FleetProjectItem(
+            cwd = dto.cwd,
+            name = dto.name,
+            workspaceLabel = dto.workspaceLabel ?: dto.name,
+            hostId = hostId,
+            hostLabel = hostLabel,
+            isGitRepo = dto.isGitRepo ?: false,
+            gitBranch = dto.gitBranch,
+            gitStatus = dto.gitStatus,
+            isWorkspace = dto.isWorkspace ?: true,
+            chats = chats,
+            worktrees = worktrees,
+        )
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    companion object {
+        const val MAX_INLINE_APPROVAL_ENRICHMENTS: Int = 5
+
+        fun sortSessions(items: List<FleetSessionItem>): List<FleetSessionItem> =
+            items.sortedWith(
+                compareByDescending<FleetSessionItem> { it.pinned }
+                    .thenByDescending { it.effectiveAwaitingApproval }
+                    .thenByDescending { it.isLive }
+                    .thenByDescending { it.isBusy }
+                    .thenByDescending { it.updatedAtMs },
+            )
+
+        fun sortPlannerChats(items: List<FleetPlannerChatItem>): List<FleetPlannerChatItem> =
+            items.sortedWith(
+                compareByDescending<FleetPlannerChatItem> { it.pinned }
+                    .thenByDescending { it.awaitingApproval }
+                    .thenByDescending { it.isBusy }
+                    .thenByDescending { it.lastActivityAtMs },
+            )
+    }
+}

@@ -1,0 +1,815 @@
+package com.shifamily.pocketagent.core
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class NativeFastPathTest {
+
+    private val standaloneProfile = ServerProfile(
+        id = "srv-1",
+        name = "Dev Box",
+        urlString = "https://dev.example.com",
+        kind = ServerKind.STANDALONE,
+        createdAtEpochMs = 1_700_000_000_000L,
+    )
+
+    private val hubProfile = ServerProfile(
+        id = "hub-1",
+        name = "Home Hub",
+        urlString = "https://hub.example.com",
+        kind = ServerKind.HUB,
+        createdAtEpochMs = 1_700_000_000_000L,
+    )
+
+    // ---- 1. AppLockPolicy Fast-Path Predicates ----
+
+    @Test
+    fun appLockPolicyFastPathGatesRefuseWhileLocked() {
+        assertTrue(AppLockPolicy.allowsFastPathPresentation(isLocked = false))
+        assertTrue(AppLockPolicy.allowsFastPathNetworkActivity(isLocked = false))
+        assertTrue(AppLockPolicy.allowsFastPathApprovalDecision(isLocked = false))
+
+        assertFalse(AppLockPolicy.allowsFastPathPresentation(isLocked = true))
+        assertFalse(AppLockPolicy.allowsFastPathNetworkActivity(isLocked = true))
+        assertFalse(AppLockPolicy.allowsFastPathApprovalDecision(isLocked = true))
+    }
+
+    // ---- 2. FastPathRouter ----
+
+    @Test
+    fun fastPathRouterDefaultsOffAndPersistsOnlyBoolean() {
+        val prefs = InMemoryFastPathPreferenceStore()
+        val router = FastPathRouter(preferenceStore = prefs)
+
+        assertFalse(router.currentState.isFastPathEnabled)
+        assertFalse(router.currentState.shouldShowNativeSurface)
+        assertTrue(router.currentState.shouldMountWebView)
+        assertFalse(router.currentState.canReturnToNativeHome)
+
+        router.setFastPathEnabled(true)
+        assertTrue(prefs.loadEnabled())
+        assertTrue(router.currentState.isFastPathEnabled)
+        assertTrue(router.currentState.shouldShowNativeSurface)
+        // Zero-WebView cold start before frame 1 prewarm begins
+        assertFalse(router.currentState.shouldMountWebView)
+        assertFalse(router.currentState.isPrewarmingOffscreen)
+
+        // After frame 1, silent off-screen WebView prewarming mounts WebView behind native UI
+        router.beginDeferredWebViewPrewarm(hasActiveProfile = true)
+        assertEquals(FastPathWebWarmupState.WARMING, router.currentState.warmupState)
+        assertTrue(router.currentState.shouldMountWebView)
+        assertTrue(router.currentState.isPrewarmingOffscreen)
+
+        router.markWebViewReady()
+        assertEquals(FastPathWebWarmupState.READY, router.currentState.warmupState)
+        assertTrue(router.currentState.isPrewarmingOffscreen)
+
+        // Fresh router restores the persisted opt-in toggle
+        val coldStartRouter = FastPathRouter(preferenceStore = prefs)
+        assertTrue(coldStartRouter.currentState.isFastPathEnabled)
+        assertTrue(coldStartRouter.currentState.shouldShowNativeSurface)
+        assertFalse(coldStartRouter.currentState.shouldMountWebView)
+    }
+
+    @Test
+    fun fastPathRouterHandoffAndReturnPillAndUnauthorizedFlow() {
+        val prefs = InMemoryFastPathPreferenceStore(initialEnabled = true)
+        val router = FastPathRouter(preferenceStore = prefs)
+
+        // Handoff to terminal shows compact Native Home return pill
+        router.handoffToWebView(WebViewHandoffReason.TERMINAL)
+        assertFalse(router.currentState.shouldShowNativeSurface)
+        assertTrue(router.currentState.canReturnToNativeHome)
+        assertEquals(FastPathSurface.WebView(WebViewHandoffReason.TERMINAL), router.currentState.activeSurface)
+
+        router.returnToNativeHome()
+        assertTrue(router.currentState.shouldShowNativeSurface)
+        assertFalse(router.currentState.canReturnToNativeHome)
+
+        // HTTP 401 hands off cleanly to WebView login (no Native Home pill while unauthenticated)
+        val chat = FastPathTargetSelection.PlannerChat("chat-1", null, "Daily Plan", "Planner")
+        router.selectNativeTarget(chat)
+        assertEquals(chat, router.currentState.selectedTarget)
+
+        router.handleUnauthorizedHandoff()
+        assertNull(router.currentState.selectedTarget)
+        assertEquals(FastPathSurface.WebView(WebViewHandoffReason.AUTH_REQUIRED), router.currentState.activeSurface)
+        assertFalse(router.currentState.canReturnToNativeHome)
+
+        // Signing in automatically returns to Native Home
+        router.handleAuthenticatedChanged(true)
+        assertTrue(router.currentState.shouldShowNativeSurface)
+    }
+
+    @Test
+    fun fastPathRouterClearsSelectionOnAppLockServerSwitchAndDelete() {
+        val router = FastPathRouter(preferenceStore = InMemoryFastPathPreferenceStore(initialEnabled = true))
+        val session = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-42",
+            hostId = "host-a",
+            title = "Refactor parser",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo",
+            isLive = true,
+        )
+        router.selectNativeTarget(session)
+        assertEquals("#/h/host-a/s/sess-42", session.fullWebHashRoute)
+        assertEquals("sess-42", session.diffViewerRequest?.sessionId)
+        assertEquals(DiffViewerTargetKind.SESSION, session.diffViewerRequest?.kind)
+
+        // App Lock immediately hides native surface and wipes selection
+        router.setLocked(true)
+        assertFalse(router.currentState.shouldShowNativeSurface)
+        assertNull(router.currentState.selectedTarget)
+        router.selectNativeTarget(session)
+        assertNull(router.currentState.selectedTarget)
+
+        router.setLocked(false)
+        assertTrue(router.currentState.shouldShowNativeSurface)
+
+        router.selectNativeTarget(session)
+        router.beginDeferredWebViewPrewarm(hasActiveProfile = true)
+        router.handleServerSwitched()
+        assertNull(router.currentState.selectedTarget)
+        assertEquals(FastPathWebWarmupState.IDLE, router.currentState.warmupState)
+
+        router.selectNativeTarget(session)
+        router.handleServerDeleted(remainingEmpty = true)
+        assertNull(router.currentState.selectedTarget)
+        assertEquals(FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED), router.currentState.activeSurface)
+    }
+
+    // ---- 3. NativeFleetClient ----
+
+    @Test
+    fun fleetClientLoadsStandaloneAndEnrichesApprovalsFailClosed() = runTest {
+        val recordedUrls = mutableListOf<String>()
+        val transport = FakeHeadlessTransport { req, _ ->
+            recordedUrls.add("${req.method} ${req.url}")
+            when {
+                req.url.endsWith("/api/projects") -> HttpResponse(
+                    200,
+                    """{"projects":[{"cwd":"/work/app","name":"app","isGitRepo":true,"gitBranch":"main","chats":[{"id":"c1","sessionId":"s1","title":"Fix tests","agentDisplayName":"Claude","transport":"structured","live":true,"pinned":true}]}],"shells":[{"id":"sh1","sessionId":"sh1","title":"zsh","live":true,"cwd":"/work/app"}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/sessions") -> HttpResponse(
+                    200,
+                    """{"sessions":[{"id":"s1","title":"Fix tests","agent":"claude","agentDisplayName":"Claude Code","cwd":"/work/app","workspaceLabel":"app","status":"running","transport":"structured","busy":false,"pendingApprovalsCount":1,"pendingApprovalId":"perm-1"},{"id":"s2","title":"Huge cmd","agent":"claude","agentDisplayName":"Claude Code","cwd":"/work/app","workspaceLabel":"app","status":"running","transport":"structured","busy":false,"pendingApprovalsCount":1,"pendingApprovalId":"perm-2"}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/sessions/s1/permissions") -> HttpResponse(
+                    200,
+                    """{"permissions":[{"kind":"permission_request","id":"perm-1","toolName":"Bash","title":"Run unit tests","input":{"command":"npm test"}}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/sessions/s2/permissions") -> HttpResponse(
+                    200,
+                    """{"permissions":[{"kind":"permission_request","id":"perm-2","toolName":"Bash","title":"Run script","inputTruncated":true,"input":{"command":"echo hi"}}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/planner/chats") -> HttpResponse(
+                    200,
+                    """{"chats":[{"id":"p1","workspaceName":"Ops","title":"Deploy check","awaitingApproval":true,"pendingApprovalId":"ap-1","pinned":true}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/planner/chats/p1/history") -> HttpResponse(
+                    200,
+                    """{"events":[{"kind":"permission_request","id":"ap-1","toolName":"run_cmd","title":"Check status","input":{"command":"uptime"}}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/notes/vaults") -> HttpResponse(
+                    200,
+                    """{"vaults":[{"id":"v1","name":"Personal"}]}""".toByteArray(),
+                )
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val client = NativeFleetClient(
+            transport = transport,
+            cookieHeaderProvider = { "pa_session=tok" },
+        )
+
+        val snap = client.fetchHomeSnapshot(standaloneProfile)
+        assertEquals(2, snap.sessions.size)
+        assertTrue(snap.sessions.first { it.sessionId == "s1" }.pinned)
+        assertEquals(1, snap.shells.size)
+        assertEquals(1, snap.plannerChats.size)
+        assertEquals(1, snap.vaults.size)
+        assertEquals(1, snap.projects.size)
+        assertEquals(3, snap.pendingApprovals.size)
+
+        // s1 enriched with short command -> allowsInlineApproval = true
+        val appr1 = snap.pendingApprovals.first { it.approvalId == "perm-1" }
+        assertTrue(appr1.isPreviewLoaded)
+        assertFalse(appr1.isInputTruncated)
+        assertTrue(appr1.allowsInlineApproval)
+        assertEquals("npm test", appr1.inputPreview)
+
+        // s2 marked truncated -> fail-closed disables inline Allow
+        val appr2 = snap.pendingApprovals.first { it.approvalId == "perm-2" }
+        assertTrue(appr2.isPreviewLoaded)
+        assertTrue(appr2.isInputTruncated)
+        assertFalse(appr2.allowsInlineApproval)
+
+        // p1 enriched from planner history -> allowsInlineApproval = true
+        val appr3 = snap.pendingApprovals.first { it.approvalId == "ap-1" }
+        assertTrue(appr3.isPreviewLoaded)
+        assertTrue(appr3.allowsInlineApproval)
+        assertEquals("uptime", appr3.inputPreview)
+    }
+
+    @Test
+    fun fleetClientLoadsHubHostsAndPrefixesHostRoutes() = runTest {
+        val requestedPaths = mutableListOf<String>()
+        val transport = FakeHeadlessTransport { req, _ ->
+            requestedPaths.add(req.url)
+            when {
+                req.url.endsWith("/api/hub/hosts") -> HttpResponse(
+                    200,
+                    """{"hosts":[{"id":"mac-1","label":"Mac Studio","enabled":true,"isDefault":true,"status":{"online":true,"version":"1.9.0"}}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/hub/agents/summary") -> HttpResponse(
+                    200,
+                    """{"hosts":[{"hostId":"mac-1","label":"Mac Studio","online":true,"summary":{"running":2,"needYou":0}}]}""".toByteArray(),
+                )
+                req.url.contains("/h/mac-1/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                req.url.contains("/h/mac-1/api/sessions") -> HttpResponse(200, """{"sessions":[]}""".toByteArray())
+                req.url.contains("/h/mac-1/api/planner/chats") -> HttpResponse(200, """{"chats":[]}""".toByteArray())
+                req.url.contains("/h/mac-1/api/notes/vaults") -> HttpResponse(200, """{"vaults":[]}""".toByteArray())
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val client = NativeFleetClient(transport = transport, cookieHeaderProvider = { "pa_session=hub" })
+        val snap = client.fetchHomeSnapshot(hubProfile)
+        assertEquals(1, snap.hosts.size)
+        assertEquals("mac-1", snap.selectedHostId)
+        assertEquals(2, snap.hosts.first().safeRunningCount)
+        assertTrue(requestedPaths.any { it.endsWith("/h/mac-1/api/sessions") })
+        assertTrue(requestedPaths.any { it.endsWith("/h/mac-1/api/planner/chats") })
+    }
+
+    @Test
+    fun fleetClientThrowsUnauthorizedOn401AndRefusesCrossOriginRedirect() = runTest {
+        val unauthClient = NativeFleetClient(
+            transport = FakeHeadlessTransport { _, _ -> HttpResponse(401, ByteArray(0)) },
+            cookieHeaderProvider = { "pa_session=expired" },
+        )
+        var threwUnauth = false
+        try {
+            unauthClient.fetchHomeSnapshot(standaloneProfile)
+        } catch (err: NativeFleetError) {
+            threwUnauth = (err == NativeFleetError.Unauthorized)
+        }
+        assertTrue(threwUnauth)
+
+        val redirectClient = NativeFleetClient(
+            transport = FakeHeadlessTransport { _, _ -> throw HeadlessClientError.CrossOriginRedirectRefused },
+            cookieHeaderProvider = { "pa_session=ok" },
+        )
+        var threwRedirect = false
+        try {
+            redirectClient.fetchHomeSnapshot(standaloneProfile)
+        } catch (err: NativeFleetError) {
+            threwRedirect = (err == NativeFleetError.CrossOriginRedirectRefused)
+        }
+        assertTrue(threwRedirect)
+    }
+
+    @Test
+    fun fleetClientResolveApprovalMaps200_404_409_401() = runTest {
+        var nextStatus = 200
+        val client = NativeFleetClient(
+            transport = FakeHeadlessTransport { _, _ -> HttpResponse(nextStatus, ByteArray(0)) },
+            cookieHeaderProvider = { "pa_session=ok" },
+        )
+        val item = FleetPendingApprovalItem(
+            approvalId = "req-1",
+            sessionId = "sess-1",
+            agentKind = NativeApprovalAgentKind.CODING,
+            title = "Build",
+            subtitle = "Claude",
+            route = "#/s/sess-1",
+            isPreviewLoaded = true,
+        )
+
+        nextStatus = 200
+        assertTrue(client.resolvePendingApproval(standaloneProfile, item, allow = true) is AttentionApprovalActionOutcome.Resolved)
+
+        nextStatus = 404
+        assertTrue(client.resolvePendingApproval(standaloneProfile, item, allow = true) is AttentionApprovalActionOutcome.AlreadyResolved)
+
+        nextStatus = 409
+        val out409 = client.resolvePendingApproval(standaloneProfile, item, allow = true)
+        assertTrue(out409 is AttentionApprovalActionOutcome.RequiresInApp)
+        assertEquals("#/s/sess-1", (out409 as AttentionApprovalActionOutcome.RequiresInApp).route)
+
+        nextStatus = 401
+        assertEquals(AttentionApprovalActionOutcome.NeedsReauth, client.resolvePendingApproval(standaloneProfile, item, allow = false))
+    }
+
+    // ---- 4. NativeHomeStore ----
+
+    @Test
+    fun homeStoreFiltersInstantSearchEnforcesExplicitApprovalAndWipesOnLock() = runTest {
+        val approval = FleetPendingApprovalItem(
+            approvalId = "ap-1",
+            sessionId = "s-1",
+            agentKind = NativeApprovalAgentKind.CODING,
+            title = "Run gradle",
+            subtitle = "Claude Code",
+            route = "#/s/s-1",
+            toolName = "Bash",
+            inputPreview = "./gradlew test",
+            isPreviewLoaded = true,
+        )
+        val unenriched = FleetPendingApprovalItem(
+            approvalId = "ap-2",
+            sessionId = "s-2",
+            agentKind = NativeApprovalAgentKind.CODING,
+            title = "Unloaded cmd",
+            subtitle = "Claude Code",
+            route = "#/s/s-2",
+            isPreviewLoaded = false,
+        )
+        val session = FleetSessionItem(
+            sessionId = "s-1",
+            title = "Android Fast-Path",
+            agent = "claude",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo",
+            workspaceLabel = "repo",
+            transport = FleetSessionTransport.STRUCTURED,
+            status = "running",
+            isLive = true,
+            isBusy = false,
+        )
+
+        val fakeService = FakeFleetService(
+            snapshot = NativeFleetSnapshot(
+                pendingApprovals = listOf(approval, unenriched),
+                sessions = listOf(session),
+            ),
+        )
+        val store = NativeHomeStore(service = fakeService)
+        store.refresh(standaloneProfile)
+        assertEquals(1, store.currentState.sessions.size)
+        assertEquals(2, store.currentState.pendingApprovals.size)
+
+        // Instant search filters locally
+        store.updateSearchQuery("gradle")
+        assertEquals(1, store.currentState.filteredPendingApprovals.size)
+        assertEquals(0, store.currentState.filteredSessions.size)
+        store.updateSearchQuery("")
+
+        // Non-explicit approval strictly refused (never auto-approve)
+        assertEquals(
+            AttentionApprovalActionOutcome.RequiresExplicitUserAction,
+            store.resolveApproval(approval.id, allow = true, explicitUserAction = false, profile = standaloneProfile),
+        )
+
+        // Un-enriched approval fails closed for Allow (requires Full View), while Deny is allowed
+        val allowUnenriched = store.resolveApproval(
+            unenriched.id,
+            allow = true,
+            explicitUserAction = true,
+            profile = standaloneProfile,
+        )
+        assertTrue(allowUnenriched is AttentionApprovalActionOutcome.RequiresInApp)
+
+        // Explicit Allow on preview-loaded approval succeeds and removes item
+        val allowLoaded = store.resolveApproval(
+            approval.id,
+            allow = true,
+            explicitUserAction = true,
+            profile = standaloneProfile,
+        )
+        assertTrue(allowLoaded is AttentionApprovalActionOutcome.Resolved)
+        assertEquals(1, store.currentState.pendingApprovals.size)
+
+        // App Lock immediately wipes all memory-only lists and search queries
+        store.updateSearchQuery("secret query")
+        store.setLocked(true)
+        assertTrue(store.currentState.isLocked)
+        assertTrue(store.currentState.sessions.isEmpty())
+        assertTrue(store.currentState.pendingApprovals.isEmpty())
+        assertEquals("", store.currentState.searchQuery)
+        assertEquals(
+            AttentionApprovalActionOutcome.DeniedWhileLocked,
+            store.resolveApproval(unenriched.id, allow = false, explicitUserAction = true, profile = standaloneProfile),
+        )
+    }
+
+    @Test
+    fun homeStoreTriggersUnauthorizedHandoffAndClearsMemory() = runTest {
+        var unauthorizedCalled = false
+        val fakeService = FakeFleetService(failWith = NativeFleetError.Unauthorized)
+        val store = NativeHomeStore(service = fakeService).apply {
+            onUnauthorized = { unauthorizedCalled = true }
+        }
+        store.refresh(standaloneProfile)
+        assertTrue(unauthorizedCalled)
+        assertTrue(store.currentState.requiresWebLogin)
+        assertTrue(store.currentState.sessions.isEmpty())
+    }
+
+    // ---- 5. NativeChatClient (SSE + WS Frames + Unknown Event Resilience) ----
+
+    @Test
+    fun chatSseParserHandlesSingleLineMultiLineHeartbeatAndUnknownEvents() {
+        val parser = NativeChatSSEParser()
+        assertNull(parser.feedLine(": ping"))
+        assertNull(parser.feedLine(""))
+
+        val delta = parser.feedLine("""data: {"kind":"text_delta","id":"m1","text":"Hello"}""")
+        assertEquals(NativeChatEvent.TextDelta("m1", "Hello"), delta)
+
+        // Unknown future event kind decodes cleanly without throwing
+        val unknown = parser.feedLine("""data: {"kind":"future_quantum_event","payload":123}""")
+        assertEquals(NativeChatEvent.Unknown("future_quantum_event"), unknown)
+
+        // Multi-line JSON data frame
+        assertNull(parser.feedLine("data: {"))
+        assertNull(parser.feedLine("""data: "kind":"notice","level":"info","text":"Done""""))
+        assertNull(parser.feedLine("data: }"))
+        val multi = parser.feedLine("")
+        assertEquals(NativeChatEvent.Notice("info", "Done"), multi)
+    }
+
+    @Test
+    fun chatWsFrameParserHandlesAttachedEventsErrorsAndUnknownTypes() {
+        val attachedJson = """
+            {
+              "type": "attached",
+              "session": {"status": "running", "busy": true, "epoch": "ep-1"},
+              "agentReplay": {
+                "truncated": false,
+                "events": [
+                  {"seq": 1, "event": {"kind": "user_prompt", "id": "u1", "text": "Hi"}},
+                  {"seq": 2, "event": {"kind": "text", "id": "a1", "text": "Hello!"}}
+                ]
+              },
+              "pendingPermissions": [
+                {"kind": "permission_request", "id": "p1", "toolName": "Bash", "title": "Run tests", "canAllowForSession": true, "input": {"command": "pytest"}}
+              ]
+            }
+        """.trimIndent()
+
+        val attached = NativeStructuredWSFrame.parse(attachedJson) as NativeStructuredWSFrame.Attached
+        assertEquals("running", attached.status)
+        assertTrue(attached.busy)
+        assertEquals("ep-1", attached.epoch)
+        assertEquals(2, attached.replayEvents.size)
+        assertEquals(1, attached.pendingPermissions.size)
+        assertTrue(attached.pendingPermissions.first().canAllowForSession)
+        assertTrue(attached.pendingPermissions.first().allowsInlineApproval)
+
+        val liveEvent = NativeStructuredWSFrame.parse(
+            """{"type":"agent_event","seq":3,"event":{"kind":"text_delta","id":"a2","text":"chunk"}}""",
+        ) as NativeStructuredWSFrame.AgentEvent
+        assertEquals(3, liveEvent.seq)
+        assertEquals(NativeChatEvent.TextDelta("a2", "chunk"), liveEvent.event)
+
+        val unknownFrame = NativeStructuredWSFrame.parse("""{"type":"future_ws_frame","x":1}""")
+        assertEquals(NativeStructuredWSFrame.Unknown("future_ws_frame"), unknownFrame)
+
+        // OriginGuard WebSocket URL validation
+        val guard = OriginGuard.fromUrlString("https://dev.example.com")!!
+        val wsUrl = NativeChatRequestBuilder.sessionWebSocketUrl("https://dev.example.com", "host-1")!!
+        assertEquals("wss://dev.example.com/h/host-1/api/ws?v=21", wsUrl)
+        assertTrue(NativeChatRequestBuilder.isWebSocketSameOrigin(wsUrl, guard))
+        assertFalse(NativeChatRequestBuilder.isWebSocketSameOrigin("wss://evil.example.com/api/ws?v=21", guard))
+    }
+
+    @Test
+    fun approvalInputTruncationDisablesInlineAllowFailClosed() {
+        val huge = "x".repeat(NativeChatProtocolConstants.MAX_APPROVAL_INPUT_CHARS + 50)
+        val parsed = NativeChatEventParser.parse(
+            """{"kind":"permission_request","id":"p-big","toolName":"Bash","title":"Big script","input":{"command":"$huge"}}""",
+        ) as NativeChatEvent.PermissionRequest
+        assertTrue(parsed.request.isInputTruncated)
+        assertFalse(parsed.request.allowsInlineApproval)
+        assertEquals(huge.length, parsed.request.inputTotalChars)
+
+        val questionParsed = NativeChatEventParser.parse(
+            """{"kind":"permission_request","id":"p-q","toolName":"AskUserQuestion","title":"Pick one","questions":[{"question":"Which?"}]}""",
+        ) as NativeChatEvent.PermissionRequest
+        assertTrue(questionParsed.request.hasQuestions)
+        assertFalse(questionParsed.request.allowsInlineApproval)
+    }
+
+    // ---- 6. NativeChatStore ----
+
+    @Test
+    fun chatStoreStreamsWithoutTokenDoublingAndEnforcesApprovalAndLockWipe() = runTest {
+        val fakeChatService = FakeChatService(
+            historyEvents = listOf(
+                NativeChatEvent.UserPrompt("u0", "Initial prompt"),
+                NativeChatEvent.Text("a0", "Initial reply"),
+            ),
+        )
+        val store = NativeChatStore(service = fakeChatService, scope = backgroundScope)
+        val target = FastPathTargetSelection.PlannerChat("chat-1", null, "Ops Bot", "Ops")
+        var fullViewRouteRequested: String? = null
+        store.onRequiresFullView = { route -> fullViewRouteRequested = route }
+
+        store.open(target = target, profile = standaloneProfile)
+        assertEquals(2, store.currentState.timeline.size)
+
+        // Streaming deltas merge into a single assistant bubble and finalize cleanly on Text
+        store.applyEvent(NativeChatEvent.TextDelta("a1", "Hello "), NativeChatStreamSource.ACTIVE_TURN)
+        store.applyEvent(NativeChatEvent.TextDelta("a1", "world"), NativeChatStreamSource.ACTIVE_TURN)
+        val streamingMsg = store.currentState.timeline.last() as NativeChatTimelineItem.Message
+        assertEquals("Hello world", streamingMsg.text)
+        assertTrue(streamingMsg.isStreaming)
+
+        store.applyEvent(NativeChatEvent.Text("a1", "Hello world!"), NativeChatStreamSource.ACTIVE_TURN)
+        val finalizedMsg = store.currentState.timeline.last() as NativeChatTimelineItem.Message
+        assertEquals("Hello world!", finalizedMsg.text)
+        assertFalse(finalizedMsg.isStreaming)
+        // Re-delivering the same keyed event from observer is deduplicated
+        store.applyEvent(NativeChatEvent.Text("a1", "Hello world!"), NativeChatStreamSource.OBSERVER)
+        assertEquals(3, store.currentState.timeline.size)
+
+        // Thinking + Tool call + Tool result folding
+        store.applyEvent(NativeChatEvent.ThinkingDelta("t1", "Step 1"), NativeChatStreamSource.ACTIVE_TURN)
+        store.applyEvent(NativeChatEvent.Thinking("t1", "Step 1 complete"), NativeChatStreamSource.ACTIVE_TURN)
+        store.applyEvent(NativeChatEvent.ToolUse("tu1", "Bash", "Run tests", null, """{"cmd":"test"}"""), NativeChatStreamSource.ACTIVE_TURN)
+        store.applyEvent(NativeChatEvent.ToolResult("tr1", "tu1", "All passed", false, false), NativeChatStreamSource.ACTIVE_TURN)
+        val toolItem = store.currentState.timeline.filterIsInstance<NativeChatTimelineItem.ToolCall>().single()
+        assertEquals(NativeChatToolStatus.OK, toolItem.tool.status)
+        assertEquals("All passed", toolItem.tool.outputPreview)
+
+        // Inline Approval Cards: never auto-approve; truncated/question routes to Full View
+        val normalAppr = NativeChatApprovalRequest(
+            id = "ap-ok",
+            toolName = "Bash",
+            title = "Run ls",
+            inputSummary = "ls -la",
+            isInputTruncated = false,
+        )
+        val truncAppr = NativeChatApprovalRequest(
+            id = "ap-trunc",
+            toolName = "Bash",
+            title = "Huge script",
+            inputSummary = "echo ...",
+            isInputTruncated = true,
+        )
+        store.applyEvent(NativeChatEvent.PermissionRequest(normalAppr), NativeChatStreamSource.ACTIVE_TURN)
+        store.applyEvent(NativeChatEvent.PermissionRequest(truncAppr), NativeChatStreamSource.ACTIVE_TURN)
+        assertEquals(2, store.currentState.pendingApprovals.size)
+
+        // Refused without explicit user action
+        assertFalse(
+            store.resolveApproval("ap-ok", NativeChatApprovalChoice.ALLOW_ONCE, explicitUserAction = false, profile = standaloneProfile),
+        )
+        // Truncated approval refuses Allow and routes to Full View
+        assertFalse(
+            store.resolveApproval("ap-trunc", NativeChatApprovalChoice.ALLOW_ONCE, explicitUserAction = true, profile = standaloneProfile),
+        )
+        assertEquals("#/planner/chat-1", fullViewRouteRequested)
+        // Explicit Allow on full preview succeeds
+        assertTrue(
+            store.resolveApproval("ap-ok", NativeChatApprovalChoice.ALLOW_ONCE, explicitUserAction = true, profile = standaloneProfile),
+        )
+        assertEquals(listOf("ap-trunc"), store.currentState.pendingApprovals.map { it.id })
+
+        // Pre-fill ("Ask Agent" / OCR / dictation) populates draft ONLY — never auto-sends
+        store.appendCapturedText("Explain line 42 in Foo.kt")
+        assertEquals("Explain line 42 in Foo.kt", store.currentState.draftText)
+        assertEquals(0, fakeChatService.sentMessagesCount)
+
+        // App Lock immediately wipes timeline, pending approvals, and draft from RAM
+        store.setLocked(true)
+        assertTrue(store.currentState.isLocked)
+        assertTrue(store.currentState.timeline.isEmpty())
+        assertTrue(store.currentState.pendingApprovals.isEmpty())
+        assertEquals("", store.currentState.draftText)
+        assertNull(store.currentState.target)
+    }
+
+    @Test
+    fun chatStoreStructuredSessionWsAttachReplayLiveEventsAndLogoutWipe() = runTest {
+        val fakeChatService = FakeChatService()
+        val store = NativeChatStore(service = fakeChatService, scope = backgroundScope)
+        val sessionTarget = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-99",
+            hostId = null,
+            title = "Live Session",
+            agentDisplayName = "Claude Code",
+            cwd = "/work",
+            isLive = true,
+        )
+
+        store.open(target = sessionTarget, profile = standaloneProfile)
+        store.applyStructuredWSFrame(
+            NativeStructuredWSFrame.Attached(
+                status = "running",
+                busy = false,
+                epoch = "ep-1",
+                replayEvents = listOf(
+                    SequencedNativeChatEvent(1, NativeChatEvent.UserPrompt("u1", "Check build")),
+                    SequencedNativeChatEvent(2, NativeChatEvent.Text("a1", "Build green")),
+                ),
+                pendingPermissions = listOf(
+                    NativeChatApprovalRequest(
+                        id = "perm-99",
+                        toolName = "Bash",
+                        title = "Deploy",
+                        inputSummary = "./deploy.sh",
+                    ),
+                ),
+            ),
+        )
+        assertTrue(store.currentState.isConnectedStream)
+        assertEquals(2, store.currentState.timeline.size)
+        assertEquals(1, store.currentState.pendingApprovals.size)
+
+        // Duplicate seq <= 2 is ignored; seq 3 appends live delta
+        store.applyStructuredWSFrame(
+            NativeStructuredWSFrame.AgentEvent(2, NativeChatEvent.Text("a1-dup", "Duplicate")),
+        )
+        assertEquals(2, store.currentState.timeline.size)
+
+        store.applyStructuredWSFrame(
+            NativeStructuredWSFrame.AgentEvent(3, NativeChatEvent.TextDelta("a2", "Streaming...")),
+        )
+        assertEquals(3, store.currentState.timeline.size)
+
+        // Logout immediately wipes timeline & pending approvals
+        store.setAuthenticated(false)
+        assertTrue(store.currentState.requiresWebLogin)
+        assertTrue(store.currentState.timeline.isEmpty())
+        assertTrue(store.currentState.pendingApprovals.isEmpty())
+    }
+
+    @Test
+    fun markdownBlockParserAndCodeHighlighterWorkAt120Hz() {
+        val md = """
+            Here is a fix:
+            ```kotlin
+            fun greet(name: String) = "Hi " + name // inline comment
+            ```
+            Done!
+        """.trimIndent()
+
+        val segments = NativeMarkdownBlockParser.parse(md)
+        assertEquals(3, segments.size)
+        assertTrue(segments[0] is NativeMarkdownSegment.Prose)
+        val code = segments[1] as NativeMarkdownSegment.CodeBlock
+        assertEquals("kotlin", code.language)
+        assertTrue(segments[2] is NativeMarkdownSegment.Prose)
+
+        val tokens = NativeCodeHighlighter.tokenizeLine(code.code)
+        assertTrue(tokens.any { it.kind == NativeCodeTokenKind.KEYWORD && it.text == "fun" })
+        assertTrue(tokens.any { it.kind == NativeCodeTokenKind.TYPE_NAME && it.text == "String" })
+        assertTrue(tokens.any { it.kind == NativeCodeTokenKind.STRING && it.text == "\"Hi \"" })
+        assertTrue(tokens.any { it.kind == NativeCodeTokenKind.COMMENT })
+    }
+
+    @Test
+    fun reconnectBackoffPolicyScalesExponentiallyWithCap() {
+        val policy = NativeChatReconnectBackoffPolicy(baseDelayMs = 1_000L, maxDelayMs = 10_000L)
+        assertEquals(1_000L, policy.delayMillis(1))
+        assertEquals(2_000L, policy.delayMillis(2))
+        assertEquals(4_000L, policy.delayMillis(3))
+        assertEquals(8_000L, policy.delayMillis(4))
+        assertEquals(10_000L, policy.delayMillis(5))
+        assertEquals(10_000L, policy.delayMillis(20))
+    }
+
+    // ---- Test Fakes ----
+
+    private class FakeHeadlessTransport(
+        private val handler: (HttpRequest, OriginGuard) -> HttpResponse,
+    ) : HeadlessHttpTransport {
+        override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse =
+            handler(request, originGuard)
+
+        override suspend fun streamSse(
+            request: HttpRequest,
+            originGuard: OriginGuard,
+            maxBytes: Int,
+            onLine: (String) -> Boolean,
+        ): Int = handler(request, originGuard).statusCode
+    }
+
+    private class FakeFleetService(
+        private val snapshot: NativeFleetSnapshot = NativeFleetSnapshot(),
+        private val failWith: NativeFleetError? = null,
+    ) : NativeFleetService {
+        override suspend fun fetchHomeSnapshot(profile: ServerProfile, selectedHostId: String?): NativeFleetSnapshot {
+            failWith?.let { throw it }
+            return snapshot
+        }
+
+        override suspend fun setPinned(
+            profile: ServerProfile,
+            hostId: String?,
+            kind: NativeFleetPinKind,
+            id: String,
+            pinned: Boolean,
+            sessionId: String?,
+            conversationId: String?,
+        ): Boolean = pinned
+
+        override suspend fun stopSession(profile: ServerProfile, hostId: String?, sessionId: String) = Unit
+
+        override suspend fun resolvePendingApproval(
+            profile: ServerProfile,
+            item: FleetPendingApprovalItem,
+            allow: Boolean,
+        ): AttentionApprovalActionOutcome = AttentionApprovalActionOutcome.Resolved(
+            approvalId = item.approvalId ?: "ap",
+            decision = if (allow) AttentionApprovalDecision.ALLOW else AttentionApprovalDecision.DENY,
+        )
+    }
+
+    private class FakeChatService(
+        private val historyEvents: List<NativeChatEvent> = emptyList(),
+    ) : NativeChatService {
+        var sentMessagesCount: Int = 0
+        private val holdObserver = CompletableDeferred<Unit>()
+
+        override suspend fun fetchHistory(profile: ServerProfile, target: FastPathTargetSelection): List<NativeChatEvent> =
+            historyEvents
+
+        override suspend fun subscribePlannerEvents(
+            profile: ServerProfile,
+            chatId: String,
+            hostId: String?,
+            onEvent: (NativeChatEvent) -> Unit,
+        ) {
+            holdObserver.await()
+        }
+
+        override suspend fun sendPlannerMessage(
+            profile: ServerProfile,
+            chatId: String,
+            hostId: String?,
+            content: String,
+            attachmentIds: List<String>,
+            onEvent: (NativeChatEvent) -> Unit,
+        ) {
+            sentMessagesCount += 1
+        }
+
+        override suspend fun queuePlannerMessage(
+            profile: ServerProfile,
+            chatId: String,
+            hostId: String?,
+            content: String,
+            attachmentIds: List<String>,
+        ): Int = 1
+
+        override suspend fun resolvePlannerApproval(
+            profile: ServerProfile,
+            chatId: String,
+            hostId: String?,
+            approvalId: String,
+            choice: NativeChatApprovalChoice,
+            onEvent: (NativeChatEvent) -> Unit,
+        ) = Unit
+
+        override suspend fun interruptPlannerChat(profile: ServerProfile, chatId: String, hostId: String?) = Unit
+
+        override suspend fun resolveSessionPermission(
+            profile: ServerProfile,
+            sessionId: String,
+            hostId: String?,
+            requestId: String,
+            choice: NativeChatApprovalChoice,
+        ) = Unit
+
+        override suspend fun connectStructuredSession(
+            profile: ServerProfile,
+            sessionId: String,
+            hostId: String?,
+            afterSeq: Int?,
+            epoch: String?,
+            onFrame: (NativeStructuredWSFrame) -> Unit,
+            onClosed: (NativeChatError?) -> Unit,
+        ): NativeStructuredSessionSocket = object : NativeStructuredSessionSocket {
+            override suspend fun sendPrompt(text: String, attachmentIds: List<String>) {
+                sentMessagesCount += 1
+            }
+
+            override suspend fun sendInterrupt() = Unit
+            override fun close() = Unit
+        }
+
+        override suspend fun uploadAttachment(
+            profile: ServerProfile,
+            hostId: String?,
+            fileName: String,
+            mimeType: String,
+            bytes: ByteArray,
+        ): String = "att_1"
+
+        override suspend fun markRead(profile: ServerProfile, target: FastPathTargetSelection) = Unit
+    }
+}

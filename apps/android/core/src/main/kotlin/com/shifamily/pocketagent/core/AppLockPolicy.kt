@@ -832,4 +832,22 @@ object AppLockPolicy {
      * Actions (`PA-389`) are strictly refused while App Lock is active.
      */
     fun allowsEntityQuery(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Compose Fast-Path Home/Fleet browser & streaming Chat (`PA-387`) are strictly
+     * hidden and wiped from RAM whenever App Lock is active.
+     */
+    fun allowsFastPathPresentation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Fast-Path HTTP, SSE, and WebSocket network activity (`PA-387`) is strictly refused
+     * whenever App Lock is active.
+     */
+    fun allowsFastPathNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Inline Allow / Deny approval decisions from Fast-Path Home or Chat (`PA-387`) are
+     * strictly refused whenever App Lock is active (never auto-approved, zero timers).
+     */
+    fun allowsFastPathApprovalDecision(isLocked: Boolean): Boolean = !isLocked
 }
