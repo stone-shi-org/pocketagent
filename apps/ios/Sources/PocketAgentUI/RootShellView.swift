@@ -1503,6 +1503,17 @@ public struct RootShellView: View {
             } else {
                 didAttemptAutoUnlock = false
                 offlineNotesStore.handleUnlock(for: activeProfile)
+                let droppedStudyRatings = studyDeckStore.unsyncedMemoryDiscardCountOnLastLock
+                if droppedStudyRatings > 0 {
+                    studyDeckStore.acknowledgeUnsyncedMemoryDiscardNotice()
+                    toastPresenter.show(
+                        NativeToastPayload(
+                            kind: .info,
+                            message: "Cleared \(droppedStudyRatings) unsynced study rating\(droppedStudyRatings == 1 ? "" : "s") when locked (Offline Cache is off)."
+                        ),
+                        isLocked: false
+                    )
+                }
                 if scenePhase == .active {
                     consumePendingIntentIfReady()
                     consumeDeferredUnlockEventIfReady()
@@ -1738,6 +1749,9 @@ public struct RootShellView: View {
                 NetworkPathObserver.shared.isOnline
             }
             nativeTerminalStore.configureNetworkOnlineProvider {
+                NetworkPathObserver.shared.isOnline
+            }
+            studyDeckStore.configureNetworkOnlineProvider {
                 NetworkPathObserver.shared.isOnline
             }
             chromeStore.setLocked(appLock.isLocked)

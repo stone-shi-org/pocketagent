@@ -1217,7 +1217,7 @@ public struct NativeNoteReaderView: View {
                 if isOnline && !stagedAttachments.isEmpty {
                     await sharedCoordinator.flushCaptureQueue(for: profile, forceRetry: false)
                 }
-            case .unauthorized, .failed:
+            case .unauthorized, .failed, .retryableFailure:
                 HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
             }
         }

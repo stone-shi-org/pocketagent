@@ -580,6 +580,7 @@ public enum NativeQuickAppendOutcome: Equatable, Sendable {
     case savedOnline(path: String, version: String, created: Bool)
     case queuedOffline(message: String)
     case unauthorized
+    case retryableFailure(String)
     case failed(String)
 }
 
@@ -2265,8 +2266,8 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
                   let dto = try? JSONDecoder().decode(NativeCaptureResponseDTO.self, from: data),
                   dto.ok else {
                 let errEnv = try? JSONDecoder().decode(NativeAPIErrorEnvelopeDTO.self, from: data)
-                if (500...599).contains(http.statusCode) {
-                    return .failed(errEnv?.error?.message ?? "Server error (HTTP \(http.statusCode)).")
+                if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+                    return .retryableFailure(errEnv?.error?.message ?? "Server error (HTTP \(http.statusCode)).")
                 }
                 return .failed(errEnv?.error?.message ?? "Could not append quick note (HTTP \(http.statusCode)).")
             }
@@ -2274,11 +2275,11 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
         } catch let err as NativeNotesError {
             switch err {
             case .unauthorized: return .unauthorized
-            case .offline(let msg): return .failed(msg)
+            case .offline(let msg): return .retryableFailure(msg)
             default: return .failed(err.localizedDescription)
             }
         } catch {
-            return .failed(error.localizedDescription)
+            return .retryableFailure(error.localizedDescription)
         }
     }
 
@@ -2878,6 +2879,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
 
         let startGen = stateGeneration
         isAppendingQuickNote = true
+        errorMessage = nil
         defer { isAppendingQuickNote = false }
 
         // Attachments (e.g. voice memos) or offline state route cleanly through OfflineCaptureQueueStore,
@@ -2908,7 +2910,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
             }
         }
 
-        let captureID = UUID().uuidString.lowercased()
+        let captureID = "ios-\(UUID().uuidString.lowercased())"
         let outcome = await service.captureQuickBullet(
             profile: profile,
             vaultID: vault.vaultID,
@@ -2934,9 +2936,12 @@ public final class NativeNotesBrowserStore: ObservableObject {
             onUnauthorized?()
             return outcome
 
-        case .failed:
-            // Graceful fallback to OfflineCaptureQueueStore so no typed bullet is ever lost!
+        case .retryableFailure:
+            // Queue ONLY retryable failures (network errors, HTTP 5xx, HTTP 429) using the
+            // exact same `captureID` so server-side idempotency prevents duplicate appends
+            // if the initial request succeeded before the response was lost.
             let draft = CaptureDraft(
+                captureID: captureID,
                 profileID: profile.id,
                 hostID: vault.hostID,
                 vaultID: vault.vaultID,
@@ -2945,13 +2950,21 @@ public final class NativeNotesBrowserStore: ObservableObject {
                 originSerialized: profile.origin?.serialized,
                 serverLabel: profile.name
             )
-            if case .enqueued = captureQueue.enqueue(draft) {
+            switch captureQueue.enqueue(draft) {
+            case .enqueued, .deduplicated:
                 quickAppendDraft = ""
-                isOfflineMode = true
-                let msg = "Server unreachable — queued bullet to sync on reconnect."
+                let msg = "Server temporarily unreachable — queued bullet to retry safely."
                 statusBannerMessage = msg
                 return .queuedOffline(message: msg)
+            case .rejected(let reason):
+                errorMessage = reason.localizedDescription
+                return .failed(reason.localizedDescription)
             }
+
+        case .failed(let msg):
+            // Permanent 4xx rejections or security refusals are NOT queued; keep the draft
+            // intact and surface the real error to the user.
+            errorMessage = msg
             return outcome
 
         case .queuedOffline:

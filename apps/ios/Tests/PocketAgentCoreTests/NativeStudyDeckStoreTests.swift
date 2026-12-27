@@ -281,11 +281,210 @@ final class NativeStudyDeckStoreTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: offDir.path))
         XCTAssertEqual(storeOff.memoryOnlyUnsyncedUpdates.count, 1)
+        XCTAssertEqual(storeOff.queuedOfflineCount, 0, "Memory-only unsynced updates must NOT be misreported as persisted offline queue items")
 
-        // App Lock wipes memory-only unsynced updates immediately
+        // App Lock wipes memory-only unsynced updates immediately and records non-sensitive discard count
         storeOff.setLocked(true)
         XCTAssertTrue(storeOff.memoryOnlyUnsyncedUpdates.isEmpty)
         XCTAssertTrue(storeOff.cards.isEmpty)
+        XCTAssertEqual(storeOff.unsyncedMemoryDiscardCountOnLastLock, 1)
+        storeOff.acknowledgeUnsyncedMemoryDiscardNotice()
+        XCTAssertEqual(storeOff.unsyncedMemoryDiscardCountOnLastLock, 0)
+    }
+
+    // MARK: - Round 1 Rework: Memory-Only Flush, Online Recovery, and Conflict baseVersion Preservation
+
+    @MainActor
+    func testMemoryOnlyRatingsFlushWithBaseVersionConflictHandlingAndExitOfflineMode() async throws {
+        let profile = try ServerProfile(name: "Local", urlString: "https://pa.example.com", kind: .standalone)
+        let offDir = tempRoot.appendingPathComponent("mem-flush", isDirectory: true)
+        let offSuite = "com.shifamily.pocketagent.tests.memFlush.\(UUID().uuidString)"
+        let offDefaults = try XCTUnwrap(UserDefaults(suiteName: offSuite))
+        defer { offDefaults.removePersistentDomain(forName: offSuite) }
+
+        let cacheOff = OfflineNotesCache(rootDirectoryURL: offDir, defaults: offDefaults)
+        XCTAssertFalse(cacheOff.isEnabled, "Default opt-in Offline Cache must be OFF")
+        let queueOff = OfflineStudySyncQueue(rootDirectoryURL: offDir)
+
+        let card1 = StudyFlashcard(
+            vaultID: "v1",
+            vaultName: "Wiki",
+            path: "curriculum/01-attn.md",
+            title: "Attention",
+            mastery: 1,
+            due: true,
+            overdueDays: 3
+        )
+        let card2 = StudyFlashcard(
+            vaultID: "v1",
+            vaultName: "Wiki",
+            path: "curriculum/02-rope.md",
+            title: "RoPE",
+            mastery: 1,
+            due: true,
+            overdueDays: 1
+        )
+
+        let fakeService = FakeStudyDeckService()
+        fakeService.statusSnapshot = StudyLearningStatusSnapshot(
+            vaultID: "v1",
+            asOf: "2026-12-26",
+            dueForReview: [card1, card2]
+        )
+        fakeService.noteByPath = [
+            "curriculum/01-attn.md": NativeNoteDocument(vaultID: "v1", path: "curriculum/01-attn.md", content: "# Attn", version: "1111111111111111"),
+            "curriculum/02-rope.md": NativeNoteDocument(vaultID: "v1", path: "curriculum/02-rope.md", content: "# RoPE", version: "2222222222222222"),
+        ]
+        fakeService.syncOutcomes = [
+            // 1. Rating Card 1 fails transiently -> held in memory only with baseVersion 1111...
+            .connectivityFailure("Temporary Wi-Fi drop"),
+            // 2. Rating Card 2 while online -> succeeds and exits offline mode!
+            .succeeded(newVersion: "2222222222222223", mastery: 2, lastReviewed: "2026-12-26", nextReview: "2026-12-29"),
+            // 3. Auto-flush of Card 1 hits 409 version_conflict against serverVersion 1111...99
+            .versionConflict(serverVersion: "1111111111111199", actorLabel: "web", message: "Edited on web"),
+            // 4. User confirms "Apply My Rating" -> network drops again! Must NOT drop rating and MUST retain serverVersion 1111...99
+            .connectivityFailure("Dropped during confirm"),
+            // 5. Explicit Retry Sync / flushPendingUpdates -> succeeds using confirmed baseVersion 1111...99
+            .succeeded(newVersion: "1111111111111200", mastery: 2, lastReviewed: "2026-12-26", nextReview: "2026-12-29"),
+        ]
+
+        let store = NativeStudyDeckStore(service: fakeService, offlineCache: cacheOff, studyQueue: queueOff)
+        await store.loadDeck(profile: profile, vaultID: "v1", vaultName: "Wiki", isOnline: true, asOfDate: "2026-12-26")
+
+        // Step 1: Card 1 fails transiently -> stays strictly in RAM (zero disk files), queuedOfflineCount stays 0
+        let r1 = await store.rateCurrentCard(.good, profile: profile, asOfDate: "2026-12-26")
+        if case .queuedOffline(_, let persisted) = r1 {
+            XCTAssertFalse(persisted)
+        } else {
+            XCTFail("Expected .queuedOffline(persisted: false), got \(r1)")
+        }
+        XCTAssertTrue(store.isOfflineMode)
+        XCTAssertEqual(store.queuedOfflineCount, 0)
+        XCTAssertEqual(store.unsyncedMemoryCount, 1)
+        XCTAssertEqual(store.memoryOnlyUnsyncedUpdates.first?.baseVersion, "1111111111111111")
+        XCTAssertTrue(store.statusBanner?.contains("not saved to disk") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: offDir.path))
+
+        // Step 2 & 3: Rating Card 2 succeeds online -> exits offline mode, auto-flushes Card 1, surfaces 409 conflict
+        let r2 = await store.rateCurrentCard(.good, profile: profile, asOfDate: "2026-12-26")
+        if case .syncedOnline = r2 {
+            // Expected
+        } else {
+            XCTFail("Expected .syncedOnline on Card 2 after transient blip, got \(r2)")
+        }
+        XCTAssertFalse(store.isOfflineMode, "Successful sync must exit offline mode without requiring full reload")
+        XCTAssertEqual(store.syncedOnlineCount, 1)
+        XCTAssertEqual(store.currentIndex, 2)
+        let flushedConflict = try XCTUnwrap(store.pendingConflict)
+        XCTAssertEqual(flushedConflict.card.path, "curriculum/01-attn.md")
+        XCTAssertEqual(flushedConflict.serverVersion, "1111111111111199")
+        XCTAssertNotNil(flushedConflict.memoryUpdateID)
+        XCTAssertFalse(flushedConflict.advanceDeckOnResolve)
+        XCTAssertEqual(fakeService.sentUpdates[2].baseVersion, "1111111111111111")
+
+        // Step 4: User clicks "Apply My Rating" and hits network failure -> rating MUST NOT be dropped, baseVersion updated to 1111...99
+        let retryDrop = await store.resolveConflictApplyMine(profile: profile)
+        if case .queuedOffline(_, let persisted) = retryDrop {
+            XCTAssertFalse(persisted)
+        } else {
+            XCTFail("Expected .queuedOffline(persisted: false) when Apply My Rating fails offline with cache OFF, got \(retryDrop)")
+        }
+        XCTAssertNil(store.pendingConflict)
+        XCTAssertTrue(store.isOfflineMode)
+        XCTAssertEqual(store.queuedOfflineCount, 0)
+        XCTAssertEqual(store.unsyncedMemoryCount, 1, "Confirmed rating must NOT be dropped on network failure")
+        XCTAssertEqual(
+            store.memoryOnlyUnsyncedUpdates.first?.baseVersion,
+            "1111111111111199",
+            "Retained memory update must preserve confirmed conflict.serverVersion as baseVersion"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: offDir.path), "Zero disk writes allowed while Offline Cache is OFF")
+
+        // Step 5: Reconnect / Retry Sync flushes the confirmed rating with baseVersion 1111...99 and exits offline mode
+        let flushReport = await store.flushPendingUpdates(profile: profile)
+        XCTAssertEqual(flushReport.succeeded, 1)
+        XCTAssertEqual(flushReport.remainingMemoryUnsynced, 0)
+        XCTAssertTrue(store.memoryOnlyUnsyncedUpdates.isEmpty)
+        XCTAssertFalse(store.isOfflineMode)
+        XCTAssertEqual(store.syncedOnlineCount, 2)
+        XCTAssertEqual(fakeService.sentUpdates.last?.baseVersion, "1111111111111199")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: offDir.path))
+    }
+
+    @MainActor
+    func testPersistedConflictApplyMinePreservesConfirmedServerVersionAsBaseVersion() async throws {
+        let profile = try ServerProfile(name: "Local", urlString: "https://pa.example.com", kind: .standalone)
+        let serverID = profile.id.uuidString.lowercased()
+        let onDir = tempRoot.appendingPathComponent("persisted-conflict", isDirectory: true)
+        let cache = OfflineNotesCache(rootDirectoryURL: onDir, defaults: defaults)
+        cache.setEnabled(true)
+        let queue = OfflineStudySyncQueue(rootDirectoryURL: onDir)
+
+        let card = StudyFlashcard(
+            vaultID: "v1",
+            vaultName: "Wiki",
+            path: "curriculum/01-kv.md",
+            title: "KV Cache",
+            mastery: 1,
+            due: true
+        )
+        let fakeService = FakeStudyDeckService()
+        fakeService.statusSnapshot = StudyLearningStatusSnapshot(vaultID: "v1", asOf: "2026-12-26", dueForReview: [card])
+        fakeService.noteByPath = [
+            "curriculum/01-kv.md": NativeNoteDocument(vaultID: "v1", path: "curriculum/01-kv.md", content: "# KV", version: "1111111111111111"),
+        ]
+        fakeService.syncOutcomes = [
+            // 1. First rating hits 409 with serverVersion 2222...
+            .versionConflict(serverVersion: "2222222222222222", actorLabel: "desktop", message: "Changed on desktop"),
+            // 2. First Apply My Rating hits a second 409 with newer serverVersion 3333...
+            .versionConflict(serverVersion: "3333333333333333", actorLabel: "agent", message: "Changed again"),
+            // 3. Second Apply My Rating drops offline -> queued on disk MUST persist baseVersion 3333..., NOT nil!
+            .connectivityFailure("Offline"),
+            // 4. Subsequent flush sees even newer version on server -> gets 409 instead of silently overwriting!
+            .versionConflict(serverVersion: "4444444444444444", actorLabel: "desktop", message: "Newer edit"),
+        ]
+
+        let store = NativeStudyDeckStore(service: fakeService, offlineCache: cache, studyQueue: queue)
+        await store.loadDeck(profile: profile, vaultID: "v1", vaultName: "Wiki", isOnline: true, asOfDate: "2026-12-26")
+
+        // Hit first 409 -> item parked in `.conflict` with conflictServerVersion = 2222...
+        let firstOutcome = await store.rateCurrentCard(.good, profile: profile, asOfDate: "2026-12-26")
+        if case .conflict = firstOutcome {} else { XCTFail("Expected .conflict, got \(firstOutcome)") }
+        let parked1 = try XCTUnwrap(queue.allItems(forServerID: serverID).first)
+        XCTAssertEqual(parked1.status, .conflict)
+        XCTAssertEqual(parked1.conflictServerVersion, "2222222222222222")
+
+        // First Apply My Rating hits newer 409 -> parked item updates conflictServerVersion = 3333...
+        let secondOutcome = await store.resolveConflictApplyMine(profile: profile)
+        if case .conflict(let newerConflict) = secondOutcome {
+            XCTAssertEqual(newerConflict.serverVersion, "3333333333333333")
+        } else {
+            XCTFail("Expected second .conflict, got \(secondOutcome)")
+        }
+        let parked2 = try XCTUnwrap(queue.allItems(forServerID: serverID).first)
+        XCTAssertEqual(parked2.status, .conflict)
+        XCTAssertEqual(parked2.conflictServerVersion, "3333333333333333")
+
+        // Second Apply My Rating hits network error -> queued item MUST have baseVersion == 3333... (never nil!)
+        let offlineOutcome = await store.resolveConflictApplyMine(profile: profile)
+        if case .queuedOffline(_, let persisted) = offlineOutcome {
+            XCTAssertTrue(persisted)
+        } else {
+            XCTFail("Expected .queuedOffline(persisted: true), got \(offlineOutcome)")
+        }
+        let queuedForRetry = try XCTUnwrap(queue.allItems(forServerID: serverID).first)
+        XCTAssertEqual(queuedForRetry.status, .pending)
+        XCTAssertEqual(
+            queuedForRetry.baseVersion,
+            "3333333333333333",
+            "Queued Apply My Rating must persist conflict.serverVersion as baseVersion so retry cannot silently overwrite newer edits"
+        )
+
+        // When flush runs later, it sends baseVersion == 3333... so server can reject a newer 4444... edit with 409
+        let flushReport = await store.flushPendingUpdates(profile: profile)
+        XCTAssertEqual(flushReport.conflicts, 1)
+        XCTAssertEqual(fakeService.sentUpdates.last?.baseVersion, "3333333333333333")
+        XCTAssertEqual(store.pendingConflict?.serverVersion, "4444444444444444")
     }
 
     // MARK: - App Lock / Logout / Switch Immediate Wipe

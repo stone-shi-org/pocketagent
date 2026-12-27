@@ -411,6 +411,120 @@ final class NativeNotesClientTests: XCTestCase {
         XCTAssertEqual(offlineStore.treeNodes.first?.name, "notes")
     }
 
+    // MARK: - Round 1 Rework: Quick Append Idempotent captureID Reuse & Permanent 4xx Handling
+
+    @MainActor
+    func testQuickAppendReusesCaptureIDOnRetryableFailuresAndDoesNotQueuePermanent4xx() async throws {
+        let profile = try ServerProfile(name: "Local", urlString: "https://pa.example.com", kind: .standalone)
+        let cache = OfflineNotesCache(rootDirectoryURL: tempRoot.appendingPathComponent("cache", isDirectory: true), defaults: defaults)
+        let paths = AppGroupPaths(rootURL: tempRoot.appendingPathComponent("queue", isDirectory: true))
+        let captureQueue = OfflineCaptureQueueStore(paths: paths)
+
+        // 1. Test real `NativeNotesClient.captureQuickBullet` HTTP status classification + exact captureID forwarding
+        let mockTransport = MockQuickAppendTransport()
+        let realClient = NativeNotesClient(
+            transport: mockTransport,
+            cookieProvider: StaticTestCookieProvider(cookie: "pocketagent_sid=test-cookie")
+        )
+        let store = NativeNotesBrowserStore(service: realClient, offlineCache: cache)
+
+        // Seed vault tree response + open vault
+        mockTransport.enqueueJSON(
+            status: 200,
+            body: #"{"vault":{"id":"v1","name":"Wiki"},"entries":[{"path":"guide.md","name":"guide.md","isDir":false}]}"#
+        )
+        mockTransport.enqueueJSON(status: 200, body: #"{"notes":[]}"#)
+        await store.openVault(profile: profile, vaultID: "v1", vaultName: "Wiki", hostID: nil)
+        XCTAssertEqual(store.activeVault?.vaultID, "v1")
+
+        // 1a. Permanent 400 rejection -> MUST NOT enqueue, MUST keep draft intact, MUST show real error (not "Server unreachable")
+        mockTransport.enqueueJSON(
+            status: 400,
+            body: #"{"error":{"code":"read_only","message":"Vault is read-only"}}"#
+        )
+        store.quickAppendDraft = "Should stay in draft on 400"
+        let res400 = await store.appendQuickNote(
+            text: store.quickAppendDraft,
+            profile: profile,
+            captureQueue: captureQueue,
+            isOnline: true
+        )
+        XCTAssertEqual(res400, .failed("Vault is read-only"))
+        XCTAssertEqual(store.errorMessage, "Vault is read-only")
+        XCTAssertEqual(store.quickAppendDraft, "Should stay in draft on 400", "Permanent 4xx must preserve typed draft")
+        XCTAssertFalse(store.isOfflineMode, "Permanent 4xx must NOT switch browser to offline mode")
+        XCTAssertTrue(captureQueue.allItems().isEmpty, "Permanent 4xx must NOT be queued offline")
+
+        // 1b. Permanent 422 rejection -> MUST NOT enqueue
+        mockTransport.enqueueJSON(
+            status: 422,
+            body: #"{"error":{"code":"invalid_payload","message":"Daily note format invalid"}}"#
+        )
+        let res422 = await store.appendQuickNote(
+            text: "Bad payload",
+            profile: profile,
+            captureQueue: captureQueue,
+            isOnline: true
+        )
+        XCTAssertEqual(res422, .failed("Daily note format invalid"))
+        XCTAssertTrue(captureQueue.allItems().isEmpty)
+
+        // 1c. Retryable HTTP 429 -> MUST enqueue with the EXACT SAME captureID sent in the HTTP request
+        mockTransport.enqueueJSON(
+            status: 429,
+            body: #"{"error":{"code":"rate_limited","message":"Slow down"}}"#
+        )
+        store.quickAppendDraft = "Rate limited bullet"
+        let res429 = await store.appendQuickNote(
+            text: store.quickAppendDraft,
+            profile: profile,
+            captureQueue: captureQueue,
+            isOnline: true
+        )
+        if case .queuedOffline = res429 {} else { XCTFail("Expected .queuedOffline on 429, got \(res429)") }
+        let sent429CaptureID = try XCTUnwrap(mockTransport.lastCaptureIDFromBody())
+        let queued429 = try XCTUnwrap(captureQueue.allItems().last)
+        XCTAssertEqual(
+            queued429.captureID,
+            sent429CaptureID,
+            "Queued fallback draft on 429 must reuse the exact captureID sent to the server"
+        )
+        XCTAssertEqual(store.quickAppendDraft, "")
+
+        // 1d. Retryable HTTP 503 -> MUST enqueue with the EXACT SAME captureID
+        mockTransport.enqueueJSON(
+            status: 503,
+            body: #"{"error":{"code":"unavailable","message":"Backend restarting"}}"#
+        )
+        let res503 = await store.appendQuickNote(
+            text: "503 bullet",
+            profile: profile,
+            captureQueue: captureQueue,
+            isOnline: true
+        )
+        if case .queuedOffline = res503 {} else { XCTFail("Expected .queuedOffline on 503, got \(res503)") }
+        let sent503CaptureID = try XCTUnwrap(mockTransport.lastCaptureIDFromBody())
+        let queued503 = try XCTUnwrap(captureQueue.allItems().first(where: { $0.text.contains("503 bullet") }))
+        XCTAssertEqual(queued503.captureID, sent503CaptureID)
+
+        // 1e. Retryable network error (response lost after server append) -> MUST enqueue with exact same captureID
+        mockTransport.enqueueError(URLError(.networkConnectionLost))
+        let resNet = await store.appendQuickNote(
+            text: "Lost response bullet",
+            profile: profile,
+            captureQueue: captureQueue,
+            isOnline: true
+        )
+        if case .queuedOffline = resNet {} else { XCTFail("Expected .queuedOffline on network error, got \(resNet)") }
+        let sentNetCaptureID = try XCTUnwrap(mockTransport.lastCaptureIDFromBody())
+        let queuedNet = try XCTUnwrap(captureQueue.allItems().first(where: { $0.text.contains("Lost response bullet") }))
+        XCTAssertEqual(
+            queuedNet.captureID,
+            sentNetCaptureID,
+            "Lost-response fallback draft must reuse the exact captureID so server replay deduplicates"
+        )
+    }
+
     // MARK: - App Lock, Logout, Server Switch & Delete Immediate Memory Wipe
 
     @MainActor
@@ -541,6 +655,7 @@ private final class FakeNativeNotesService: NativeNotesService, @unchecked Senda
     var captureOutcome: NativeQuickAppendOutcome = .savedOnline(path: "daily/today.md", version: "11111111", created: false)
     var lastToggleBaseVersion: String?
     var capturedTexts: [String] = []
+    var capturedIDs: [String] = []
 
     func fetchVaults(profile: ServerProfile, hostID: String?) async throws -> [NativeNoteVault] {
         [treeSnapshot.vault]
@@ -574,10 +689,68 @@ private final class FakeNativeNotesService: NativeNotesService, @unchecked Senda
         hostID: String?
     ) async -> NativeQuickAppendOutcome {
         capturedTexts.append(text)
+        capturedIDs.append(captureID)
         return captureOutcome
     }
 
     func searchNotes(profile: ServerProfile, vaultID: String, query: String, hostID: String?) async throws -> [NativeNoteSearchResult] {
         []
+    }
+}
+
+private struct StaticTestCookieProvider: SessionCookieProvider, Sendable {
+    let cookie: String
+    func cookieHeader(for url: URL) async -> String? { cookie }
+}
+
+private final class MockQuickAppendTransport: HeadlessHTTPTransport, @unchecked Sendable {
+    enum StubResponse {
+        case http(status: Int, data: Data)
+        case error(Error)
+    }
+
+    private var queue: [StubResponse] = []
+    var recordedRequests: [URLRequest] = []
+
+    func enqueueJSON(status: Int, body: String) {
+        queue.append(.http(status: status, data: Data(body.utf8)))
+    }
+
+    func enqueueError(_ error: Error) {
+        queue.append(.error(error))
+    }
+
+    func lastCaptureIDFromBody() -> String? {
+        guard let body = recordedRequests.last?.httpBody,
+              let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            return nil
+        }
+        return json["captureId"] as? String
+    }
+
+    func data(for request: URLRequest, originGuard: OriginGuard) async throws -> (Data, HTTPURLResponse) {
+        recordedRequests.append(request)
+        guard !queue.isEmpty else {
+            throw URLError(.badServerResponse)
+        }
+        let next = queue.removeFirst()
+        switch next {
+        case .http(let status, let data):
+            let url = request.url ?? URL(string: "https://pa.example.com")!
+            let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (data, http)
+        case .error(let err):
+            throw err
+        }
+    }
+
+    func streamSSE(
+        for request: URLRequest,
+        originGuard: OriginGuard,
+        maxBytes: Int,
+        onLine: @Sendable (String) -> Bool
+    ) async throws -> HTTPURLResponse {
+        let url = request.url ?? URL(string: "https://pa.example.com")!
+        return HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
     }
 }

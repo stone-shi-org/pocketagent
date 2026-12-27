@@ -12,6 +12,7 @@ import SwiftUI
 /// explicit user confirmation on HTTP `409 version_conflict`.
 public struct NativeFlashcardStudyView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject public var deckStore: NativeStudyDeckStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var networkObserver = NetworkPathObserver.shared
@@ -29,6 +30,8 @@ public struct NativeFlashcardStudyView: View {
     @State private var crossedSwipeThreshold: Bool = false
     @State private var flipDegrees: Double = 0
     @State private var displayedCardIndex: Int = 0
+    @State private var showingUnsyncedCloseAlert: Bool = false
+    @State private var pendingPostDismissAction: (() -> Void)? = nil
 
     private let swipeCommitThreshold: CGFloat = 110
 
@@ -67,12 +70,27 @@ public struct NativeFlashcardStudyView: View {
                     if let conflict = deckStore.pendingConflict {
                         conflictResolutionBanner(conflict)
                     } else if let err = deckStore.errorMessage {
-                        statusPillBanner(message: err, tint: PocketTheme.danger, icon: "exclamationmark.circle.fill")
+                        statusPillBanner(
+                            message: err,
+                            tint: PocketTheme.danger,
+                            icon: "exclamationmark.circle.fill",
+                            showRetrySync: deckStore.hasPendingRetryableUpdates
+                        )
                     } else if let banner = deckStore.statusBanner {
                         statusPillBanner(
                             message: banner,
-                            tint: deckStore.isOfflineMode ? PocketTheme.warn : PocketTheme.accent,
-                            icon: deckStore.isOfflineMode ? "wifi.slash" : "checkmark.circle.fill"
+                            tint: (deckStore.isOfflineMode || deckStore.hasUnsyncedMemoryUpdates) ? PocketTheme.warn : PocketTheme.accent,
+                            icon: deckStore.hasUnsyncedMemoryUpdates
+                                ? "exclamationmark.icloud"
+                                : (deckStore.isOfflineMode ? "wifi.slash" : "checkmark.circle.fill"),
+                            showRetrySync: deckStore.hasPendingRetryableUpdates
+                        )
+                    } else if deckStore.hasUnsyncedMemoryUpdates {
+                        statusPillBanner(
+                            message: "\(deckStore.unsyncedMemoryCount) unsynced rating\(deckStore.unsyncedMemoryCount == 1 ? "" : "s") held in memory only (not saved to disk).",
+                            tint: PocketTheme.warn,
+                            icon: "exclamationmark.icloud",
+                            showRetrySync: true
                         )
                     }
 
@@ -93,7 +111,11 @@ public struct NativeFlashcardStudyView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if deckStore.isOfflineMode {
+                    if deckStore.hasUnsyncedMemoryUpdates {
+                        Label("\(deckStore.unsyncedMemoryCount) unsynced", systemImage: "exclamationmark.icloud")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.warn)
+                    } else if deckStore.isOfflineMode {
                         Label("Offline", systemImage: "wifi.slash")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(PocketTheme.warn)
@@ -105,14 +127,57 @@ public struct NativeFlashcardStudyView: View {
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", action: onDismiss)
-                        .fontWeight(.semibold)
-                        .accessibilityIdentifier("flashcards.doneButton")
+                    Button("Done") {
+                        requestDismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("flashcards.doneButton")
                 }
             }
         }
         .preferredColorScheme(.light)
+        .interactiveDismissDisabled(deckStore.hasUnsyncedMemoryUpdates && !appLock.isLocked)
         .accessibilityIdentifier("flashcards.view")
+        .alert("Unsynced Ratings Will Be Lost", isPresented: $showingUnsyncedCloseAlert) {
+            Button("Retry Sync") {
+                Task { @MainActor in
+                    let report = await deckStore.flushPendingUpdates(profile: profile)
+                    if report.remainingMemoryUnsynced == 0 && deckStore.pendingConflict == nil && !appLock.isLocked {
+                        let followUp = pendingPostDismissAction
+                        pendingPostDismissAction = nil
+                        // Let UIKit finish dismissing the alert before dismissing the parent sheet.
+                        try? await Task.sleep(nanoseconds: 180_000_000)
+                        guard !appLock.isLocked else { return }
+                        followUp?()
+                        onDismiss()
+                        dismiss()
+                    }
+                }
+            }
+            .disabled(deckStore.isFlushingPendingUpdates)
+
+            Button("Discard & Close", role: .destructive) {
+                let followUp = pendingPostDismissAction
+                pendingPostDismissAction = nil
+                Task { @MainActor in
+                    // Let UIKit finish dismissing the alert before dismissing the parent sheet.
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    followUp?()
+                    onDismiss()
+                    dismiss()
+                }
+            }
+
+            Button("Cancel", role: .cancel) {
+                pendingPostDismissAction = nil
+            }
+        } message: {
+            let count = deckStore.unsyncedMemoryCount
+            let noun = count == 1 ? "rating exists" : "ratings exist"
+            Text(
+                "Offline caching is disabled, so \(count) unsynced \(noun) only in memory and will be lost if you close now. Retry Sync while online, or enable \"Cache Recent Notes Offline\" in Settings."
+            )
+        }
         .task(id: "\(profile?.id.uuidString ?? "none"):\(vaultID ?? "all"):\(focusPath ?? "")") {
             guard !appLock.isLocked else { return }
             await deckStore.loadDeck(
@@ -130,6 +195,12 @@ public struct NativeFlashcardStudyView: View {
                 flipDegrees = 0
                 dragOffset = .zero
                 crossedSwipeThreshold = false
+            }
+        }
+        .onChange(of: networkObserver.isOnline) { _, isOnline in
+            guard !appLock.isLocked else { return }
+            Task {
+                await deckStore.handleNetworkAvailabilityChanged(isOnline: isOnline, profile: profile)
             }
         }
         .onChange(of: deckStore.currentIndex) { _, newIndex in
@@ -413,8 +484,9 @@ public struct NativeFlashcardStudyView: View {
                 if let onOpenNoteInReader {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                        onOpenNoteInReader(card.vaultID, card.vaultName, card.hostID, card.path)
-                        onDismiss()
+                        requestDismiss {
+                            onOpenNoteInReader(card.vaultID, card.vaultName, card.hostID, card.path)
+                        }
                     } label: {
                         Label("Read Note", systemImage: "doc.text")
                             .font(.caption2.weight(.semibold))
@@ -426,8 +498,9 @@ public struct NativeFlashcardStudyView: View {
                 if let onOpenInWebView {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                        onOpenInWebView(card.fullWebHashRoute)
-                        onDismiss()
+                        requestDismiss {
+                            onOpenInWebView(card.fullWebHashRoute)
+                        }
                     } label: {
                         Label("Full Editor", systemImage: "pencil.and.scribble")
                             .font(.caption2.weight(.semibold))
@@ -574,7 +647,12 @@ public struct NativeFlashcardStudyView: View {
         .accessibilityIdentifier("flashcards.conflictBanner")
     }
 
-    private func statusPillBanner(message: String, tint: Color, icon: String) -> some View {
+    private func statusPillBanner(
+        message: String,
+        tint: Color,
+        icon: String,
+        showRetrySync: Bool = false
+    ) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.caption)
@@ -582,13 +660,42 @@ public struct NativeFlashcardStudyView: View {
             Text(message)
                 .font(.caption)
                 .foregroundStyle(PocketTheme.text)
-                .lineLimit(2)
-            Spacer()
+                .lineLimit(3)
+            Spacer(minLength: 4)
+            if showRetrySync && !appLock.isLocked {
+                Button {
+                    Task {
+                        _ = await deckStore.flushPendingUpdates(profile: profile)
+                    }
+                } label: {
+                    if deckStore.isFlushingPendingUpdates {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text("Retry Sync")
+                            .font(.caption2.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(tint)
+                .disabled(deckStore.isFlushingPendingUpdates)
+                .accessibilityIdentifier("flashcards.retrySyncButton")
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(tint.opacity(0.10))
         .accessibilityIdentifier("flashcards.statusBanner")
+    }
+
+    private func requestDismiss(then followUp: (() -> Void)? = nil) {
+        if deckStore.hasUnsyncedMemoryUpdates && !appLock.isLocked {
+            pendingPostDismissAction = followUp
+            showingUnsyncedCloseAlert = true
+            return
+        }
+        followUp?()
+        onDismiss()
     }
 
     // MARK: - Actions & Animations
@@ -634,7 +741,7 @@ public struct NativeFlashcardStudyView: View {
         case .good, .easy: HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
         }
         Task {
-            _ = await deckStore.rateCurrentCard(rating, profile: profile)
+            _ = await deckStore.rateCurrentCard(rating, profile: profile, isOnline: networkObserver.isOnline)
         }
     }
 
@@ -691,10 +798,31 @@ public struct NativeFlashcardStudyView: View {
                 Text("Study Session Complete")
                     .font(.title2.weight(.bold))
                     .foregroundStyle(PocketTheme.text)
-                Text("Reviewed \(deckStore.reviewedCount) card\(deckStore.reviewedCount == 1 ? "" : "s") · \(deckStore.syncedOnlineCount) synced online, \(deckStore.queuedOfflineCount) queued offline")
+                Text(sessionCompletionSummaryText)
                     .font(.subheadline)
-                    .foregroundStyle(PocketTheme.textDim)
+                    .foregroundStyle(deckStore.hasUnsyncedMemoryUpdates ? PocketTheme.warn : PocketTheme.textDim)
                     .multilineTextAlignment(.center)
+            }
+
+            if deckStore.hasPendingRetryableUpdates && !appLock.isLocked {
+                Button {
+                    Task {
+                        _ = await deckStore.flushPendingUpdates(profile: profile)
+                    }
+                } label: {
+                    if deckStore.isFlushingPendingUpdates {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Syncing…")
+                        }
+                    } else {
+                        Label("Retry Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PocketTheme.warn)
+                .disabled(deckStore.isFlushingPendingUpdates)
+                .accessibilityIdentifier("flashcards.complete.retrySyncButton")
             }
 
             HStack(spacing: 10) {
@@ -727,14 +855,28 @@ public struct NativeFlashcardStudyView: View {
                 .tint(PocketTheme.accent)
                 .accessibilityIdentifier("flashcards.studyAgainButton")
 
-                Button("Done", action: onDismiss)
-                    .buttonStyle(.borderedProminent)
-                    .tint(PocketTheme.accent)
+                Button("Done") {
+                    requestDismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PocketTheme.accent)
             }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("flashcards.completeState")
+    }
+
+    private var sessionCompletionSummaryText: String {
+        let base = "Reviewed \(deckStore.reviewedCount) card\(deckStore.reviewedCount == 1 ? "" : "s") · \(deckStore.syncedOnlineCount) synced online"
+        if deckStore.hasUnsyncedMemoryUpdates {
+            let n = deckStore.unsyncedMemoryCount
+            return "\(base) · \(n) unsynced in memory (not saved to disk)"
+        }
+        if deckStore.queuedOfflineCount > 0 {
+            return "\(base), \(deckStore.queuedOfflineCount) queued on disk"
+        }
+        return base
     }
 
     private var lockedPlaceholder: some View {

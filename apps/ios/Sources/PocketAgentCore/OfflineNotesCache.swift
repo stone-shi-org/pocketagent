@@ -1549,16 +1549,51 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         return item
     }
 
-    /// Explicitly resolves a `409 version_conflict` by clearing `baseVersion` (or
-    /// adopting the reported `conflictServerVersion`) so the user's chosen mastery
-    /// applies on the next flush — strictly requires explicit user confirmation.
+    /// Parks an existing queued mastery update into `.conflict` with the server's reported
+    /// latest version so background flushes do not touch it until the user explicitly confirms,
+    /// and so `resolveConflictApplyMine` always has the exact confirmed `conflictServerVersion`.
     @discardableResult
-    public func resolveConflictApplyMine(id: UUID, now: Date = Date()) -> QueuedMasteryUpdate? {
+    public func parkConflict(
+        id: UUID,
+        serverVersion: String?,
+        actorLabel: String?,
+        message: String,
+        now: Date = Date()
+    ) -> QueuedMasteryUpdate? {
         lock.lock()
         defer { lock.unlock() }
         var envelope = loadEnvelopeLocked()
         guard let idx = envelope.items.firstIndex(where: { $0.id == id }) else { return nil }
-        envelope.items[idx].baseVersion = envelope.items[idx].conflictServerVersion
+        let trimmedVersion = serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        envelope.items[idx].status = .conflict
+        envelope.items[idx].conflictServerVersion = (trimmedVersion?.isEmpty == false) ? trimmedVersion : nil
+        envelope.items[idx].conflictActorLabel = actorLabel
+        envelope.items[idx].lastError = String(message.prefix(240))
+        envelope.items[idx].updatedAt = now
+        let updated = envelope.items[idx]
+        try? saveEnvelopeLocked(envelope)
+        return updated
+    }
+
+    /// Explicitly resolves a `409 version_conflict` by adopting `confirmedServerVersion`
+    /// (or the persisted `conflictServerVersion`) as `baseVersion` so the user's chosen
+    /// mastery applies against the version they confirmed without silently overwriting
+    /// any newer server edit — strictly requires explicit user confirmation.
+    @discardableResult
+    public func resolveConflictApplyMine(
+        id: UUID,
+        confirmedServerVersion: String? = nil,
+        now: Date = Date()
+    ) -> QueuedMasteryUpdate? {
+        lock.lock()
+        defer { lock.unlock() }
+        var envelope = loadEnvelopeLocked()
+        guard let idx = envelope.items.firstIndex(where: { $0.id == id }) else { return nil }
+        let trimmedConfirmed = confirmedServerVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBaseVersion = (trimmedConfirmed?.isEmpty == false)
+            ? trimmedConfirmed
+            : envelope.items[idx].conflictServerVersion
+        envelope.items[idx].baseVersion = targetBaseVersion
         envelope.items[idx].revision += 1
         envelope.items[idx].status = .pending
         envelope.items[idx].attemptCount = 0

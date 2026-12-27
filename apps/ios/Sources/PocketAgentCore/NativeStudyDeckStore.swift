@@ -347,6 +347,13 @@ public struct StudyDeckConflictState: Identifiable, Equatable, Sendable {
     public let actorLabel: String?
     public let message: String
     public let queuedUpdateID: UUID?
+    /// Non-nil when the conflict originated from flushing an in-memory unsynced update
+    /// (when opt-in Offline Cache is disabled).
+    public let memoryUpdateID: UUID?
+    /// `true` when the conflict occurred while rating the active card (deck has not
+    /// advanced yet); `false` when it occurred during a background/manual flush of an
+    /// already-advanced rating.
+    public let advanceDeckOnResolve: Bool
 
     public init(
         id: UUID = UUID(),
@@ -356,7 +363,9 @@ public struct StudyDeckConflictState: Identifiable, Equatable, Sendable {
         serverVersion: String?,
         actorLabel: String?,
         message: String,
-        queuedUpdateID: UUID? = nil
+        queuedUpdateID: UUID? = nil,
+        memoryUpdateID: UUID? = nil,
+        advanceDeckOnResolve: Bool = true
     ) {
         self.id = id
         self.card = card
@@ -366,6 +375,43 @@ public struct StudyDeckConflictState: Identifiable, Equatable, Sendable {
         self.actorLabel = actorLabel
         self.message = message
         self.queuedUpdateID = queuedUpdateID
+        self.memoryUpdateID = memoryUpdateID
+        self.advanceDeckOnResolve = advanceDeckOnResolve
+    }
+}
+
+/// Result summary returned by `NativeStudyDeckStore.flushPendingUpdates(profile:)`.
+public struct StudyMemoryFlushReport: Equatable, Sendable {
+    public let attempted: Int
+    public let succeeded: Int
+    public let conflicts: Int
+    public let retryableFailures: Int
+    public let permanentFailures: Int
+    public let pausedForAuth: Bool
+    public let pausedForOffline: Bool
+    public let remainingMemoryUnsynced: Int
+    public let remainingPersistedQueued: Int
+
+    public init(
+        attempted: Int = 0,
+        succeeded: Int = 0,
+        conflicts: Int = 0,
+        retryableFailures: Int = 0,
+        permanentFailures: Int = 0,
+        pausedForAuth: Bool = false,
+        pausedForOffline: Bool = false,
+        remainingMemoryUnsynced: Int = 0,
+        remainingPersistedQueued: Int = 0
+    ) {
+        self.attempted = attempted
+        self.succeeded = succeeded
+        self.conflicts = conflicts
+        self.retryableFailures = retryableFailures
+        self.permanentFailures = permanentFailures
+        self.pausedForAuth = pausedForAuth
+        self.pausedForOffline = pausedForOffline
+        self.remainingMemoryUnsynced = remainingMemoryUnsynced
+        self.remainingPersistedQueued = remainingPersistedQueued
     }
 }
 
@@ -654,6 +700,7 @@ public final class NativeStudyDeckStore: ObservableObject {
 
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var isSubmittingRating: Bool = false
+    @Published public private(set) var isFlushingPendingUpdates: Bool = false
     @Published public private(set) var isOfflineMode: Bool = false
     @Published public private(set) var pendingConflict: StudyDeckConflictState?
     @Published public private(set) var statusBanner: String?
@@ -663,6 +710,9 @@ public final class NativeStudyDeckStore: ObservableObject {
     /// Memory-only pending retries used strictly when `offlineCache.isEnabled == false`
     /// and a transient network drop happens mid-study (wiped immediately on lock/logout/dismiss).
     @Published public private(set) var memoryOnlyUnsyncedUpdates: [QueuedMasteryUpdate] = []
+    /// Non-sensitive count of memory-only unsynced ratings cleared when App Lock engaged
+    /// while opt-in Offline Cache was OFF, surfaced to the user only after unlock.
+    @Published public private(set) var unsyncedMemoryDiscardCountOnLastLock: Int = 0
 
     public var onUnauthorized: (@MainActor () -> Void)?
 
@@ -670,6 +720,8 @@ public final class NativeStudyDeckStore: ObservableObject {
     private let offlineCache: OfflineNotesCache
     private let studyQueue: OfflineStudySyncQueue
     private var stateGeneration: UInt64 = 0
+    private var networkOnlineProvider: (() -> Bool)?
+    private var lastKnownOnline: Bool = true
 
     public init(
         service: NativeStudyDeckService,
@@ -679,6 +731,26 @@ public final class NativeStudyDeckStore: ObservableObject {
         self.service = service
         self.offlineCache = offlineCache
         self.studyQueue = studyQueue
+    }
+
+    public func configureNetworkOnlineProvider(_ provider: @escaping () -> Bool) {
+        self.networkOnlineProvider = provider
+    }
+
+    public var unsyncedMemoryCount: Int {
+        memoryOnlyUnsyncedUpdates.count
+    }
+
+    public var hasUnsyncedMemoryUpdates: Bool {
+        !memoryOnlyUnsyncedUpdates.isEmpty
+    }
+
+    public var hasPendingRetryableUpdates: Bool {
+        !memoryOnlyUnsyncedUpdates.isEmpty || (offlineCache.isEnabled && queuedOfflineCount > 0)
+    }
+
+    public var isOfflineCacheEnabled: Bool {
+        offlineCache.isEnabled
     }
 
     public var currentCard: StudyFlashcard? {
@@ -721,6 +793,7 @@ public final class NativeStudyDeckStore: ObservableObject {
         queuedOfflineCount = 0
         isLoading = false
         isSubmittingRating = false
+        isFlushingPendingUpdates = false
         isOfflineMode = false
         pendingConflict = nil
         statusBanner = nil
@@ -728,25 +801,34 @@ public final class NativeStudyDeckStore: ObservableObject {
         memoryOnlyUnsyncedUpdates = []
     }
 
+    public func acknowledgeUnsyncedMemoryDiscardNotice() {
+        unsyncedMemoryDiscardCountOnLastLock = 0
+    }
+
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         if locked {
+            let droppedMemoryCount = memoryOnlyUnsyncedUpdates.count
             clearAll()
+            unsyncedMemoryDiscardCountOnLastLock = droppedMemoryCount
         }
     }
 
     public func setAuthenticated(_ authenticated: Bool) {
         isAuthenticated = authenticated
         if !authenticated {
+            unsyncedMemoryDiscardCountOnLastLock = 0
             clearAll()
         }
     }
 
     public func handleServerSwitched() {
+        unsyncedMemoryDiscardCountOnLastLock = 0
         clearAll()
     }
 
     public func handleServerDeleted() {
+        unsyncedMemoryDiscardCountOnLastLock = 0
         clearAll()
     }
 
@@ -770,6 +852,8 @@ public final class NativeStudyDeckStore: ObservableObject {
 
         let startGen = stateGeneration
         let today = asOfDate ?? StudyCardScheduler.formatLocalISODate()
+        self.lastKnownOnline = isOnline
+        self.unsyncedMemoryDiscardCountOnLastLock = 0
         self.vaultID = vaultID
         self.vaultName = vaultName
         self.hostID = hostID
@@ -780,6 +864,7 @@ public final class NativeStudyDeckStore: ObservableObject {
         self.ratingCounts = [:]
         self.syncedOnlineCount = 0
         self.queuedOfflineCount = 0
+        self.memoryOnlyUnsyncedUpdates = []
         self.pendingConflict = nil
         self.errorMessage = nil
         self.statusBanner = nil
@@ -873,12 +958,14 @@ public final class NativeStudyDeckStore: ObservableObject {
 
     /// Explicitly rates the current card (`Again / Hard / Good / Easy`), immediately syncing
     /// via `PATCH .../learning/mastery` when online or queueing into `OfflineStudySyncQueue`
-    /// when offline (strictly obeying opt-in disk cache rules and 409 conflict confirmation).
+    /// (only when PA-352's opt-in offline cache is enabled) or in-memory retry buffer when
+    /// offline (strictly obeying opt-in disk cache rules and 409 conflict confirmation).
     @discardableResult
     public func rateCurrentCard(
         _ rating: StudyCardRating,
         profile: ServerProfile?,
-        asOfDate: String? = nil
+        asOfDate: String? = nil,
+        isOnline: Bool? = nil
     ) async -> StudyCardRateOutcome {
         guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: isLocked) else {
             return .deniedWhileLocked
@@ -921,18 +1008,23 @@ public final class NativeStudyDeckStore: ObservableObject {
             serverLabel: profile.name
         )
 
-        if isOfflineMode {
+        let effectiveOnline = isOnline ?? networkOnlineProvider?() ?? lastKnownOnline
+        if !effectiveOnline {
+            isOfflineMode = true
             let persisted = enqueueOfflineRating(update: update, card: card, profile: profile)
             advanceDeckAfterRating(rating: rating, schedule: schedule, newVersion: card.version)
-            queuedOfflineCount += 1
-            statusBanner = persisted
-                ? "Saved offline (\(queuedOfflineCount) queued for sync)."
-                : "Offline cache is disabled — rating kept in memory for this session."
+            if persisted {
+                queuedOfflineCount += 1
+                statusBanner = "Saved offline (\(queuedOfflineCount) queued on disk for sync)."
+            } else {
+                statusBanner = memoryOnlyBannerMessage()
+            }
             return .queuedOffline(schedule, persistedToDisk: persisted)
         }
 
         isSubmittingRating = true
         defer { isSubmittingRating = false }
+        errorMessage = nil
 
         let outcome = await service.syncMastery(profile: profile, update: update)
         guard !isLocked, stateGeneration == startGen else {
@@ -941,6 +1033,11 @@ public final class NativeStudyDeckStore: ObservableObject {
 
         switch outcome {
         case .succeeded(let newVersion, let confirmedMastery, let confirmedLast, let confirmedNext):
+            isOfflineMode = false
+            // Drop any superseded in-memory retry for this exact note since the server now has
+            // this newer confirmed mastery + version.
+            memoryOnlyUnsyncedUpdates.removeAll { $0.noteKey == update.noteKey }
+            updateCardVersionInDeck(noteKey: update.noteKey, serverID: serverID, newVersion: newVersion)
             if offlineCache.isEnabled {
                 offlineCache.updateLessonMetadata(
                     forServerID: serverID,
@@ -963,12 +1060,18 @@ public final class NativeStudyDeckStore: ObservableObject {
             syncedOnlineCount += 1
             statusBanner = "Synced L\(confirmedMastery) · Next review \(confirmedSchedule.nextReview)"
             advanceDeckAfterRating(rating: rating, schedule: confirmedSchedule, newVersion: newVersion)
+            // Connectivity is confirmed back — flush any earlier unsynced ratings automatically.
+            if hasPendingRetryableUpdates {
+                _ = await flushPendingUpdates(profile: profile)
+                guard !isLocked, stateGeneration == startGen else { return .deniedWhileLocked }
+            }
             await prefetchCardContents(around: currentIndex, profile: profile, startGen: startGen)
             return .syncedOnline(confirmedSchedule)
 
         case .versionConflict(let serverVersion, let actorLabel, let message):
+            isOfflineMode = false
             // Never silently overwrite: park in OfflineStudySyncQueue (if opt-in cache is on)
-            // and present explicit confirmation to the user.
+            // with `conflictServerVersion` preserved and present explicit confirmation to the user.
             var queuedID: UUID?
             if offlineCache.isEnabled,
                let enqueued = studyQueue.enqueue(
@@ -984,6 +1087,12 @@ public final class NativeStudyDeckStore: ObservableObject {
                    originSerialized: profile.origin?.serialized,
                    serverLabel: profile.name
                ) {
+                _ = studyQueue.parkConflict(
+                    id: enqueued.id,
+                    serverVersion: serverVersion,
+                    actorLabel: actorLabel,
+                    message: message
+                )
                 queuedID = enqueued.id
             }
             let conflict = StudyDeckConflictState(
@@ -993,7 +1102,9 @@ public final class NativeStudyDeckStore: ObservableObject {
                 serverVersion: serverVersion,
                 actorLabel: actorLabel,
                 message: message,
-                queuedUpdateID: queuedID
+                queuedUpdateID: queuedID,
+                memoryUpdateID: nil,
+                advanceDeckOnResolve: true
             )
             pendingConflict = conflict
             return .conflict(conflict)
@@ -1008,10 +1119,12 @@ public final class NativeStudyDeckStore: ObservableObject {
         case .connectivityFailure, .retryableFailure:
             isOfflineMode = true
             let persisted = enqueueOfflineRating(update: update, card: card, profile: profile)
-            queuedOfflineCount += 1
-            statusBanner = persisted
-                ? "Connection lost — queued rating offline (\(queuedOfflineCount) pending)."
-                : "Connection lost — rating kept in memory (enable Offline Cache to persist across launches)."
+            if persisted {
+                queuedOfflineCount += 1
+                statusBanner = "Connection lost — queued rating offline (\(queuedOfflineCount) pending on disk)."
+            } else {
+                statusBanner = memoryOnlyBannerMessage(prefix: "Connection lost — ")
+            }
             advanceDeckAfterRating(rating: rating, schedule: schedule, newVersion: card.version)
             return .queuedOffline(schedule, persistedToDisk: persisted)
 
@@ -1022,7 +1135,7 @@ public final class NativeStudyDeckStore: ObservableObject {
     }
 
     /// Explicitly confirms applying the user's rating over a `409 version_conflict`
-    /// using the server's reported latest version (or clearing stale `baseVersion`).
+    /// using the server's reported latest version (`conflict.serverVersion`).
     @discardableResult
     public func resolveConflictApplyMine(profile: ServerProfile?) async -> StudyCardRateOutcome {
         guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: isLocked) else {
@@ -1035,6 +1148,7 @@ public final class NativeStudyDeckStore: ObservableObject {
         let serverID = profile.id.uuidString.lowercased()
 
         let retryUpdate = QueuedMasteryUpdate(
+            id: conflict.memoryUpdateID ?? UUID(),
             serverId: serverID,
             hostId: conflict.card.hostID,
             vaultId: conflict.card.vaultID,
@@ -1050,15 +1164,26 @@ public final class NativeStudyDeckStore: ObservableObject {
 
         isSubmittingRating = true
         defer { isSubmittingRating = false }
+        errorMessage = nil
 
         let outcome = await service.syncMastery(profile: profile, update: retryUpdate)
         guard !isLocked, stateGeneration == startGen else { return .deniedWhileLocked }
 
         switch outcome {
         case .succeeded(let newVersion, let confirmedMastery, let confirmedLast, let confirmedNext):
+            isOfflineMode = false
             if let qid = conflict.queuedUpdateID {
                 studyQueue.remove(id: qid)
+                if !conflict.advanceDeckOnResolve {
+                    queuedOfflineCount = max(0, queuedOfflineCount - 1)
+                }
             }
+            if let memID = conflict.memoryUpdateID {
+                memoryOnlyUnsyncedUpdates.removeAll { $0.id == memID || $0.noteKey == retryUpdate.noteKey }
+            } else {
+                memoryOnlyUnsyncedUpdates.removeAll { $0.noteKey == retryUpdate.noteKey }
+            }
+            updateCardVersionInDeck(noteKey: retryUpdate.noteKey, serverID: serverID, newVersion: newVersion)
             if offlineCache.isEnabled {
                 offlineCache.updateLessonMetadata(
                     forServerID: serverID,
@@ -1074,39 +1199,110 @@ public final class NativeStudyDeckStore: ObservableObject {
             pendingConflict = nil
             syncedOnlineCount += 1
             statusBanner = "Resolved conflict — saved L\(confirmedMastery)."
-            advanceDeckAfterRating(rating: conflict.rating, schedule: conflict.schedule, newVersion: newVersion)
+            if conflict.advanceDeckOnResolve {
+                advanceDeckAfterRating(rating: conflict.rating, schedule: conflict.schedule, newVersion: newVersion)
+            }
+            if hasPendingRetryableUpdates {
+                _ = await flushPendingUpdates(profile: profile)
+                guard !isLocked, stateGeneration == startGen else { return .deniedWhileLocked }
+            }
             await prefetchCardContents(around: currentIndex, profile: profile, startGen: startGen)
             return .syncedOnline(conflict.schedule)
 
         case .needsAuth:
             clearAll()
             isAuthenticated = false
+            errorMessage = "Sign in required to save flashcard progress."
             onUnauthorized?()
             return .unauthorized
 
         case .connectivityFailure, .retryableFailure:
-            if let qid = conflict.queuedUpdateID {
-                _ = studyQueue.resolveConflictApplyMine(id: qid)
-            }
             pendingConflict = nil
             isOfflineMode = true
-            queuedOfflineCount += 1
-            advanceDeckAfterRating(rating: conflict.rating, schedule: conflict.schedule, newVersion: conflict.serverVersion)
-            return .queuedOffline(conflict.schedule, persistedToDisk: conflict.queuedUpdateID != nil)
+            let persisted: Bool
+            if offlineCache.isEnabled {
+                if let qid = conflict.queuedUpdateID {
+                    persisted = studyQueue.resolveConflictApplyMine(
+                        id: qid,
+                        confirmedServerVersion: conflict.serverVersion
+                    ) != nil
+                } else {
+                    persisted = studyQueue.enqueue(
+                        serverId: serverID,
+                        hostId: retryUpdate.hostId,
+                        vaultId: retryUpdate.vaultId,
+                        path: retryUpdate.path,
+                        noteTitle: retryUpdate.noteTitle,
+                        mastery: retryUpdate.mastery,
+                        lastReviewed: retryUpdate.lastReviewed,
+                        nextReview: retryUpdate.nextReview,
+                        baseVersion: conflict.serverVersion,
+                        originSerialized: retryUpdate.originSerialized,
+                        serverLabel: retryUpdate.serverLabel
+                    ) != nil
+                }
+                if persisted {
+                    offlineCache.updateLessonMetadata(
+                        forServerID: serverID,
+                        hostId: conflict.card.hostID,
+                        vaultId: conflict.card.vaultID,
+                        path: conflict.card.path,
+                        mastery: retryUpdate.mastery,
+                        lastReviewed: retryUpdate.lastReviewed,
+                        nextReview: retryUpdate.nextReview
+                    )
+                    if conflict.advanceDeckOnResolve {
+                        queuedOfflineCount += 1
+                    }
+                    statusBanner = "Connection lost — confirmed rating queued offline (\(queuedOfflineCount) pending on disk)."
+                } else {
+                    upsertMemoryOnlyUpdate(retryUpdate, overrideBaseVersion: true)
+                    statusBanner = memoryOnlyBannerMessage(prefix: "Connection lost — ")
+                }
+            } else {
+                // Opt-in Offline Cache is OFF: never write to disk, and NEVER drop the confirmed
+                // rating — hold it in memory with `conflict.serverVersion` preserved for retry.
+                upsertMemoryOnlyUpdate(retryUpdate, overrideBaseVersion: true)
+                persisted = false
+                statusBanner = memoryOnlyBannerMessage(prefix: "Connection lost — ")
+            }
+            if conflict.advanceDeckOnResolve {
+                advanceDeckAfterRating(rating: conflict.rating, schedule: conflict.schedule, newVersion: conflict.serverVersion)
+            }
+            return .queuedOffline(conflict.schedule, persistedToDisk: persisted)
 
         case .versionConflict(let newerVersion, let actor, let msg):
-            pendingConflict = StudyDeckConflictState(
+            isOfflineMode = false
+            if let qid = conflict.queuedUpdateID {
+                _ = studyQueue.parkConflict(
+                    id: qid,
+                    serverVersion: newerVersion,
+                    actorLabel: actor,
+                    message: msg
+                )
+            }
+            let updatedConflict = StudyDeckConflictState(
                 card: conflict.card,
                 rating: conflict.rating,
                 schedule: conflict.schedule,
                 serverVersion: newerVersion,
                 actorLabel: actor,
                 message: msg,
-                queuedUpdateID: conflict.queuedUpdateID
+                queuedUpdateID: conflict.queuedUpdateID,
+                memoryUpdateID: conflict.memoryUpdateID,
+                advanceDeckOnResolve: conflict.advanceDeckOnResolve
             )
-            return .conflict(pendingConflict!)
+            pendingConflict = updatedConflict
+            return .conflict(updatedConflict)
 
         case .permanentFailure(let msg):
+            if let qid = conflict.queuedUpdateID {
+                studyQueue.remove(id: qid)
+            }
+            if let memID = conflict.memoryUpdateID {
+                memoryOnlyUnsyncedUpdates.removeAll { $0.id == memID }
+            }
+            pendingConflict = nil
             errorMessage = msg
             return .failed(msg)
         }
@@ -1115,13 +1311,303 @@ public final class NativeStudyDeckStore: ObservableObject {
     /// Explicitly discards the user's conflicting local rating and reloads the latest server note.
     public func resolveConflictKeepServer(profile: ServerProfile?) async {
         guard !isLocked, let conflict = pendingConflict else { return }
+        let startGen = stateGeneration
         if let qid = conflict.queuedUpdateID {
             studyQueue.remove(id: qid)
+            if !conflict.advanceDeckOnResolve {
+                queuedOfflineCount = max(0, queuedOfflineCount - 1)
+            }
+        }
+        if let memID = conflict.memoryUpdateID {
+            memoryOnlyUnsyncedUpdates.removeAll { $0.id == memID }
         }
         pendingConflict = nil
         statusBanner = "Kept server version for \(conflict.card.title)."
-        if let profile, currentIndex < cards.count, cards[currentIndex].id == conflict.card.id {
-            await hydrateCard(at: currentIndex, profile: profile, startGen: stateGeneration)
+        if let profile, let idx = cards.firstIndex(where: { $0.id == conflict.card.id }) {
+            await hydrateCard(at: idx, profile: profile, startGen: startGen)
+        }
+        guard !isLocked, stateGeneration == startGen else { return }
+        if let profile, hasPendingRetryableUpdates {
+            _ = await flushPendingUpdates(profile: profile)
+        }
+    }
+
+    /// Retries flushing pending study ratings (in-memory unsynced updates when Offline Cache is OFF,
+    /// and/or persisted `OfflineStudySyncQueue` items when Offline Cache is ON), preserving each
+    /// item's `baseVersion`, surfacing `409 version_conflict` for explicit user confirmation,
+    /// and exiting `isOfflineMode` on success.
+    @discardableResult
+    public func flushPendingUpdates(profile: ServerProfile?) async -> StudyMemoryFlushReport {
+        guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: isLocked),
+              isAuthenticated,
+              let profile else {
+            return StudyMemoryFlushReport(
+                remainingMemoryUnsynced: memoryOnlyUnsyncedUpdates.count,
+                remainingPersistedQueued: queuedOfflineCount
+            )
+        }
+        guard !isFlushingPendingUpdates else {
+            return StudyMemoryFlushReport(
+                remainingMemoryUnsynced: memoryOnlyUnsyncedUpdates.count,
+                remainingPersistedQueued: queuedOfflineCount
+            )
+        }
+        guard pendingConflict == nil else {
+            return StudyMemoryFlushReport(
+                remainingMemoryUnsynced: memoryOnlyUnsyncedUpdates.count,
+                remainingPersistedQueued: queuedOfflineCount
+            )
+        }
+
+        let startGen = stateGeneration
+        let serverID = profile.id.uuidString.lowercased()
+        let targetOrigin = profile.origin?.serialized.lowercased()
+
+        isFlushingPendingUpdates = true
+        defer { isFlushingPendingUpdates = false }
+        errorMessage = nil
+
+        var attempted = 0
+        var succeeded = 0
+        var conflicts = 0
+        var retryableFailures = 0
+        var permanentFailures = 0
+        var pausedForAuth = false
+        var pausedForOffline = false
+
+        // 1. Flush memory-only unsynced ratings sequentially (strictly zero disk writes).
+        let candidateIDs = memoryOnlyUnsyncedUpdates.map(\.id)
+        for itemID in candidateIDs {
+            guard !isLocked, stateGeneration == startGen else { break }
+            guard let sentItem = memoryOnlyUnsyncedUpdates.first(where: { $0.id == itemID }) else {
+                continue
+            }
+            // Refuse cross-server / cross-origin flush.
+            guard sentItem.serverId == serverID else { continue }
+            if let boundOrigin = sentItem.originSerialized, let targetOrigin, boundOrigin != targetOrigin {
+                memoryOnlyUnsyncedUpdates.removeAll { $0.id == itemID }
+                permanentFailures += 1
+                errorMessage = "Discarded unsynced rating for a different server origin."
+                continue
+            }
+
+            let sentRevision = sentItem.revision
+            attempted += 1
+            let outcome = await service.syncMastery(profile: profile, update: sentItem)
+            guard !isLocked, stateGeneration == startGen else {
+                return StudyMemoryFlushReport(
+                    attempted: attempted,
+                    succeeded: succeeded,
+                    conflicts: conflicts,
+                    retryableFailures: retryableFailures,
+                    permanentFailures: permanentFailures,
+                    pausedForAuth: pausedForAuth,
+                    pausedForOffline: pausedForOffline,
+                    remainingMemoryUnsynced: memoryOnlyUnsyncedUpdates.count,
+                    remainingPersistedQueued: queuedOfflineCount
+                )
+            }
+
+            switch outcome {
+            case .succeeded(let newVersion, _, _, _):
+                isOfflineMode = false
+                succeeded += 1
+                syncedOnlineCount += 1
+                updateCardVersionInDeck(noteKey: sentItem.noteKey, serverID: serverID, newVersion: newVersion)
+                if let idx = memoryOnlyUnsyncedUpdates.firstIndex(where: { $0.id == sentItem.id }) {
+                    if memoryOnlyUnsyncedUpdates[idx].revision == sentRevision {
+                        memoryOnlyUnsyncedUpdates.remove(at: idx)
+                    } else if !newVersion.isEmpty {
+                        // Newer local edit arrived while this PATCH was in flight: advance baseVersion.
+                        memoryOnlyUnsyncedUpdates[idx].baseVersion = newVersion
+                    }
+                }
+
+            case .versionConflict(let serverVersion, let actorLabel, let message):
+                isOfflineMode = false
+                conflicts += 1
+                let conflictCard = cards.first(where: {
+                    $0.vaultID == sentItem.vaultId && $0.hostID == sentItem.hostId && $0.path == sentItem.path
+                }) ?? StudyFlashcard(
+                    vaultID: sentItem.vaultId,
+                    vaultName: vaultName.isEmpty ? "Knowledge Studio" : vaultName,
+                    hostID: sentItem.hostId,
+                    path: sentItem.path,
+                    title: sentItem.noteTitle,
+                    mastery: sentItem.mastery,
+                    lastReviewed: sentItem.lastReviewed,
+                    nextReview: sentItem.nextReview,
+                    version: sentItem.baseVersion
+                )
+                let conflictSchedule = StudyScheduleResult(
+                    mastery: sentItem.mastery,
+                    lastReviewed: sentItem.lastReviewed ?? StudyCardScheduler.formatLocalISODate(),
+                    nextReview: sentItem.nextReview ?? StudyCardScheduler.formatLocalISODate(),
+                    intervalDays: 1,
+                    requeueInSession: false
+                )
+                pendingConflict = StudyDeckConflictState(
+                    card: conflictCard,
+                    rating: .good,
+                    schedule: conflictSchedule,
+                    serverVersion: serverVersion,
+                    actorLabel: actorLabel,
+                    message: message,
+                    queuedUpdateID: nil,
+                    memoryUpdateID: sentItem.id,
+                    advanceDeckOnResolve: false
+                )
+                break
+
+            case .needsAuth:
+                clearAll()
+                isAuthenticated = false
+                errorMessage = "Sign in required to save flashcard progress."
+                onUnauthorized?()
+                pausedForAuth = true
+
+            case .connectivityFailure, .retryableFailure:
+                isOfflineMode = true
+                retryableFailures += 1
+                pausedForOffline = true
+
+            case .permanentFailure(let msg):
+                isOfflineMode = false
+                memoryOnlyUnsyncedUpdates.removeAll { $0.id == sentItem.id && $0.revision == sentRevision }
+                permanentFailures += 1
+                errorMessage = msg
+            }
+
+            if pausedForAuth || pausedForOffline || pendingConflict != nil {
+                break
+            }
+        }
+
+        // 2. If opt-in Offline Cache is enabled and we did not pause, flush persisted `studyQueue` too.
+        if !pausedForAuth && !pausedForOffline && pendingConflict == nil && offlineCache.isEnabled {
+            let transport = StudyDeckServiceMasteryTransport(service: service)
+            let diskReport = await studyQueue.flush(for: profile, transport: transport, cache: offlineCache)
+            guard !isLocked, stateGeneration == startGen else {
+                return StudyMemoryFlushReport(
+                    attempted: attempted,
+                    succeeded: succeeded,
+                    conflicts: conflicts,
+                    retryableFailures: retryableFailures,
+                    permanentFailures: permanentFailures,
+                    pausedForAuth: pausedForAuth,
+                    pausedForOffline: pausedForOffline,
+                    remainingMemoryUnsynced: memoryOnlyUnsyncedUpdates.count,
+                    remainingPersistedQueued: queuedOfflineCount
+                )
+            }
+            attempted += diskReport.attempted
+            succeeded += diskReport.succeeded
+            conflicts += diskReport.conflicts
+            retryableFailures += diskReport.retryableFailures
+            permanentFailures += diskReport.permanentFailures
+            if diskReport.succeeded > 0 {
+                syncedOnlineCount += diskReport.succeeded
+                queuedOfflineCount = max(0, queuedOfflineCount - diskReport.succeeded)
+                isOfflineMode = false
+            }
+            if diskReport.pausedForAuth {
+                clearAll()
+                isAuthenticated = false
+                errorMessage = "Sign in required to save flashcard progress."
+                onUnauthorized?()
+                pausedForAuth = true
+            } else if diskReport.pausedForOffline {
+                isOfflineMode = true
+                pausedForOffline = true
+            } else if diskReport.conflicts > 0 {
+                isOfflineMode = false
+                if let conflicted = studyQueue.allItems(forServerID: serverID).first(where: { $0.status == .conflict }) {
+                    let conflictCard = cards.first(where: {
+                        $0.vaultID == conflicted.vaultId && $0.hostID == conflicted.hostId && $0.path == conflicted.path
+                    }) ?? StudyFlashcard(
+                        vaultID: conflicted.vaultId,
+                        vaultName: vaultName.isEmpty ? "Knowledge Studio" : vaultName,
+                        hostID: conflicted.hostId,
+                        path: conflicted.path,
+                        title: conflicted.noteTitle,
+                        mastery: conflicted.mastery,
+                        lastReviewed: conflicted.lastReviewed,
+                        nextReview: conflicted.nextReview,
+                        version: conflicted.baseVersion
+                    )
+                    let conflictSchedule = StudyScheduleResult(
+                        mastery: conflicted.mastery,
+                        lastReviewed: conflicted.lastReviewed ?? StudyCardScheduler.formatLocalISODate(),
+                        nextReview: conflicted.nextReview ?? StudyCardScheduler.formatLocalISODate(),
+                        intervalDays: 1,
+                        requeueInSession: false
+                    )
+                    pendingConflict = StudyDeckConflictState(
+                        card: conflictCard,
+                        rating: .good,
+                        schedule: conflictSchedule,
+                        serverVersion: conflicted.conflictServerVersion,
+                        actorLabel: conflicted.conflictActorLabel,
+                        message: conflicted.lastError ?? "Note changed on the server.",
+                        queuedUpdateID: conflicted.id,
+                        memoryUpdateID: nil,
+                        advanceDeckOnResolve: false
+                    )
+                }
+            }
+        }
+
+        let remainingPersisted = offlineCache.isEnabled
+            ? studyQueue.allItems(forServerID: serverID).filter {
+                $0.status == .pending || $0.status == .failedRetryable
+            }.count
+            : 0
+        if offlineCache.isEnabled {
+            queuedOfflineCount = remainingPersisted
+        }
+
+        if !pausedForAuth && pendingConflict == nil {
+            if pausedForOffline {
+                if !memoryOnlyUnsyncedUpdates.isEmpty {
+                    statusBanner = memoryOnlyBannerMessage(prefix: "Still offline — ")
+                } else if remainingPersisted > 0 {
+                    statusBanner = "Still offline — \(remainingPersisted) rating\(remainingPersisted == 1 ? "" : "s") queued on disk for sync."
+                }
+            } else if succeeded > 0 && memoryOnlyUnsyncedUpdates.isEmpty && remainingPersisted == 0 {
+                isOfflineMode = false
+                statusBanner = "Synced \(succeeded) pending rating\(succeeded == 1 ? "" : "s")."
+            } else if succeeded > 0 {
+                isOfflineMode = false
+                statusBanner = "Synced \(succeeded) rating\(succeeded == 1 ? "" : "s"); \(memoryOnlyUnsyncedUpdates.count + remainingPersisted) still pending."
+            }
+        }
+
+        return StudyMemoryFlushReport(
+            attempted: attempted,
+            succeeded: succeeded,
+            conflicts: conflicts,
+            retryableFailures: retryableFailures,
+            permanentFailures: permanentFailures,
+            pausedForAuth: pausedForAuth,
+            pausedForOffline: pausedForOffline,
+            remainingMemoryUnsynced: memoryOnlyUnsyncedUpdates.count,
+            remainingPersistedQueued: remainingPersisted
+        )
+    }
+
+    /// Responds to network reachability transitions (`NetworkPathObserver`), automatically
+    /// flushing pending in-memory or persisted ratings and exiting offline mode when online.
+    public func handleNetworkAvailabilityChanged(isOnline: Bool, profile: ServerProfile?) async {
+        lastKnownOnline = isOnline
+        guard !isLocked, isOnline, let profile else { return }
+        if hasPendingRetryableUpdates {
+            _ = await flushPendingUpdates(profile: profile)
+        } else if isOfflineMode {
+            isOfflineMode = false
+            if statusBanner?.localizedCaseInsensitiveContains("offline") == true {
+                statusBanner = "Back online — ratings will sync immediately."
+            }
+            await prefetchCardContents(around: currentIndex, profile: profile, startGen: stateGeneration)
         }
     }
 
@@ -1137,6 +1623,48 @@ public final class NativeStudyDeckStore: ObservableObject {
 
     // MARK: - Private Helpers
 
+    private func memoryOnlyBannerMessage(prefix: String = "") -> String {
+        let count = memoryOnlyUnsyncedUpdates.count
+        let noun = count == 1 ? "rating" : "ratings"
+        return "\(prefix)\(count) unsynced \(noun) in memory only (not saved to disk). Retry Sync before closing."
+    }
+
+    private func upsertMemoryOnlyUpdate(_ update: QueuedMasteryUpdate, overrideBaseVersion: Bool) {
+        if let idx = memoryOnlyUnsyncedUpdates.firstIndex(where: { $0.noteKey == update.noteKey }) {
+            var existing = memoryOnlyUnsyncedUpdates[idx]
+            existing.noteTitle = update.noteTitle
+            existing.mastery = update.mastery
+            existing.lastReviewed = update.lastReviewed
+            existing.nextReview = update.nextReview
+            if overrideBaseVersion {
+                existing.baseVersion = update.baseVersion
+            } else if existing.baseVersion == nil, let bv = update.baseVersion {
+                existing.baseVersion = bv
+            }
+            if existing.originSerialized == nil {
+                existing.originSerialized = update.originSerialized
+            }
+            if existing.serverLabel == nil {
+                existing.serverLabel = update.serverLabel
+            }
+            existing.revision += 1
+            existing.updatedAt = Date()
+            memoryOnlyUnsyncedUpdates[idx] = existing
+        } else {
+            memoryOnlyUnsyncedUpdates.append(update)
+        }
+    }
+
+    private func updateCardVersionInDeck(noteKey: String, serverID: String, newVersion: String) {
+        guard !newVersion.isEmpty else { return }
+        for idx in cards.indices {
+            let key = "\(serverID)|\(cards[idx].hostID ?? "")|\(cards[idx].vaultID)|\(cards[idx].path)"
+            if key == noteKey {
+                cards[idx].version = newVersion
+            }
+        }
+    }
+
     private func enqueueOfflineRating(
         update: QueuedMasteryUpdate,
         card: StudyFlashcard,
@@ -1145,8 +1673,7 @@ public final class NativeStudyDeckStore: ObservableObject {
         let serverID = profile.id.uuidString.lowercased()
         guard offlineCache.isEnabled else {
             // Strictly obey opt-in disk persistence: keep strictly in memory when toggle is OFF.
-            memoryOnlyUnsyncedUpdates.removeAll { $0.noteKey == update.noteKey }
-            memoryOnlyUnsyncedUpdates.append(update)
+            upsertMemoryOnlyUpdate(update, overrideBaseVersion: false)
             return false
         }
         let queued = studyQueue.enqueue(
@@ -1400,5 +1927,13 @@ public final class NativeStudyDeckStore: ObservableObject {
         } catch {
             // Leave card playable with its metadata & prompt cues even if note body fetch fails.
         }
+    }
+}
+
+private struct StudyDeckServiceMasteryTransport: StudyMasteryTransport, Sendable {
+    let service: NativeStudyDeckService
+
+    func sync(update: QueuedMasteryUpdate, profile: ServerProfile) async -> StudyMasterySyncOutcome {
+        await service.syncMastery(profile: profile, update: update)
     }
 }
