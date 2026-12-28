@@ -76,6 +76,8 @@ extension Notification.Name {
     static let pocketAgentMacOpenDiagnosticsActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openDiagnostics")
     static let pocketAgentMacShareRouteQRActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.shareRouteQR")
     static let pocketAgentMacCommandPaletteResync = Notification.Name("com.shifamily.pocketagent.macos.commandPaletteResync")
+    static let pocketAgentMacReturnToNativeHomeActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.returnToNativeHome")
+    static let pocketAgentMacOpenFullWebActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openFullWeb")
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -167,6 +169,10 @@ public final class MacAppState: ObservableObject {
     public let networkObserver: MacNetworkPathObserver
     public let keepAwakeManager: MacKeepAwakeManager
     public let diagnosticsHealthTracker: MacDiagnosticsHealthTracker
+    /// Shared opt-in Native Fast-Path preference & router coordinator (default OFF, PA-418).
+    /// Individual `MacShellWindowView` scenes mirror `isFastPathEnabled` while keeping
+    /// independent per-window `activeSurface`, `selectedTarget`, and `warmupState`.
+    public let fastPathRouter: FastPathRouter
 
     @Published public private(set) var summarySnapshot: WidgetSummarySnapshot?
     @Published public private(set) var hubHosts: [MacMenuBarHostRow] = []
@@ -188,6 +194,12 @@ public final class MacAppState: ObservableObject {
     /// Monotonic counter incremented on every logout or destructive server removal
     /// so view-owned stores wipe strictly in memory without waiting for view dismissal.
     @Published public private(set) var authLogoutSequence: UInt64 = 0
+    /// Monotonic counter incremented after a successful login + Keychain cookie sync
+    /// so open windows in `.webView(.authRequired)` return automatically to Native Home.
+    @Published public private(set) var authLoginSequence: UInt64 = 0
+    /// Profile ID associated with the most recent `authLoginSequence` increment so
+    /// signing into Server A never dismisses Server B's login screen.
+    @Published public private(set) var lastAuthenticatedProfileID: UUID?
 
     /// Strictly in-memory Command Palette index (wiped immediately on lock, logout, server switch, or delete).
     @Published public private(set) var commandPaletteState: CommandPaletteIndexState
@@ -239,6 +251,8 @@ public final class MacAppState: ObservableObject {
         let netObserver = MacNetworkPathObserver.shared
         let wakeManager = MacKeepAwakeManager.shared
         let healthTracker = MacDiagnosticsHealthTracker()
+        let router = FastPathRouter()
+        router.setLocked(lockManager.isLocked)
         let inboxStore = AttentionInboxStore(service: inboxClient)
         inboxStore.setLocked(lockManager.isLocked)
         wakeManager.setLocked(lockManager.isLocked)
@@ -260,6 +274,7 @@ public final class MacAppState: ObservableObject {
         self.networkObserver = netObserver
         self.keepAwakeManager = wakeManager
         self.diagnosticsHealthTracker = healthTracker
+        self.fastPathRouter = router
         self.isLocked = lockManager.isLocked
         self.commandPaletteState = CommandPaletteIndexState(isLocked: lockManager.isLocked)
         self.transport = httpTransport
@@ -291,6 +306,9 @@ public final class MacAppState: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         keepAwakeManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        fastPathRouter.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
@@ -341,12 +359,20 @@ public final class MacAppState: ObservableObject {
 
     // MARK: - App Lock Lifecycle
 
+    /// Toggles the opt-in Native Fast-Path Home & Chat mode (default OFF, persisted
+    /// strictly as a single boolean via `FastPathRouter.enabledPreferenceKey`).
+    public func setFastPathEnabled(_ enabled: Bool) {
+        guard !isLocked else { return }
+        fastPathRouter.setFastPathEnabled(enabled)
+    }
+
     private func handleLockStateChanged(_ locked: Bool) {
         if locked {
             refreshGeneration &+= 1
             memoryWipeSequence &+= 1
             isLocked = true
             isRefreshing = false
+            fastPathRouter.setLocked(true)
             webCacheManager.cancelAllPrefetches()
             keepAwakeManager.setLocked(true)
             attentionInboxStore.setLocked(true)
@@ -360,6 +386,7 @@ public final class MacAppState: ObservableObject {
             onDidLockDismissPanels?()
         } else {
             isLocked = false
+            fastPathRouter.setLocked(false)
             attentionInboxStore.setLocked(false)
             let needsResync = commandPaletteState.setLocked(false)
             keepAwakeManager.setLocked(false)
@@ -455,6 +482,9 @@ public final class MacAppState: ObservableObject {
         if outcome.snapshot.reachability == .online || outcome.snapshot.reachability == .degraded {
             if !isAuthenticated {
                 isAuthenticated = true
+                fastPathRouter.handleAuthenticatedChanged(true)
+                lastAuthenticatedProfileID = profile.id
+                authLoginSequence &+= 1
             }
             async let hostsTask: [MacMenuBarHostRow] = fetchHubHostRows(for: profile)
             async let inboxTask: Void = attentionInboxStore.refresh(for: profile)
@@ -589,14 +619,26 @@ public final class MacAppState: ObservableObject {
             if affectsActiveProfile {
                 isAuthenticated = true
             }
+            let expectedProfileID = profile.id
             commandPaletteState.handleLogin(serverID: profile.id.uuidString)
             Task { @MainActor [weak self] in
-                await self?.syncSessionCookie(for: profile)
-                await self?.refreshCaptureHints(for: profile)
-                await self?.refreshAll()
+                guard let self else { return }
+                await self.syncSessionCookie(for: profile)
+                guard !self.isLocked else { return }
+                if self.serverStore.activeProfileID == expectedProfileID {
+                    guard self.isAuthenticated else { return }
+                    self.fastPathRouter.handleAuthenticatedChanged(true)
+                }
+                self.lastAuthenticatedProfileID = expectedProfileID
+                self.authLoginSequence &+= 1
+                await self.refreshCaptureHints(for: profile)
+                await self.refreshAll()
             }
         } else {
             refreshGeneration &+= 1
+            if affectsActiveProfile {
+                fastPathRouter.handleAuthenticatedChanged(false)
+            }
             if let origin = profile.origin {
                 keychain.delete(for: origin)
             }
@@ -623,6 +665,7 @@ public final class MacAppState: ObservableObject {
             diagnosticsHealthTracker.clearAll()
             commandPaletteState.handleServerSwitched(fromServerID: previousID.uuidString)
             attentionInboxStore.handleServerSwitched()
+            fastPathRouter.handleServerSwitched()
             hubHosts = []
             summarySnapshot = nil
         }
@@ -699,6 +742,7 @@ public final class MacAppState: ObservableObject {
                 }
             }
             if serverStore.activeProfileID == id {
+                fastPathRouter.handleServerSwitched()
                 hubHosts = []
                 summarySnapshot = nil
             }
@@ -749,6 +793,7 @@ public final class MacAppState: ObservableObject {
             remainingProfilesEmpty: remaining.isEmpty
         )
         if wasActive {
+            fastPathRouter.handleServerDeleted(remainingEmpty: remaining.isEmpty)
             hubHosts = []
             summarySnapshot = nil
         }

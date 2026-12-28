@@ -216,6 +216,20 @@ struct MacMenuCommands: Commands {
             .keyboardShortcut("[", modifiers: [.command])
             .disabled(appState.isLocked)
 
+            if appState.fastPathRouter.isFastPathEnabled {
+                Button("Return to Native Home") {
+                    guard !appState.isLocked else { return }
+                    NotificationCenter.default.post(name: .pocketAgentMacReturnToNativeHomeActiveWindow, object: nil)
+                }
+                .disabled(appState.isLocked)
+
+                Button("Open Full Web View") {
+                    guard !appState.isLocked else { return }
+                    NotificationCenter.default.post(name: .pocketAgentMacOpenFullWebActiveWindow, object: nil)
+                }
+                .disabled(appState.isLocked)
+            }
+
             Button("Agents & Approvals") {
                 let route = appState.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
                 appState.openRouteInWindow(route, preferNewWindow: false)

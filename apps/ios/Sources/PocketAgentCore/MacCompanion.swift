@@ -1177,3 +1177,166 @@ public enum MacWindowRoutingPolicy {
         return .reuseWindow(best.element.windowID)
     }
 }
+
+// MARK: - macOS Native Fast-Path Routing & Inspector Coordination Policy (PA-418)
+
+/// Result of routing a line-level **Ask Agent** request from the docked macOS
+/// `MacWorkspaceInspectorView` while Native Fast-Path is active.
+/// Strictly pre-fills the composer — never auto-sends.
+public enum MacFastPathAskAgentResolution: Equatable, Sendable {
+    /// The currently open native chat matches the payload; append directly to its draft.
+    case appendToActive
+    /// Another structured session or Pocket Agent chat matches; pre-fill its in-memory
+    /// draft and select it in `FastPathRouter` without sending.
+    case prefillAndSelect(FastPathTargetSelection)
+    /// Target is a terminal session, not currently loaded as a native chat, or locked;
+    /// caller should fall back to copying the reference (never auto-sending).
+    case fallbackCopyOrWeb
+}
+
+/// Pure Foundation-only policy helpers for `PocketAgentMac` Native Fast-Path (PA-418).
+public enum MacFastPathPolicy {
+    /// Determines whether a newly opened macOS `WindowGroup` should start in `WKWebView`
+    /// even when Native Fast-Path is enabled.
+    ///
+    /// - `nil` or a bare server root URL (e.g. `⌘N` New Window `https://hub.example.com`,
+    ///   `https://hub.example.com/`, or `https://hub.example.com/#/`) stays on Native Home.
+    /// - Breakout windows (`isBreakout == true`) or deep routes (non-root fragment such as
+    ///   `#/s/<id>`, `#/planner/<id>`, `#/notes/<id>`, or non-root path such as `/code/...`)
+    ///   open directly in `WKWebView`.
+    public static func shouldStartInWebView(
+        launchRequest: WindowLaunchRequest?,
+        profile: ServerProfile?
+    ) -> Bool {
+        guard let launchRequest else { return false }
+        if launchRequest.isBreakout { return true }
+        guard let reqURL = launchRequest.url else { return false }
+
+        if URLRoutingPolicy.isBreakoutOrMultiWindowURL(reqURL) {
+            return true
+        }
+
+        if let fragment = reqURL.fragment {
+            let trimmed = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != "/" {
+                return true
+            }
+        }
+
+        if let query = reqURL.query, !query.isEmpty {
+            return true
+        }
+
+        let reqPath = reqURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let basePath = profile?.url?.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        if reqPath != basePath && !reqPath.isEmpty {
+            return true
+        }
+
+        return false
+    }
+
+    /// Suppresses `WKWebView` load error banners while the WebView is silently pre-warming
+    /// off-screen behind `MacNativeHomeView` or while App Lock is active.
+    public static func shouldShowWebLoadError(
+        isHiddenForFastPath: Bool,
+        isLocked: Bool,
+        error: String?
+    ) -> Bool {
+        guard !isHiddenForFastPath, !isLocked, let error else { return false }
+        return !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Computes the macOS window title when Native Fast-Path is visible, always redacting
+    /// to `"PocketAgent"` while locked via `AppLockPolicy`.
+    public static func effectiveNativeWindowTitle(
+        profileName: String?,
+        selectedTarget: FastPathTargetSelection?,
+        isLocked: Bool
+    ) -> WindowTitlePayload {
+        guard !isLocked else { return .defaultTitle }
+        let raw: WindowTitlePayload
+        if let selectedTarget {
+            let subtitle: String?
+            if let profileName, !profileName.isEmpty {
+                subtitle = "\(profileName) · \(selectedTarget.subtitle)"
+            } else {
+                subtitle = selectedTarget.subtitle
+            }
+            raw = WindowTitlePayload(title: selectedTarget.displayTitle, subtitle: subtitle)
+        } else if let profileName, !profileName.isEmpty {
+            raw = WindowTitlePayload(title: WindowTitleConstants.defaultTitle, subtitle: profileName)
+        } else {
+            raw = .defaultTitle
+        }
+        return AppLockPolicy.effectiveWindowTitle(raw, isLocked: isLocked)
+    }
+
+    /// True when handing off from Native Fast-Path to `WKWebView` on HTTP 401 should
+    /// reload an already-ready WebView (so a stale authenticated SPA transitions to login)
+    /// without triggering reload loops when already unauthenticated or freshly mounted.
+    public static func shouldReloadWebViewOnUnauthorized(
+        wasAuthenticated: Bool,
+        warmupState: FastPathWebWarmupState,
+        isLocked: Bool
+    ) -> Bool {
+        !isLocked && wasAuthenticated && warmupState == .ready
+    }
+
+    /// Resolves where an **Ask Agent** diff/code line pre-fill should land while Native
+    /// Fast-Path is visible. Strictly pre-fill only — never auto-sends.
+    public static func resolveAskAgentTarget(
+        payload: DiffViewerAskAgentPayload,
+        activeTarget: FastPathTargetSelection?,
+        sessions: [FleetSessionItem],
+        plannerChats: [FleetPlannerChatItem],
+        isLocked: Bool
+    ) -> MacFastPathAskAgentResolution {
+        guard !isLocked else { return .fallbackCopyOrWeb }
+
+        if let activeTarget {
+            switch activeTarget {
+            case .codingSession(let sid, let hid, _, _, _, _, _):
+                if payload.kind == .session && sid == payload.sessionId && hid == payload.hostId {
+                    return .appendToActive
+                }
+            case .plannerChat(let cid, let hid, _, _, _):
+                if payload.kind == .plannerChat && cid == payload.sessionId && hid == payload.hostId {
+                    return .appendToActive
+                }
+            case .conversation, .terminalSession, .notesVault, .docWorkspace:
+                break
+            }
+        }
+
+        switch payload.kind {
+        case .session:
+            if let matched = sessions.first(where: {
+                $0.sessionID == payload.sessionId && $0.hostID == payload.hostId && !$0.isTerminal
+            }), let target = matched.nativeChatTarget {
+                return .prefillAndSelect(target)
+            }
+        case .plannerChat:
+            if let matched = plannerChats.first(where: {
+                $0.chatID == payload.sessionId && $0.hostID == payload.hostId
+            }) {
+                return .prefillAndSelect(matched.nativeChatTarget)
+            }
+        }
+
+        return .fallbackCopyOrWeb
+    }
+
+    /// Concise human-readable label for the persistent `< Native Home` return bar.
+    public static func handoffReasonLabel(_ reason: WebViewHandoffReason) -> String {
+        switch reason {
+        case .fullWebView: return "Full Web"
+        case .terminal: return "Terminal (Web)"
+        case .notes: return "Notes (Web)"
+        case .compose: return "New Session (Web)"
+        case .route: return "Web View"
+        case .authRequired: return "Sign In"
+        case .fastPathDisabled: return "Web View"
+        }
+    }
+}

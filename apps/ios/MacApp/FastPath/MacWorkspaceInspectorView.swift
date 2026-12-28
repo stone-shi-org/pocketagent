@@ -174,7 +174,7 @@ public struct MacWorkspaceInspectorView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .task(id: "\(profile.id.uuidString):\(bridgeController.currentURL?.absoluteString ?? "")") {
+        .task(id: "\(profile.id.uuidString):\(bridgeController.effectiveInspectorURL?.absoluteString ?? "")") {
             if sessionState.activeProfileID != profile.id {
                 wipeAllMemory(nextProfileID: profile.id)
             }
@@ -182,14 +182,18 @@ public struct MacWorkspaceInspectorView: View {
                 wipeAllMemory(nextProfileID: profile.id)
                 return
             }
-            applyRouteFromWebView(bridgeController.currentURL)
+            applyRouteFromWebView(bridgeController.effectiveInspectorURL)
             await refreshSessionsAndActiveTab()
         }
         .onChange(of: profile.id) { _, newProfileID in
             wipeAllMemory(nextProfileID: newProfileID)
         }
         .onChange(of: inspectorStore.selectedTab) { _, _ in
-            guard appState.isAuthenticated else { return }
+            guard appState.isAuthenticated, !appState.isLocked else { return }
+            Task { await refreshActiveTabContent() }
+        }
+        .onChange(of: inspectorStore.diffAutoRefreshToken) { _, _ in
+            guard appState.isAuthenticated, !appState.isLocked, inspectorStore.selectedTab == .diff else { return }
             Task { await refreshActiveTabContent() }
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
@@ -968,8 +972,9 @@ public struct MacWorkspaceInspectorView: View {
         }
     }
 
-    /// Pre-fills the adjacent `WKWebView` composer strictly via `pocketagent:native-diff-ask-agent`
-    /// (NEVER auto-sends), falling back to clipboard copy if the WebView cannot receive it.
+    /// Pre-fills the adjacent native chat composer (when Fast-Path is active) or
+    /// `WKWebView` composer via `pocketagent:native-diff-ask-agent` (NEVER auto-sends),
+    /// falling back to clipboard copy if no composer can receive it.
     private func deliverAskAgentPrefillOnly(_ payload: DiffViewerAskAgentPayload) {
         if bridgeController.dispatchDiffAskAgent(payload) {
             onToast(NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"))

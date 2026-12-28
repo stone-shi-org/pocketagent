@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import PocketAgentCore
+import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
 
@@ -17,7 +18,7 @@ final class PocketAgentMacWebView: WKWebView {
     private let dropOverlay = MacDropZoneOverlayView()
     private var activeLoadTask: Task<Void, Never>?
 
-    private static let acceptedPasteboardTypes: [NSPasteboard.PasteboardType] = [
+    static let acceptedPasteboardTypes: [NSPasteboard.PasteboardType] = [
         .fileURL,
         .URL,
         .pdf,
@@ -125,7 +126,7 @@ final class PocketAgentMacWebView: WKWebView {
 
     // MARK: - Pasteboard Snapshot & Bounded Reading
 
-    private enum PasteboardSnapshot: Sendable {
+    enum PasteboardSnapshot: Sendable {
         case fileURL(URL)
         case webURL(String)
         case pdfData(Data)
@@ -134,7 +135,7 @@ final class PocketAgentMacWebView: WKWebView {
         case plainText(String)
     }
 
-    private static func snapshotPasteboard(_ pb: NSPasteboard) -> [PasteboardSnapshot] {
+    static func snapshotPasteboard(_ pb: NSPasteboard) -> [PasteboardSnapshot] {
         guard let items = pb.pasteboardItems, !items.isEmpty else { return [] }
         var out: [PasteboardSnapshot] = []
         let cap = DropPayloadLimits.maxItems + 1
@@ -173,7 +174,7 @@ final class PocketAgentMacWebView: WKWebView {
         return out
     }
 
-    private nonisolated static func buildCandidate(from snapshot: PasteboardSnapshot) -> RawDropCandidate? {
+    nonisolated static func buildCandidate(from snapshot: PasteboardSnapshot) -> RawDropCandidate? {
         let maxBytes = DropPayloadLimits.maxFileBytes
         switch snapshot {
         case .fileURL(let url):
@@ -249,7 +250,7 @@ final class PocketAgentMacWebView: WKWebView {
         }
     }
 
-    private nonisolated static func readFileURLCandidate(_ url: URL, maxBytes: Int) -> RawDropCandidate? {
+    nonisolated static func readFileURLCandidate(_ url: URL, maxBytes: Int = DropPayloadLimits.maxFileBytes) -> RawDropCandidate? {
         let resolved = url.standardizedFileURL
         guard let values = try? resolved.resourceValues(forKeys: [.isDirectoryKey, .contentTypeKey, .fileSizeKey]),
               values.isDirectory != true else {
@@ -486,6 +487,187 @@ private final class MacDropZoneOverlayView: NSView {
 
     func setVisible(_ visible: Bool) {
         isHidden = !visible
+    }
+}
+
+/// Reusable AppKit container wrapping a SwiftUI view with `DropPayloadValidator`-backed
+/// drag-and-drop (max 5 items / 20 MiB cap, allowlisted images/PDFs/text/URLs) and the
+/// shared `MacDropZoneOverlayView` highlight. Strictly denied when `isDropAllowed` is `false`
+/// (e.g. App Lock active or non-live session) and reuses the exact pasteboard extraction
+/// pipeline from `PocketAgentMacWebView` (PA-417 / PA-418).
+@MainActor
+final class MacDropContainerNSView<Content: View>: NSView {
+    var isDropAllowed: (() -> Bool)?
+    var onDropValidated: ((ValidatedDropBatch) -> Void)?
+
+    private let hostingView: NSHostingView<Content>
+    private let dropOverlay = MacDropZoneOverlayView()
+    private var activeLoadTask: Task<Void, Never>?
+
+    init(rootView: Content) {
+        self.hostingView = NSHostingView(rootView: rootView)
+        super.init(frame: .zero)
+        registerForDraggedTypes(PocketAgentMacWebView.acceptedPasteboardTypes)
+
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hostingView)
+
+        dropOverlay.translatesAutoresizingMaskIntoConstraints = false
+        dropOverlay.isHidden = true
+        addSubview(dropOverlay)
+
+        NSLayoutConstraint.activate([
+            hostingView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hostingView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hostingView.topAnchor.constraint(equalTo: topAnchor),
+            hostingView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            dropOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+            dropOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
+            dropOverlay.topAnchor.constraint(equalTo: topAnchor),
+            dropOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(rootView: Content) {
+        hostingView.rootView = rootView
+    }
+
+    func cancelActiveDrop() {
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
+        dropOverlay.setVisible(false)
+    }
+
+    private func canAccept(_ sender: NSDraggingInfo) -> Bool {
+        guard isDropAllowed?() == true else { return false }
+        let pb = sender.draggingPasteboard
+        guard let types = pb.types else { return false }
+        return PocketAgentMacWebView.acceptedPasteboardTypes.contains(where: { types.contains($0) })
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canAccept(sender) else {
+            dropOverlay.setVisible(false)
+            return []
+        }
+        let count = sender.draggingPasteboard.pasteboardItems?.count ?? 1
+        dropOverlay.updateItemCount(min(max(1, count), DropPayloadLimits.maxItems))
+        addSubview(dropOverlay, positioned: .above, relativeTo: nil)
+        dropOverlay.setVisible(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canAccept(sender) else {
+            dropOverlay.setVisible(false)
+            return []
+        }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dropOverlay.setVisible(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        dropOverlay.setVisible(false)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let allowed = canAccept(sender)
+        if !allowed {
+            dropOverlay.setVisible(false)
+        }
+        return allowed
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropOverlay.setVisible(false)
+        guard isDropAllowed?() == true else { return false }
+
+        let snapshots = PocketAgentMacWebView.snapshotPasteboard(sender.draggingPasteboard)
+        guard !snapshots.isEmpty else { return false }
+
+        activeLoadTask?.cancel()
+        activeLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeLoadTask = nil }
+
+            let candidates = await Task.detached(priority: .userInitiated) {
+                snapshots.compactMap { PocketAgentMacWebView.buildCandidate(from: $0) }
+            }.value
+
+            guard !Task.isCancelled, self.isDropAllowed?() == true else { return }
+            let batch = DropPayloadValidator.validate(candidates: candidates)
+            self.onDropValidated?(batch)
+        }
+        return true
+    }
+}
+
+/// SwiftUI wrapper around `MacDropContainerNSView`. Keep `.sheet`, `.alert`, and
+/// `.task` modifiers attached outside this view so SwiftUI presentation stays scoped
+/// to the parent hierarchy.
+struct MacDropHostingView<Content: View>: NSViewRepresentable {
+    let isDropEnabled: Bool
+    let onDropValidated: (ValidatedDropBatch) -> Void
+    let content: () -> Content
+
+    init(
+        isDropEnabled: Bool,
+        onDropValidated: @escaping (ValidatedDropBatch) -> Void,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isDropEnabled = isDropEnabled
+        self.onDropValidated = onDropValidated
+        self.content = content
+    }
+
+    func makeNSView(context: Context) -> MacDropContainerNSView<Content> {
+        let view = MacDropContainerNSView(rootView: content())
+        let coordinator = context.coordinator
+        view.isDropAllowed = { [weak coordinator] in
+            coordinator?.isDropEnabled ?? false
+        }
+        view.onDropValidated = { [weak coordinator] batch in
+            coordinator?.onDropValidated(batch)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: MacDropContainerNSView<Content>, context: Context) {
+        context.coordinator.isDropEnabled = isDropEnabled
+        context.coordinator.onDropValidated = onDropValidated
+        nsView.update(rootView: content())
+        if !isDropEnabled {
+            nsView.cancelActiveDrop()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: MacDropContainerNSView<Content>, coordinator: Coordinator) {
+        nsView.cancelActiveDrop()
+        nsView.isDropAllowed = nil
+        nsView.onDropValidated = nil
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isDropEnabled: isDropEnabled, onDropValidated: onDropValidated)
+    }
+
+    @MainActor
+    final class Coordinator {
+        var isDropEnabled: Bool
+        var onDropValidated: (ValidatedDropBatch) -> Void
+
+        init(isDropEnabled: Bool, onDropValidated: @escaping (ValidatedDropBatch) -> Void) {
+            self.isDropEnabled = isDropEnabled
+            self.onDropValidated = onDropValidated
+        }
     }
 }
 #endif

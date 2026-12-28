@@ -110,11 +110,27 @@ private enum MacBridgeScriptLoader {
 /// `WKWebView`'s configured `OriginGuard`.
 @MainActor
 public final class MacShellWindowBridgeController: ObservableObject {
+    struct PendingWebNavigation {
+        let payload: NativeNavigateEventPayload
+        let fallbackURL: URL?
+        let expectedProfileID: UUID
+    }
+
     public var loadedProfileID: UUID?
     public weak var attachedWindow: NSWindow?
     @Published public var currentURL: URL?
+    /// True while this window is presenting the Native Fast-Path surface (`MacNativeHomeView` /
+    /// `MacNativeChatView`) rather than `WKWebView`.
+    @Published public var isNativeFastPathActive: Bool = false
+    /// Same-origin URL representing the currently selected native target (or inspected session)
+    /// so `MacWorkspaceInspectorView`, toolbar badges, and Route Handoff QR stay synchronized.
+    @Published public var nativeTargetURL: URL?
+
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
     var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
+    var nativeDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
+    var reloadHandler: (@MainActor () -> Void)?
+    var pendingNavigation: PendingWebNavigation?
 
     public init() {}
 
@@ -122,13 +138,33 @@ public final class MacShellWindowBridgeController: ObservableObject {
         attachedWindow?.isKeyWindow == true
     }
 
+    public var effectiveInspectorURL: URL? {
+        isNativeFastPathActive ? nativeTargetURL : currentURL
+    }
+
     public func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
-        navigateHandler?(payload, fallbackURL, expectedProfileID)
+        if let navigateHandler {
+            pendingNavigation = nil
+            navigateHandler(payload, fallbackURL, expectedProfileID)
+        } else {
+            pendingNavigation = PendingWebNavigation(
+                payload: payload,
+                fallbackURL: fallbackURL,
+                expectedProfileID: expectedProfileID
+            )
+        }
     }
 
     @discardableResult
     public func dispatchDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> Bool {
-        dispatchDiffAskAgentHandler?(payload) ?? false
+        if isNativeFastPathActive, let nativeDiffAskAgentHandler {
+            return nativeDiffAskAgentHandler(payload)
+        }
+        return dispatchDiffAskAgentHandler?(payload) ?? false
+    }
+
+    public func reloadWebView() {
+        reloadHandler?()
     }
 }
 
@@ -144,6 +180,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
     let appState: MacAppState
     let onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
     let onShowServerSwitcher: @MainActor () -> Void
+    let onWindowAttached: @MainActor () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -152,7 +189,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             isBreakout: isBreakout,
             appState: appState,
             onNavigate: onNavigate,
-            onShowServerSwitcher: onShowServerSwitcher
+            onShowServerSwitcher: onShowServerSwitcher,
+            onWindowAttached: onWindowAttached
         )
     }
 
@@ -169,7 +207,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         context.coordinator.update(
             isBreakout: isBreakout,
             onNavigate: onNavigate,
-            onShowServerSwitcher: onShowServerSwitcher
+            onShowServerSwitcher: onShowServerSwitcher,
+            onWindowAttached: onWindowAttached
         )
         if let window = nsView.window {
             context.coordinator.attach(to: window)
@@ -199,6 +238,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         let appState: MacAppState
         var onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
         var onShowServerSwitcher: @MainActor () -> Void
+        var onWindowAttached: @MainActor () -> Void
 
         private weak var attachedWindow: NSWindow?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -209,7 +249,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             isBreakout: Bool,
             appState: MacAppState,
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
-            onShowServerSwitcher: @escaping @MainActor () -> Void
+            onShowServerSwitcher: @escaping @MainActor () -> Void,
+            onWindowAttached: @escaping @MainActor () -> Void
         ) {
             self.windowID = windowID
             self.bridgeController = bridgeController
@@ -217,6 +258,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             self.appState = appState
             self.onNavigate = onNavigate
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onWindowAttached = onWindowAttached
         }
 
         deinit {
@@ -228,11 +270,13 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         func update(
             isBreakout: Bool,
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
-            onShowServerSwitcher: @escaping @MainActor () -> Void
+            onShowServerSwitcher: @escaping @MainActor () -> Void,
+            onWindowAttached: @escaping @MainActor () -> Void
         ) {
             self.isBreakout = isBreakout
             self.onNavigate = onNavigate
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onWindowAttached = onWindowAttached
             let profileID = bridgeController.loadedProfileID
             if let window = attachedWindow {
                 appState.registerShellWindow(
@@ -261,6 +305,9 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             removeObservers()
             attachedWindow = window
             bridgeController.attachedWindow = window
+            Task { @MainActor [weak self] in
+                self?.onWindowAttached()
+            }
             appState.registerShellWindow(
                 id: windowID,
                 window: window,
@@ -323,6 +370,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
 struct MacWebViewRepresentable: NSViewRepresentable {
     let shellWindowID: UUID
     let isBreakout: Bool
+    let isHiddenForFastPath: Bool
     let profile: ServerProfile
     let initialURL: URL
     let appState: MacAppState
@@ -331,18 +379,23 @@ struct MacWebViewRepresentable: NSViewRepresentable {
     let onShowServerSwitcher: () -> Void
     let onToast: (NativeToastPayload) -> Void
     let onLoadError: (String?) -> Void
+    let onDidFinishLoad: () -> Void
+    let onAuthenticationChanged: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             shellWindowID: shellWindowID,
             isBreakout: isBreakout,
+            isHiddenForFastPath: isHiddenForFastPath,
             profile: profile,
             appState: appState,
             bridgeController: bridgeController,
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
             onToast: onToast,
-            onLoadError: onLoadError
+            onLoadError: onLoadError,
+            onDidFinishLoad: onDidFinishLoad,
+            onAuthenticationChanged: onAuthenticationChanged
         )
     }
 
@@ -375,7 +428,8 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             coordinator?.handleValidatedDrop(batch)
         }
         context.coordinator.attach(webView: webView, profile: profile)
-        webView.load(URLRequest(url: initialURL))
+        let launchURL = context.coordinator.resolveInitialLoadURL(defaultURL: initialURL)
+        webView.load(URLRequest(url: launchURL))
         return webView
     }
 
@@ -384,8 +438,11 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
             onToast: onToast,
-            onLoadError: onLoadError
+            onLoadError: onLoadError,
+            onDidFinishLoad: onDidFinishLoad,
+            onAuthenticationChanged: onAuthenticationChanged
         )
+        context.coordinator.setHiddenForFastPath(isHiddenForFastPath)
         if context.coordinator.profile.id != profile.id || context.coordinator.profile.urlString != profile.urlString {
             context.coordinator.reconfigure(webView: webView, profile: profile, targetURL: initialURL)
         }
@@ -405,6 +462,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         let shellWindowID: UUID
         let isBreakout: Bool
+        var isHiddenForFastPath: Bool
         var profile: ServerProfile
         let appState: MacAppState
         let bridgeController: MacShellWindowBridgeController
@@ -412,6 +470,8 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         var onShowServerSwitcher: () -> Void
         var onToast: (NativeToastPayload) -> Void
         var onLoadError: (String?) -> Void
+        var onDidFinishLoad: () -> Void
+        var onAuthenticationChanged: (Bool) -> Void
 
         private weak var webView: PocketAgentMacWebView?
         private var urlObservation: NSKeyValueObservation?
@@ -420,21 +480,26 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         private var titleState: WindowTitleStateMachine
         private var pendingNetworkChangePayload: NetworkChangeEventPayload?
         private var currentThemeSurface: ThemeSurfacePayload?
+        private var hasFinishedInitialLoad = false
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
         init(
             shellWindowID: UUID,
             isBreakout: Bool,
+            isHiddenForFastPath: Bool,
             profile: ServerProfile,
             appState: MacAppState,
             bridgeController: MacShellWindowBridgeController,
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
-            onLoadError: @escaping (String?) -> Void
+            onLoadError: @escaping (String?) -> Void,
+            onDidFinishLoad: @escaping () -> Void,
+            onAuthenticationChanged: @escaping (Bool) -> Void
         ) {
             self.shellWindowID = shellWindowID
             self.isBreakout = isBreakout
+            self.isHiddenForFastPath = isHiddenForFastPath
             self.profile = profile
             self.appState = appState
             self.bridgeController = bridgeController
@@ -447,6 +512,8 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.onShowServerSwitcher = onShowServerSwitcher
             self.onToast = onToast
             self.onLoadError = onLoadError
+            self.onDidFinishLoad = onDidFinishLoad
+            self.onAuthenticationChanged = onAuthenticationChanged
             super.init()
             installWindowNotifications()
             attachBridgeController()
@@ -470,19 +537,56 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 self.dispatchEvent(name: "pocketagent:native-diff-ask-agent", payload: payload)
                 return true
             }
+            bridgeController.reloadHandler = { [weak self] in
+                guard let self, !self.appState.isLocked, let webView = self.webView else { return }
+                self.onLoadError(nil)
+                webView.reload()
+            }
+        }
+
+        func resolveInitialLoadURL(defaultURL: URL) -> URL {
+            if let pending = bridgeController.pendingNavigation,
+               pending.expectedProfileID == profile.id,
+               let fallback = pending.fallbackURL,
+               let originGuard,
+               originGuard.isSameOriginNavigation(url: fallback) {
+                bridgeController.pendingNavigation = nil
+                return fallback
+            }
+            return defaultURL
+        }
+
+        func setHiddenForFastPath(_ hidden: Bool) {
+            guard isHiddenForFastPath != hidden else { return }
+            isHiddenForFastPath = hidden
+            if hidden {
+                webView?.cancelActiveDrop()
+                let window = webView?.window ?? bridgeController.attachedWindow
+                window?.appearance = nil
+                window?.backgroundColor = .windowBackgroundColor
+            } else {
+                applyWindowTitle(titleState.effective)
+                if let surface = currentThemeSurface {
+                    applyThemeSurface(surface)
+                }
+            }
         }
 
         func detachBridgeController() {
             urlObservation?.invalidate()
             urlObservation = nil
             pendingNetworkChangePayload = nil
+            hasFinishedInitialLoad = false
             webView?.cancelActiveDrop()
             appState.keepAwakeManager.releaseWebOwner(shellWindowID)
             bridgeController.navigateHandler = nil
             bridgeController.dispatchDiffAskAgentHandler = nil
-            bridgeController.loadedProfileID = nil
+            bridgeController.reloadHandler = nil
             bridgeController.currentURL = nil
-            appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
+            if !bridgeController.isNativeFastPathActive {
+                bridgeController.loadedProfileID = nil
+                appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
+            }
         }
 
         /// Routes strictly inside this window only when its active profile matches
@@ -492,8 +596,14 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             guard !appState.isLocked, profile.id == expectedProfileID, let webView, let originGuard else {
                 return
             }
-            if originGuard.isAllowed(url: webView.url, isMainFrame: true) {
+            if hasFinishedInitialLoad && originGuard.isAllowed(url: webView.url, isMainFrame: true) {
                 dispatchEvent(name: "pocketagent:navigate", payload: payload)
+            } else if !hasFinishedInitialLoad && webView.isLoading {
+                bridgeController.pendingNavigation = MacShellWindowBridgeController.PendingWebNavigation(
+                    payload: payload,
+                    fallbackURL: fallbackURL,
+                    expectedProfileID: expectedProfileID
+                )
             } else if let fallbackURL, originGuard.isSameOriginNavigation(url: fallbackURL) {
                 webView.load(URLRequest(url: fallbackURL))
             }
@@ -520,12 +630,16 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
-            onLoadError: @escaping (String?) -> Void
+            onLoadError: @escaping (String?) -> Void,
+            onDidFinishLoad: @escaping () -> Void,
+            onAuthenticationChanged: @escaping (Bool) -> Void
         ) {
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
             self.onToast = onToast
             self.onLoadError = onLoadError
+            self.onDidFinishLoad = onDidFinishLoad
+            self.onAuthenticationChanged = onAuthenticationChanged
         }
 
         func reconfigure(webView: PocketAgentMacWebView, profile: ServerProfile, targetURL: URL) {
@@ -533,6 +647,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
             self.pendingNetworkChangePayload = nil
             self.currentThemeSurface = nil
+            self.hasFinishedInitialLoad = false
             webView.cancelActiveDrop()
             appState.keepAwakeManager.releaseWebOwner(shellWindowID)
             applyWindowTitle(titleState.resetForServerSwitch())
@@ -563,7 +678,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.appState.isLocked, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    guard let self, !self.appState.isLocked, !self.isHiddenForFastPath, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
                     self.onLoadError(nil)
                     webView.reload()
                 }
@@ -575,7 +690,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.appState.isLocked, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    guard let self, !self.appState.isLocked, !self.isHiddenForFastPath, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
                     if webView.canGoBack {
                         webView.goBack()
                     } else {
@@ -651,6 +766,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
         func canAcceptDrop() -> Bool {
             guard !appState.isLocked,
+                  !isHiddenForFastPath,
                   AppLockPolicy.allows(.bridgeAction, isLocked: appState.isLocked),
                   let webView,
                   let originGuard else {
@@ -670,6 +786,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         private func applyWindowTitle(_ payload: WindowTitlePayload) {
+            if isHiddenForFastPath && !appState.isLocked {
+                return
+            }
             let effective = AppLockPolicy.effectiveWindowTitle(payload, isLocked: appState.isLocked)
             let window = webView?.window ?? bridgeController.attachedWindow
             window?.title = effective.title
@@ -685,6 +804,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 alpha: 1.0
             )
             webView?.underPageBackgroundColor = color
+            guard !isHiddenForFastPath else { return }
             let window = webView?.window ?? bridgeController.attachedWindow
             window?.backgroundColor = color
             switch payload.surface {
@@ -787,6 +907,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     webView?.cancelActiveDrop()
                 }
                 appState.handleAuthenticationChanged(authenticated, for: profile)
+                onAuthenticationChanged(authenticated)
 
             case .notify(let payload):
                 MacLocalNotificationManager.shared.post(payload)
@@ -895,11 +1016,22 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            hasFinishedInitialLoad = true
             bridgeController.currentURL = webView.url
             onLoadError(nil)
+            onDidFinishLoad()
             applyWindowTitle(titleState.effective)
             if let surface = currentThemeSurface {
                 applyThemeSurface(surface)
+            }
+            if let pending = bridgeController.pendingNavigation,
+               pending.expectedProfileID == profile.id {
+                bridgeController.pendingNavigation = nil
+                navigate(
+                    payload: pending.payload,
+                    fallbackURL: pending.fallbackURL,
+                    expectedProfileID: pending.expectedProfileID
+                )
             }
             let currentProfile = self.profile
             let currentOriginGuard = self.originGuard
@@ -1102,6 +1234,9 @@ public struct MacShellWindowView: View {
     @State private var shellWindowID = UUID()
     @StateObject private var bridgeController = MacShellWindowBridgeController()
     @StateObject private var inspectorStore = WorkspaceInspectorStore()
+    @StateObject private var fastPathRouter: FastPathRouter
+    @StateObject private var nativeHomeStore: NativeHomeStore
+    @StateObject private var nativeChatStore: NativeChatStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
@@ -1116,6 +1251,26 @@ public struct MacShellWindowView: View {
     public init(appState: MacAppState, launchRequest: WindowLaunchRequest? = nil) {
         self.appState = appState
         self.launchRequest = launchRequest
+        let initialProfile = launchRequest?.profileID.flatMap { appState.serverStore.profile(id: $0) }
+            ?? appState.serverStore.activeProfile
+        let startInWeb = MacFastPathPolicy.shouldStartInWebView(
+            launchRequest: launchRequest,
+            profile: initialProfile
+        )
+        let router = FastPathRouter(startInWebView: startInWeb)
+        router.setLocked(appState.isLocked)
+        let home = NativeHomeStore(service: NativeFleetClient(cookieProvider: appState.cookieProvider))
+        home.setLocked(appState.isLocked)
+        let chat = NativeChatStore(
+            service: NativeChatClient(cookieProvider: appState.cookieProvider),
+            promptQueueStore: NativePromptQueueStore()
+        )
+        chat.setLocked(appState.isLocked)
+        let netObserver = appState.networkObserver
+        chat.configureNetworkOnlineProvider { netObserver.isOnline }
+        _fastPathRouter = StateObject(wrappedValue: router)
+        _nativeHomeStore = StateObject(wrappedValue: home)
+        _nativeChatStore = StateObject(wrappedValue: chat)
     }
 
     private var activeProfile: ServerProfile? {
@@ -1124,6 +1279,19 @@ public struct MacShellWindowView: View {
             return matched
         }
         return appState.serverStore.activeProfile
+    }
+
+    private var isShowingNativeFastPath: Bool {
+        activeProfile != nil
+            && !appState.isLocked
+            && fastPathRouter.shouldShowNativeSurface
+    }
+
+    private var showReturnToNativeHomeBar: Bool {
+        activeProfile != nil
+            && !isShowingNativeFastPath
+            && !appState.isLocked
+            && fastPathRouter.canReturnToNativeHome
     }
 
     private var targetURL: URL? {
@@ -1168,36 +1336,117 @@ public struct MacShellWindowView: View {
                         totalWidth: Double(proxy.size.width),
                         primaryRatio: inspectorStore.primaryRatio
                     )
+                    let primaryWidth = showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width
                     HStack(spacing: 0) {
-                        MacWebViewRepresentable(
-                            shellWindowID: shellWindowID,
-                            isBreakout: isBreakoutWindow,
-                            profile: profile,
-                            initialURL: url,
-                            appState: appState,
-                            bridgeController: bridgeController,
-                            onOpenNewWindow: { newURL in
-                                let req = WindowLaunchRequest(
-                                    profileID: profile.id,
-                                    urlString: newURL.absoluteString,
-                                    isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
-                                )
-                                openWindow(id: WindowLaunchRequest.sceneID, value: req)
-                            },
-                            onShowServerSwitcher: {
-                                showServerSwitcher = true
-                            },
-                            onToast: { toast in
-                                showToast(toast)
-                            },
-                            onLoadError: { err in
-                                loadError = err
+                        VStack(spacing: 0) {
+                            if showReturnToNativeHomeBar {
+                                nativeReturnHeaderBar(for: profile)
                             }
-                        )
-                        .frame(
-                            width: showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width,
-                            height: proxy.size.height
-                        )
+
+                            ZStack {
+                                if fastPathRouter.shouldMountWebView {
+                                    MacWebViewRepresentable(
+                                        shellWindowID: shellWindowID,
+                                        isBreakout: isBreakoutWindow,
+                                        isHiddenForFastPath: isShowingNativeFastPath,
+                                        profile: profile,
+                                        initialURL: url,
+                                        appState: appState,
+                                        bridgeController: bridgeController,
+                                        onOpenNewWindow: { newURL in
+                                            let req = WindowLaunchRequest(
+                                                profileID: profile.id,
+                                                urlString: newURL.absoluteString,
+                                                isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                                            )
+                                            openWindow(id: WindowLaunchRequest.sceneID, value: req)
+                                        },
+                                        onShowServerSwitcher: {
+                                            showServerSwitcher = true
+                                        },
+                                        onToast: { toast in
+                                            showToast(toast)
+                                        },
+                                        onLoadError: { err in
+                                            loadError = err
+                                        },
+                                        onDidFinishLoad: {
+                                            fastPathRouter.markWebViewReady()
+                                        },
+                                        onAuthenticationChanged: { authenticated in
+                                            if !authenticated {
+                                                handleFastPathSignedOut(shouldReloadWeb: false, profile: profile)
+                                            }
+                                        }
+                                    )
+                                    .opacity(isShowingNativeFastPath ? 0 : 1)
+                                    .allowsHitTesting(!isShowingNativeFastPath)
+                                    .accessibilityHidden(isShowingNativeFastPath)
+                                }
+
+                                if isShowingNativeFastPath {
+                                    MacNativeHomeView(
+                                        appState: appState,
+                                        router: fastPathRouter,
+                                        homeStore: nativeHomeStore,
+                                        chatStore: nativeChatStore,
+                                        bridgeController: bridgeController,
+                                        profile: profile,
+                                        isInspectorOpen: inspectorStore.isInspectorOpen,
+                                        onOpenWebRoute: { hashRoute, reason in
+                                            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                                        },
+                                        onOpenInNewWindow: { hashRoute in
+                                            openRouteInNewWindow(hashRoute, profile: profile)
+                                        },
+                                        onOpenDiffViewer: { diffReq, target in
+                                            openDiffInspector(diffReq, target: target, profile: profile)
+                                        },
+                                        onOpenFilesInspector: {
+                                            guard !appState.isLocked else { return }
+                                            syncInspectorTargetURL(for: profile)
+                                            inspectorStore.openInspector(tab: .code, isLocked: appState.isLocked)
+                                        },
+                                        onToggleInspector: {
+                                            guard !appState.isLocked else { return }
+                                            syncInspectorTargetURL(for: profile)
+                                            inspectorStore.toggleInspector(isLocked: appState.isLocked)
+                                        },
+                                        onOpenWorktreeManager: { hostID in
+                                            worktreeManagerInitialHostID = hostID
+                                            showWorktreeManager = true
+                                        },
+                                        onOpenServerSwitcher: {
+                                            showServerSwitcher = true
+                                        },
+                                        onOpenGlobalSearch: {
+                                            guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
+                                            showGlobalSearch = true
+                                        },
+                                        onToast: { toast in
+                                            showToast(toast)
+                                        },
+                                        onTurnCompleted: {
+                                            inspectorStore.notifyAdjacentTurnCompleted(isLocked: appState.isLocked)
+                                        }
+                                    )
+                                    .zIndex(1)
+                                    .task(id: "\(profile.id.uuidString):\(fastPathRouter.warmupState.rawValue)") {
+                                        // Silently pre-warm `WKWebView` off-screen strictly after the
+                                        // initial SwiftUI fast-path frame has rendered (PA-418).
+                                        guard fastPathRouter.shouldShowNativeSurface,
+                                              fastPathRouter.warmupState == .idle,
+                                              !appState.isLocked else { return }
+                                        try? await Task.sleep(nanoseconds: 120_000_000)
+                                        guard !Task.isCancelled,
+                                              !appState.isLocked,
+                                              fastPathRouter.shouldShowNativeSurface else { return }
+                                        fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: true)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(width: primaryWidth, height: proxy.size.height)
 
                         if showDocked {
                             Rectangle()
@@ -1237,13 +1486,8 @@ public struct MacShellWindowView: View {
                                     showWorktreeManager = true
                                 },
                                 onOpenRouteInWindow: { hashRoute in
-                                    let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
-                                    let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
-                                    bridgeController.navigate(
-                                        payload: payload,
-                                        fallbackURL: fallback,
-                                        expectedProfileID: profile.id
-                                    )
+                                    let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                                    handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
                                 },
                                 onToast: { toast in
                                     showToast(toast)
@@ -1261,7 +1505,11 @@ public struct MacShellWindowView: View {
                 MacServerOnboardingView(appState: appState)
             }
 
-            if let error = loadError {
+            if MacFastPathPolicy.shouldShowWebLoadError(
+                isHiddenForFastPath: isShowingNativeFastPath,
+                isLocked: appState.isLocked,
+                error: loadError
+            ), let error = loadError {
                 HStack(spacing: 10) {
                     Image(systemName: "wifi.exclamationmark")
                         .foregroundStyle(.orange)
@@ -1312,10 +1560,41 @@ public struct MacShellWindowView: View {
                 if !appState.isLocked, let profile = activeProfile {
                     if let badge = HostColorTagResolver.resolveBadge(
                         for: profile,
-                        hostID: MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+                        hostID: MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                            ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
                     ) {
                         MacHostColorBadgePill(badge: badge, compact: true)
                     }
+
+                    if fastPathRouter.isFastPathEnabled {
+                        Button {
+                            if isShowingNativeFastPath {
+                                let route = fastPathRouter.selectedTarget?.fullWebHashRoute
+                                    ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                                handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+                            } else {
+                                fastPathRouter.returnToNativeHome()
+                            }
+                        } label: {
+                            Label(
+                                isShowingNativeFastPath ? "Full Web" : "Native Home",
+                                systemImage: isShowingNativeFastPath ? "safari" : "sidebar.left"
+                            )
+                        }
+                        .disabled(!isShowingNativeFastPath && !fastPathRouter.canReturnToNativeHome)
+                        .help(isShowingNativeFastPath ? "Switch to Full Web View" : "Return to Native Home")
+                        .accessibilityIdentifier("macShell.fastPathModeToggle")
+                    }
+
+                    Button {
+                        syncInspectorTargetURL(for: profile)
+                        inspectorStore.toggleInspector(isLocked: appState.isLocked)
+                    } label: {
+                        Image(systemName: inspectorStore.isInspectorOpen ? "sidebar.right" : "sidebar.trailing")
+                            .foregroundStyle(inspectorStore.isInspectorOpen ? Color.accentColor : .secondary)
+                    }
+                    .help(inspectorStore.isInspectorOpen ? "Hide Workspace Inspector (⌘⌥I)" : "Show Workspace Inspector (⌘⌥I)")
+                    .accessibilityLabel("Toggle Inspector")
 
                     Button {
                         presentRouteHandoffQR(for: profile)
@@ -1353,7 +1632,7 @@ public struct MacShellWindowView: View {
                 isBreakout: isBreakoutWindow,
                 appState: appState,
                 onNavigate: { payload, fallbackURL, expectedProfileID in
-                    bridgeController.navigate(
+                    handleIncomingWindowNavigation(
                         payload: payload,
                         fallbackURL: fallbackURL,
                         expectedProfileID: expectedProfileID
@@ -1361,6 +1640,9 @@ public struct MacShellWindowView: View {
                 },
                 onShowServerSwitcher: {
                     showServerSwitcher = true
+                },
+                onWindowAttached: {
+                    syncFastPathBridgeAndTitle()
                 }
             )
             .frame(width: 0, height: 0)
@@ -1378,6 +1660,8 @@ public struct MacShellWindowView: View {
                 showServerSwitcher = true
             }
             inspectorStore.setLocked(appState.isLocked)
+            configureFastPathCallbacks()
+            syncFastPathBridgeAndTitle()
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
@@ -1401,17 +1685,14 @@ public struct MacShellWindowView: View {
             VStack(spacing: 0) {
                 MacWorktreeManagerView(
                     appState: appState,
-                    initialHostID: worktreeManagerInitialHostID ?? MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID,
+                    initialHostID: worktreeManagerInitialHostID
+                        ?? MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                        ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil),
                     onOpenLaunchedRoute: { hashRoute in
                         showWorktreeManager = false
                         if let profile = activeProfile {
-                            let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
-                            let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
-                            bridgeController.navigate(
-                                payload: payload,
-                                fallbackURL: fallback,
-                                expectedProfileID: profile.id
-                            )
+                            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
                         }
                     }
                 )
@@ -1439,12 +1720,47 @@ public struct MacShellWindowView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
+            if let profile = activeProfile {
+                syncInspectorTargetURL(for: profile)
+            }
             inspectorStore.toggleInspector(isLocked: appState.isLocked)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReturnToNativeHomeActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow, !appState.isLocked, fastPathRouter.canReturnToNativeHome else { return }
+            fastPathRouter.returnToNativeHome()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFullWebActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile else { return }
+            let route = fastPathRouter.selectedTarget?.fullWebHashRoute
+                ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+            handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)) { _ in
+            let online = appState.networkObserver.isOnline
+            if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
+                nativeChatStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+                if online {
+                    Task { @MainActor in
+                        await nativeHomeStore.refresh(for: profile)
+                    }
+                }
+            } else {
+                nativeChatStore.recordNetworkReachability(isOnline: online)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            nativeChatStore.handleSceneDidEnterBackground()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
+                nativeChatStore.handleSceneDidBecomeActive(profile: profile)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked,
                   AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
-            worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+            worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
             showWorktreeManager = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
@@ -1461,27 +1777,349 @@ public struct MacShellWindowView: View {
             guard bridgeController.isKeyWindow, let profile = activeProfile else { return }
             presentRouteHandoffQR(for: profile)
         }
-        .onChange(of: activeProfile?.id) { _, _ in
+        .onChange(of: activeProfile?.id) { _, newID in
             dismissTransientOverlaysAndClearInspector()
+            bridgeController.pendingNavigation = nil
+            bridgeController.nativeTargetURL = nil
+            if newID == nil {
+                fastPathRouter.handleServerDeleted(remainingEmpty: appState.serverStore.profiles.isEmpty)
+                nativeHomeStore.handleServerDeleted()
+                nativeChatStore.handleServerDeleted()
+            } else {
+                fastPathRouter.handleServerSwitched()
+                nativeHomeStore.handleServerSwitched()
+                nativeChatStore.handleServerSwitched()
+            }
+            syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: activeProfile?.urlString) { _, _ in
+            bridgeController.pendingNavigation = nil
+            bridgeController.nativeTargetURL = nil
+            nativeHomeStore.handleServerSwitched()
+            nativeChatStore.handleServerSwitched()
+            syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: appState.fastPathRouter.isFastPathEnabled) { _, enabled in
+            fastPathRouter.setFastPathEnabled(enabled)
+            if !enabled {
+                nativeHomeStore.clearAll()
+                nativeChatStore.clearAll()
+                nativeChatStore.promptQueueStore.clearAll()
+                bridgeController.nativeTargetURL = nil
+            }
+            syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: fastPathRouter.activeSurface) { _, _ in
+            syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: fastPathRouter.selectedTarget) { _, _ in
+            syncFastPathBridgeAndTitle()
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
             dismissTransientOverlaysAndClearInspector()
+            handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)
+        }
+        .onChange(of: appState.authLoginSequence) { _, _ in
+            guard let profile = activeProfile,
+                  !appState.isLocked,
+                  appState.lastAuthenticatedProfileID == profile.id else {
+                return
+            }
+            nativeHomeStore.setAuthenticated(true)
+            nativeChatStore.setAuthenticated(true)
+            fastPathRouter.handleAuthenticatedChanged(true)
+            syncFastPathBridgeAndTitle()
         }
         .onChange(of: appState.memoryWipeSequence) { _, _ in
             dismissTransientOverlaysAndClearInspector()
+            bridgeController.pendingNavigation = nil
+            bridgeController.nativeTargetURL = nil
+            nativeHomeStore.clearAll()
+            if appState.isLocked {
+                nativeChatStore.setLocked(true)
+            } else {
+                nativeChatStore.clearAll()
+                nativeChatStore.promptQueueStore.clearAll()
+            }
+            syncFastPathBridgeAndTitle()
         }
         .onChange(of: appState.isLocked) { _, locked in
             inspectorStore.setLocked(locked)
+            fastPathRouter.setLocked(locked)
+            nativeHomeStore.setLocked(locked)
+            nativeChatStore.setLocked(locked)
             if locked {
                 dismissTransientOverlaysAndClearInspector()
+                bridgeController.pendingNavigation = nil
+                bridgeController.nativeTargetURL = nil
                 activeToast = nil
                 loadError = nil
             }
+            syncFastPathBridgeAndTitle()
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
                 dismissTransientOverlaysAndClearInspector()
+                handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)
             }
+        }
+        .onDisappear {
+            nativeHomeStore.clearAll()
+            nativeChatStore.clearAll()
+            nativeChatStore.promptQueueStore.clearAll()
+            bridgeController.nativeDiffAskAgentHandler = nil
+            bridgeController.pendingNavigation = nil
+        }
+    }
+
+    // MARK: - Native Fast-Path Coordination
+
+    private func nativeReturnHeaderBar(for profile: ServerProfile) -> some View {
+        let reason: WebViewHandoffReason
+        if case .webView(let r) = fastPathRouter.activeSurface {
+            reason = r
+        } else {
+            reason = .fullWebView
+        }
+        return HStack(spacing: 10) {
+            Button {
+                fastPathRouter.returnToNativeHome()
+            } label: {
+                Label("Native Home", systemImage: "chevron.left")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier("macShell.returnToNativeHomeButton")
+
+            if let badge = HostColorTagResolver.resolveBadge(
+                for: profile,
+                hostID: MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+            ) {
+                MacHostColorBadgePill(badge: badge, compact: true)
+            }
+
+            Text(MacFastPathPolicy.handoffReasonLabel(reason))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+        .accessibilityIdentifier("macShell.returnToNativeHomeBar")
+    }
+
+    private func configureFastPathCallbacks() {
+        nativeHomeStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        nativeChatStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        bridgeController.nativeDiffAskAgentHandler = { payload in
+            deliverAskAgentToNativeChat(payload)
+        }
+    }
+
+    private func handleFastPathUnauthorized(for profile: ServerProfile?) {
+        let wasAuth = appState.isAuthenticated
+        let warmup = fastPathRouter.warmupState
+        let shouldReload = MacFastPathPolicy.shouldReloadWebViewOnUnauthorized(
+            wasAuthenticated: wasAuth,
+            warmupState: warmup,
+            isLocked: appState.isLocked
+        )
+        handleFastPathSignedOut(shouldReloadWeb: shouldReload, profile: profile)
+        if let profile {
+            appState.handleAuthenticationChanged(false, for: profile)
+        }
+    }
+
+    private func handleFastPathSignedOut(shouldReloadWeb: Bool, profile: ServerProfile?) {
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        nativeHomeStore.setAuthenticated(false)
+        nativeChatStore.setAuthenticated(false)
+        if fastPathRouter.isFastPathEnabled {
+            fastPathRouter.handleUnauthorizedHandoff()
+            if shouldReloadWeb && profile != nil {
+                bridgeController.reloadWebView()
+            }
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handoffToWebView(
+        hashRoute: String,
+        reason: WebViewHandoffReason,
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked else { return }
+        if fastPathRouter.isFastPathEnabled {
+            fastPathRouter.handoffToWebView(reason: reason)
+        }
+        let normalized = DeepLinkRouter.normalizeHashRoute(hashRoute) ?? hashRoute
+        let fallback = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: normalized)
+            ?? URL(string: "\(profile.urlString)/\(normalized)")
+        bridgeController.navigate(
+            payload: NativeNavigateEventPayload(route: normalized, action: nil),
+            fallbackURL: fallback,
+            expectedProfileID: profile.id
+        )
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleIncomingWindowNavigation(
+        payload: NativeNavigateEventPayload,
+        fallbackURL: URL?,
+        expectedProfileID: UUID
+    ) {
+        guard !appState.isLocked else { return }
+        let normalized = DeepLinkRouter.normalizeHashRoute(payload.route) ?? payload.route
+        if fastPathRouter.isFastPathEnabled && (normalized == "#/" || normalized.isEmpty) {
+            fastPathRouter.returnToNativeHome()
+            syncFastPathBridgeAndTitle()
+            return
+        }
+        if fastPathRouter.shouldShowNativeSurface {
+            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: normalized)
+            fastPathRouter.handoffToWebView(reason: reason)
+        }
+        bridgeController.navigate(
+            payload: payload,
+            fallbackURL: fallbackURL,
+            expectedProfileID: expectedProfileID
+        )
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func openRouteInNewWindow(_ hashRoute: String, profile: ServerProfile) {
+        guard !appState.isLocked, AppLockPolicy.allows(.windowCreation, isLocked: appState.isLocked) else { return }
+        let target = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hashRoute)
+            ?? profile.url
+        guard let target else { return }
+        let req = WindowLaunchRequest(
+            profileID: profile.id,
+            urlString: target.absoluteString,
+            isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(target)
+        )
+        openWindow(id: WindowLaunchRequest.sceneID, value: req)
+    }
+
+    private func openDiffInspector(
+        _ diffReq: DiffViewerOpenRequest,
+        target: FastPathTargetSelection?,
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked else { return }
+        if let target, fastPathRouter.selectedTarget != target {
+            fastPathRouter.selectNativeTarget(target)
+        }
+        let hashRoute: String
+        switch diffReq.kind {
+        case .session:
+            hashRoute = FastPathRouteBuilder.sessionHash(sessionID: diffReq.sessionId, hostID: diffReq.hostId)
+        case .plannerChat:
+            hashRoute = FastPathRouteBuilder.plannerChatHash(chatID: diffReq.sessionId, hostID: diffReq.hostId)
+        }
+        bridgeController.isNativeFastPathActive = isShowingNativeFastPath
+        bridgeController.nativeTargetURL = DeepLinkRouter.buildURL(
+            baseURLString: profile.urlString,
+            hashOrPath: hashRoute
+        )
+        let tab: WorkspaceInspectorTab = diffReq.initialTab == .artifacts ? .artifacts : .diff
+        inspectorStore.openInspector(tab: tab, isLocked: appState.isLocked)
+    }
+
+    private func syncInspectorTargetURL(for profile: ServerProfile) {
+        let showingNative = isShowingNativeFastPath
+        if showingNative, let target = fastPathRouter.selectedTarget {
+            let nextURL = DeepLinkRouter.buildURL(
+                baseURLString: profile.urlString,
+                hashOrPath: target.fullWebHashRoute
+            )
+            if bridgeController.nativeTargetURL != nextURL {
+                bridgeController.nativeTargetURL = nextURL
+            }
+        } else if !showingNative {
+            if bridgeController.nativeTargetURL != nil {
+                bridgeController.nativeTargetURL = nil
+            }
+        }
+    }
+
+    private func syncFastPathBridgeAndTitle() {
+        bridgeController.loadedProfileID = activeProfile?.id
+        appState.updateShellWindow(
+            id: shellWindowID,
+            profileID: activeProfile?.id,
+            isBreakout: isBreakoutWindow
+        )
+        let showingNative = isShowingNativeFastPath
+        if bridgeController.isNativeFastPathActive != showingNative {
+            bridgeController.isNativeFastPathActive = showingNative
+        }
+        if let profile = activeProfile, showingNative {
+            let nextURL = fastPathRouter.selectedTarget.flatMap { target in
+                DeepLinkRouter.buildURL(
+                    baseURLString: profile.urlString,
+                    hashOrPath: target.fullWebHashRoute
+                )
+            }
+            if bridgeController.nativeTargetURL != nextURL {
+                bridgeController.nativeTargetURL = nextURL
+            }
+            if let window = bridgeController.attachedWindow {
+                let effective = MacFastPathPolicy.effectiveNativeWindowTitle(
+                    profileName: profile.name,
+                    selectedTarget: fastPathRouter.selectedTarget,
+                    isLocked: appState.isLocked
+                )
+                window.title = effective.title
+                window.subtitle = effective.subtitle ?? ""
+                window.appearance = nil
+                window.backgroundColor = .windowBackgroundColor
+            }
+        } else if appState.isLocked, let window = bridgeController.attachedWindow {
+            window.title = WindowTitleConstants.defaultTitle
+            window.subtitle = ""
+        } else if !showingNative {
+            if bridgeController.nativeTargetURL != nil {
+                bridgeController.nativeTargetURL = nil
+            }
+        }
+    }
+
+    /// Pre-fills the native chat composer strictly in memory from `MacWorkspaceInspectorView`
+    /// (Diff or Files **Ask Agent**). Never auto-sends.
+    private func deliverAskAgentToNativeChat(_ payload: DiffViewerAskAgentPayload) -> Bool {
+        guard isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked else {
+            return false
+        }
+        switch MacFastPathPolicy.resolveAskAgentTarget(
+            payload: payload,
+            activeTarget: fastPathRouter.selectedTarget,
+            sessions: nativeHomeStore.sessions,
+            plannerChats: nativeHomeStore.plannerChats,
+            isLocked: appState.isLocked
+        ) {
+        case .appendToActive:
+            nativeChatStore.appendCapturedText(payload.promptText)
+            return true
+        case .prefillAndSelect(let target):
+            nativeChatStore.prefillDraftInMemory(
+                payload.promptText,
+                profileID: profile.id,
+                targetID: target.id
+            )
+            fastPathRouter.selectNativeTarget(target)
+            return true
+        case .fallbackCopyOrWeb:
+            return false
         }
     }
 
@@ -1497,9 +2135,13 @@ public struct MacShellWindowView: View {
 
     private func presentRouteHandoffQR(for profile: ServerProfile) {
         guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
-        switch RouteHandoffQRBuilder.build(fromCurrentURL: bridgeController.currentURL, profile: profile) {
+        switch RouteHandoffQRBuilder.build(
+            fromCurrentURL: bridgeController.effectiveInspectorURL ?? profile.url,
+            profile: profile
+        ) {
         case .success(let payload):
-            let hostID = MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+            let hostID = MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
             let badge = HostColorTagResolver.resolveBadge(for: profile, hostID: hostID)
             routeHandoffItem = MacRouteHandoffSheetItem(
                 payload: payload,

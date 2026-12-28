@@ -119,6 +119,22 @@ private struct MacGeneralPreferencesTab: View {
                 }
             }
 
+            Section("Native Fast-Path") {
+                Toggle(
+                    "Native Fast-Path Home & Chat",
+                    isOn: Binding(
+                        get: { appState.fastPathRouter.isFastPathEnabled },
+                        set: { appState.setFastPathEnabled($0) }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.fastPathToggle")
+
+                Text("Opens a native macOS sidebar and streaming chat on launch while silently pre-warming the full web view in the background for instant handoff. Home lists, transcripts, queues, and drafts remain strictly in memory and wipe immediately on App Lock, logout, server switch, or deletion. Defaults to Off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Startup & Power") {
                 Toggle(
                     "Launch PocketAgent at Login",

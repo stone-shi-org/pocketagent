@@ -561,6 +561,31 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     scrubbed summaries (denied while locked). `MacFileProtection` (`AppGroupContainer.swift`) enforces `0700`
     directories, `0600` files, and `isExcludedFromBackup = true` on macOS wherever `#if os(iOS)` `FileProtectionType`
     is skipped across Core on-disk cache/staging helpers (and inline in standalone `WatchCompanion.swift`).
+  - **M1B Native Fast-Path Home Sidebar & Streaming Chat (PA-418):** Opt-in **Native Fast-Path Home & Chat** toggle
+    in `Settings` (`⌘,`, `MacPreferencesView`, default **OFF**, preserving `WKWebView` as the default) backed by
+    `FastPathRouter` (`FastPathRouter.enabledPreferenceKey` is the sole persisted boolean; zero transcripts, queues,
+    or drafts are written to disk). Each `MacShellWindowView` owns a per-window `FastPathRouter` synced with
+    `MacAppState.fastPathRouter.isFastPathEnabled` (using `MacFastPathPolicy.shouldStartInWebView` so `⌘N` root windows
+    start in Native Home while breakout/deep-route windows start in `WKWebView`), mounts `MacNativeHomeView`
+    (`NavigationSplitView` persistent sidebar covering Pending Approvals, Hosts, Coding Agents & Sessions, Pocket
+    Agents, Notes Vaults, and Projects with `.searchable`, pull/button/`⌘R` refresh, swipe & context menus for Pin,
+    Stop with confirmation dialog, Open Native Chat, Open Full Web, Open in New Window, and View Diff, plus a
+    persistent `Full Web` footer/toolbar toggle and non-overlapping `< Native Home` return bar above `WKWebView`), and
+    silently pre-warms `WKWebView` off-screen after frame 1 (suppressing web load-error banners, drops, `⌘R`/`⌘[`, and
+    window appearance/title clobbering while hidden, while queueing any `navigate` issued before `didFinish`).
+    `MacNativeChatView` reuses `NativeChatStore`, `NativeChatClient`, and `NativePromptQueueStore` for Pocket Agent
+    chats (SSE) and structured coding sessions (WS `/api/ws?v=21`): selectable Markdown (`NativeMarkdownBlockParser`),
+    syntax-tinted dark code cards (`NativeCodeHighlighter`) with 1-click Copy, collapsible thinking/tool-call pills,
+    inline explicit-only Approval Cards (never auto-approving, zero timers, fail-closed on unloaded/truncated inputs,
+    409/questions -> Full Web via `onRequiresFullView`), Prompt Queue manager & strictly in-memory draft recovery,
+    `NSOpenPanel` attachments + `MacDropHostingView` drag-and-drop (`DropPayloadValidator`, max 5 items / 20 MiB),
+    `MacSpeechDictationController` on-device dictation (explicit cloud disclosure), skip-permissions disclosure banner,
+    and docked `MacWorkspaceInspectorView` sync (`effectiveInspectorURL`, `diffAutoRefreshToken` refresh on turn end,
+    and **Ask Agent** pre-fill only via `MacFastPathPolicy.resolveAskAgentTarget` — never auto-sending). HTTP `401`
+    hands off cleanly to `WKWebView` login (`.webView(.authRequired)`) and automatically returns to Native Home after
+    Keychain cookie sync (`MacAppState.authLoginSequence` / `lastAuthenticatedProfileID`). All home lists, transcripts,
+    queues, and drafts remain strictly memory-only and wipe immediately on App Lock, logout, server switch, or
+    deletion.
 - **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
     Stages sequential bounded truncation-tolerant AAC-in-CAF (`.caf`) segments (default 5-minute chunks, capped at
