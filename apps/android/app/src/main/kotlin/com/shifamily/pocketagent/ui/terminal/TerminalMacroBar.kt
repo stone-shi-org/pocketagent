@@ -95,6 +95,7 @@ import com.shifamily.pocketagent.core.TerminalTrackpadQuantizer
 import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.TerminalTrackpadStep
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.ui.code.TerminalFilesEntryChip
 import com.shifamily.pocketagent.ui.theme.PocketColors
 
 private val TerminalBarBackground = Color(0xFF0B0E13)
@@ -115,6 +116,7 @@ fun TerminalMacroBar(
     isLocked: Boolean,
     showTrackpadToggle: Boolean = true,
     colorBadge: HostColorBadgeInfo? = null,
+    onOpenFileBrowser: (() -> Unit)? = null,
     onShareRouteQr: (() -> Unit)? = null,
     showSummarizeAction: Boolean = false,
     onSummarizeTerminalLog: (() -> Unit)? = null,
@@ -283,6 +285,16 @@ fun TerminalMacroBar(
                         }
                     }
                 }
+            }
+
+            if (onOpenFileBrowser != null) {
+                TerminalFilesEntryChip(
+                    isLocked = isLocked,
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onOpenFileBrowser()
+                    },
+                )
             }
 
             if (showSummarizeAction && onSummarizeTerminalLog != null && !isLocked) {

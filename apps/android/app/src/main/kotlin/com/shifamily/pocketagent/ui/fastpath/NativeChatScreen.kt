@@ -119,10 +119,12 @@ import com.shifamily.pocketagent.BuildConfig
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerSessionTransport
 import com.shifamily.pocketagent.core.DocumentScanOutputFormat
 import com.shifamily.pocketagent.core.DocumentScanRequest
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.FastPathTargetSelection
+import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatApprovalChoice
@@ -147,6 +149,7 @@ import com.shifamily.pocketagent.core.SharePayloadExtractor
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -180,6 +183,7 @@ fun NativeChatScreen(
     onBack: () -> Unit,
     onOpenFullWebView: (hashRoute: String) -> Unit,
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
+    onOpenFileBrowser: ((FileBrowserOpenRequest) -> Unit)? = null,
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcr: () -> Unit,
     onShareRouteQr: (() -> Unit)? = null,
@@ -522,6 +526,36 @@ fun NativeChatScreen(
                             tint = PocketColors.Text,
                         )
                     }
+                }
+
+                val fileBrowserReq = when (target) {
+                    is FastPathTargetSelection.CodingSession -> FileBrowserOpenRequest.forSession(
+                        sessionId = target.sessionId,
+                        hostId = target.hostId,
+                        title = target.displayTitle,
+                        cwd = target.cwd,
+                        transport = DiffViewerSessionTransport.STRUCTURED,
+                    )
+
+                    is FastPathTargetSelection.Conversation -> target.cwd?.takeIf { it.isNotBlank() }?.let { cwd ->
+                        FileBrowserOpenRequest.forWorkspace(
+                            cwd = cwd,
+                            hostId = target.hostId,
+                            name = target.displayTitle,
+                        )
+                    }
+
+                    else -> null
+                }
+                if (onOpenFileBrowser != null && fileBrowserReq != null && !isLocked) {
+                    FileBrowserToolbarButton(
+                        isLocked = isLocked,
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenFileBrowser(fileBrowserReq)
+                        },
+                        modifier = Modifier.testTag("fastpath.chat.filesButton"),
+                    )
                 }
 
                 val diffReq = target.diffViewerRequest

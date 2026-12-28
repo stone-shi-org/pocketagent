@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
@@ -135,6 +136,7 @@ fun ServerSwitcherSheet(
     onOpenMeetingRecorder: (() -> Unit)? = null,
     meetingRecorderActive: Boolean = false,
     meetingRecorderPendingCount: Int = 0,
+    onOpenOpsConsole: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onOpenDiagnostics: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
@@ -249,6 +251,21 @@ fun ServerSwitcherSheet(
                                     if (AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockState.isLocked)) {
                                         onDismiss()
                                         onOpenMeetingRecorder()
+                                    }
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenOpsConsole != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Schedule,
+                                label = "Cron, Webhooks & CI",
+                                enabled = AppLockPolicy.allowsOpsConsolePresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.opsConsoleButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsOpsConsolePresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenOpsConsole()
                                     }
                                 },
                             )

@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NorthEast
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -101,6 +102,7 @@ import com.shifamily.pocketagent.core.AttentionInboxSection
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.AttentionInboxWebEventKind
 import com.shifamily.pocketagent.core.AttentionInboxWebEventPayload
+import com.shifamily.pocketagent.core.CiLogViewerRequest
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerTargetKind
 import com.shifamily.pocketagent.core.ExternalDisplayLayout
@@ -108,6 +110,8 @@ import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeOpsConsoleTab
+import com.shifamily.pocketagent.core.OpsCiBuildState
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -140,6 +144,8 @@ fun AttentionInboxScreen(
     windowWidthDp: Int = 800,
     onOpenRoute: (String) -> Unit,
     onOpenDiff: ((DiffViewerOpenRequest) -> Unit)? = null,
+    onOpenCiLogViewer: ((CiLogViewerRequest) -> Unit)? = null,
+    onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Unit)? = null,
     onStartFlashcardStudy: ((vaultId: String, vaultName: String, hostId: String?, focusPath: String?) -> Unit)? = null,
     onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
     onHaptic: (NativeHapticStyle) -> Unit = {},
@@ -431,6 +437,27 @@ fun AttentionInboxScreen(
                             color = PocketColors.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (onOpenOpsConsole != null) {
+                    IconButton(
+                        onClick = {
+                            if (!isLocked && profile != null) {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onOpenOpsConsole(NativeOpsConsoleTab.CRON, activeHostId)
+                            }
+                        },
+                        enabled = !isLocked && profile != null,
+                        modifier = Modifier
+                            .testTag("inbox.opsConsoleButton")
+                            .semantics { contentDescription = "Open Cron and Webhook Ops Console" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Schedule,
+                            contentDescription = "Ops Console",
+                            tint = PocketColors.Text,
                         )
                     }
                 }
@@ -745,6 +772,27 @@ fun AttentionInboxScreen(
                                         item = item,
                                         isLocked = isLocked,
                                         onSendFailure = { handleSendCIFailure(item) },
+                                        onViewLogs = onOpenCiLogViewer?.let { cb ->
+                                            {
+                                                if (!isLocked) {
+                                                    onHaptic(NativeHapticStyle.LIGHT)
+                                                    cb(
+                                                        CiLogViewerRequest(
+                                                            watchId = item.watchId,
+                                                            hostId = item.hostId,
+                                                            hostLabel = item.hostLabel,
+                                                            repoName = item.repoName,
+                                                            branch = item.branch,
+                                                            buildKey = item.buildKey,
+                                                            state = OpsCiBuildState.FAILED,
+                                                            chatRoute = item.chatRoute,
+                                                            sessionId = item.sessionId,
+                                                            chatId = item.chatId,
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                        },
                                         onOpenRoute = { route ->
                                             if (!isLocked) {
                                                 onHaptic(NativeHapticStyle.LIGHT)
@@ -1411,6 +1459,7 @@ private fun CIFailureCard(
     item: AttentionCIFailureItem,
     isLocked: Boolean,
     onSendFailure: () -> Unit,
+    onViewLogs: (() -> Unit)? = null,
     onOpenRoute: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1596,6 +1645,27 @@ private fun CIFailureCard(
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
+
+                if (onViewLogs != null) {
+                    OutlinedButton(
+                        onClick = onViewLogs,
+                        enabled = !isLocked,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .height(36.dp)
+                            .testTag("inbox.ci.viewLogs.${item.watchId}"),
+                    ) {
+                        Text(
+                            text = "Logs",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = PocketColors.Text,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
 
                 OutlinedButton(
                     onClick = { onOpenRoute(item.chatRoute) },

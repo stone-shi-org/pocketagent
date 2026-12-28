@@ -890,4 +890,37 @@ object AppLockPolicy {
      */
     fun allowsFlashcardStudyPresentation(isLocked: Boolean): Boolean =
         allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Workspace File Browser & syntax-highlighted Code Reader (`PA-408`, mirroring iOS PA-395)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsFileBrowserPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Workspace File Browser directory/preview fetches are strictly refused
+     * while App Lock is active (`PA-408`).
+     */
+    fun allowsFileBrowserNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native CI Build Log Viewer (`PA-408`, mirroring iOS PA-395) must stay hidden
+     * and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsCiLogViewerPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Cron & Webhook Ops Console (`PA-408`, mirroring iOS PA-395) must stay hidden
+     * and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsOpsConsolePresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Ops Console mutations (cron pause/resume, manual run trigger, send CI failure)
+     * are strictly refused while App Lock is active (`PA-408`).
+     */
+    fun allowsOpsMutation(isLocked: Boolean): Boolean = !isLocked
 }

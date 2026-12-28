@@ -23,10 +23,15 @@ import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
+import com.shifamily.pocketagent.core.NativeCiLogStore
+import com.shifamily.pocketagent.core.NativeFileBrowserClient
+import com.shifamily.pocketagent.core.NativeFileBrowserStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
+import com.shifamily.pocketagent.core.NativeOpsClient
+import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativeStudyDeckClient
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
 import com.shifamily.pocketagent.core.QuickLookLimits
@@ -181,6 +186,15 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var nativeStudyDeckStore: NativeStudyDeckStore
+        private set
+
+    lateinit var nativeFileBrowserStore: NativeFileBrowserStore
+        private set
+
+    lateinit var nativeCiLogStore: NativeCiLogStore
+        private set
+
+    lateinit var nativeOpsConsoleStore: NativeOpsConsoleStore
         private set
 
     lateinit var profileBackupManager: ProfileBackupManager
@@ -460,6 +474,26 @@ class PocketAgentApplication : Application() {
                 offlineNotesCoordinator.scheduleBackgroundStudySync(replaceExisting = true)
             }
         }
+        val codeOpsHttpTransport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024)
+        nativeFileBrowserStore = NativeFileBrowserStore(
+            service = NativeFileBrowserClient(
+                transport = codeOpsHttpTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+        val opsService = NativeOpsClient(
+            transport = codeOpsHttpTransport,
+            cookieHeaderProvider = fastPathCookieProvider,
+        )
+        nativeCiLogStore = NativeCiLogStore(
+            service = opsService,
+            initialLocked = appLockManager.isLocked,
+        )
+        nativeOpsConsoleStore = NativeOpsConsoleStore(
+            service = opsService,
+            initialLocked = appLockManager.isLocked,
+        )
         onDeviceSummaryManager = OnDeviceSummaryManager(
             context = this,
             initialLocked = appLockManager.isLocked,
@@ -517,6 +551,9 @@ class PocketAgentApplication : Application() {
                     nativeChatStore.setLocked(state.isLocked)
                     nativeNotesStore.setLocked(state.isLocked)
                     nativeStudyDeckStore.setLocked(state.isLocked)
+                    nativeFileBrowserStore.setLocked(state.isLocked)
+                    nativeCiLogStore.setLocked(state.isLocked)
+                    nativeOpsConsoleStore.setLocked(state.isLocked)
                     onDeviceSummaryManager.setLocked(state.isLocked)
                     if (state.isLocked) {
                         appScope.launch(Dispatchers.IO) {
@@ -548,6 +585,9 @@ class PocketAgentApplication : Application() {
             nativeChatStore = nativeChatStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
+            nativeFileBrowserStore = nativeFileBrowserStore,
+            nativeCiLogStore = nativeCiLogStore,
+            nativeOpsConsoleStore = nativeOpsConsoleStore,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
 
@@ -587,6 +627,9 @@ class PocketAgentApplication : Application() {
                         nativeChatStore.handleServerSwitched()
                         nativeNotesStore.handleServerSwitched()
                         nativeStudyDeckStore.handleServerSwitched()
+                        nativeFileBrowserStore.handleServerSwitched()
+                        nativeCiLogStore.handleServerSwitched()
+                        nativeOpsConsoleStore.handleServerSwitched()
                         onDeviceSummaryManager.clearAll()
                     }
                     if (deleted) {
@@ -596,6 +639,9 @@ class PocketAgentApplication : Application() {
                         nativeChatStore.handleServerDeleted()
                         nativeNotesStore.handleServerDeleted()
                         nativeStudyDeckStore.handleServerDeleted()
+                        nativeFileBrowserStore.handleServerDeleted()
+                        nativeCiLogStore.handleServerDeleted()
+                        nativeOpsConsoleStore.handleServerDeleted()
                         onDeviceSummaryManager.clearAll()
                     }
                 }
@@ -652,6 +698,9 @@ class PocketAgentApplication : Application() {
             nativeChatStore: NativeChatStore? = null,
             nativeNotesStore: NativeNotesBrowserStore? = null,
             nativeStudyDeckStore: NativeStudyDeckStore? = null,
+            nativeFileBrowserStore: NativeFileBrowserStore? = null,
+            nativeCiLogStore: NativeCiLogStore? = null,
+            nativeOpsConsoleStore: NativeOpsConsoleStore? = null,
             onDeviceSummaryManager: OnDeviceSummaryManager? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
@@ -663,6 +712,9 @@ class PocketAgentApplication : Application() {
                     nativeChatStore?.setLocked(true)
                     nativeNotesStore?.setLocked(true)
                     nativeStudyDeckStore?.setLocked(true)
+                    nativeFileBrowserStore?.setLocked(true)
+                    nativeCiLogStore?.setLocked(true)
+                    nativeOpsConsoleStore?.setLocked(true)
                     onDeviceSummaryManager?.setLocked(true)
                 } else {
                     diffViewerStoreRegistry?.setLocked(false)
@@ -671,6 +723,9 @@ class PocketAgentApplication : Application() {
                     nativeChatStore?.setLocked(false)
                     nativeNotesStore?.setLocked(false)
                     nativeStudyDeckStore?.setLocked(false)
+                    nativeFileBrowserStore?.setLocked(false)
+                    nativeCiLogStore?.setLocked(false)
+                    nativeOpsConsoleStore?.setLocked(false)
                     onDeviceSummaryManager?.setLocked(false)
                 }
                 entityCoordinator?.onAppLockChanged(effectivelyLocked)

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -95,6 +96,7 @@ import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DiffViewerTab
 import com.shifamily.pocketagent.core.DiffViewerTargetKind
+import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.GitDiffDocument
 import com.shifamily.pocketagent.core.GitDiffFile
 import com.shifamily.pocketagent.core.GitDiffFileChangeKind
@@ -111,6 +113,7 @@ import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import kotlinx.coroutines.launch
@@ -143,6 +146,7 @@ fun NativeDiffViewerScreen(
     quickLookTempStaging: QuickLookTempStaging,
     cookieHeaderProvider: (Origin) -> String?,
     colorBadge: HostColorBadgeInfo? = null,
+    onOpenFileBrowser: ((FileBrowserOpenRequest) -> Unit)? = null,
     onShareRouteQr: (() -> Unit)? = null,
     showSummarizeAction: Boolean = false,
     onSummarizeDiff: ((GitDiffDocument) -> Unit)? = null,
@@ -455,6 +459,27 @@ fun NativeDiffViewerScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
+                                    if (onOpenFileBrowser != null &&
+                                        request.kind == DiffViewerTargetKind.SESSION &&
+                                        !isLocked
+                                    ) {
+                                        FileBrowserToolbarButton(
+                                            isLocked = isLocked,
+                                            onClick = {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onOpenFileBrowser(
+                                                    FileBrowserOpenRequest.forSession(
+                                                        sessionId = request.sessionId,
+                                                        hostId = request.hostId,
+                                                        title = "Workspace Files",
+                                                        cwd = displayedCwd.ifEmpty { null },
+                                                        transport = request.transport,
+                                                    ),
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("diffViewer.filesButton"),
+                                        )
+                                    }
                                     if (showSummarizeAction &&
                                         onSummarizeDiff != null &&
                                         activeTab == DiffViewerTab.DIFF &&
@@ -744,7 +769,32 @@ fun NativeDiffViewerScreen(
 
                                     for (file in displayedDocument.files) {
                                         item(key = file.id) {
-                                            DiffFileHeaderCard(file = file)
+                                            val canOpenInReader = onOpenFileBrowser != null &&
+                                                request.kind == DiffViewerTargetKind.SESSION &&
+                                                !file.isBinary &&
+                                                file.kind != GitDiffFileChangeKind.DELETED &&
+                                                file.newPath.isNotBlank() &&
+                                                !isLocked
+                                            DiffFileHeaderCard(
+                                                file = file,
+                                                onOpenFile = if (canOpenInReader) {
+                                                    {
+                                                        onHaptic(NativeHapticStyle.LIGHT)
+                                                        onOpenFileBrowser(
+                                                            FileBrowserOpenRequest.forSession(
+                                                                sessionId = request.sessionId,
+                                                                hostId = request.hostId,
+                                                                title = "Workspace Files",
+                                                                cwd = displayedCwd.ifEmpty { null },
+                                                                transport = request.transport,
+                                                                initialPath = file.newPath,
+                                                            ),
+                                                        )
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                            )
                                         }
                                         if (file.hunks.isEmpty()) {
                                             item(key = "${file.id}:empty") {
@@ -995,7 +1045,10 @@ private fun DiffNavigationToolbar(
 }
 
 @Composable
-private fun DiffFileHeaderCard(file: GitDiffFile) {
+private fun DiffFileHeaderCard(
+    file: GitDiffFile,
+    onOpenFile: (() -> Unit)? = null,
+) {
     val badgeColor = badgeColorFor(file.kind)
     Surface(
         shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
@@ -1053,6 +1106,22 @@ private fun DiffFileHeaderCard(file: GitDiffFile) {
                             color = PocketColors.Danger,
                         )
                     }
+                }
+            }
+            if (onOpenFile != null) {
+                IconButton(
+                    onClick = onOpenFile,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .testTag("diffViewer.openFile.${file.newPath}")
+                        .semantics { contentDescription = "Open ${file.newPath} in code reader" },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = "Open full file",
+                        tint = PocketColors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
             }
         }

@@ -848,6 +848,9 @@ private fun BreakoutShellScreen(
                             app.commandPaletteStore.handleLogout(profile)
                             app.attentionInboxStore.setAuthenticated(false)
                             app.diffViewerStoreRegistry.handleLogout()
+                            app.nativeFileBrowserStore.setAuthenticated(false)
+                            app.nativeCiLogStore.setAuthenticated(false)
+                            app.nativeOpsConsoleStore.setAuthenticated(false)
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
@@ -1337,6 +1340,9 @@ private fun BreakoutShellScreen(
             showingMacroEditor = false
             isTrackpadEnabled = false
             app.diffViewerStoreRegistry.setLocked(true)
+            app.nativeFileBrowserStore.setLocked(true)
+            app.nativeCiLogStore.setLocked(true)
+            app.nativeOpsConsoleStore.setLocked(true)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null

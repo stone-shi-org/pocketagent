@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
@@ -98,8 +100,10 @@ import com.shifamily.pocketagent.core.AttentionApprovalActionOutcome
 import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerSessionTransport
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
 import com.shifamily.pocketagent.core.FastPathTargetSelection
+import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.FleetHostItem
 import com.shifamily.pocketagent.core.FleetPendingApprovalItem
 import com.shifamily.pocketagent.core.FleetPlannerChatItem
@@ -113,6 +117,7 @@ import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
 import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.ServerProfile
@@ -151,6 +156,8 @@ fun NativeHomeScreen(
     onOpenWebViewRoute: (hashRoute: String, reason: WebViewHandoffReason) -> Unit,
     onOpenAdjacentWindow: (hashRoute: String) -> Unit,
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
+    onOpenFileBrowser: ((FileBrowserOpenRequest) -> Unit)? = null,
+    onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Unit)? = null,
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcrForComposer: () -> Unit,
     notesStore: NativeNotesBrowserStore? = null,
@@ -228,6 +235,7 @@ fun NativeHomeScreen(
                 onBack = { onSelectTarget(null) },
                 onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
                 onOpenDiffViewer = onOpenDiffViewer,
+                onOpenFileBrowser = onOpenFileBrowser,
                 onOpenVoiceMode = onOpenVoiceMode,
                 onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
                 onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
@@ -328,6 +336,27 @@ fun NativeHomeScreen(
                             contentDescription = "Switch server",
                             tint = PocketColors.TextDim,
                             modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                if (onOpenOpsConsole != null) {
+                    IconButton(
+                        onClick = {
+                            if (!isLocked) {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onOpenOpsConsole(NativeOpsConsoleTab.CRON, homeState.selectedHostId)
+                            }
+                        },
+                        enabled = !isLocked,
+                        modifier = Modifier
+                            .testTag("fastpath.home.opsConsoleButton")
+                            .semantics { contentDescription = "Cron, Webhooks and CI Ops Console" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Schedule,
+                            contentDescription = "Ops Console",
+                            tint = PocketColors.Text,
                         )
                     }
                 }
@@ -600,6 +629,23 @@ fun NativeHomeScreen(
                                 },
                                 onOpenAdjacent = { onOpenAdjacentWindow(session.hashRoute) },
                                 onViewDiff = { session.diffViewerRequest?.let(onOpenDiffViewer) },
+                                onBrowseFiles = onOpenFileBrowser?.let { cb ->
+                                    {
+                                        cb(
+                                            FileBrowserOpenRequest.forSession(
+                                                sessionId = session.sessionId,
+                                                hostId = session.hostId,
+                                                title = session.title.ifBlank { session.agentDisplayName },
+                                                cwd = session.cwd.ifBlank { null },
+                                                transport = if (session.isTerminal) {
+                                                    DiffViewerSessionTransport.TERMINAL
+                                                } else {
+                                                    DiffViewerSessionTransport.STRUCTURED
+                                                },
+                                            ),
+                                        )
+                                    }
+                                },
                             )
                         }
                     }
@@ -654,6 +700,19 @@ fun NativeHomeScreen(
                                 },
                                 onOpenAdjacent = { onOpenAdjacentWindow(shell.hashRoute) },
                                 onViewDiff = { shell.diffViewerRequest?.let(onOpenDiffViewer) },
+                                onBrowseFiles = onOpenFileBrowser?.let { cb ->
+                                    {
+                                        cb(
+                                            FileBrowserOpenRequest.forSession(
+                                                sessionId = shell.sessionId,
+                                                hostId = shell.hostId,
+                                                title = shell.title.ifBlank { shell.agentDisplayName },
+                                                cwd = shell.cwd.ifBlank { null },
+                                                transport = DiffViewerSessionTransport.TERMINAL,
+                                            ),
+                                        )
+                                    }
+                                },
                             )
                         }
                     }
@@ -701,10 +760,17 @@ fun NativeHomeScreen(
                             HomeProjectRow(
                                 project = project,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                                isLocked = isLocked,
                                 onOpenChatTarget = { target -> onSelectTarget(target) },
                                 onOpenWebRoute = { route, reason -> onOpenWebViewRoute(route, reason) },
                                 onOpenAdjacent = onOpenAdjacentWindow,
                                 onViewDiff = onOpenDiffViewer,
+                                onBrowseFiles = onOpenFileBrowser?.let { cb ->
+                                    {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        cb(projectFileBrowserRequest(project))
+                                    }
+                                },
                             )
                         }
                     }
@@ -794,6 +860,7 @@ fun NativeHomeScreen(
                             onBack = { onSelectTarget(null) },
                             onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
                             onOpenDiffViewer = onOpenDiffViewer,
+                            onOpenFileBrowser = onOpenFileBrowser,
                             onOpenVoiceMode = onOpenVoiceMode,
                             onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
                             onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
@@ -823,6 +890,29 @@ fun NativeHomeScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = PocketColors.TextDim,
                         )
+                        if (onOpenOpsConsole != null) {
+                            Spacer(Modifier.height(14.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    if (!isLocked) {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        onOpenOpsConsole(NativeOpsConsoleTab.CRON, homeState.selectedHostId)
+                                    }
+                                },
+                                enabled = !isLocked,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.testTag("fastpath.home.detailOpsConsoleButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = null,
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Ops Console", color = PocketColors.Text)
+                            }
+                        }
                     }
                 }
             }
@@ -1165,6 +1255,7 @@ private fun HomeSessionRow(
     onOpenTerminal: () -> Unit,
     onOpenAdjacent: () -> Unit,
     onViewDiff: () -> Unit,
+    onBrowseFiles: (() -> Unit)? = null,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -1358,6 +1449,16 @@ private fun HomeSessionRow(
                                 onClick = {
                                     menuExpanded = false
                                     onOpenAdjacent()
+                                },
+                            )
+                        }
+                        if (onBrowseFiles != null) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                                text = { Text("Browse Workspace Files") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onBrowseFiles()
                                 },
                             )
                         }
@@ -1681,10 +1782,12 @@ private fun HomeVaultRow(
 private fun HomeProjectRow(
     project: FleetProjectItem,
     supportsMultiWindow: Boolean,
+    isLocked: Boolean = false,
     onOpenChatTarget: (FastPathTargetSelection) -> Unit,
     onOpenWebRoute: (String, WebViewHandoffReason) -> Unit,
     onOpenAdjacent: (String) -> Unit,
     onViewDiff: (DiffViewerOpenRequest) -> Unit,
+    onBrowseFiles: (() -> Unit)? = null,
 ) {
     var expanded by remember(project.id) { mutableStateOf(false) }
 
@@ -1743,6 +1846,23 @@ private fun HomeProjectRow(
                             color = PocketColors.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (onBrowseFiles != null && project.cwd.isNotBlank()) {
+                    IconButton(
+                        onClick = onBrowseFiles,
+                        enabled = !isLocked,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .testTag("fastpath.home.project.files.${project.name}")
+                            .semantics { contentDescription = "Browse files in ${project.name}" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = "Browse files",
+                            tint = PocketColors.Accent,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -1817,4 +1937,24 @@ private fun HomeProjectRow(
             }
         }
     }
+}
+
+private fun projectFileBrowserRequest(project: FleetProjectItem): FileBrowserOpenRequest {
+    val linked = project.chats.firstOrNull { it.isLive && !it.isTerminal && !it.sessionId.isNullOrBlank() }
+        ?: project.chats.firstOrNull { it.isLive && !it.sessionId.isNullOrBlank() }
+        ?: project.worktrees.asSequence()
+            .flatMap { it.chats.asSequence() }
+            .firstOrNull { it.isLive && !it.isTerminal && !it.sessionId.isNullOrBlank() }
+    val transport = when {
+        linked == null -> null
+        linked.isTerminal -> DiffViewerSessionTransport.TERMINAL
+        else -> DiffViewerSessionTransport.STRUCTURED
+    }
+    return FileBrowserOpenRequest.forWorkspace(
+        cwd = project.cwd,
+        hostId = project.hostId,
+        name = project.name,
+        askAgentSessionId = linked?.sessionId,
+        askAgentTransport = transport,
+    )
 }
