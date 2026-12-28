@@ -167,6 +167,7 @@ object AppLockPolicy {
             is PocketAgentDeepLink.PairServer,
             is PocketAgentDeepLink.HandoffRoute,
             is PocketAgentDeepLink.OpenDiffViewer,
+            is PocketAgentDeepLink.OpenPdfAnnotator,
             -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
             PocketAgentDeepLink.OpenSwitcher -> AppLockAction.DENY
@@ -229,6 +230,7 @@ object AppLockPolicy {
             is BridgeMessage.OpenAttentionInbox,
             is BridgeMessage.OpenLiveTextScanner,
             is BridgeMessage.OpenDiffViewer,
+            is BridgeMessage.OpenPdfAnnotator,
             is BridgeMessage.SyncOfflineNote,
             is BridgeMessage.SyncLiveActivity,
             is BridgeMessage.Haptic,
@@ -1152,4 +1154,24 @@ object AppLockPolicy {
      * `/api/hub/{transcripts,notes}/search`) are strictly refused while App Lock is active (`PA-411`).
      */
     fun allowsGlobalSearchNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native multi-page PDF + Jetpack Ink annotator (`PA-382`, mirroring iOS `PA-355`) must stay
+     * hidden, close its in-memory `PdfRenderer` document (zeroing PDF bytes), cancel wet strokes,
+     * and wipe all stroke state from memory whenever App Lock is active.
+     */
+    fun allowsPdfAnnotatorPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native PDF download and Notes annotation sidecar / ink notebook page reads are strictly
+     * refused while App Lock is active (`PA-382`).
+     */
+    fun allowsPdfAnnotatorNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native PDF ink drawing, erasing, undo/redo, and sidecar persistence (`PUT .../notebooks/page`,
+     * `POST/PATCH/DELETE .../annotations`) are strictly refused while App Lock is active (`PA-382`).
+     */
+    fun allowsPdfAnnotatorMutation(isLocked: Boolean): Boolean = !isLocked
 }

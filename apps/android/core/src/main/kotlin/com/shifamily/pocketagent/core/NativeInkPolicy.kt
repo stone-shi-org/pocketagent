@@ -825,6 +825,16 @@ class NativeInkHistoryStack<T>(
     val canRedo: Boolean
         get() = redoStack.isNotEmpty()
 
+    val undoDepth: Int
+        get() = undoStack.size
+
+    /** Initializes [current] to [baseline] with empty undo/redo stacks (used when loading saved strokes). */
+    fun resetBaseline(baseline: List<T>) {
+        undoStack.clear()
+        redoStack.clear()
+        current = baseline.toList()
+    }
+
     fun commit(nextItems: List<T>) {
         if (nextItems == current) return
         undoStack.addLast(current)

@@ -50,6 +50,7 @@ data class BridgeCapabilities(
     val pipStatusMonitor: Boolean = false,
     val diffViewer: Boolean = false,
     val terminalControls: Boolean = false,
+    val pdfAnnotator: Boolean = false,
 ) {
     companion object {
         /** Capabilities active in Android Phase 1 / Phase 1.5 (PA-369 / PA-370). */
@@ -320,6 +321,7 @@ data class BridgeCapabilities(
             supportsPiPStatusMonitor: Boolean = true,
             supportsDiffViewer: Boolean = true,
             supportsTerminalControls: Boolean = true,
+            supportsPdfAnnotator: Boolean = supportsNativeInk,
         ): BridgeCapabilities = forAndroidPhase5C(
             supportsMultiWindow = supportsMultiWindow,
             supportsNativeInk = supportsNativeInk,
@@ -340,6 +342,7 @@ data class BridgeCapabilities(
         ).copy(
             diffViewer = supportsDiffViewer,
             terminalControls = supportsTerminalControls,
+            pdfAnnotator = supportsPdfAnnotator,
         )
     }
 }
@@ -428,6 +431,7 @@ enum class BridgeMessageKind(val wireType: String) {
     SYNC_PIP_STATUS("syncPiPStatus"),
     OPEN_DIFF_VIEWER("openDiffViewer"),
     SET_TERMINAL_TRACKPAD_MODE("setTerminalTrackpadMode"),
+    OPEN_PDF_ANNOTATOR("openPdfAnnotator"),
 }
 
 /** Decoded, validated message sent from `BridgeScript.js` to Kotlin over `WebMessageListener`. */
@@ -560,6 +564,10 @@ sealed class BridgeMessage {
 
     data class SetTerminalTrackpadMode(val request: TerminalTrackpadModeRequest) : BridgeMessage() {
         override val kind: BridgeMessageKind = BridgeMessageKind.SET_TERMINAL_TRACKPAD_MODE
+    }
+
+    data class OpenPdfAnnotator(val request: PdfAnnotatorOpenRequest) : BridgeMessage() {
+        override val kind: BridgeMessageKind = BridgeMessageKind.OPEN_PDF_ANNOTATOR
     }
 }
 
@@ -1144,6 +1152,16 @@ object BridgeMessageDecoder {
                 try {
                     BridgeDecodeResult.Success(
                         BridgeMessage.SetTerminalTrackpadMode(TerminalTrackpadModeValidator.decode(obj)),
+                    )
+                } catch (err: BridgeMessageError) {
+                    BridgeDecodeResult.Failure(err)
+                }
+            }
+
+            BridgeMessageKind.OPEN_PDF_ANNOTATOR.wireType -> {
+                try {
+                    BridgeDecodeResult.Success(
+                        BridgeMessage.OpenPdfAnnotator(PdfAnnotatorRequestValidator.decode(obj)),
                     )
                 } catch (err: BridgeMessageError) {
                     BridgeDecodeResult.Failure(err)

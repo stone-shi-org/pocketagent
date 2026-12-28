@@ -170,6 +170,7 @@
   const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+  const NATIVE_PDF_ANNOTATOR_RESULT_EVENT = 'pocketagent:native-pdf-annotator-result';
   const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
   const NATIVE_LIVE_TEXT_RESULT_EVENT = 'pocketagent:native-live-text-result';
   const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
@@ -192,10 +193,12 @@
     'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   ]);
   const pendingInkRequests = new Map();
+  const pendingPdfAnnotatorRequests = new Map();
   const pendingScanRequests = new Map();
   const pendingLiveTextRequests = new Map();
   const pendingQuickLookRequests = new Map();
   let inkRequestSeq = 0;
+  let pdfAnnotatorRequestSeq = 0;
   let scanRequestSeq = 0;
   let liveTextRequestSeq = 0;
   let quickLookRequestSeq = 0;
@@ -204,6 +207,12 @@
     inkRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
     return 'ink_' + Date.now().toString(36) + '_' + inkRequestSeq + '_' + rand;
+  }
+
+  function nextPdfAnnotatorRequestId() {
+    pdfAnnotatorRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'pdf_' + Date.now().toString(36) + '_' + pdfAnnotatorRequestSeq + '_' + rand;
   }
 
   function nextScanRequestId() {
@@ -232,6 +241,18 @@
     pendingInkRequests.delete(detail.requestId);
     if (pendingInkRequests.size === 0 && typeof window.removeEventListener === 'function') {
       window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+    }
+    resolver(detail);
+  }
+
+  function handleNativePdfAnnotatorResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingPdfAnnotatorRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingPdfAnnotatorRequests.delete(detail.requestId);
+    if (pendingPdfAnnotatorRequests.size === 0 && typeof window.removeEventListener === 'function') {
+      window.removeEventListener(NATIVE_PDF_ANNOTATOR_RESULT_EVENT, handleNativePdfAnnotatorResult);
     }
     resolver(detail);
   }
@@ -373,6 +394,7 @@
     config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
   let currentMultiWindow = Boolean(rawCaps.multiWindow);
   let currentPencilKit = Boolean(rawCaps.pencilKit);
+  let currentPdfAnnotator = Boolean(rawCaps.pdfAnnotator);
 
   const capabilitiesObj = {
     localNotify: Boolean(rawCaps.localNotify),
@@ -405,6 +427,13 @@
   Object.defineProperty(capabilitiesObj, 'pencilKit', {
     get: function () {
       return currentPencilKit;
+    },
+    enumerable: true,
+    configurable: false,
+  });
+  Object.defineProperty(capabilitiesObj, 'pdfAnnotator', {
+    get: function () {
+      return currentPdfAnnotator;
     },
     enumerable: true,
     configurable: false,
@@ -585,6 +614,71 @@
           pendingInkRequests.delete(requestId);
           if (pendingInkRequests.size === 0 && typeof window.removeEventListener === 'function') {
             window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+          }
+          resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
+        }
+      });
+    },
+    openPdfAnnotator: function openPdfAnnotator(options) {
+      if (!capabilities.pdfAnnotator) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      if (!isOnAllowedMainFrame() || !options || typeof options !== 'object') {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      const vaultId = typeof options.vaultId === 'string' ? options.vaultId.trim() : '';
+      const pdfPath = typeof options.pdfPath === 'string' ? options.pdfPath.trim() : '';
+      if (!vaultId || !OPAQUE_ID_RE.test(vaultId) || !pdfPath || !/\.pdf$/i.test(pdfPath)) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      const requestId =
+        typeof options.requestId === 'string' && OPAQUE_ID_RE.test(options.requestId)
+          ? options.requestId
+          : nextPdfAnnotatorRequestId();
+      const payload = {
+        type: 'openPdfAnnotator',
+        requestId,
+        vaultId,
+        pdfPath,
+      };
+      if (typeof options.notebookPath === 'string' && options.notebookPath.trim()) {
+        payload.notebookPath = options.notebookPath.trim();
+      } else if (typeof options.notePath === 'string' && options.notePath.trim()) {
+        payload.notePath = options.notePath.trim();
+      }
+      if (typeof options.hostId === 'string' && OPAQUE_ID_RE.test(options.hostId.trim())) {
+        payload.hostId = options.hostId.trim();
+      }
+      if (
+        typeof options.initialPage === 'number' &&
+        Number.isInteger(options.initialPage) &&
+        options.initialPage >= 1 &&
+        options.initialPage <= 2000
+      ) {
+        payload.initialPage = options.initialPage;
+      }
+      if (typeof options.title === 'string') {
+        const cleanTitle = truncateSafeUnicode(
+          options.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+          160
+        ).trim();
+        if (cleanTitle.length > 0) {
+          payload.title = cleanTitle;
+        }
+      }
+      if (options.drawingPolicy === 'anyInput' || options.drawingPolicy === 'pencilOnly') {
+        payload.drawingPolicy = options.drawingPolicy;
+      }
+
+      return new Promise(function (resolve) {
+        if (pendingPdfAnnotatorRequests.size === 0 && typeof window.addEventListener === 'function') {
+          window.addEventListener(NATIVE_PDF_ANNOTATOR_RESULT_EVENT, handleNativePdfAnnotatorResult);
+        }
+        pendingPdfAnnotatorRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingPdfAnnotatorRequests.delete(requestId);
+          if (pendingPdfAnnotatorRequests.size === 0 && typeof window.removeEventListener === 'function') {
+            window.removeEventListener(NATIVE_PDF_ANNOTATOR_RESULT_EVENT, handleNativePdfAnnotatorResult);
           }
           resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
         }
@@ -1711,6 +1805,9 @@
       }
       if (typeof detail.pencilKit === 'boolean') {
         currentPencilKit = detail.pencilKit;
+      }
+      if (typeof detail.pdfAnnotator === 'boolean') {
+        currentPdfAnnotator = detail.pdfAnnotator;
       }
       if (typeof detail.posture === 'string' && VALID_POSTURES.has(detail.posture)) {
         currentPosture = detail.posture;

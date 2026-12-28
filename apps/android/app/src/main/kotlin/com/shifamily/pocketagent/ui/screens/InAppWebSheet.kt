@@ -62,6 +62,9 @@ import com.shifamily.pocketagent.core.NativeInkRequest
 import com.shifamily.pocketagent.core.NativeInkResultPayload
 import com.shifamily.pocketagent.core.NativeNavRouteKind
 import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.PdfAnnotatorCancelReason
+import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
+import com.shifamily.pocketagent.core.PdfAnnotatorResultPayload
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.QuickLookCancelReason
@@ -79,6 +82,7 @@ import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.ink.NativeInkSheet
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.pdf.NativePdfAnnotatorScreen
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import com.shifamily.pocketagent.scanner.LiveTextScannerScreen
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
@@ -133,6 +137,7 @@ fun InAppWebSheet(
     val latestSupportsNativeInk by rememberUpdatedState(supportsNativeInk)
     var reloadToken by remember(targetUrl) { mutableIntStateOf(0) }
     var activeInkRequest by remember(targetUrl) { mutableStateOf<NativeInkRequest?>(null) }
+    var activePdfAnnotatorRequest by remember(targetUrl) { mutableStateOf<PdfAnnotatorOpenRequest?>(null) }
     var activeQuickLookRequest by remember(targetUrl) { mutableStateOf<QuickLookRequest?>(null) }
     var activeLiveTextRequest by remember(targetUrl) { mutableStateOf<LiveTextScanRequest?>(null) }
     var sheetControllerRef by remember(targetUrl) { mutableStateOf<PocketWebViewController?>(null) }
@@ -146,7 +151,10 @@ fun InAppWebSheet(
     }
     val sheetCookieMirror = remember(context) { EncryptedSessionCookieMirror(context) }
     val latestHasNativeModal by rememberUpdatedState(
-        activeInkRequest != null || activeQuickLookRequest != null || activeLiveTextRequest != null,
+        activeInkRequest != null ||
+            activePdfAnnotatorRequest != null ||
+            activeQuickLookRequest != null ||
+            activeLiveTextRequest != null,
     )
     val hostActivity = context as? FragmentActivity
     val webFileChooserLauncher = rememberWebViewFileChooserLauncher(
@@ -216,6 +224,33 @@ fun InAppWebSheet(
 
                         else -> {
                             activeInkRequest = req
+                        }
+                    }
+                } else if (message is BridgeMessage.OpenPdfAnnotator) {
+                    val req = message.request
+                    when {
+                        isLockedProvider() -> {
+                            sheetControllerRef?.dispatchNativePdfAnnotatorResult(
+                                PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.LOCKED),
+                            )
+                        }
+
+                        !latestSupportsNativeInk -> {
+                            sheetControllerRef?.dispatchNativePdfAnnotatorResult(
+                                PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.UNAVAILABLE),
+                            )
+                        }
+
+                        activeInkRequest != null ||
+                            activePdfAnnotatorRequest != null ||
+                            activeQuickLookRequest != null -> {
+                            sheetControllerRef?.dispatchNativePdfAnnotatorResult(
+                                PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.BUSY),
+                            )
+                        }
+
+                        else -> {
+                            activePdfAnnotatorRequest = req
                         }
                     }
                 } else if (message is BridgeMessage.OpenDocumentScanner) {
@@ -547,6 +582,31 @@ fun InAppWebSheet(
                                     NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
                                 )
                             }
+                        },
+                    )
+                }
+
+                val pdfRequest = activePdfAnnotatorRequest
+                val appCtx = context.applicationContext as? PocketAgentApplication
+                if (pdfRequest != null && appCtx != null && !isLockedProvider()) {
+                    NativePdfAnnotatorScreen(
+                        request = pdfRequest,
+                        profile = profile,
+                        service = appCtx.pdfAnnotationService,
+                        store = appCtx.pdfAnnotationStore,
+                        isLocked = isLockedProvider(),
+                        onClose = { payload ->
+                            if (activePdfAnnotatorRequest?.requestId == pdfRequest.requestId) {
+                                activePdfAnnotatorRequest = null
+                                sheetController.dispatchNativePdfAnnotatorResult(payload)
+                            }
+                        },
+                        onHaptic = { style ->
+                            effectiveHaptics.trigger(
+                                style = style,
+                                isLocked = isLockedProvider(),
+                                view = sheetControllerRef?.webView,
+                            )
                         },
                     )
                 }

@@ -9505,6 +9505,30 @@ export function NotesVaultPage({
                   <p className="project-empty">Preview not available for this file type.</p>
                 )}
                 <div className="notes-attachment-actions">
+                  {attachmentPreview.previewKind === 'pdf' && nativeBridge.capabilities.pdfAnnotator && (
+                    <button
+                      type="button"
+                      className="notes-btn small primary"
+                      onClick={() => {
+                        void nativeBridge
+                          .openPdfAnnotator({
+                            vaultId,
+                            pdfPath: notePath,
+                            ...(hubHostId ? { hostId: hubHostId } : {}),
+                            title: attachmentPreview.name || notePath,
+                            drawingPolicy: 'pencilOnly',
+                          })
+                          .then((res) => {
+                            if (res.status === 'done' && res.notebookPath) {
+                              void openNoteDirect(res.notebookPath, { mode: 'permanent' });
+                            }
+                          });
+                      }}
+                    >
+                      <Icon name="pen-tool" size={14} />
+                      <span>Annotate PDF (Native Ink)</span>
+                    </button>
+                  )}
                   {nativeBridge.capabilities.quickLook &&
                     inferQuickLookMimeType(
                       attachmentPreview.name || notePath,

@@ -21,6 +21,7 @@ import {
   NATIVE_NAVIGATE_EVENT,
   NATIVE_NETWORK_CHANGE_EVENT,
   NATIVE_OFFLINE_NOTES_RESYNC_EVENT,
+  NATIVE_PDF_ANNOTATOR_RESULT_EVENT,
   NATIVE_QUICKLOOK_RESULT_EVENT,
   NATIVE_SCAN_RESULT_EVENT,
   NATIVE_SPOTLIGHT_RESYNC_EVENT,
@@ -191,6 +192,7 @@ describe('native-bridge (PA-335)', () => {
       pipStatusMonitor: false,
       diffViewer: false,
       terminalControls: false,
+      pdfAnnotator: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -4041,5 +4043,126 @@ describe('native-bridge (PA-335)', () => {
 
     expect(networkEvents).toEqual([{ online: true, interfaceType: 'wifi', generation: 2 }]);
     expect(zoomEvents).toEqual([{ delta: 1 }, { delta: -1 }]);
+  });
+
+  it('supports Android Phase 4F openPdfAnnotator, lazy result listener, live fold/unfold sync, and browser no-op (PA-382)', async () => {
+    // 1. Strict no-op in regular browsers without __pocketAgentNative
+    await expect(
+      nativeBridge.openPdfAnnotator({ vaultId: 'v1', pdfPath: 'papers/a.pdf' }),
+    ).resolves.toEqual({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+
+    // 2. Injected Android BridgeScript.js on allowed main-frame origin
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptPath = resolve(
+      here,
+      '../../android/app/src/main/assets/BridgeScript.js',
+    );
+    const scriptSource = readFileSync(scriptPath, 'utf8');
+
+    const posted: Array<Record<string, unknown>> = [];
+    const target = new EventTarget();
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const fakeDoc = {
+      documentElement: {
+        classList: {
+          add: (c: string) => classes.add(c),
+          remove: (c: string) => classes.delete(c),
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const sandboxWin: Record<string, unknown> = {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+      location: { origin: 'https://hub.example.com', hash: '' },
+      __pocketAgentAndroidChannel: {
+        postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+      },
+    };
+    sandboxWin.top = sandboxWin;
+
+    const config = {
+      platform: 'android-tablet',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-android-4f',
+      posture: 'tablet',
+      capabilities: {
+        pencilKit: true,
+        pdfAnnotator: true,
+        multiWindow: true,
+      },
+    };
+    const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, fakeDoc, config);
+
+    (globalThis as unknown as { window: unknown }).window = sandboxWin;
+    expect(nativeBridge.capabilities.pdfAnnotator).toBe(true);
+
+    const pending = nativeBridge.openPdfAnnotator({
+      requestId: 'pdf_req_1',
+      vaultId: 'vault_1',
+      pdfPath: 'papers/attention.pdf',
+      notebookPath: 'papers/attention.ink.md',
+      hostId: 'host_a',
+      initialPage: 2,
+      title: 'Attention\nPaper',
+      drawingPolicy: 'pencilOnly',
+    });
+
+    expect(posted).toEqual([
+      {
+        type: 'openPdfAnnotator',
+        requestId: 'pdf_req_1',
+        vaultId: 'vault_1',
+        pdfPath: 'papers/attention.pdf',
+        notebookPath: 'papers/attention.ink.md',
+        hostId: 'host_a',
+        initialPage: 2,
+        title: 'Attention Paper',
+        drawingPolicy: 'pencilOnly',
+      },
+    ]);
+
+    target.dispatchEvent(
+      new CustomEvent(NATIVE_PDF_ANNOTATOR_RESULT_EVENT, {
+        detail: {
+          requestId: 'pdf_req_1',
+          status: 'done',
+          savedPages: [2],
+          totalStrokes: 4,
+          notebookPath: 'papers/attention.ink.md',
+        },
+      }),
+    );
+
+    await expect(pending).resolves.toEqual({
+      requestId: 'pdf_req_1',
+      status: 'done',
+      savedPages: [2],
+      totalStrokes: 4,
+      notebookPath: 'papers/attention.ink.md',
+    });
+
+    // Live fold/unfold layout sync updates capabilities.pdfAnnotator dynamically
+    target.dispatchEvent(
+      new CustomEvent('__pa_android_layout_sync', {
+        detail: {
+          platform: 'android',
+          multiWindow: false,
+          pencilKit: false,
+          pdfAnnotator: false,
+          posture: 'fold-closed',
+        },
+      }),
+    );
+    expect(nativeBridge.capabilities.pdfAnnotator).toBe(false);
+    await expect(
+      nativeBridge.openPdfAnnotator({ vaultId: 'vault_1', pdfPath: 'papers/attention.pdf' }),
+    ).resolves.toEqual({ requestId: '', status: 'cancelled', reason: 'unavailable' });
   });
 });

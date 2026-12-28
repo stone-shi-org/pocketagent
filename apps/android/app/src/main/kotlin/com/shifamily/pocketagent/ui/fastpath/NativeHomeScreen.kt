@@ -205,6 +205,7 @@ fun NativeHomeScreen(
     quickLookTempStaging: QuickLookTempStaging? = null,
     cookieHeaderProvider: ((Origin) -> String?)? = null,
     onOpenImportTriage: ((vaultId: String, vaultName: String, hostId: String?) -> Unit)? = null,
+    onOpenPdfAnnotator: ((com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest) -> Unit)? = null,
     onAskVaultAI: ((vaultId: String, promptText: String, hostId: String?) -> Unit)? = null,
     terminalStore: NativeTerminalStore? = null,
     missionControlStore: NativeMissionControlStore? = null,
@@ -493,6 +494,7 @@ fun NativeHomeScreen(
                 editorStore = noteEditorStore,
                 annotationsStore = annotationsStore,
                 onOpenImportTriage = onOpenImportTriage,
+                onOpenPdfAnnotator = onOpenPdfAnnotator,
                 onAskVaultAI = onAskVaultAI,
                 onResumeDraftTarget = { vId, vName, hId, nPath ->
                     onSelectTarget(
@@ -1752,6 +1754,7 @@ fun NativeHomeScreen(
                             editorStore = noteEditorStore,
                             annotationsStore = annotationsStore,
                             onOpenImportTriage = onOpenImportTriage,
+                            onOpenPdfAnnotator = onOpenPdfAnnotator,
                             onAskVaultAI = onAskVaultAI,
                             onResumeDraftTarget = { vId, vName, hId, nPath ->
                                 onSelectTarget(

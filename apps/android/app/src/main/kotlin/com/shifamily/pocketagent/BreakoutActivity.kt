@@ -120,6 +120,9 @@ import com.shifamily.pocketagent.core.NewWindowRoutingDecision
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.PdfAnnotatorCancelReason
+import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
+import com.shifamily.pocketagent.core.PdfAnnotatorResultPayload
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.QuickLookCancelReason
 import com.shifamily.pocketagent.core.QuickLookRequest
@@ -154,6 +157,7 @@ import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.offline.OfflineReaderScreen
 import com.shifamily.pocketagent.palette.CommandPaletteDialog
+import com.shifamily.pocketagent.pdf.NativePdfAnnotatorScreen
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import com.shifamily.pocketagent.scanner.LiveTextScannerScreen
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
@@ -430,6 +434,7 @@ private fun BreakoutShellScreen(
 
     var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
     var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
+    var activePdfAnnotatorRequest by remember { mutableStateOf<PdfAnnotatorOpenRequest?>(null) }
     var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
     var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
@@ -540,6 +545,7 @@ private fun BreakoutShellScreen(
 
     val latestHasNativeModal by rememberUpdatedState(
         activeInkRequest != null ||
+            activePdfAnnotatorRequest != null ||
             activeQuickLookRequest != null ||
             activeLiveTextRequest != null ||
             showingShortcutHud ||
@@ -1157,6 +1163,7 @@ private fun BreakoutShellScreen(
                             }
 
                             activeInkRequest != null ||
+                                activePdfAnnotatorRequest != null ||
                                 showingCommandPalette ||
                                 showingGlobalSearch ||
                                 showingOfflineReader -> {
@@ -1167,6 +1174,38 @@ private fun BreakoutShellScreen(
 
                             else -> {
                                 activeInkRequest = req
+                            }
+                        }
+                    }
+
+                    is BridgeMessage.OpenPdfAnnotator -> {
+                        val req = message.request
+                        when {
+                            app.appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativePdfAnnotatorResult(
+                                    PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.LOCKED),
+                                )
+                            }
+
+                            !latestSupportsNativeInk -> {
+                                webControllerRef?.dispatchNativePdfAnnotatorResult(
+                                    PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.UNAVAILABLE),
+                                )
+                            }
+
+                            activeInkRequest != null ||
+                                activePdfAnnotatorRequest != null ||
+                                activeQuickLookRequest != null ||
+                                showingCommandPalette ||
+                                showingGlobalSearch ||
+                                showingOfflineReader -> {
+                                webControllerRef?.dispatchNativePdfAnnotatorResult(
+                                    PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.BUSY),
+                                )
+                            }
+
+                            else -> {
+                                activePdfAnnotatorRequest = req
                             }
                         }
                     }
@@ -1357,6 +1396,13 @@ private fun BreakoutShellScreen(
             if (openInk != null) {
                 controller.dispatchNativeInkResult(
                     NativeInkResultPayload.cancelled(openInk.requestId, NativeInkCancelReason.DISMISSED),
+                )
+            }
+            val openPdf = activePdfAnnotatorRequest
+            activePdfAnnotatorRequest = null
+            if (openPdf != null) {
+                controller.dispatchNativePdfAnnotatorResult(
+                    PdfAnnotatorResultPayload.cancelled(openPdf.requestId, PdfAnnotatorCancelReason.LOCKED),
                 )
             }
             val openQl = activeQuickLookRequest
@@ -2169,6 +2215,30 @@ private fun BreakoutShellScreen(
                             NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
                         )
                     }
+                },
+            )
+        }
+
+        val pdfRequest = activePdfAnnotatorRequest
+        if (pdfRequest != null && !appLockState.isLocked) {
+            NativePdfAnnotatorScreen(
+                request = pdfRequest,
+                profile = liveProfile,
+                service = app.pdfAnnotationService,
+                store = app.pdfAnnotationStore,
+                isLocked = appLockState.isLocked,
+                onClose = { payload ->
+                    if (activePdfAnnotatorRequest?.requestId == pdfRequest.requestId) {
+                        activePdfAnnotatorRequest = null
+                        controller.dispatchNativePdfAnnotatorResult(payload)
+                    }
+                },
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
                 },
             )
         }

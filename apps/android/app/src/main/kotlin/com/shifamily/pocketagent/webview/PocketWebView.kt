@@ -88,6 +88,8 @@ import com.shifamily.pocketagent.core.MTLSChallengeRequest
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeChromeActionSource
+import com.shifamily.pocketagent.core.PdfAnnotatorCancelReason
+import com.shifamily.pocketagent.core.PdfAnnotatorResultPayload
 import com.shifamily.pocketagent.core.NativeDropEventPayload
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkCancelReason
@@ -913,6 +915,33 @@ class PocketWebViewController(
                 if (window !== window.top) return;
                 if (window.location.origin !== $expectedOrigin) return;
                 window.dispatchEvent(new CustomEvent('pocketagent:native-ink-result', {
+                  detail: $detailJson
+                }));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Dispatches an `OriginGuard`-checked `pocketagent:native-pdf-annotator-result` `CustomEvent`
+     * to the active main frame when the native PDF + Jetpack Ink annotator closes (PA-382).
+     */
+    fun dispatchNativePdfAnnotatorResult(payload: PdfAnnotatorResultPayload): Boolean {
+        if (isDestroyed) return false
+        val guard = activeOriginGuard ?: return false
+        val currentUrl = webView.url ?: return false
+        if (!guard.isAllowed(currentUrl, isMainFrame = true)) return false
+
+        val detailJson = payload.toSafeJavaScriptJson()
+        val expectedOrigin = Json.encodeToString(guard.allowedOrigin.serialized)
+        val js = """
+            (function() {
+              try {
+                if (window !== window.top) return;
+                if (window.location.origin !== $expectedOrigin) return;
+                window.dispatchEvent(new CustomEvent('pocketagent:native-pdf-annotator-result', {
                   detail: $detailJson
                 }));
               } catch (_) {}
@@ -1836,6 +1865,7 @@ class PocketWebViewController(
                 supportsPiPStatusMonitor = supportsPiP,
                 supportsDiffViewer = true,
                 supportsTerminalControls = true,
+                supportsPdfAnnotator = supportsNativeInk,
             ),
         )
 
@@ -1935,6 +1965,14 @@ class PocketWebViewController(
                                 reason = QuickLookCancelReason.LOCKED,
                             ),
                         )
+                    } else if (decodedMessage is BridgeMessage.OpenPdfAnnotator) {
+                        // Resolve the caller's pending Promise cleanly without opening PDF annotator while locked.
+                        dispatchNativePdfAnnotatorResult(
+                            PdfAnnotatorResultPayload.cancelled(
+                                requestId = decodedMessage.request.requestId,
+                                reason = PdfAnnotatorCancelReason.LOCKED,
+                            ),
+                        )
                     }
                 }
             }
@@ -2003,6 +2041,7 @@ class PocketWebViewController(
                 put("platform", layoutProfile.bridgePlatform.wireValue)
                 put("multiWindow", layoutProfile.supportsMultiWindow)
                 put("pencilKit", supportsNativeInk)
+                put("pdfAnnotator", supportsNativeInk)
                 put("posture", layoutProfile.layoutKind.wireValue)
             },
         )

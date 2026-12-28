@@ -129,6 +129,12 @@ import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeAnnotationsClient
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
+import com.shifamily.pocketagent.core.PdfAnnotationClient
+import com.shifamily.pocketagent.core.PdfAnnotationLimits
+import com.shifamily.pocketagent.core.PdfAnnotationService
+import com.shifamily.pocketagent.core.PdfAnnotationStore
+import com.shifamily.pocketagent.core.PdfAnnotatorCancelReason
+import com.shifamily.pocketagent.core.PdfAnnotatorResultPayload
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalClient
 import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
@@ -536,6 +542,23 @@ fun RootShellScreen(
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
             ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    pdfAnnotationService: PdfAnnotationService = remember(sessionCookieMirror) {
+        PdfAnnotationClient(
+            transport = OkHttpSameOriginTransport(
+                client = OkHttpSameOriginTransport.defaultClient(readTimeoutSeconds = 60),
+                maxResponseBytes = PdfAnnotationLimits.MAX_PDF_BYTES,
+            ),
+            cookieHeaderProvider = { origin ->
+                sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+            },
+        )
+    },
+    pdfAnnotationStore: PdfAnnotationStore = remember(pdfAnnotationService) {
+        PdfAnnotationStore(
+            service = pdfAnnotationService,
             initialLocked = appLockManager.isLocked,
         )
     },
@@ -1393,6 +1416,26 @@ fun RootShellScreen(
                 }
             }
 
+            is PocketAgentDeepLink.OpenPdfAnnotator -> {
+                if (AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = appLockManager.isLocked) &&
+                    latestActiveProfile != null
+                ) {
+                    showingSwitcher = false
+                    showingDiagnostics = false
+                    showingShortcutHud = false
+                    showingCommandPalette = false
+                    showingOfflineReader = false
+                    activeFlashcardStudyRequest = null
+                    showingQuickCapture = false
+                    showingAttentionInbox = false
+                    showingMacroEditor = false
+                    activeRouteHandoffPayload = null
+                    showingOnDeviceSummary = false
+                    codeOpsState.activePdfAnnotatorFromBridge = false
+                    codeOpsState.activePdfAnnotatorRequest = link.request
+                }
+            }
+
             is PocketAgentDeepLink.HandoffRoute -> {
                 val payload = link.payload
                 val matched = store.profiles.firstOrNull { it.origin == payload.origin }
@@ -1906,6 +1949,7 @@ fun RootShellScreen(
                                 nativeStudyDeckStore = nativeStudyDeckStore,
                                 nativeNoteEditorStore = nativeNoteEditorStore,
                                 nativeAnnotationsStore = nativeAnnotationsStore,
+                                pdfAnnotationStore = pdfAnnotationStore,
                                 nativeImportTriageStore = nativeImportTriageStore,
                                 nativeDocWorkspacesStore = nativeDocWorkspacesStore,
                                 nativeFileBrowserStore = nativeFileBrowserStore,
@@ -2250,6 +2294,7 @@ fun RootShellScreen(
                             }
 
                             activeInkRequest != null ||
+                                codeOpsState.activePdfAnnotatorRequest != null ||
                                 activeLiveTextRequest != null ||
                                 showingSwitcher ||
                                 showingCommandPalette ||
@@ -2264,6 +2309,43 @@ fun RootShellScreen(
 
                             else -> {
                                 activeInkRequest = req
+                            }
+                        }
+                    }
+
+                    is BridgeMessage.OpenPdfAnnotator -> {
+                        val req = message.request
+                        when {
+                            appLockManager.isLocked -> {
+                                webControllerRef?.dispatchNativePdfAnnotatorResult(
+                                    PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.LOCKED),
+                                )
+                            }
+
+                            !latestSupportsNativeInk -> {
+                                webControllerRef?.dispatchNativePdfAnnotatorResult(
+                                    PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.UNAVAILABLE),
+                                )
+                            }
+
+                            activeInkRequest != null ||
+                                codeOpsState.activePdfAnnotatorRequest != null ||
+                                activeQuickLookRequest != null ||
+                                activeLiveTextRequest != null ||
+                                showingSwitcher ||
+                                showingCommandPalette ||
+                                showingOfflineReader ||
+                                activeFlashcardStudyRequest != null ||
+                                onboardingMode != null ||
+                                inAppSheetUrl != null -> {
+                                webControllerRef?.dispatchNativePdfAnnotatorResult(
+                                    PdfAnnotatorResultPayload.cancelled(req.requestId, PdfAnnotatorCancelReason.BUSY),
+                                )
+                            }
+
+                            else -> {
+                                codeOpsState.activePdfAnnotatorFromBridge = true
+                                codeOpsState.activePdfAnnotatorRequest = req
                             }
                         }
                     }
@@ -2591,8 +2673,16 @@ fun RootShellScreen(
             quickCaptureAutoScan = false
             showingAttentionInbox = false
             attentionInboxSection = null
+            val openPdf = codeOpsState.activePdfAnnotatorRequest
+            val pdfWasBridge = codeOpsState.activePdfAnnotatorFromBridge
+            if (openPdf != null && pdfWasBridge) {
+                controller.dispatchNativePdfAnnotatorResult(
+                    PdfAnnotatorResultPayload.cancelled(openPdf.requestId, PdfAnnotatorCancelReason.LOCKED),
+                )
+            }
             activeDiffViewerRequest = null
             codeOpsState.clearAll()
+            pdfAnnotationStore.setLocked(true)
             activeFlashcardStudyRequest = null
             activeRouteHandoffPayload = null
             showingOnDeviceSummary = false
@@ -2740,8 +2830,16 @@ fun RootShellScreen(
             showingAttentionInbox = false
             attentionInboxSection = null
             pendingInboxOpenForProfileId = null
+            val openPdf = codeOpsState.activePdfAnnotatorRequest
+            val pdfWasBridge = codeOpsState.activePdfAnnotatorFromBridge
+            if (openPdf != null && pdfWasBridge) {
+                controller.dispatchNativePdfAnnotatorResult(
+                    PdfAnnotatorResultPayload.cancelled(openPdf.requestId, PdfAnnotatorCancelReason.LOCKED),
+                )
+            }
             activeDiffViewerRequest = null
             codeOpsState.clearAll()
+            pdfAnnotationStore.setLocked(true)
             activeFlashcardStudyRequest = null
             activeRouteHandoffPayload = null
             showingOnDeviceSummary = false
@@ -2960,6 +3058,8 @@ fun RootShellScreen(
         nativeStudyDeckStore,
         nativeNoteEditorStore,
         nativeAnnotationsStore,
+        pdfAnnotationService,
+        pdfAnnotationStore,
         nativeImportTriageStore,
         nativeDocWorkspacesStore,
         nativeFileBrowserStore,
@@ -3012,6 +3112,8 @@ fun RootShellScreen(
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
             nativeAnnotationsStore = nativeAnnotationsStore,
+            pdfAnnotationService = pdfAnnotationService,
+            pdfAnnotationStore = pdfAnnotationStore,
             nativeImportTriageStore = nativeImportTriageStore,
             nativeDocWorkspacesStore = nativeDocWorkspacesStore,
             nativeFileBrowserStore = nativeFileBrowserStore,
