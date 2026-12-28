@@ -405,6 +405,7 @@ data class NativeChatUiState(
                 is FastPathTargetSelection.CodingSession -> sessionIsLive && isConnectedStream
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.TerminalSession,
                 -> false
             }
         }
@@ -783,6 +784,7 @@ class NativeChatStore(
                 is FastPathTargetSelection.CodingSession -> target.isLive
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.TerminalSession,
                 -> false
             }
             val matchedPrefill = pendingAskAgentPrefill?.takeIf { pending ->
@@ -904,6 +906,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.TerminalSession,
             -> Unit
         }
     }
@@ -1247,6 +1250,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.TerminalSession,
             -> synchronized(lock) {
                 val cur = _state.value
                 if (!cur.isLocked && stateGeneration == capturedGen) {
@@ -1366,6 +1370,7 @@ class NativeChatStore(
 
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.TerminalSession,
                 -> Unit
             }
         } catch (ce: CancellationException) {
@@ -1448,6 +1453,7 @@ class NativeChatStore(
 
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.TerminalSession,
                 -> Unit
             }
         } catch (ce: CancellationException) {
@@ -1526,6 +1532,7 @@ class NativeChatStore(
 
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.TerminalSession,
                 -> Unit
             }
         } catch (ce: CancellationException) {
@@ -1862,6 +1869,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.TerminalSession,
             -> {
                 synchronized(lock) {
                     _state.value = _state.value.copy(
@@ -2664,7 +2672,10 @@ class NativeChatStore(
                 return
             }
             if (cur.target is FastPathTargetSelection.CodingSession && !cur.sessionIsLive) return
-            if (cur.target is FastPathTargetSelection.Conversation || cur.target is FastPathTargetSelection.NotesVault) return
+            if (cur.target is FastPathTargetSelection.Conversation ||
+                cur.target is FastPathTargetSelection.NotesVault ||
+                cur.target is FastPathTargetSelection.TerminalSession
+            ) return
             reconnectJob?.cancel()
             val attempt = cur.reconnectAttempt + 1
             _state.value = cur.copy(isReconnecting = true, reconnectAttempt = attempt)

@@ -199,7 +199,7 @@ data class FleetSessionItem(
     val hashRoute: String
         get() = FastPathRouteBuilder.sessionHash(sessionId = sessionId, hostId = hostId)
 
-    /** Structured sessions open in `NativeChatScreen`; raw PTY terminals hand off to WebView. */
+    /** Structured sessions open in `NativeChatScreen`; raw PTY terminals open natively or in WebView. */
     val nativeChatTarget: FastPathTargetSelection?
         get() = if (isTerminal) {
             null
@@ -211,6 +211,23 @@ data class FleetSessionItem(
                 agentDisplayName = agentDisplayName,
                 cwd = cwd.ifEmpty { null },
                 isLive = isLive,
+                skipPermissionsEnabled = skipPermissionsEnabled,
+            )
+        }
+
+    /** Native 120 Hz Compose/Canvas PTY target when [isTerminal] is true (PA-407). */
+    val nativeTerminalTarget: FastPathTargetSelection?
+        get() = if (!isTerminal) {
+            null
+        } else {
+            FastPathTargetSelection.TerminalSession(
+                sessionId = sessionId,
+                hostId = hostId,
+                title = displayTitle,
+                agentDisplayName = agentDisplayName,
+                cwd = cwd.ifEmpty { null },
+                isLive = isLive,
+                adopted = adopted,
                 skipPermissionsEnabled = skipPermissionsEnabled,
             )
         }
@@ -330,6 +347,23 @@ data class FleetProjectChatRef(
                 )
             }
             return null
+        }
+
+    /** Native 120 Hz Compose/Canvas PTY target for terminal sessions inside a project (PA-407). */
+    val nativeTerminalTarget: FastPathTargetSelection?
+        get() {
+            val sid = sessionId ?: return null
+            if (!isTerminal) return null
+            return FastPathTargetSelection.TerminalSession(
+                sessionId = sid,
+                hostId = hostId,
+                title = title,
+                agentDisplayName = agentDisplayName,
+                cwd = cwd,
+                isLive = isLive,
+                adopted = false,
+                skipPermissionsEnabled = false,
+            )
         }
 
     val diffViewerRequest: DiffViewerOpenRequest?

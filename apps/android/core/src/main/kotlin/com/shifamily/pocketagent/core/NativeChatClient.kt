@@ -1248,7 +1248,9 @@ class NativeChatClient(
                 cookieHeader = cookieHeader,
             )
 
-            is FastPathTargetSelection.NotesVault -> null
+            is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.TerminalSession,
+            -> null
         } ?: throw NativeChatError.NotConfigured
 
         val resp = performData(req, originGuard)
@@ -1516,6 +1518,7 @@ class NativeChatClient(
             is FastPathTargetSelection.CodingSession -> "session" to target.sessionId
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.TerminalSession,
             -> return
         }
         val req = NativeFleetRequestBuilder.markChatReadRequest(

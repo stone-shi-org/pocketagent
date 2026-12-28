@@ -26,10 +26,12 @@ import com.shifamily.pocketagent.core.CiLogViewerRequest
 import com.shifamily.pocketagent.core.CommandPaletteItem
 import com.shifamily.pocketagent.core.DeepLinkAction
 import com.shifamily.pocketagent.core.DeepLinkRouter
+import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
 import com.shifamily.pocketagent.core.DiffViewerAskAgentPayload
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerSessionTransport
 import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.ExternalDisplayScalingMetrics
@@ -40,7 +42,10 @@ import com.shifamily.pocketagent.core.FastPathRouterState
 import com.shifamily.pocketagent.core.FastPathSurface
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FileBrowserOpenRequest
+import com.shifamily.pocketagent.core.FileBrowserRouteParser
 import com.shifamily.pocketagent.core.FlashcardStudyRequest
+import com.shifamily.pocketagent.core.HardwareKeyAction
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.LastRouteStore
@@ -57,6 +62,8 @@ import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
+import com.shifamily.pocketagent.core.NativeTerminalStore
+import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.OpsConsoleOpenRequest
@@ -68,11 +75,15 @@ import com.shifamily.pocketagent.core.RouteHandoffQRResult
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
+import com.shifamily.pocketagent.core.SessionRouteExtractor
+import com.shifamily.pocketagent.core.TerminalKeyEncoder
 import com.shifamily.pocketagent.core.TerminalMacroStore
+import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.diagnostics.DiagnosticsScreen
+import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.network.ConnectivityObserver
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
@@ -87,6 +98,7 @@ import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
+import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
@@ -95,6 +107,8 @@ import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.notes.NativeFlashcardStudyScreen
 import com.shifamily.pocketagent.ui.ops.NativeCiLogScreen
 import com.shifamily.pocketagent.ui.ops.NativeCronWebhooksScreen
+import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
+import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
 import com.shifamily.pocketagent.ui.voice.VoiceModeScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
@@ -142,12 +156,15 @@ internal class RootShellOverlayServices(
     val fastPathRouter: FastPathRouter,
     val nativeHomeStore: NativeHomeStore,
     val nativeChatStore: NativeChatStore,
+    val nativeTerminalStore: NativeTerminalStore,
     val nativeNotesStore: NativeNotesBrowserStore,
     val nativeStudyDeckStore: NativeStudyDeckStore,
     val nativeFileBrowserStore: NativeFileBrowserStore,
     val nativeCiLogStore: NativeCiLogStore,
     val nativeOpsConsoleStore: NativeOpsConsoleStore,
     val terminalMacroStore: TerminalMacroStore,
+    val keepAwakeManager: KeepAwakeManager,
+    val toastPresenter: ToastPresenter,
     val quickLookTempStaging: QuickLookTempStaging,
     val sessionCookieMirror: EncryptedSessionCookieMirror,
     val offlineNotesCoordinator: OfflineNotesCoordinator,
@@ -167,6 +184,71 @@ internal class RootShellOverlayServices(
     val reducedMotion: Boolean,
 )
 
+internal fun isNativeTerminalFullScreen(
+    fastPathState: FastPathRouterState,
+    layoutProfile: DeviceLayoutProfile,
+): Boolean {
+    if (!fastPathState.shouldShowNativeSurface ||
+        !fastPathState.shouldUseNativeTerminal ||
+        fastPathState.selectedTarget !is FastPathTargetSelection.TerminalSession
+    ) {
+        return false
+    }
+    if (layoutProfile.isTabletopPosture) return true
+    val isDualPane = layoutProfile.windowWidthDp >= 720 ||
+        layoutProfile.layoutKind == DeviceLayoutKind.TABLET ||
+        layoutProfile.layoutKind == DeviceLayoutKind.FOLD_OPEN ||
+        layoutProfile.layoutKind == DeviceLayoutKind.FOLD_HALF_OPENED_BOOK
+    return !isDualPane
+}
+
+internal fun isNativeTerminalFocusedNow(
+    fastPathState: FastPathRouterState,
+    terminalStore: NativeTerminalStore,
+    isLocked: Boolean,
+): Boolean = !isLocked &&
+    fastPathState.shouldShowNativeSurface &&
+    fastPathState.shouldUseNativeTerminal &&
+    fastPathState.selectedTarget is FastPathTargetSelection.TerminalSession &&
+    !terminalStore.currentState.isSelectionModeActive
+
+/**
+ * Routes closed-catalog hardware keyboard actions directly to [NativeTerminalStore]
+ * when `NativeTerminalScreen` is focused (PA-407), keeping `RootShellScreen` lean.
+ * Returns `null` when the shell should handle the action normally (e.g. LockApp, Switcher).
+ */
+internal fun dispatchHardwareActionToNativeTerminal(
+    action: HardwareKeyAction,
+    terminalStore: NativeTerminalStore,
+): Boolean? = when (action) {
+    is HardwareKeyAction.ForwardToWeb -> {
+        val payload = action.payload
+        val seq = payload.sequence
+            ?: when {
+                payload.key.equals("Escape", ignoreCase = true) -> "\u001B"
+                payload.ctrlKey -> TerminalKeyEncoder.ctrlSequence(payload.key)?.let { c ->
+                    if (payload.altKey) TerminalKeyEncoder.metaSequence(c) else c
+                }
+                payload.altKey && payload.key.length == 1 -> TerminalKeyEncoder.metaSequence(payload.key)
+                else -> null
+            }
+        if (seq != null) terminalStore.sendInput(seq) else false
+    }
+
+    HardwareKeyAction.OpenCommandPalette -> {
+        // Ctrl+K / Meta+K performs mode-preserving scrollback & visible screen clear inside PTY.
+        terminalStore.clearScrollbackAndVisibleScreen()
+        true
+    }
+
+    HardwareKeyAction.NavigateBack -> {
+        // Ctrl+[ sends ESC (0x1B) inside an active terminal (vim/tmux).
+        terminalStore.sendInput("\u001B")
+    }
+
+    else -> null
+}
+
 /**
  * Shared strictly-pre-fill Ask Agent delivery used by both `NativeDiffViewerScreen` and
  * `NativeCodeReaderScreen`. Never auto-sends; never dispatches to a hidden WebView.
@@ -180,15 +262,31 @@ internal fun deliverAskAgentPayload(
     controller: PocketWebViewController,
     payload: DiffViewerAskAgentPayload,
     unavailableMessage: String,
-): DiffViewerAskAgentDeliveryOutcome = when (
-    val decision = FastPathAskAgentRouter.resolve(
-        isLocked = isLocked,
-        fastPathState = fastPathRouter.currentState,
-        chatTarget = nativeChatStore.currentState.target,
-        homeState = nativeHomeStore.currentState,
-        payload = payload,
-    )
-) {
+    nativeTerminalStore: NativeTerminalStore? = null,
+): DiffViewerAskAgentDeliveryOutcome {
+    val fastPathState = fastPathRouter.currentState
+    val selected = fastPathState.selectedTarget
+    if (!isLocked &&
+        fastPathState.shouldShowNativeSurface &&
+        selected is FastPathTargetSelection.TerminalSession &&
+        selected.matchesDiffAskAgentPayload(payload) &&
+        nativeTerminalStore != null
+    ) {
+        return if (nativeTerminalStore.insertSanitizedPromptReference(payload.promptText)) {
+            DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer
+        } else {
+            DiffViewerAskAgentDeliveryOutcome.Unavailable(unavailableMessage)
+        }
+    }
+    return when (
+        val decision = FastPathAskAgentRouter.resolve(
+            isLocked = isLocked,
+            fastPathState = fastPathState,
+            chatTarget = nativeChatStore.currentState.target,
+            homeState = nativeHomeStore.currentState,
+            payload = payload,
+        )
+    ) {
     FastPathAskAgentResolution.PrefillActiveNativeComposer -> {
         if (nativeChatStore.prefillAskAgentForMatchingTarget(payload)) {
             DiffViewerAskAgentDeliveryOutcome.DeliveredToNativeComposer
@@ -222,6 +320,131 @@ internal fun deliverAskAgentPayload(
     is FastPathAskAgentResolution.Unavailable -> {
         DiffViewerAskAgentDeliveryOutcome.Unavailable(decision.reason)
     }
+    }
+}
+
+internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServices) {
+    services.attentionInboxStore.handleServerDeleted()
+    services.diffViewerStoreRegistry.handleServerDeleted()
+    services.nativeTerminalStore.handleServerDeleted()
+    services.nativeNotesStore.handleServerDeleted()
+    services.nativeStudyDeckStore.handleServerDeleted()
+    services.nativeFileBrowserStore.handleServerDeleted()
+    services.nativeCiLogStore.handleServerDeleted()
+    services.nativeOpsConsoleStore.handleServerDeleted()
+}
+
+@Composable
+internal fun RootShellWebTerminalMacroBar(
+    services: RootShellOverlayServices,
+    currentUrl: String?,
+    isTrackpadEnabled: Boolean,
+    trackpadMode: TerminalTrackpadScrollMode,
+    isLocked: Boolean,
+    isLockedLiveProvider: () -> Boolean,
+    colorBadge: HostColorBadgeInfo?,
+    showSummarizeAction: Boolean,
+    controller: PocketWebViewController,
+    onOpenFileBrowser: (FileBrowserOpenRequest) -> Unit,
+    onShareRouteQr: () -> Unit,
+    onSummarizeTerminalLog: () -> Unit,
+    onToggleTrackpad: () -> Unit,
+    onToggleTrackpadMode: () -> Unit,
+    onOpenEditor: () -> Unit,
+    onHaptic: (NativeHapticStyle) -> Unit,
+) {
+    val parsedTerminalSession = remember(currentUrl) {
+        FileBrowserRouteParser.parseSessionFromUrl(currentUrl)
+    }
+    TerminalMacroBar(
+        macroStore = services.terminalMacroStore,
+        isTrackpadEnabled = isTrackpadEnabled,
+        trackpadMode = trackpadMode,
+        isLocked = isLocked,
+        colorBadge = colorBadge,
+        onOpenFileBrowser = parsedTerminalSession?.let { parsed ->
+            {
+                onOpenFileBrowser(
+                    FileBrowserOpenRequest.forSession(
+                        sessionId = parsed.sessionId,
+                        hostId = parsed.hostId,
+                        title = "Workspace Files",
+                        transport = DiffViewerSessionTransport.TERMINAL,
+                    ),
+                )
+            }
+        },
+        onShareRouteQr = onShareRouteQr,
+        showSummarizeAction = showSummarizeAction,
+        onSummarizeTerminalLog = onSummarizeTerminalLog,
+        onToggleTrackpad = onToggleTrackpad,
+        onToggleTrackpadMode = onToggleTrackpadMode,
+        onTriggerMacro = { macro -> controller.dispatchNativeKey(macro.nativeKeyPayload) },
+        onOpenEditor = { if (!isLockedLiveProvider()) onOpenEditor() },
+        onHaptic = onHaptic,
+    )
+}
+
+@Composable
+internal fun RootShellTabletopDeckSlot(
+    services: RootShellOverlayServices,
+    activeProfile: ServerProfile,
+    currentUrl: String?,
+    isDarkSurface: Boolean,
+    isLocked: Boolean,
+    isLockedLiveProvider: () -> Boolean,
+    isTerminalActive: Boolean,
+    colorBadge: HostColorBadgeInfo?,
+    canReturnToNativeHome: Boolean,
+    showSummarizeAction: Boolean,
+    trackpadMode: TerminalTrackpadScrollMode,
+    controller: PocketWebViewController,
+    tabletopNav: NativeTerminalTabletopNav,
+    onShareRouteQr: () -> Unit,
+    onSummarizeTerminalLog: () -> Unit,
+    onToggleTrackpadMode: () -> Unit,
+    onOpenEditor: () -> Unit,
+    onOpenDiff: (DiffViewerOpenRequest) -> Unit,
+    onExpandFullScreen: () -> Unit,
+    onHaptic: (NativeHapticStyle) -> Unit,
+) {
+    val currentHash = currentUrl?.let { DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin) }
+    val tabletopDiffReq = SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
+    TabletopControlDeck(
+        serverName = activeProfile.name,
+        dockState = tabletopNav.dockState,
+        isDarkSurface = isDarkSurface,
+        isVoiceActive = tabletopNav.isVoiceActive,
+        isLocked = isLocked,
+        isTerminalActive = isTerminalActive,
+        canOpenDiff = tabletopDiffReq != null,
+        colorBadge = colorBadge,
+        canReturnToNativeHome = canReturnToNativeHome,
+        onReturnToNativeHome = { services.fastPathRouter.returnToNativeHome() },
+        onShareRouteQr = onShareRouteQr,
+        showSummarizeTerminalLog = showSummarizeAction,
+        onSummarizeTerminalLog = onSummarizeTerminalLog,
+        macroStore = services.terminalMacroStore,
+        trackpadMode = trackpadMode,
+        onToggleTrackpadMode = onToggleTrackpadMode,
+        onEmitTrackpadStep = { step -> controller.dispatchNativeKey(step.nativeKeyPayload) },
+        onTriggerMacro = { macro -> controller.dispatchNativeKey(macro.nativeKeyPayload) },
+        onSendQuickKey = { payload -> controller.dispatchNativeKey(payload) },
+        onOpenMacroEditor = { if (!isLockedLiveProvider()) onOpenEditor() },
+        onOpenDiff = {
+            if (!isLockedLiveProvider() && tabletopDiffReq != null) onOpenDiff(tabletopDiffReq)
+        },
+        onSelectTab = tabletopNav.onSelectTab,
+        onOpenInbox = tabletopNav.onOpenInbox,
+        onTriggerVoice = tabletopNav.onTriggerVoice,
+        onOpenCommandPalette = tabletopNav.onOpenCommandPalette,
+        onOpenServerSwitcher = tabletopNav.onOpenServerSwitcher,
+        onQuickCapture = tabletopNav.onQuickCapture,
+        onOpenAdjacentWindow = tabletopNav.onOpenAdjacentWindow,
+        onExpandFullScreen = onExpandFullScreen,
+        onHaptic = onHaptic,
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable
@@ -248,6 +471,8 @@ internal fun RootShellNativeHomeSlot(
     onStartFlashcardStudy: (String?, String, String?, String?) -> Unit,
     onShareRouteQrResult: (RouteHandoffQRResult) -> Unit,
     onShowOnDeviceSummary: () -> Unit,
+    onOpenMacroEditor: () -> Unit,
+    tabletopNav: NativeTerminalTabletopNav? = null,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
     NativeHomeScreen(
@@ -260,8 +485,11 @@ internal fun RootShellNativeHomeSlot(
         isLocked = isLocked,
         audioFocusManager = services.audioFocusManager,
         onSelectTarget = { target: FastPathTargetSelection? ->
-            if (target == null || target.isNotesVault) {
+            if (target == null || target.isNotesVault || target.isTerminalSession) {
                 services.nativeChatStore.closeActiveTarget()
+            }
+            if (target == null || !target.isTerminalSession) {
+                services.nativeTerminalStore.disconnectAndWipe()
             }
             services.fastPathRouter.selectNativeTarget(target)
         },
@@ -307,6 +535,28 @@ internal fun RootShellNativeHomeSlot(
             }
         },
         notesStore = services.nativeNotesStore,
+        terminalStore = services.nativeTerminalStore,
+        macroStore = services.terminalMacroStore,
+        keepAwakeManager = services.keepAwakeManager,
+        isNativeTerminalEnabled = fastPathState.shouldUseNativeTerminal,
+        tabletopNav = tabletopNav,
+        onOpenMacroEditor = onOpenMacroEditor,
+        onSummarizeTerminalLog = { text ->
+            val lockedNow = isLockedLiveProvider()
+            val mgr = services.onDeviceSummaryManager
+            if (mgr != null && mgr.current.shouldShowAction(lockedNow)) {
+                onShowOnDeviceSummary()
+                mgr.summarize(
+                    rawText = text,
+                    kind = OnDeviceSummaryKind.TERMINAL_ERROR_LOG,
+                    sourceTitle = "Terminal Output",
+                    isLocked = lockedNow,
+                )
+            }
+        },
+        onShowToast = { toast ->
+            services.toastPresenter.show(toast, isLocked = isLockedLiveProvider())
+        },
         captureQueueCoordinator = services.captureQueueCoordinator,
         offlineCachedNotes = offlineNotesState.cachedNotes,
         isOnline = isOnline,
@@ -545,6 +795,7 @@ internal fun RootShellSecondaryOverlays(
             fastPathRouter = services.fastPathRouter,
             nativeHomeStore = services.nativeHomeStore,
             nativeChatStore = services.nativeChatStore,
+            nativeTerminalStore = services.nativeTerminalStore,
             controller = controller,
             quickLookTempStaging = services.quickLookTempStaging,
             sessionCookieMirror = services.sessionCookieMirror,
@@ -701,6 +952,7 @@ internal fun RootShellCodeOpsOverlays(
     fastPathRouter: FastPathRouter,
     nativeHomeStore: NativeHomeStore,
     nativeChatStore: NativeChatStore,
+    nativeTerminalStore: NativeTerminalStore,
     controller: PocketWebViewController,
     quickLookTempStaging: QuickLookTempStaging,
     sessionCookieMirror: EncryptedSessionCookieMirror,
@@ -772,6 +1024,7 @@ internal fun RootShellCodeOpsOverlays(
                     controller = controller,
                     payload = payload,
                     unavailableMessage = "Session composer is not open right now — copy the line or open the session first.",
+                    nativeTerminalStore = nativeTerminalStore,
                 )
             },
             onHaptic = onHaptic,
@@ -804,6 +1057,7 @@ internal fun RootShellCodeOpsOverlays(
                     controller = controller,
                     payload = payload,
                     unavailableMessage = "Session composer is not open right now — copy the snippet or open the session first.",
+                    nativeTerminalStore = nativeTerminalStore,
                 )
             },
             onAskAgentDelivered = onClearDiffViewer,

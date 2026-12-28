@@ -155,6 +155,7 @@ class MainActivity : AppCompatActivity() {
                     fastPathRouter = app.fastPathRouter,
                     nativeHomeStore = app.nativeHomeStore,
                     nativeChatStore = app.nativeChatStore,
+                    nativeTerminalStore = app.nativeTerminalStore,
                     nativeNotesStore = app.nativeNotesStore,
                     nativeStudyDeckStore = app.nativeStudyDeckStore,
                     nativeFileBrowserStore = app.nativeFileBrowserStore,

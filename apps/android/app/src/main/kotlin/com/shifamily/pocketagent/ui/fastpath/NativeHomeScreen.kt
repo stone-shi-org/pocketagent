@@ -118,13 +118,19 @@ import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
+import com.shifamily.pocketagent.core.NativeTerminalStore
+import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
 import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
+import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
 import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
+import com.shifamily.pocketagent.ui.terminal.NativeTerminalScreen
+import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.launch
@@ -161,6 +167,14 @@ fun NativeHomeScreen(
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcrForComposer: () -> Unit,
     notesStore: NativeNotesBrowserStore? = null,
+    terminalStore: NativeTerminalStore? = null,
+    macroStore: TerminalMacroStore? = null,
+    keepAwakeManager: KeepAwakeManager? = null,
+    isNativeTerminalEnabled: Boolean = false,
+    tabletopNav: NativeTerminalTabletopNav? = null,
+    onOpenMacroEditor: (() -> Unit)? = null,
+    onSummarizeTerminalLog: ((String) -> Unit)? = null,
+    onShowToast: ((NativeToastPayload) -> Unit)? = null,
     captureQueueCoordinator: CaptureQueueCoordinator? = null,
     offlineCachedNotes: List<OfflineCachedNote> = emptyList(),
     isOnline: Boolean = true,
@@ -178,10 +192,19 @@ fun NativeHomeScreen(
     var confirmingStopSession by remember { mutableStateOf<FleetSessionItem?>(null) }
     var editingHostColor by remember { mutableStateOf<FleetHostItem?>(null) }
 
+    val canUseNativeTerminal = isNativeTerminalEnabled &&
+        terminalStore != null &&
+        macroStore != null &&
+        keepAwakeManager != null
+
     val isDualPane = layoutProfile.windowWidthDp >= 720 ||
         layoutProfile.layoutKind == DeviceLayoutKind.TABLET ||
         layoutProfile.layoutKind == DeviceLayoutKind.FOLD_OPEN ||
         layoutProfile.layoutKind == DeviceLayoutKind.FOLD_HALF_OPENED_BOOK
+
+    val isTerminalFullWidth = selectedTarget is FastPathTargetSelection.TerminalSession &&
+        canUseNativeTerminal &&
+        (!isDualPane || layoutProfile.isTabletopPosture)
 
     // Initial refresh when unlocked for this server profile.
     LaunchedEffect(profile.id, isLocked) {
@@ -190,9 +213,46 @@ fun NativeHomeScreen(
         }
     }
 
-    // Back press on single-pane compact screens pops NativeChatScreen back to NativeHome list.
-    BackHandler(enabled = !isDualPane && selectedTarget != null) {
+    // Back press on single-pane compact screens (or full-width tabletop terminal) pops back to list.
+    BackHandler(enabled = selectedTarget != null && (!isDualPane || isTerminalFullWidth)) {
         onSelectTarget(null)
+    }
+
+    if (isTerminalFullWidth) {
+        NativeTerminalScreen(
+            terminalStore = terminalStore,
+            macroStore = macroStore,
+            keepAwakeManager = keepAwakeManager,
+            profile = profile,
+            sessionId = selectedTarget.sessionId,
+            hostId = selectedTarget.hostId,
+            initialTitle = selectedTarget.title,
+            agentDisplayName = selectedTarget.agentDisplayName,
+            cwd = selectedTarget.cwd,
+            isLive = selectedTarget.isLive,
+            adopted = selectedTarget.adopted,
+            skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
+            layoutProfile = layoutProfile,
+            isLocked = isLocked,
+            showBackButton = true,
+            showSummarizeAction = showSummarizeAction,
+            tabletopNav = tabletopNav,
+            onBack = { onSelectTarget(null) },
+            onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
+            onOpenDiffViewer = onOpenDiffViewer,
+            onOpenFileBrowser = onOpenFileBrowser,
+            onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
+            onShareRouteQr = onShareHashRouteQr,
+            onSummarizeTerminalLog = onSummarizeTerminalLog,
+            onShowToast = { toast -> onShowToast?.invoke(toast) },
+            onSessionStopped = {
+                onSelectTarget(null)
+                scope.launch { homeStore.refresh(profile = profile) }
+            },
+            onHaptic = onHaptic,
+            modifier = modifier.fillMaxSize(),
+        )
+        return
     }
 
     if (!isDualPane && selectedTarget != null) {
@@ -604,12 +664,15 @@ fun NativeHomeScreen(
                             HomeSectionHeader(title = "Coding Agents", count = sessions.size)
                         }
                         items(sessions, key = { "sess:${it.id}" }) { session ->
+                            val sessionTargetId = session.nativeChatTarget?.id
+                                ?: if (canUseNativeTerminal) session.nativeTerminalTarget?.id else null
                             HomeSessionRow(
                                 session = session,
-                                isSelected = selectedTarget?.id == session.nativeChatTarget?.id,
+                                isSelected = sessionTargetId != null && selectedTarget?.id == sessionTargetId,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                                 onTap = {
                                     val nativeTarget = session.nativeChatTarget
+                                        ?: if (canUseNativeTerminal) session.nativeTerminalTarget else null
                                     if (nativeTarget != null) {
                                         onSelectTarget(nativeTarget)
                                     } else {
@@ -625,7 +688,12 @@ fun NativeHomeScreen(
                                     onOpenWebViewRoute(session.hashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
                                 },
                                 onOpenTerminal = {
-                                    onOpenWebViewRoute(session.hashRoute, WebViewHandoffReason.TERMINAL)
+                                    val termTarget = if (canUseNativeTerminal) session.nativeTerminalTarget else null
+                                    if (termTarget != null) {
+                                        onSelectTarget(termTarget)
+                                    } else {
+                                        onOpenWebViewRoute(session.hashRoute, WebViewHandoffReason.TERMINAL)
+                                    }
                                 },
                                 onOpenAdjacent = { onOpenAdjacentWindow(session.hashRoute) },
                                 onViewDiff = { session.diffViewerRequest?.let(onOpenDiffViewer) },
@@ -680,12 +748,17 @@ fun NativeHomeScreen(
                             HomeSectionHeader(title = "Terminals", count = shells.size)
                         }
                         items(shells, key = { "shell:${it.id}" }) { shell ->
+                            val shellTarget = if (canUseNativeTerminal) shell.nativeTerminalTarget else null
                             HomeSessionRow(
                                 session = shell,
-                                isSelected = false,
+                                isSelected = shellTarget != null && selectedTarget?.id == shellTarget.id,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                                 onTap = {
-                                    onOpenWebViewRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
+                                    if (shellTarget != null) {
+                                        onSelectTarget(shellTarget)
+                                    } else {
+                                        onOpenWebViewRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
+                                    }
                                 },
                                 onTogglePin = {
                                     scope.launch { homeStore.togglePinSession(shell, profile) }
@@ -696,7 +769,11 @@ fun NativeHomeScreen(
                                     onOpenWebViewRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
                                 },
                                 onOpenTerminal = {
-                                    onOpenWebViewRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
+                                    if (shellTarget != null) {
+                                        onSelectTarget(shellTarget)
+                                    } else {
+                                        onOpenWebViewRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
+                                    }
                                 },
                                 onOpenAdjacent = { onOpenAdjacentWindow(shell.hashRoute) },
                                 onViewDiff = { shell.diffViewerRequest?.let(onOpenDiffViewer) },
@@ -761,6 +838,7 @@ fun NativeHomeScreen(
                                 project = project,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                                 isLocked = isLocked,
+                                useNativeTerminal = canUseNativeTerminal,
                                 onOpenChatTarget = { target -> onSelectTarget(target) },
                                 onOpenWebRoute = { route, reason -> onOpenWebViewRoute(route, reason) },
                                 onOpenAdjacent = onOpenAdjacentWindow,
@@ -821,7 +899,45 @@ fun NativeHomeScreen(
                     .testTag("fastpath.home.detailPane"),
             ) {
                 if (selectedTarget != null) {
-                    if (selectedTarget is FastPathTargetSelection.NotesVault &&
+                    if (selectedTarget is FastPathTargetSelection.TerminalSession &&
+                        terminalStore != null &&
+                        macroStore != null &&
+                        keepAwakeManager != null
+                    ) {
+                        NativeTerminalScreen(
+                            terminalStore = terminalStore,
+                            macroStore = macroStore,
+                            keepAwakeManager = keepAwakeManager,
+                            profile = profile,
+                            sessionId = selectedTarget.sessionId,
+                            hostId = selectedTarget.hostId,
+                            initialTitle = selectedTarget.title,
+                            agentDisplayName = selectedTarget.agentDisplayName,
+                            cwd = selectedTarget.cwd,
+                            isLive = selectedTarget.isLive,
+                            adopted = selectedTarget.adopted,
+                            skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
+                            layoutProfile = layoutProfile,
+                            isLocked = isLocked,
+                            showBackButton = false,
+                            showSummarizeAction = showSummarizeAction,
+                            tabletopNav = tabletopNav,
+                            onBack = { onSelectTarget(null) },
+                            onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
+                            onOpenDiffViewer = onOpenDiffViewer,
+                            onOpenFileBrowser = onOpenFileBrowser,
+                            onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
+                            onShareRouteQr = onShareHashRouteQr,
+                            onSummarizeTerminalLog = onSummarizeTerminalLog,
+                            onShowToast = { toast -> onShowToast?.invoke(toast) },
+                            onSessionStopped = {
+                                onSelectTarget(null)
+                                scope.launch { homeStore.refresh(profile = profile) }
+                            },
+                            onHaptic = onHaptic,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else if (selectedTarget is FastPathTargetSelection.NotesVault &&
                         notesStore != null &&
                         captureQueueCoordinator != null
                     ) {
@@ -1783,6 +1899,7 @@ private fun HomeProjectRow(
     project: FleetProjectItem,
     supportsMultiWindow: Boolean,
     isLocked: Boolean = false,
+    useNativeTerminal: Boolean = false,
     onOpenChatTarget: (FastPathTargetSelection) -> Unit,
     onOpenWebRoute: (String, WebViewHandoffReason) -> Unit,
     onOpenAdjacent: (String) -> Unit,
@@ -1891,6 +2008,7 @@ private fun HomeProjectRow(
                                 .combinedClickable(
                                     onClick = {
                                         val nativeTarget = chat.nativeChatTarget
+                                            ?: if (useNativeTerminal) chat.nativeTerminalTarget else null
                                         if (nativeTarget != null) {
                                             onOpenChatTarget(nativeTarget)
                                         } else {

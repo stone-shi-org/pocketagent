@@ -11,7 +11,16 @@ import com.shifamily.pocketagent.core.NativeChatRequestBuilder
 import com.shifamily.pocketagent.core.NativeStructuredSessionSocket
 import com.shifamily.pocketagent.core.NativeStructuredWSFrame
 import com.shifamily.pocketagent.core.NativeStructuredWebSocketFactory
+import com.shifamily.pocketagent.core.NativeTerminalError
+import com.shifamily.pocketagent.core.NativeTerminalFontPreferenceConstants
+import com.shifamily.pocketagent.core.NativeTerminalProtocolConstants
+import com.shifamily.pocketagent.core.NativeTerminalRequestBuilder
+import com.shifamily.pocketagent.core.NativeTerminalSignal
+import com.shifamily.pocketagent.core.NativeTerminalSocket
+import com.shifamily.pocketagent.core.NativeTerminalWebSocketFactory
+import com.shifamily.pocketagent.core.NativeTerminalWsFrame
 import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.TerminalPinchQuantizer
 import com.shifamily.pocketagent.network.MTLSClientRegistry
 import okhttp3.CookieJar
 import okhttp3.OkHttpClient
@@ -41,6 +50,47 @@ class SharedPreferencesFastPathPreferenceStore(
 
     override fun saveEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(FastPathRouter.PREF_KEY_ENABLED, enabled).apply()
+    }
+
+    override fun loadNativeTerminalEnabled(): Boolean =
+        prefs.getBoolean(FastPathRouter.PREF_KEY_NATIVE_TERMINAL_ENABLED, true)
+
+    override fun saveNativeTerminalEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(FastPathRouter.PREF_KEY_NATIVE_TERMINAL_ENABLED, enabled).apply()
+    }
+}
+
+/**
+ * Backup-excluded SharedPreferences store persisting ONLY the numeric monospace font size
+ * (`9..28 pt`) for `NativeTerminalScreen` (PA-407). Zero terminal content is ever persisted.
+ */
+class SharedPreferencesTerminalFontPreferenceStore(
+    context: Context,
+) {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        FastPathRouter.PREFS_FILE_NAME,
+        Context.MODE_PRIVATE,
+    )
+
+    fun loadFontSize(isTablet: Boolean): Int {
+        val stored = prefs.getInt(NativeTerminalFontPreferenceConstants.PREF_KEY_FONT_SIZE_PT, 0)
+        if (stored == 0) {
+            return if (isTablet) {
+                NativeTerminalFontPreferenceConstants.DEFAULT_TABLET_FONT_SIZE_PT
+            } else {
+                NativeTerminalFontPreferenceConstants.DEFAULT_PHONE_FONT_SIZE_PT
+            }
+        }
+        return TerminalPinchQuantizer.clampFontSize(stored)
+    }
+
+    fun saveFontSize(pt: Int) {
+        prefs.edit()
+            .putInt(
+                NativeTerminalFontPreferenceConstants.PREF_KEY_FONT_SIZE_PT,
+                TerminalPinchQuantizer.clampFontSize(pt),
+            )
+            .apply()
     }
 }
 
@@ -105,6 +155,56 @@ object FastPathNetworkFactory {
                 sessionId = sessionId,
                 afterSeq = afterSeq,
                 epoch = epoch,
+                onFrame = onFrame,
+                onClosed = onClosed,
+            ).also { it.start() }
+        }
+    }
+
+    /**
+     * Production OkHttp WebSocket factory for 120 Hz native PTY terminals (PA-407).
+     * Shares `CookieJar.NO_COOKIES`, `followRedirects(false)`, mTLS client certs,
+     * `OriginGuard`, and a strict serial FIFO pre-open queue so `attach` is always frame 0.
+     */
+    fun createTerminalWebSocketFactory(): NativeTerminalWebSocketFactory {
+        val wsClient = MTLSClientRegistry.applyMtls(
+            OkHttpClient.Builder()
+                .cookieJar(CookieJar.NO_COOKIES)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .pingInterval(20, TimeUnit.SECONDS),
+        ).build()
+
+        return NativeTerminalWebSocketFactory {
+                wsUrl,
+                cookieHeader,
+                originGuard,
+                sessionId,
+                afterSeq,
+                epoch,
+                initialCols,
+                initialRows,
+                forceResize,
+                onFrame,
+                onClosed,
+            ->
+            if (!NativeTerminalRequestBuilder.isWebSocketSameOrigin(wsUrl, originGuard)) {
+                throw NativeTerminalError.CrossOriginRedirectRefused
+            }
+            OkHttpNativeTerminalSocket(
+                client = wsClient,
+                wsUrl = wsUrl,
+                cookieHeader = cookieHeader,
+                originSerialized = originGuard.allowedOrigin.serialized,
+                sessionId = sessionId,
+                afterSeq = afterSeq,
+                epoch = epoch,
+                initialCols = initialCols,
+                initialRows = initialRows,
+                forceResize = forceResize,
                 onFrame = onFrame,
                 onClosed = onClosed,
             ).also { it.start() }
@@ -230,6 +330,200 @@ private class OkHttpStructuredSessionSocket(
         if (closedByClient.get()) return
         if (!notifiedClosed.compareAndSet(false, true)) return
         webSocket = null
+        onClosed(error)
+    }
+}
+
+private class OkHttpNativeTerminalSocket(
+    private val client: OkHttpClient,
+    private val wsUrl: String,
+    private val cookieHeader: String,
+    private val originSerialized: String,
+    private val sessionId: String,
+    private val afterSeq: Int?,
+    private val epoch: String?,
+    private val initialCols: Int?,
+    private val initialRows: Int?,
+    private val forceResize: Boolean,
+    private val onFrame: (NativeTerminalWsFrame) -> Unit,
+    private val onClosed: (NativeTerminalError?) -> Unit,
+) : NativeTerminalSocket {
+
+    private val sendLock = Any()
+    private val pendingBeforeOpen = ArrayDeque<String>()
+    private var isOpen: Boolean = false
+    private val closedByClient = AtomicBoolean(false)
+    private val notifiedClosed = AtomicBoolean(false)
+
+    @Volatile
+    private var webSocket: WebSocket? = null
+
+    fun start() {
+        val request = Request.Builder()
+            .url(wsUrl)
+            .header("Cookie", cookieHeader)
+            .header("Origin", originSerialized)
+            .build()
+
+        webSocket = client.newWebSocket(
+            request,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    synchronized(sendLock) {
+                        if (closedByClient.get()) return
+                        val attach = NativeTerminalRequestBuilder.encodeAttachFrame(
+                            sessionId = sessionId,
+                            afterSeq = afterSeq,
+                            epoch = epoch,
+                            cols = initialCols,
+                            rows = initialRows,
+                            force = forceResize,
+                        )
+                        if (attach != null) {
+                            webSocket.send(attach)
+                        }
+                        isOpen = true
+                        while (pendingBeforeOpen.isNotEmpty()) {
+                            webSocket.send(pendingBeforeOpen.removeFirst())
+                        }
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (closedByClient.get()) return
+                    val parsed = NativeTerminalWsFrame.parse(text) ?: return
+                    onFrame(parsed)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    emitClosedIfNeeded(mapCloseCode(code, reason))
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    emitClosedIfNeeded(mapCloseCode(code, reason))
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val err = when (response?.code) {
+                        401, 403 -> NativeTerminalError.Unauthorized
+                        in 300..399 -> NativeTerminalError.CrossOriginRedirectRefused
+                        else -> NativeTerminalError.NetworkError(t.message.orEmpty())
+                    }
+                    emitClosedIfNeeded(err)
+                }
+            },
+        )
+    }
+
+    private fun enqueueOrSend(frames: List<String>) {
+        if (frames.isEmpty()) return
+        synchronized(sendLock) {
+            if (closedByClient.get()) {
+                throw NativeTerminalError.NetworkError("Terminal socket is closed.")
+            }
+            if (!isOpen) {
+                for (f in frames) pendingBeforeOpen.addLast(f)
+                return
+            }
+            val ws = webSocket ?: throw NativeTerminalError.NetworkError("Terminal socket is not connected.")
+            for (f in frames) {
+                if (!ws.send(f)) {
+                    throw NativeTerminalError.NetworkError("Failed to queue terminal frame.")
+                }
+            }
+        }
+    }
+
+    override suspend fun sendInput(data: String) {
+        val frames = NativeTerminalRequestBuilder.splitInputChunks(data).mapNotNull { chunk ->
+            NativeTerminalRequestBuilder.encodeInputFrame(sessionId = sessionId, data = chunk)
+        }
+        enqueueOrSend(frames)
+    }
+
+    override suspend fun sendResize(cols: Int, rows: Int, force: Boolean) {
+        val frame = NativeTerminalRequestBuilder.encodeResizeFrame(
+            sessionId = sessionId,
+            cols = cols,
+            rows = rows,
+            force = force,
+        ) ?: return
+        enqueueOrSend(listOf(frame))
+    }
+
+    override suspend fun sendSignal(signal: NativeTerminalSignal) {
+        val frame = NativeTerminalRequestBuilder.encodeSignalFrame(
+            sessionId = sessionId,
+            signal = signal,
+        ) ?: return
+        enqueueOrSend(listOf(frame))
+    }
+
+    override suspend fun sendPing() {
+        enqueueOrSend(listOf(NativeTerminalRequestBuilder.encodePingFrame()))
+    }
+
+    override fun detachAndClose() {
+        val ws: WebSocket?
+        val detachFrame = NativeTerminalRequestBuilder.encodeDetachFrame(sessionId)
+        synchronized(sendLock) {
+            if (!closedByClient.compareAndSet(false, true)) return
+            pendingBeforeOpen.clear()
+            ws = webSocket
+            webSocket = null
+            if (isOpen && detachFrame != null) {
+                try {
+                    ws?.send(detachFrame)
+                } catch (_: Exception) {
+                }
+            }
+            isOpen = false
+        }
+        try {
+            ws?.close(1000, "client_detached")
+        } catch (_: Exception) {
+            try {
+                ws?.cancel()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun close() {
+        val ws: WebSocket?
+        synchronized(sendLock) {
+            if (!closedByClient.compareAndSet(false, true)) return
+            pendingBeforeOpen.clear()
+            isOpen = false
+            ws = webSocket
+            webSocket = null
+        }
+        try {
+            ws?.close(1000, "client_closed")
+        } catch (_: Exception) {
+            try {
+                ws?.cancel()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun mapCloseCode(code: Int, reason: String): NativeTerminalError? = when (code) {
+        NativeTerminalProtocolConstants.WS_CLOSE_UNAUTHORIZED -> NativeTerminalError.Unauthorized
+        NativeTerminalProtocolConstants.WS_CLOSE_PROTOCOL_MISMATCH -> NativeTerminalError.ProtocolMismatch(reason)
+        1000 -> null
+        else -> NativeTerminalError.NetworkError(reason.ifBlank { "WebSocket closed ($code)." })
+    }
+
+    private fun emitClosedIfNeeded(error: NativeTerminalError?) {
+        if (closedByClient.get()) return
+        if (!notifiedClosed.compareAndSet(false, true)) return
+        synchronized(sendLock) {
+            pendingBeforeOpen.clear()
+            isOpen = false
+            webSocket = null
+        }
         onClosed(error)
     }
 }

@@ -943,9 +943,22 @@ function extractWebTargetGroups(nodes, nativeNodeSet, { screenWidth = null, scre
     );
   });
 
+  const hasNativeTerminalPane = nonNative.some((n) => {
+    const rid = n.resourceId;
+    return rid.includes('nativeTerminal.canvas') || rid.includes('nativeTerminal.viewport');
+  });
   const webViewPane = nonNative.filter((n) => {
     const rid = n.resourceId;
     const cls = n.className;
+    if (hasNativeTerminalPane) {
+      // When the native PTY terminal is mounted in the foreground, ignore the occluded
+      // pre-warmed background android.webkit.WebView kept alive by RootShellScreen.
+      return (
+        rid.includes('shell.tabletopSplitTopPane') ||
+        rid.includes('nativeTerminal.canvas') ||
+        rid.includes('nativeTerminal.viewport')
+      );
+    }
     return (
       rid.includes('shell.webViewContainer') ||
       rid.includes('shell.tabletopSplitTopPane') ||
@@ -989,6 +1002,9 @@ function extractWebTargetGroups(nodes, nativeNodeSet, { screenWidth = null, scre
       n.bounds.height <= 240 &&
       !rid.includes('shell.serverSwitcherButton') &&
       !rid.includes('terminalMacroBar.') &&
+      !rid.includes('terminalQuickKeyBar.') &&
+      !rid.includes('terminalTrackpad.') &&
+      !rid.includes('nativeTerminal.') &&
       !rid.includes('approvalBanner.') &&
       !rid.includes('voiceHud.') &&
       (/^(Search chats|New chat|Shell|Agents|Running|Pinned|Capture|Files|Search|Tags|Edit|Split|Outline|Stickers|LIVE|CX|AG|Backlinks|Remote|Notes|Pocket Agents|Workspaces)$/i.test(
@@ -1222,6 +1238,22 @@ function runOverlapSelfTests() {
     { resourceId: 'pa-tab-strip', className: 'android.view.View', text: 'Sessions', bounds: '[40,2150][1040,2250]' },
   ];
 
+  const cleanNativeTerminalTabletop = [
+    { resourceId: 'nativeTerminal.toolbar', bounds: '[0,80][2076,220]' },
+    { resourceId: 'nativeTerminal.canvas', bounds: '[0,220][2076,1040]' },
+    { resourceId: 'shell.tabletopSplitDeck', bounds: '[0,1080][2076,2152]' },
+    { resourceId: 'tabletop.terminalDeck', bounds: '[0,1160][2076,2152]' },
+  ];
+  const collidingNativeTerminalTabletop = [
+    { resourceId: 'nativeTerminal.canvas', bounds: '[0,220][2076,1120]' },
+    { resourceId: 'shell.tabletopSplitDeck', bounds: '[0,1080][2076,2152]' },
+  ];
+  const occludedWebViewNativeTerminalTabletop = [
+    { className: 'android.webkit.WebView', text: 'PocketAgent', bounds: '[0,136][2076,1998]' },
+    { resourceId: 'nativeTerminal.viewport', bounds: '[0,245][2152,1066]' },
+    { resourceId: 'tabletop.postureBadge', bounds: '[58,1070][2118,1187]' },
+  ];
+
   const clean = checkLayoutOverlaps(cleanNotesLayout, {
     device: 'pixel',
     posture: 'phone',
@@ -1304,6 +1336,24 @@ function runOverlapSelfTests() {
     1600
   );
   const dockHiddenWhenAbsent = !hasVisibleBottomDock([], 2424);
+  const nativeTerminalTabletopClean = checkLayoutOverlaps(cleanNativeTerminalTabletop, {
+    device: 'fold',
+    posture: 'fold-half',
+    mode: 'tabletop-deck',
+    requireNodes: true,
+  });
+  const nativeTerminalTabletopBad = checkLayoutOverlaps(collidingNativeTerminalTabletop, {
+    device: 'fold',
+    posture: 'fold-half',
+    mode: 'tabletop-deck',
+    requireNodes: true,
+  });
+  const nativeTerminalOccludedWebView = checkLayoutOverlaps(occludedWebViewNativeTerminalTabletop, {
+    device: 'fold',
+    posture: 'fold-half',
+    mode: 'tabletop-deck',
+    requireNodes: true,
+  });
 
   const passed =
     clean.passed === true &&
@@ -1327,7 +1377,11 @@ function runOverlapSelfTests() {
     emptyRejected.missingRequiredNodes === true &&
     dockDetectedWithoutResourceId === true &&
     webCaptureButtonNotConfusedWithDock === true &&
-    dockHiddenWhenAbsent === true;
+    dockHiddenWhenAbsent === true &&
+    nativeTerminalTabletopClean.passed === true &&
+    nativeTerminalTabletopBad.passed === false &&
+    nativeTerminalTabletopBad.collisionCount >= 1 &&
+    nativeTerminalOccludedWebView.passed === true;
 
   return {
     passed,
@@ -1347,6 +1401,9 @@ function runOverlapSelfTests() {
       dockDetectedWithoutResourceId,
       webCaptureButtonNotConfusedWithDock,
       dockHiddenWhenAbsent,
+      cleanNativeTerminalTabletop: nativeTerminalTabletopClean.passed,
+      collidingNativeTerminalTabletopDetected: !nativeTerminalTabletopBad.passed,
+      occludedWebViewIgnoredForNativeTerminalTabletop: nativeTerminalOccludedWebView.passed,
     },
   };
 }

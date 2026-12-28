@@ -126,6 +126,8 @@ fun ServerSwitcherSheet(
     onToggleFloatingBubbles: (Boolean) -> Unit = {},
     fastPathEnabled: Boolean = false,
     onToggleFastPath: (Boolean) -> Unit = {},
+    nativeTerminalEnabled: Boolean = true,
+    onToggleNativeTerminal: (Boolean) -> Unit = {},
     onShareRouteQr: (() -> Unit)? = null,
     onDeviceSummaryState: OnDeviceSummaryUiState = OnDeviceSummaryUiState(),
     onToggleOnDeviceSummaries: (Boolean) -> Unit = {},
@@ -1014,6 +1016,47 @@ fun ServerSwitcherSheet(
                                     contentDescription =
                                         "Native Fast-Path Home & Chat (${if (fastPathEnabled) "On" else "Off"})"
                                     stateDescription = if (fastPathEnabled) "On" else "Off"
+                                },
+                        )
+                    }
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Native PTY Terminal",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Uses the 120 Hz native Compose/Canvas PTY renderer with native touch selection, pinch-to-zoom, macro/trackpad bar, and foldable tabletop deck inside Native Fast-Path (1-tap Web xterm.js fallback always available). Defaults ON when Fast-Path is enabled; strictly memory-only and wiped on dismiss, App Lock, logout, or server switch.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = nativeTerminalEnabled,
+                            onCheckedChange = { requested -> onToggleNativeTerminal(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.nativeTerminalToggle")
+                                .semantics {
+                                    contentDescription =
+                                        "Native PTY Terminal (${if (nativeTerminalEnabled) "On" else "Off"})"
+                                    stateDescription = if (nativeTerminalEnabled) "On" else "Off"
                                 },
                         )
                     }

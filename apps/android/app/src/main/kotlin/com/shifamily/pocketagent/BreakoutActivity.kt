@@ -851,6 +851,7 @@ private fun BreakoutShellScreen(
                             app.nativeFileBrowserStore.setAuthenticated(false)
                             app.nativeCiLogStore.setAuthenticated(false)
                             app.nativeOpsConsoleStore.setAuthenticated(false)
+                            app.nativeTerminalStore.setAuthenticated(false)
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
@@ -1343,6 +1344,7 @@ private fun BreakoutShellScreen(
             app.nativeFileBrowserStore.setLocked(true)
             app.nativeCiLogStore.setLocked(true)
             app.nativeOpsConsoleStore.setLocked(true)
+            app.nativeTerminalStore.setLocked(true)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null

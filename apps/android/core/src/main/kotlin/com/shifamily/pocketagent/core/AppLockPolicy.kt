@@ -923,4 +923,30 @@ object AppLockPolicy {
      * are strictly refused while App Lock is active (`PA-408`).
      */
     fun allowsOpsMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native 120 Hz Compose/Canvas PTY Terminal (`PA-407`, mirroring iOS PA-394) must stay
+     * hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsNativeTerminalPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native PTY WebSocket connections, reconnects, and stop calls are strictly
+     * refused while App Lock is active (`PA-407`).
+     */
+    fun allowsNativeTerminalNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native PTY keyboard, macro, trackpad, paste, and signal dispatch are strictly
+     * refused while App Lock is active (`PA-407`).
+     */
+    fun allowsNativeTerminalInput(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.BRIDGE_ACTION, isLocked = isLocked)
+
+    /**
+     * OSC 52 clipboard writes from a remote PTY are strictly refused while App Lock
+     * is active (`PA-407`).
+     */
+    fun allowsNativeTerminalClipboardWrite(isLocked: Boolean): Boolean = !isLocked
 }
