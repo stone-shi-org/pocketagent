@@ -70,6 +70,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,6 +82,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.core.ImportTriageOpenRequest
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeImportSwipeDirection
+import com.shifamily.pocketagent.core.NativeImportSwipeOutcome
 import com.shifamily.pocketagent.core.NativeImportTriageStore
 import com.shifamily.pocketagent.core.NativeVaultImportItem
 import com.shifamily.pocketagent.core.NativeVaultImportItemStatus
@@ -125,6 +128,7 @@ fun NativeImportTriageScreen(
                 vaultId = request.vaultId,
                 vaultName = request.vaultName,
                 hostId = request.hostId,
+                pollScope = scope,
             )
         }
     }
@@ -187,7 +191,7 @@ fun NativeImportTriageScreen(
                 IconButton(
                     onClick = {
                         onHaptic(NativeHapticStyle.LIGHT)
-                        scope.launch { store.refresh(profile) }
+                        scope.launch { store.refresh(profile, pollScope = scope) }
                     },
                     enabled = !uiState.isLoading,
                 ) {
@@ -270,7 +274,7 @@ fun NativeImportTriageScreen(
                         onHaptic(NativeHapticStyle.LIGHT)
                         scope.launch { store.startMaterialize(profile = profile, pollScope = scope) }
                     },
-                    enabled = uiState.statusCounts.approved > 0 && uiState.activeJob?.status != NativeVaultImportJobStatus.RUNNING,
+                    enabled = uiState.canStartMaterialize,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent, contentColor = Color.White),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -297,7 +301,7 @@ fun NativeImportTriageScreen(
                         onClick = {
                             onHaptic(NativeHapticStyle.SELECTION)
                             store.setStatusFilter(filter)
-                            scope.launch { store.refresh(profile) }
+                            scope.launch { store.refresh(profile, pollScope = scope) }
                         },
                         label = {
                             Text("${filter.displayName} ($count)", style = MaterialTheme.typography.labelSmall)
@@ -312,7 +316,7 @@ fun NativeImportTriageScreen(
                 value = uiState.searchQuery,
                 onValueChange = { q ->
                     store.setSearchQuery(q)
-                    scope.launch { store.refresh(profile) }
+                    store.scheduleSearch(profile, coroutineScope = scope)
                 },
                 placeholder = { Text("Search queued clips, PDFs, transcripts…", style = MaterialTheme.typography.bodySmall) },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
@@ -320,7 +324,7 @@ fun NativeImportTriageScreen(
                     if (uiState.searchQuery.isNotEmpty()) {
                         IconButton(onClick = {
                             store.setSearchQuery("")
-                            scope.launch { store.refresh(profile) }
+                            store.scheduleSearch(profile, coroutineScope = scope, debounceMs = 0L)
                         }) {
                             Icon(Icons.Rounded.Close, contentDescription = "Clear search", modifier = Modifier.size(16.dp))
                         }
@@ -349,17 +353,49 @@ fun NativeImportTriageScreen(
                         .testTag("importTriage.jobProgress"),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = when (job.status) {
-                            NativeVaultImportJobStatus.RUNNING -> "Materializing ${job.processed}/${job.total}…"
-                            NativeVaultImportJobStatus.COMPLETED -> "Completed: ${job.succeeded} succeeded, ${job.failed} failed"
-                            NativeVaultImportJobStatus.FAILED -> "Failed: ${job.errors.firstOrNull()?.message ?: "Unknown error"}"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
-                    )
-                    if (job.status == NativeVaultImportJobStatus.RUNNING) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = when (job.status) {
+                                NativeVaultImportJobStatus.RUNNING -> if (uiState.isPollingJob) {
+                                    "Materializing ${job.processed}/${job.total}…"
+                                } else {
+                                    "Materialization status paused (${job.processed}/${job.total})"
+                                }
+                                NativeVaultImportJobStatus.COMPLETED -> "Completed: ${job.succeeded} succeeded, ${job.failed} failed"
+                                NativeVaultImportJobStatus.FAILED -> "Failed: ${job.errors.firstOrNull()?.message ?: "Unknown error"}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (job.status == NativeVaultImportJobStatus.RUNNING && !uiState.isPollingJob) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        store.resumeJobPolling(profile, pollScope = scope)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.testTag("importTriage.resumePollButton"),
+                                ) {
+                                    Text("Check Status", style = MaterialTheme.typography.labelSmall)
+                                }
+                                TextButton(
+                                    onClick = { store.clearActiveJob() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.testTag("importTriage.dismissJobButton"),
+                                ) {
+                                    Text("Dismiss", style = MaterialTheme.typography.labelSmall, color = PocketColors.TextDim)
+                                }
+                            }
+                        }
+                    }
+                    if (job.status == NativeVaultImportJobStatus.RUNNING && uiState.isPollingJob) {
                         LinearProgressIndicator(
                             progress = { job.fractionComplete },
                             modifier = Modifier.fillMaxWidth(),
@@ -415,25 +451,37 @@ fun NativeImportTriageScreen(
                                     color = PocketColors.TextDim,
                                 )
                                 key(top.id) {
-                                    val dismissState = rememberSwipeToDismissBoxState(
-                                        confirmValueChange = { value ->
-                                            when (value) {
-                                                SwipeToDismissBoxValue.StartToEnd -> {
-                                                    onHaptic(NativeHapticStyle.SUCCESS)
-                                                    scope.launch { store.acceptItem(top, profile = profile) }
-                                                    true
-                                                }
-                                                SwipeToDismissBoxValue.EndToStart -> {
-                                                    onHaptic(NativeHapticStyle.WARNING)
-                                                    scope.launch { store.skipItem(top, profile = profile) }
-                                                    true
-                                                }
-                                                SwipeToDismissBoxValue.Settled -> false
+                                    val latestTop by rememberUpdatedState(top)
+                                    val latestProfile by rememberUpdatedState(profile)
+                                    val dismissState = rememberSwipeToDismissBoxState()
+                                    LaunchedEffect(top.id, dismissState.currentValue) {
+                                        val direction = when (dismissState.currentValue) {
+                                            SwipeToDismissBoxValue.StartToEnd -> NativeImportSwipeDirection.APPROVE
+                                            SwipeToDismissBoxValue.EndToStart -> NativeImportSwipeDirection.SKIP
+                                            SwipeToDismissBoxValue.Settled -> null
+                                        }
+                                        if (direction != null) {
+                                            onHaptic(
+                                                if (direction == NativeImportSwipeDirection.APPROVE) {
+                                                    NativeHapticStyle.SUCCESS
+                                                } else {
+                                                    NativeHapticStyle.WARNING
+                                                },
+                                            )
+                                            val outcome = store.handleDeckSwipe(
+                                                item = latestTop,
+                                                direction = direction,
+                                                profile = latestProfile,
+                                            )
+                                            if (outcome == NativeImportSwipeOutcome.REVERT_TO_SETTLED) {
+                                                dismissState.reset()
                                             }
-                                        },
-                                    )
+                                        }
+                                    }
                                     SwipeToDismissBox(
                                         state = dismissState,
+                                        enableDismissFromStartToEnd = !uiState.isMutating,
+                                        enableDismissFromEndToStart = !uiState.isMutating,
                                         backgroundContent = {
                                             val isApprove = dismissState.targetValue == SwipeToDismissBoxValue.StartToEnd
                                             val isSkip = dismissState.targetValue == SwipeToDismissBoxValue.EndToStart

@@ -1,8 +1,12 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -10,6 +14,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -19,6 +24,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.Base64
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class NativeNotesAndDocsBatch8DTest {
@@ -883,5 +889,552 @@ class NativeNotesAndDocsBatch8DTest {
         imports.handleServerDeleted()
         docs.handleServerDeleted()
         assertAllEmpty()
+    }
+
+    // ---- 10. Round 1 Rework: Doc Workspace Markup Export & Request-Generation Guards ----
+
+    @Test
+    fun docWorkspacesMarkupExportStagesTemporarilyAndRejectsInvalidPayloads() {
+        val pdfBytes = "%PDF-1.4\nmarked-up".toByteArray()
+        val payload = QuickLookResultPayload.doneAnnotated(
+            requestId = "docws_1",
+            filename = "../escape/report.pdf",
+            mimeType = "application/pdf",
+            dataBase64 = Base64.getEncoder().encodeToString(pdfBytes),
+            byteLength = pdfBytes.size,
+            createdAt = "2026-12-27T00:00:00Z",
+        )
+        val extracted = NativeDocWorkspacesMarkupExportHelper.extractMarkedUpExport(payload)
+        assertNotNull(extracted)
+        assertEquals("application/pdf", extracted!!.mimeType)
+        assertFalse(extracted.filename.contains(".."))
+        assertFalse(extracted.filename.contains("/"))
+        assertArrayEquals(pdfBytes, extracted.bytes)
+
+        val staging = QuickLookTempStaging(File(tempFolder.root, "markup-stage"))
+        val stagedPair = NativeDocWorkspacesMarkupExportHelper.stageMarkedUpExport(payload, staging)
+        assertNotNull(stagedPair)
+        val (stagedFile, stagedMime) = stagedPair!!
+        assertEquals("application/pdf", stagedMime)
+        assertTrue(stagedFile.file.exists())
+        assertArrayEquals(pdfBytes, stagedFile.file.readBytes())
+        staging.cleanup(stagedFile.previewDir)
+        assertFalse(stagedFile.previewDir.exists())
+
+        // Cancelled, non-markup MIME, invalid base64, and oversized payloads must be rejected.
+        assertNull(
+            NativeDocWorkspacesMarkupExportHelper.extractMarkedUpExport(
+                QuickLookResultPayload.cancelled("docws_1", QuickLookCancelReason.UNMODIFIED),
+            ),
+        )
+        assertNull(
+            NativeDocWorkspacesMarkupExportHelper.extractMarkedUpExport(
+                payload.copy(mimeType = "text/plain"),
+            ),
+        )
+        assertNull(
+            NativeDocWorkspacesMarkupExportHelper.extractMarkedUpExport(
+                payload.copy(dataBase64 = "!!!not-base64!!!"),
+            ),
+        )
+        val oversizedB64 = "A".repeat(((QuickLookLimits.MAX_ANNOTATED_RETURN_BYTES / 3) + 10) * 4)
+        assertNull(
+            NativeDocWorkspacesMarkupExportHelper.extractMarkedUpExport(
+                payload.copy(dataBase64 = oversizedB64),
+            ),
+        )
+    }
+
+    @Test
+    fun docWorkspacesStoreDropsStaleResponsesAcrossWorkspacesSearchAndPreview() = runTest {
+        val slowHostGate = CompletableDeferred<Unit>()
+        val slowWs1FilesGate = CompletableDeferred<Unit>()
+        val slowPreviewGate = CompletableDeferred<Unit>()
+        val slowSearchGate = CompletableDeferred<Unit>()
+
+        val wsA = NativeDocWorkspace("wsA", "Workspace A")
+        val wsB = NativeDocWorkspace("wsB", "Workspace B")
+        val service = object : NativeDocWorkspacesService {
+            override suspend fun listWorkspaces(profile: ServerProfile, hostId: String?, hostLabel: String?): List<NativeDocWorkspace> {
+                if (hostId == "hostA") {
+                    slowHostGate.await()
+                    return listOf(NativeDocWorkspace("wsOld", "Host A Docs", hostId = "hostA"))
+                }
+                return listOf(NativeDocWorkspace("wsNew", "Host B Docs", hostId = "hostB"))
+            }
+
+            override suspend fun listFiles(
+                profile: ServerProfile, workspaceId: String, hostId: String?, hostLabel: String?,
+            ): NativeDocWorkspaceFilesSnapshot {
+                if (workspaceId == "wsA") {
+                    slowWs1FilesGate.await()
+                    return NativeDocWorkspaceFilesSnapshot(wsA, listOf(NativeDocFileEntry("a.pdf", isDir = false)))
+                }
+                return NativeDocWorkspaceFilesSnapshot(wsB, listOf(NativeDocFileEntry("b.pdf", isDir = false)))
+            }
+
+            override suspend fun search(
+                profile: ServerProfile, workspaceId: String, query: String, pathPrefix: String?, hostId: String?,
+            ): NativeDocSearchResponse {
+                if (query == "slow") {
+                    slowSearchGate.await()
+                    return NativeDocSearchResponse(query, "keyword", hits = listOf(NativeDocSearchHit("old.pdf", NativeDocFileKind.PDF)))
+                }
+                return NativeDocSearchResponse(query, "keyword", hits = listOf(NativeDocSearchHit("fresh.pdf", NativeDocFileKind.PDF)))
+            }
+
+            override suspend fun previewFile(
+                profile: ServerProfile, workspaceId: String, path: String, hostId: String?,
+            ): NativeDocFilePreview {
+                if (path == "slow.txt") {
+                    slowPreviewGate.await()
+                }
+                return NativeDocFilePreview(path, path, 4, NativeDocFileKind.TEXT, "text", text = "content:$path")
+            }
+        }
+        val store = NativeDocWorkspacesStore(service = service, scope = this)
+
+        // 1. Stale hostA workspace list cannot overwrite hostB workspace list.
+        val slowHostJob = async { store.refreshWorkspaces(hubProfile, "hostA") }
+        runCurrent()
+        store.refreshWorkspaces(hubProfile, "hostB")
+        assertEquals(listOf("wsNew"), store.currentState.workspaces.map { it.workspaceId })
+        slowHostGate.complete(Unit)
+        slowHostJob.await()
+        assertEquals(listOf("wsNew"), store.currentState.workspaces.map { it.workspaceId })
+
+        // 2. Stale wsA file listing cannot overwrite wsB.
+        val slowFilesJob = async { store.openWorkspace(profile, "wsA", "Workspace A", null) }
+        runCurrent()
+        store.openWorkspace(profile, "wsB", "Workspace B", null)
+        assertEquals("wsB", store.currentState.activeWorkspace?.workspaceId)
+        assertEquals(listOf("b.pdf"), store.currentState.allEntries.map { it.path })
+        slowWs1FilesGate.complete(Unit)
+        slowFilesJob.await()
+        assertEquals("wsB", store.currentState.activeWorkspace?.workspaceId)
+        assertEquals(listOf("b.pdf"), store.currentState.allEntries.map { it.path })
+
+        // 3. Stale inline preview cannot reappear after dismiss.
+        val slowPreviewJob = async { store.loadInlinePreview(profile, "slow.txt") }
+        runCurrent()
+        store.dismissInlinePreview()
+        slowPreviewGate.complete(Unit)
+        slowPreviewJob.await()
+        assertNull(store.currentState.activeInlinePreview)
+
+        // 4. Stale search response dropped when query changes.
+        store.updateSearchQuery("slow")
+        store.scheduleSearch(profile, coroutineScope = this)
+        advanceTimeBy(250L)
+        runCurrent()
+        store.updateSearchQuery("fast")
+        store.scheduleSearch(profile, coroutineScope = this)
+        advanceTimeBy(250L)
+        runCurrent()
+        slowSearchGate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("fresh.pdf"), store.currentState.searchHits.map { it.path })
+    }
+
+    // ---- 11. Round 1 Rework: Import Triage Polling Resume/Retry, Swipe Revert & Search Guards ----
+
+    @Test
+    fun importTriagePollingSurvivesScreenScopeCancellationAndResumesInLoad() = runTest {
+        var polls = 0
+        val service = object : NativeImportTriageService {
+            override suspend fun listImports(
+                profile: ServerProfile, vaultId: String, status: NativeVaultImportStatusFilter, category: String?, searchQuery: String?, hostId: String?,
+            ) = NativeVaultImportsList(
+                vaultId = vaultId, total = 1, limit = 100, offset = 0, hasMore = false,
+                items = listOf(NativeVaultImportItem("i1", vaultId, "rss", title = "Clip", status = NativeVaultImportItemStatus.APPROVED)),
+                byStatus = NativeVaultImportStatusCounts(approved = 1),
+            )
+            override suspend fun syncSource(
+                profile: ServerProfile, vaultId: String, sourceId: String, mode: NativeVaultImportSyncMode, hostId: String?,
+            ) = NativeVaultImportSyncResult(true, sourceId, 0)
+            override suspend fun batchUpdate(
+                profile: ServerProfile, vaultId: String, patch: NativeImportBatchPatch, hostId: String?,
+            ) = NativeVaultImportBatchResult(vaultId, patch.ids.size, patch.ids)
+            override suspend fun classifyPending(
+                profile: ServerProfile, vaultId: String, ids: List<String>?, hostId: String?,
+            ) = NativeVaultImportClassifyResult(null, 0, 0)
+            override suspend fun startMaterialize(
+                profile: ServerProfile, vaultId: String, itemIds: List<String>?, hostId: String?,
+            ) = NativeVaultImportJobProgress("job-bg", vaultId, NativeVaultImportJobStatus.RUNNING, total = 2)
+            override suspend fun getJobProgress(
+                profile: ServerProfile, vaultId: String, jobId: String, hostId: String?,
+            ): NativeVaultImportJobProgress {
+                polls += 1
+                return if (polls < 2) {
+                    NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.RUNNING, total = 2, processed = 1)
+                } else {
+                    NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.COMPLETED, total = 2, processed = 2, succeeded = 2)
+                }
+            }
+        }
+
+        // Case A: Store has a longer-lived scope; cancelling the screen scope must NOT stop polling.
+        val longLivedScope = CoroutineScope(coroutineContext + SupervisorJob())
+        val transientScreenScope = CoroutineScope(coroutineContext + Job())
+        try {
+            val store = NativeImportTriageStore(service = service, scope = longLivedScope, pollIntervalMs = 50L)
+            store.load(profile, "v1", "Vault", null)
+            store.startMaterialize(profile = profile, pollScope = transientScreenScope)
+            assertTrue(store.currentState.isPollingJob)
+            transientScreenScope.cancel() // Simulate closing the triage screen immediately.
+            advanceTimeBy(120L)
+            runCurrent()
+            assertEquals(2, polls)
+            assertEquals(NativeVaultImportJobStatus.COMPLETED, store.currentState.activeJob?.status)
+            assertFalse(store.currentState.isPollingJob)
+        } finally {
+            longLivedScope.cancel()
+        }
+
+        // Case B: Store without a long-lived scope loses its screen poller, then load() resumes polling.
+        polls = 0
+        val screen1 = CoroutineScope(coroutineContext + Job())
+        val screen2 = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val storeNoAppScope = NativeImportTriageStore(service = service, scope = null, pollIntervalMs = 50L)
+            storeNoAppScope.load(profile, "v1", "Vault", null, pollScope = screen1)
+            storeNoAppScope.startMaterialize(profile = profile, pollScope = screen1)
+            assertTrue(storeNoAppScope.currentState.isPollingJob)
+            screen1.cancel()
+            runCurrent()
+            assertFalse(storeNoAppScope.currentState.isPollingJob)
+            assertEquals(NativeVaultImportJobStatus.RUNNING, storeNoAppScope.currentState.activeJob?.status)
+
+            // Reopening the screen calls load(..., pollScope = screen2) which resumes polling immediately.
+            storeNoAppScope.load(profile, "v1", "Vault", null, pollScope = screen2)
+            advanceTimeBy(120L)
+            runCurrent()
+            assertEquals(NativeVaultImportJobStatus.COMPLETED, storeNoAppScope.currentState.activeJob?.status)
+            assertFalse(storeNoAppScope.currentState.isPollingJob)
+        } finally {
+            screen2.cancel()
+        }
+    }
+
+    @Test
+    fun importTriagePollingRetriesTransientErrorsWithBackoffAndUnsticksOnLimitOr404() = runTest {
+        var pollCall = 0
+        var mode = "recover"
+        val service = object : NativeImportTriageService {
+            override suspend fun listImports(
+                profile: ServerProfile, vaultId: String, status: NativeVaultImportStatusFilter, category: String?, searchQuery: String?, hostId: String?,
+            ) = NativeVaultImportsList(
+                vaultId = vaultId, total = 1, limit = 100, offset = 0, hasMore = false,
+                items = listOf(NativeVaultImportItem("i1", vaultId, "rss", title = "Clip", status = NativeVaultImportItemStatus.APPROVED)),
+                byStatus = NativeVaultImportStatusCounts(approved = 1),
+            )
+            override suspend fun syncSource(
+                profile: ServerProfile, vaultId: String, sourceId: String, mode: NativeVaultImportSyncMode, hostId: String?,
+            ) = NativeVaultImportSyncResult(true, sourceId, 0)
+            override suspend fun batchUpdate(
+                profile: ServerProfile, vaultId: String, patch: NativeImportBatchPatch, hostId: String?,
+            ) = NativeVaultImportBatchResult(vaultId, patch.ids.size, patch.ids)
+            override suspend fun classifyPending(
+                profile: ServerProfile, vaultId: String, ids: List<String>?, hostId: String?,
+            ) = NativeVaultImportClassifyResult(null, 0, 0)
+            override suspend fun startMaterialize(
+                profile: ServerProfile, vaultId: String, itemIds: List<String>?, hostId: String?,
+            ) = NativeVaultImportJobProgress("job-retry", vaultId, NativeVaultImportJobStatus.RUNNING, total = 1)
+            override suspend fun getJobProgress(
+                profile: ServerProfile, vaultId: String, jobId: String, hostId: String?,
+            ): NativeVaultImportJobProgress {
+                pollCall += 1
+                return when (mode) {
+                    "recover" -> when (pollCall) {
+                        1 -> throw NativeNotesError.Offline("Transient drop")
+                        2 -> throw NativeNotesError.ServerError(503, "Busy")
+                        3 -> NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.RUNNING, total = 1, processed = 0)
+                        else -> NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.COMPLETED, total = 1, processed = 1, succeeded = 1)
+                    }
+                    "alwaysFail" -> throw NativeNotesError.Offline("Still offline")
+                    "alwaysRunning" -> NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.RUNNING, total = 1, processed = 0)
+                    "gone404" -> throw NativeNotesError.ServerError(404, "Job not found")
+                    else -> NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.COMPLETED, total = 1, processed = 1, succeeded = 1)
+                }
+            }
+        }
+
+        // 1. Transient errors recover with bounded backoff instead of freezing on first error.
+        val store = NativeImportTriageStore(
+            service = service,
+            scope = this,
+            pollIntervalMs = 50L,
+            maxPollAttempts = 10,
+            maxConsecutivePollFailures = 3,
+            maxPollBackoffMs = 200L,
+        )
+        store.load(profile, "v1", "Vault", null)
+        store.startMaterialize(profile = profile)
+        // Poll 1 @ 50ms (fail #1 -> backoff 50ms), Poll 2 @ 100ms (fail #2 -> backoff 100ms),
+        // Poll 3 @ 200ms (RUNNING -> reset 50ms), Poll 4 @ 250ms (COMPLETED).
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(4, pollCall)
+        assertEquals(NativeVaultImportJobStatus.COMPLETED, store.currentState.activeJob?.status)
+        assertFalse(store.currentState.isPollingJob)
+        assertNull(store.currentState.errorMessage)
+
+        // 2. Sustained transient errors stop after maxConsecutivePollFailures and unstick UI, then resume works.
+        mode = "alwaysFail"
+        pollCall = 0
+        store.startMaterialize(profile = profile)
+        advanceTimeBy(500L)
+        runCurrent()
+        assertEquals(3, pollCall)
+        assertFalse(store.currentState.isPollingJob)
+        assertTrue(store.currentState.canStartMaterialize)
+        assertNotNull(store.currentState.errorMessage)
+
+        mode = "complete"
+        assertTrue(store.resumeJobPolling(profile))
+        runCurrent()
+        assertEquals(NativeVaultImportJobStatus.COMPLETED, store.currentState.activeJob?.status)
+
+        // 3. Exhausting maxPollAttempts unsticks UI without looping infinitely.
+        mode = "alwaysRunning"
+        pollCall = 0
+        val shortLimitStore = NativeImportTriageStore(
+            service = service,
+            scope = this,
+            pollIntervalMs = 50L,
+            maxPollAttempts = 2,
+            maxConsecutivePollFailures = 3,
+        )
+        shortLimitStore.load(profile, "v1", "Vault", null)
+        shortLimitStore.startMaterialize(profile = profile)
+        advanceTimeBy(500L)
+        runCurrent()
+        assertEquals(2, pollCall)
+        assertFalse(shortLimitStore.currentState.isPollingJob)
+        assertTrue(shortLimitStore.currentState.canStartMaterialize)
+        assertNotNull(shortLimitStore.currentState.errorMessage)
+
+        // 4. HTTP 404 clears stale activeJob immediately.
+        mode = "gone404"
+        assertTrue(shortLimitStore.resumeJobPolling(profile))
+        runCurrent()
+        assertNull(shortLimitStore.currentState.activeJob)
+        assertFalse(shortLimitStore.currentState.isPollingJob)
+    }
+
+    @Test
+    fun importTriageDeckSwipeOutcomeHandlesDismissFailureRefusalAndRetainedFilter() = runTest {
+        var shouldFailNetwork = false
+        val itemOk = NativeVaultImportItem("i1", "v1", "rss", title = "Article 1", status = NativeVaultImportItemStatus.PENDING)
+        val itemSkipCat = NativeVaultImportItem(
+            "i2", "v1", "rss", title = "Skip Me", status = NativeVaultImportItemStatus.PENDING, chosenCategory = "skip",
+        )
+        val service = object : NativeImportTriageService {
+            override suspend fun listImports(
+                profile: ServerProfile, vaultId: String, status: NativeVaultImportStatusFilter, category: String?, searchQuery: String?, hostId: String?,
+            ) = NativeVaultImportsList(
+                vaultId = vaultId, total = 2, limit = 100, offset = 0, hasMore = false,
+                items = listOf(itemOk, itemSkipCat),
+                byStatus = NativeVaultImportStatusCounts(pending = 2),
+            )
+            override suspend fun syncSource(
+                profile: ServerProfile, vaultId: String, sourceId: String, mode: NativeVaultImportSyncMode, hostId: String?,
+            ) = NativeVaultImportSyncResult(true, sourceId, 0)
+            override suspend fun batchUpdate(
+                profile: ServerProfile, vaultId: String, patch: NativeImportBatchPatch, hostId: String?,
+            ): NativeVaultImportBatchResult {
+                if (shouldFailNetwork) throw NativeNotesError.Offline("No network")
+                return NativeVaultImportBatchResult(vaultId, patch.ids.size, patch.ids)
+            }
+            override suspend fun classifyPending(
+                profile: ServerProfile, vaultId: String, ids: List<String>?, hostId: String?,
+            ) = NativeVaultImportClassifyResult(null, 0, 0)
+            override suspend fun startMaterialize(
+                profile: ServerProfile, vaultId: String, itemIds: List<String>?, hostId: String?,
+            ) = NativeVaultImportJobProgress("j1", vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+            override suspend fun getJobProgress(
+                profile: ServerProfile, vaultId: String, jobId: String, hostId: String?,
+            ) = NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+        }
+
+        val store = NativeImportTriageStore(service = service)
+        store.load(profile, "v1", "Vault", null)
+
+        // 1. Network failure keeps card in deck -> REVERT_TO_SETTLED.
+        shouldFailNetwork = true
+        assertEquals(
+            NativeImportSwipeOutcome.REVERT_TO_SETTLED,
+            store.handleDeckSwipe(itemOk, NativeImportSwipeDirection.APPROVE, profile),
+        )
+        assertTrue(store.currentState.deckItems.any { it.id == "i1" })
+
+        // 2. Local refusal (approving chosenCategory == "skip") -> REVERT_TO_SETTLED.
+        shouldFailNetwork = false
+        assertEquals(
+            NativeImportSwipeOutcome.REVERT_TO_SETTLED,
+            store.handleDeckSwipe(itemSkipCat, NativeImportSwipeDirection.APPROVE, profile),
+        )
+        assertTrue(store.currentState.deckItems.any { it.id == "i2" })
+
+        // 3. Pending filter + valid approve removes item from deck -> DISMISSED_FROM_DECK.
+        assertEquals(
+            NativeImportSwipeOutcome.DISMISSED_FROM_DECK,
+            store.handleDeckSwipe(itemOk, NativeImportSwipeDirection.APPROVE, profile),
+        )
+        assertFalse(store.currentState.deckItems.any { it.id == "i1" })
+
+        // 4. ALL filter keeps item in deck after approval -> REVERT_TO_SETTLED so card snaps back on screen.
+        store.setStatusFilter(NativeVaultImportStatusFilter.ALL)
+        store.load(profile, "v1", "Vault", null)
+        assertEquals(
+            NativeImportSwipeOutcome.REVERT_TO_SETTLED,
+            store.handleDeckSwipe(itemOk, NativeImportSwipeDirection.APPROVE, profile),
+        )
+        assertTrue(store.currentState.deckItems.any { it.id == "i1" && it.status == NativeVaultImportItemStatus.APPROVED })
+    }
+
+    @Test
+    fun importTriageSearchAndVaultSwitchDropStaleResponses() = runTest {
+        val slowSearchGate = CompletableDeferred<Unit>()
+        val slowVaultAGate = CompletableDeferred<Unit>()
+        val service = object : NativeImportTriageService {
+            override suspend fun listImports(
+                profile: ServerProfile, vaultId: String, status: NativeVaultImportStatusFilter, category: String?, searchQuery: String?, hostId: String?,
+            ): NativeVaultImportsList {
+                if (vaultId == "vA" && searchQuery == null) {
+                    slowVaultAGate.await()
+                    return NativeVaultImportsList("vA", 1, 100, 0, false, listOf(NativeVaultImportItem("a1", "vA", "s", title = "Vault A")))
+                }
+                if (searchQuery == "old") {
+                    slowSearchGate.await()
+                    return NativeVaultImportsList(vaultId, 1, 100, 0, false, listOf(NativeVaultImportItem("old1", vaultId, "s", title = "Old Match")))
+                }
+                return NativeVaultImportsList(vaultId, 1, 100, 0, false, listOf(NativeVaultImportItem("new1", vaultId, "s", title = "New Match ($vaultId)")))
+            }
+            override suspend fun syncSource(
+                profile: ServerProfile, vaultId: String, sourceId: String, mode: NativeVaultImportSyncMode, hostId: String?,
+            ) = NativeVaultImportSyncResult(true, sourceId, 0)
+            override suspend fun batchUpdate(
+                profile: ServerProfile, vaultId: String, patch: NativeImportBatchPatch, hostId: String?,
+            ) = NativeVaultImportBatchResult(vaultId, 0)
+            override suspend fun classifyPending(
+                profile: ServerProfile, vaultId: String, ids: List<String>?, hostId: String?,
+            ) = NativeVaultImportClassifyResult(null, 0, 0)
+            override suspend fun startMaterialize(
+                profile: ServerProfile, vaultId: String, itemIds: List<String>?, hostId: String?,
+            ) = NativeVaultImportJobProgress("j1", vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+            override suspend fun getJobProgress(
+                profile: ServerProfile, vaultId: String, jobId: String, hostId: String?,
+            ) = NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+        }
+
+        val store = NativeImportTriageStore(service = service)
+        store.load(profile, "v1", "Vault 1", null)
+
+        // Slow search "old" finishes after fast search "new" -> must NOT overwrite "new".
+        store.setSearchQuery("old")
+        val oldSearch = async { store.refresh(profile) }
+        runCurrent()
+        store.setSearchQuery("new")
+        store.refresh(profile)
+        assertEquals(listOf("new1"), store.currentState.items.map { it.id })
+        slowSearchGate.complete(Unit)
+        oldSearch.await()
+        assertEquals(listOf("new1"), store.currentState.items.map { it.id })
+
+        // Slow load for Vault A finishes after switching to Vault B -> must NOT land in Vault B.
+        store.setSearchQuery("")
+        val vaultALoad = async { store.load(profile, "vA", "Vault A", null) }
+        runCurrent()
+        store.load(profile, "vB", "Vault B", null)
+        assertEquals("vB", store.currentState.vaultId)
+        slowVaultAGate.complete(Unit)
+        vaultALoad.await()
+        assertEquals("vB", store.currentState.vaultId)
+        assertEquals(listOf("new1"), store.currentState.items.map { it.id })
+    }
+
+    // ---- 12. Round 1 Rework: Annotation Save Generation Guard & Ask Vault AI Host/Vault Scope ----
+
+    @Test
+    fun annotationsStoreDropsStaleSaveAndConflictAfterNoteSwitchAndScopesAskVaultAI() = runTest {
+        val slowSaveGate = CompletableDeferred<Unit>()
+        val slowConflictGate = CompletableDeferred<Unit>()
+        var mode = "saved"
+        val service = object : NativeAnnotationsService {
+            override suspend fun listAnnotations(profile: ServerProfile, vaultId: String, path: String, hostId: String?) =
+                if (path == "notes/a.md") {
+                    NativeNoteAnnotationsList(path, emptyList(), "verA11111111", NativeNoteAnnotationSidecarState.OK)
+                } else {
+                    NativeNoteAnnotationsList(
+                        path,
+                        listOf(NativeNoteAnnotation("b1", NativeNoteAnnotationKind.HIGHLIGHT, quote = NativeNoteAnnotationQuote("B quote"))),
+                        "verB22222222",
+                        NativeNoteAnnotationSidecarState.OK,
+                    )
+                }
+
+            override suspend fun createAnnotation(
+                profile: ServerProfile, vaultId: String, path: String, baseVersion: String?, draft: NativeAnnotationDraft, hostId: String?,
+            ): NativeAnnotationActionOutcome {
+                return if (mode == "saved") {
+                    slowSaveGate.await()
+                    NativeAnnotationActionOutcome.Saved(
+                        NativeNoteAnnotation("a-new", NativeNoteAnnotationKind.HIGHLIGHT, quote = NativeNoteAnnotationQuote("A quote")),
+                        "verA99999999",
+                    )
+                } else {
+                    slowConflictGate.await()
+                    NativeAnnotationActionOutcome.VersionConflict("Stale note A")
+                }
+            }
+
+            override suspend fun updateAnnotation(
+                profile: ServerProfile, vaultId: String, annotationId: String, path: String, baseVersion: String, draft: NativeAnnotationDraft, hostId: String?,
+            ) = NativeAnnotationActionOutcome.Failed("noop")
+
+            override suspend fun deleteAnnotation(
+                profile: ServerProfile, vaultId: String, annotationId: String, path: String, baseVersion: String, hostId: String?,
+            ) = NativeAnnotationActionOutcome.Failed("noop")
+        }
+
+        val store = NativeAnnotationsStore(service = service)
+        store.load(profile, "v1", "notes/a.md", null)
+        val draft = NativeAnnotationDraft(quoteExact = "A quote")
+
+        // 1. Slow save on note A completes after user switched to note B -> note B untouched.
+        val saveA = async { store.createAnnotation(draft, profile) }
+        runCurrent()
+        store.load(profile, "v1", "notes/b.md", null)
+        assertEquals("notes/b.md", store.currentState.notePath)
+        assertEquals("verB22222222", store.currentState.sidecarVersion)
+        slowSaveGate.complete(Unit)
+        saveA.await()
+        assertEquals("notes/b.md", store.currentState.notePath)
+        assertEquals("verB22222222", store.currentState.sidecarVersion)
+        assertEquals(listOf("b1"), store.currentState.annotations.map { it.id })
+
+        // 2. Slow 409 VersionConflict on note A completes after user switched to note B -> must NOT reload note A.
+        mode = "conflict"
+        store.load(profile, "v1", "notes/a.md", null)
+        val conflictA = async { store.createAnnotation(draft, profile) }
+        runCurrent()
+        store.load(profile, "v1", "notes/b.md", null)
+        slowConflictGate.complete(Unit)
+        conflictA.await()
+        assertEquals("notes/b.md", store.currentState.notePath)
+        assertEquals("verB22222222", store.currentState.sidecarVersion)
+        assertNull(store.currentState.errorMessage)
+
+        // 3. Ask Vault AI strict host + vault scoping.
+        assertTrue(NativeAnnotationsAskAIFormatter.matchesVaultChat(null, "vault-1", null, "vault-1"))
+        assertTrue(NativeAnnotationsAskAIFormatter.matchesVaultChat("  ", "vault-1", null, "vault-1"))
+        assertTrue(NativeAnnotationsAskAIFormatter.matchesVaultChat("dev01", "vault-1", "dev01", "vault-1"))
+        // Different vault on same host must NOT match.
+        assertFalse(NativeAnnotationsAskAIFormatter.matchesVaultChat("dev01", "vault-2", "dev01", "vault-1"))
+        assertFalse(NativeAnnotationsAskAIFormatter.matchesVaultChat("dev01", null, "dev01", "vault-1"))
+        // Same vaultId on a DIFFERENT host must NOT match.
+        assertFalse(NativeAnnotationsAskAIFormatter.matchesVaultChat("dev02", "vault-1", "dev01", "vault-1"))
+        assertFalse(NativeAnnotationsAskAIFormatter.matchesVaultChat(null, "vault-1", "dev01", "vault-1"))
     }
 }

@@ -13,6 +13,7 @@ import kotlinx.serialization.json.Json
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Base64
 import java.util.UUID
 
 // ---- Document Workspaces Path Sanitization & MIME Policy (PA-414, mirrors iOS PA-402) ----
@@ -322,6 +323,86 @@ object NativeDocWorkspacesRequestBuilder {
             mimeType = mimeType,
             allowMarkup = QuickLookMimeAllowlist.supportsMarkup(mimeType),
         )
+    }
+}
+
+/**
+ * Validated marked-up PDF/image copy produced by `NativeArtifactViewerScreen` for
+ * export/share via `FileProvider`. Strictly temporary — NEVER written into the
+ * Document Workspace or Obsidian vault.
+ */
+data class NativeDocMarkupExport(
+    val filename: String,
+    val mimeType: String,
+    val bytes: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is NativeDocMarkupExport) return false
+        return filename == other.filename && mimeType == other.mimeType && bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = filename.hashCode()
+        result = 31 * result + mimeType.hashCode()
+        result = 31 * result + bytes.contentHashCode()
+        return result
+    }
+}
+
+object NativeDocWorkspacesMarkupExportHelper {
+    /**
+     * Extracts and validates an annotated markup result from [QuickLookResultPayload],
+     * enforcing [QuickLookMimeAllowlist.supportsMarkup], [QuickLookLimits.MAX_ANNOTATED_RETURN_BYTES],
+     * and [QuickLookRequestValidator.sanitizeFilename].
+     *
+     * Returns `null` when the preview was cancelled/unmodified or the payload is invalid.
+     */
+    fun extractMarkedUpExport(payload: QuickLookResultPayload): NativeDocMarkupExport? {
+        if (payload.status != "done" || !payload.annotated) return null
+        val b64 = payload.dataBase64?.takeIf { it.isNotBlank() } ?: return null
+        val normalizedMime = QuickLookMimeAllowlist.normalize(payload.mimeType) ?: return null
+        if (!QuickLookMimeAllowlist.supportsMarkup(normalizedMime)) return null
+        // Pre-check upper bound before decoding to avoid allocating oversized buffers.
+        val estimatedMaxBytes = ((b64.length.toLong() + 3L) / 4L) * 3L
+        if (estimatedMaxBytes > QuickLookLimits.MAX_ANNOTATED_RETURN_BYTES.toLong() + 3L) return null
+        val decoded = try {
+            Base64.getDecoder().decode(b64)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (decoded.isEmpty() || decoded.size > QuickLookLimits.MAX_ANNOTATED_RETURN_BYTES) return null
+        val safeFilename = try {
+            QuickLookRequestValidator.sanitizeFilename(
+                payload.filename?.takeIf { it.isNotBlank() } ?: "marked-up",
+                normalizedMime,
+            )
+        } catch (_: BridgeMessageError) {
+            return null
+        }
+        return NativeDocMarkupExport(
+            filename = safeFilename,
+            mimeType = normalizedMime,
+            bytes = decoded,
+        )
+    }
+
+    /**
+     * Stages a validated marked-up copy strictly inside an isolated per-preview temporary
+     * directory via [QuickLookTempStaging] so the user can Share / Open-With via `FileProvider`
+     * without ever writing back into the Document Workspace.
+     */
+    fun stageMarkedUpExport(
+        payload: QuickLookResultPayload,
+        staging: QuickLookTempStaging,
+    ): Pair<StagedQuickLookFile, String>? {
+        val export = extractMarkedUpExport(payload) ?: return null
+        val staged = try {
+            staging.stage(export.bytes, export.filename, export.mimeType)
+        } catch (_: Exception) {
+            return null
+        }
+        return staged to export.mimeType
     }
 }
 
@@ -747,6 +828,10 @@ class NativeDocWorkspacesStore(
     var onUnauthorized: (() -> Unit)? = null
 
     private var stateGeneration: Long = 0L
+    private var workspacesRequestGeneration: Long = 0L
+    private var filesRequestGeneration: Long = 0L
+    private var searchRequestGeneration: Long = 0L
+    private var previewRequestGeneration: Long = 0L
     private var searchJob: Job? = null
 
     fun clearAll() = synchronized(lock) { clearLocked() }
@@ -754,6 +839,10 @@ class NativeDocWorkspacesStore(
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
             stateGeneration += 1L
+            workspacesRequestGeneration += 1L
+            filesRequestGeneration += 1L
+            searchRequestGeneration += 1L
+            previewRequestGeneration += 1L
             searchJob?.cancel()
             searchJob = null
             _state.value = NativeDocWorkspacesUiState(
@@ -768,6 +857,10 @@ class NativeDocWorkspacesStore(
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
             stateGeneration += 1L
+            workspacesRequestGeneration += 1L
+            filesRequestGeneration += 1L
+            searchRequestGeneration += 1L
+            previewRequestGeneration += 1L
             searchJob?.cancel()
             searchJob = null
             _state.value = NativeDocWorkspacesUiState(
@@ -783,7 +876,8 @@ class NativeDocWorkspacesStore(
     fun handleServerDeleted() = clearAll()
 
     fun dismissInlinePreview() = synchronized(lock) {
-        _state.value = _state.value.copy(activeInlinePreview = null)
+        previewRequestGeneration += 1L
+        _state.value = _state.value.copy(activeInlinePreview = null, isLoadingPreview = false)
     }
 
     fun dismissError() = synchronized(lock) {
@@ -822,21 +916,22 @@ class NativeDocWorkspacesStore(
             clearAll()
             return
         }
-        val startGen = synchronized(lock) {
+        val (startGen, wsGen) = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked = cur.isLocked) || !cur.isAuthenticated) {
                 clearLocked()
                 return
             }
+            workspacesRequestGeneration += 1L
             _state.value = cur.copy(isLoadingWorkspaces = true, errorMessage = null)
-            stateGeneration
+            stateGeneration to workspacesRequestGeneration
         }
 
         try {
             val list = service.listWorkspaces(resolvedProfile, hostId, hostLabel)
             synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen) return
+                if (cur.isLocked || stateGeneration != startGen || workspacesRequestGeneration != wsGen) return
                 _state.value = cur.copy(
                     workspaces = list.sortedWith(
                         compareBy<NativeDocWorkspace> { it.name.lowercase() }.thenBy { it.workspaceId },
@@ -849,7 +944,7 @@ class NativeDocWorkspacesStore(
         } catch (err: NativeNotesError) {
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != startGen) return
+                    if (_state.value.isLocked || stateGeneration != startGen || workspacesRequestGeneration != wsGen) return
                     clearLocked(authenticated = false)
                     true
                 }
@@ -857,7 +952,7 @@ class NativeDocWorkspacesStore(
             } else {
                 synchronized(lock) {
                     val cur = _state.value
-                    if (!cur.isLocked && stateGeneration == startGen) {
+                    if (!cur.isLocked && stateGeneration == startGen && workspacesRequestGeneration == wsGen) {
                         _state.value = cur.copy(isLoadingWorkspaces = false, errorMessage = err.userMessage)
                     }
                 }
@@ -865,7 +960,7 @@ class NativeDocWorkspacesStore(
         } catch (err: Exception) {
             synchronized(lock) {
                 val cur = _state.value
-                if (!cur.isLocked && stateGeneration == startGen) {
+                if (!cur.isLocked && stateGeneration == startGen && workspacesRequestGeneration == wsGen) {
                     _state.value = cur.copy(
                         isLoadingWorkspaces = false,
                         errorMessage = err.message ?: "Could not load document workspaces.",
@@ -886,7 +981,7 @@ class NativeDocWorkspacesStore(
             clearAll()
             return
         }
-        val startGen = synchronized(lock) {
+        val (startGen, filesGen) = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsDocWorkspacesPresentation(isLocked = cur.isLocked) ||
                 !AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked = cur.isLocked) ||
@@ -896,6 +991,13 @@ class NativeDocWorkspacesStore(
                 return
             }
             val same = cur.activeWorkspace?.workspaceId == workspaceId && cur.activeWorkspace.hostId == hostId
+            filesRequestGeneration += 1L
+            if (!same) {
+                searchJob?.cancel()
+                searchJob = null
+                searchRequestGeneration += 1L
+                previewRequestGeneration += 1L
+            }
             _state.value = cur.copy(
                 activeWorkspace = NativeDocWorkspace(
                     workspaceId = workspaceId,
@@ -907,18 +1009,27 @@ class NativeDocWorkspacesStore(
                 currentFolderPath = if (same) cur.currentFolderPath else "",
                 searchQuery = if (same) cur.searchQuery else "",
                 searchHits = if (same) cur.searchHits else emptyList(),
+                isSearching = if (same) cur.isSearching else false,
                 activeInlinePreview = if (same) cur.activeInlinePreview else null,
+                isLoadingPreview = if (same) cur.isLoadingPreview else false,
                 isLoadingFiles = true,
                 errorMessage = null,
             )
-            stateGeneration
+            stateGeneration to filesRequestGeneration
         }
 
         try {
             val snap = service.listFiles(resolvedProfile, workspaceId, hostId, hostLabel)
             synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen) return
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    filesRequestGeneration != filesGen ||
+                    cur.activeWorkspace?.workspaceId != workspaceId ||
+                    cur.activeWorkspace.hostId != hostId
+                ) {
+                    return
+                }
                 _state.value = cur.copy(
                     activeWorkspace = snap.workspace,
                     allEntries = snap.entries,
@@ -930,7 +1041,7 @@ class NativeDocWorkspacesStore(
         } catch (err: NativeNotesError) {
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != startGen) return
+                    if (_state.value.isLocked || stateGeneration != startGen || filesRequestGeneration != filesGen) return
                     clearLocked(authenticated = false)
                     true
                 }
@@ -938,7 +1049,7 @@ class NativeDocWorkspacesStore(
             } else {
                 synchronized(lock) {
                     val cur = _state.value
-                    if (!cur.isLocked && stateGeneration == startGen) {
+                    if (!cur.isLocked && stateGeneration == startGen && filesRequestGeneration == filesGen) {
                         _state.value = cur.copy(isLoadingFiles = false, errorMessage = err.userMessage)
                     }
                 }
@@ -946,7 +1057,7 @@ class NativeDocWorkspacesStore(
         } catch (err: Exception) {
             synchronized(lock) {
                 val cur = _state.value
-                if (!cur.isLocked && stateGeneration == startGen) {
+                if (!cur.isLocked && stateGeneration == startGen && filesRequestGeneration == filesGen) {
                     _state.value = cur.copy(
                         isLoadingFiles = false,
                         errorMessage = err.message ?: "Could not load workspace files.",
@@ -957,9 +1068,10 @@ class NativeDocWorkspacesStore(
     }
 
     fun scheduleSearch(profile: ServerProfile?, coroutineScope: CoroutineScope? = scope) {
-        val (resolvedProfile, ws, q, startGen) = synchronized(lock) {
+        val ctx = synchronized(lock) {
             searchJob?.cancel()
             searchJob = null
+            searchRequestGeneration += 1L
             val cur = _state.value
             val query = cur.searchQuery.trim()
             if (!AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked = cur.isLocked) ||
@@ -972,16 +1084,22 @@ class NativeDocWorkspacesStore(
                 return
             }
             _state.value = cur.copy(isSearching = true)
-            SearchCtx(profile, cur.activeWorkspace, query, stateGeneration)
+            SearchCtx(profile, cur.activeWorkspace, query, stateGeneration, searchRequestGeneration)
         }
 
         val job = coroutineScope?.launch {
             delay(220L)
             try {
-                val res = service.search(resolvedProfile, ws.workspaceId, q, null, ws.hostId)
+                val res = service.search(ctx.profile, ctx.workspace.workspaceId, ctx.query, null, ctx.workspace.hostId)
                 synchronized(lock) {
                     val cur = _state.value
-                    if (!cur.isLocked && stateGeneration == startGen && cur.searchQuery.trim() == q) {
+                    if (!cur.isLocked &&
+                        stateGeneration == ctx.startGen &&
+                        searchRequestGeneration == ctx.searchGen &&
+                        cur.activeWorkspace?.workspaceId == ctx.workspace.workspaceId &&
+                        cur.activeWorkspace.hostId == ctx.workspace.hostId &&
+                        cur.searchQuery.trim() == ctx.query
+                    ) {
                         _state.value = cur.copy(searchHits = res.hits, isSearching = false)
                     }
                 }
@@ -990,14 +1108,20 @@ class NativeDocWorkspacesStore(
             } catch (_: Exception) {
                 synchronized(lock) {
                     val cur = _state.value
-                    if (!cur.isLocked && stateGeneration == startGen) {
+                    if (!cur.isLocked &&
+                        stateGeneration == ctx.startGen &&
+                        searchRequestGeneration == ctx.searchGen
+                    ) {
                         _state.value = cur.copy(isSearching = false)
                     }
                 }
             }
         }
         synchronized(lock) {
-            if (stateGeneration == startGen && !_state.value.isLocked) {
+            if (stateGeneration == ctx.startGen &&
+                searchRequestGeneration == ctx.searchGen &&
+                !_state.value.isLocked
+            ) {
                 searchJob = job
             } else {
                 job?.cancel()
@@ -1016,20 +1140,28 @@ class NativeDocWorkspacesStore(
             }
             return
         }
-        val (resolvedProfile, ws, startGen) = synchronized(lock) {
+        val ctx = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked = cur.isLocked)) return
             val p = profile ?: return
             val active = cur.activeWorkspace ?: return
+            previewRequestGeneration += 1L
             _state.value = cur.copy(isLoadingPreview = true, errorMessage = null)
-            Triple(p, active, stateGeneration)
+            PreviewCtx(p, active, stateGeneration, previewRequestGeneration)
         }
 
         try {
-            val preview = service.previewFile(resolvedProfile, ws.workspaceId, cleanPath, ws.hostId)
+            val preview = service.previewFile(ctx.profile, ctx.workspace.workspaceId, cleanPath, ctx.workspace.hostId)
             synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen) return
+                if (cur.isLocked ||
+                    stateGeneration != ctx.startGen ||
+                    previewRequestGeneration != ctx.previewGen ||
+                    cur.activeWorkspace?.workspaceId != ctx.workspace.workspaceId ||
+                    cur.activeWorkspace.hostId != ctx.workspace.hostId
+                ) {
+                    return
+                }
                 _state.value = cur.copy(activeInlinePreview = preview, isLoadingPreview = false)
             }
         } catch (ce: CancellationException) {
@@ -1037,7 +1169,12 @@ class NativeDocWorkspacesStore(
         } catch (err: NativeNotesError) {
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != startGen) return
+                    if (_state.value.isLocked ||
+                        stateGeneration != ctx.startGen ||
+                        previewRequestGeneration != ctx.previewGen
+                    ) {
+                        return
+                    }
                     clearLocked(authenticated = false)
                     true
                 }
@@ -1045,7 +1182,10 @@ class NativeDocWorkspacesStore(
             } else {
                 synchronized(lock) {
                     val cur = _state.value
-                    if (!cur.isLocked && stateGeneration == startGen) {
+                    if (!cur.isLocked &&
+                        stateGeneration == ctx.startGen &&
+                        previewRequestGeneration == ctx.previewGen
+                    ) {
                         _state.value = cur.copy(isLoadingPreview = false, errorMessage = err.userMessage)
                     }
                 }
@@ -1053,7 +1193,10 @@ class NativeDocWorkspacesStore(
         } catch (err: Exception) {
             synchronized(lock) {
                 val cur = _state.value
-                if (!cur.isLocked && stateGeneration == startGen) {
+                if (!cur.isLocked &&
+                    stateGeneration == ctx.startGen &&
+                    previewRequestGeneration == ctx.previewGen
+                ) {
                     _state.value = cur.copy(
                         isLoadingPreview = false,
                         errorMessage = err.message ?: "Could not load document preview.",
@@ -1065,6 +1208,10 @@ class NativeDocWorkspacesStore(
 
     private fun clearLocked(authenticated: Boolean = _state.value.isAuthenticated) {
         stateGeneration += 1L
+        workspacesRequestGeneration += 1L
+        filesRequestGeneration += 1L
+        searchRequestGeneration += 1L
+        previewRequestGeneration += 1L
         searchJob?.cancel()
         searchJob = null
         _state.value = NativeDocWorkspacesUiState(
@@ -1078,5 +1225,13 @@ class NativeDocWorkspacesStore(
         val workspace: NativeDocWorkspace,
         val query: String,
         val startGen: Long,
+        val searchGen: Long,
+    )
+
+    private data class PreviewCtx(
+        val profile: ServerProfile,
+        val workspace: NativeDocWorkspace,
+        val startGen: Long,
+        val previewGen: Long,
     )
 }

@@ -2,6 +2,7 @@ package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -995,6 +996,18 @@ class NativeImportTriageClient(
 
 // ---- Strictly Memory-Only Knowledge Studio Import Triage Store ----
 
+enum class NativeImportSwipeDirection {
+    APPROVE,
+    SKIP,
+}
+
+enum class NativeImportSwipeOutcome {
+    /** Mutation succeeded and the card left the active deck. */
+    DISMISSED_FROM_DECK,
+    /** Mutation failed, was refused, or the item stays in the active filter; card must reset to Settled. */
+    REVERT_TO_SETTLED,
+}
+
 data class NativeImportTriageUiState(
     val vaultId: String? = null,
     val vaultName: String? = null,
@@ -1012,6 +1025,7 @@ data class NativeImportTriageUiState(
     val isClassifying: Boolean = false,
     val isMutating: Boolean = false,
     val activeJob: NativeVaultImportJobProgress? = null,
+    val isPollingJob: Boolean = false,
     val lastRefusals: List<NativeVaultImportRefusal> = emptyList(),
     val statusMessage: String? = null,
     val errorMessage: String? = null,
@@ -1028,6 +1042,12 @@ data class NativeImportTriageUiState(
 
     val deckItems: List<NativeVaultImportItem>
         get() = if (isLocked) emptyList() else items.filter { it.isMutable }
+
+    val canStartMaterialize: Boolean
+        get() = !isLocked &&
+            isAuthenticated &&
+            statusCounts.approved > 0 &&
+            !(activeJob?.status == NativeVaultImportJobStatus.RUNNING && isPollingJob)
 }
 
 class NativeImportTriageStore(
@@ -1035,6 +1055,9 @@ class NativeImportTriageStore(
     initialLocked: Boolean = false,
     private val scope: CoroutineScope? = null,
     private val pollIntervalMs: Long = 1_000L,
+    private val maxPollAttempts: Int = 180,
+    private val maxConsecutivePollFailures: Int = 5,
+    private val maxPollBackoffMs: Long = (pollIntervalMs * 16L).coerceAtMost(15_000L),
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow(NativeImportTriageUiState(isLocked = initialLocked))
@@ -1045,15 +1068,20 @@ class NativeImportTriageStore(
     var onUnauthorized: (() -> Unit)? = null
 
     private var stateGeneration: Long = 0L
+    private var listRequestGeneration: Long = 0L
     private var jobPollJob: Job? = null
+    private var searchJob: Job? = null
 
     fun clearAll() = synchronized(lock) { clearLocked() }
 
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
             stateGeneration += 1L
+            listRequestGeneration += 1L
             jobPollJob?.cancel()
             jobPollJob = null
+            searchJob?.cancel()
+            searchJob = null
             _state.value = NativeImportTriageUiState(
                 isLocked = true,
                 isAuthenticated = _state.value.isAuthenticated,
@@ -1066,8 +1094,11 @@ class NativeImportTriageStore(
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
             stateGeneration += 1L
+            listRequestGeneration += 1L
             jobPollJob?.cancel()
             jobPollJob = null
+            searchJob?.cancel()
+            searchJob = null
             _state.value = NativeImportTriageUiState(
                 isLocked = _state.value.isLocked,
                 isAuthenticated = false,
@@ -1084,22 +1115,114 @@ class NativeImportTriageStore(
         _state.value = _state.value.copy(statusMessage = null, errorMessage = null, lastRefusals = emptyList())
     }
 
+    fun clearActiveJob() = synchronized(lock) {
+        jobPollJob?.cancel()
+        jobPollJob = null
+        _state.value = _state.value.copy(activeJob = null, isPollingJob = false)
+    }
+
     fun setStatusFilter(filter: NativeVaultImportStatusFilter) = synchronized(lock) {
         if (!_state.value.isLocked) {
+            listRequestGeneration += 1L
+            searchJob?.cancel()
+            searchJob = null
             _state.value = _state.value.copy(statusFilter = filter)
         }
     }
 
     fun setCategoryFilter(category: String?) = synchronized(lock) {
         if (!_state.value.isLocked) {
+            listRequestGeneration += 1L
+            searchJob?.cancel()
+            searchJob = null
             _state.value = _state.value.copy(categoryFilter = category?.trim()?.takeIf { it.isNotEmpty() })
         }
     }
 
     fun setSearchQuery(query: String) = synchronized(lock) {
         if (!_state.value.isLocked) {
+            listRequestGeneration += 1L
             _state.value = _state.value.copy(searchQuery = query)
         }
+    }
+
+    /**
+     * Debounced, cancellable search refresh guarded by [listRequestGeneration] so slow earlier
+     * search responses can never overwrite newer query results.
+     */
+    fun scheduleSearch(
+        profile: ServerProfile?,
+        coroutineScope: CoroutineScope? = null,
+        debounceMs: Long = 200L,
+    ) {
+        val targetScope = scope ?: coroutineScope
+        val (startGen, expectedListGen) = synchronized(lock) {
+            searchJob?.cancel()
+            searchJob = null
+            val cur = _state.value
+            if (!AppLockPolicy.allowsImportTriagePresentation(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.vaultId == null ||
+                targetScope == null
+            ) {
+                return
+            }
+            stateGeneration to listRequestGeneration
+        }
+        val launched = targetScope?.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            val stillCurrent = synchronized(lock) {
+                !_state.value.isLocked &&
+                    stateGeneration == startGen &&
+                    listRequestGeneration == expectedListGen
+            }
+            if (stillCurrent) {
+                refresh(profile)
+            }
+        }
+        synchronized(lock) {
+            if (stateGeneration == startGen && listRequestGeneration == expectedListGen && !_state.value.isLocked) {
+                searchJob = launched
+            } else {
+                launched?.cancel()
+            }
+        }
+    }
+
+    /**
+     * Resumes polling for an active `RUNNING` materialization job if no poller is currently live.
+     */
+    fun resumeJobPolling(
+        profile: ServerProfile?,
+        pollScope: CoroutineScope? = null,
+    ): Boolean {
+        val resolvedProfile = profile ?: return false
+        val targetScope = scope ?: pollScope ?: return false
+        val resumeCtx = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsImportTriagePresentation(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                cur.vaultId == null
+            ) {
+                return false
+            }
+            val job = cur.activeJob ?: return false
+            if (job.status != NativeVaultImportJobStatus.RUNNING) return false
+            if (jobPollJob?.isActive == true) return true
+            _state.value = cur.copy(isPollingJob = true, errorMessage = null)
+            PollResumeCtx(job.jobId, cur.vaultId, cur.hostId, stateGeneration)
+        }
+        startPollingJob(
+            jobId = resumeCtx.jobId,
+            vaultId = resumeCtx.vaultId,
+            hostId = resumeCtx.hostId,
+            profile = resolvedProfile,
+            startGen = resumeCtx.startGen,
+            pollScope = targetScope,
+            immediateFirstPoll = true,
+        )
+        return true
     }
 
     suspend fun load(
@@ -1108,12 +1231,14 @@ class NativeImportTriageStore(
         vaultName: String,
         hostId: String?,
         preserveErrorMessage: Boolean = false,
+        pollScope: CoroutineScope? = null,
+        resumeActiveJobPolling: Boolean = true,
     ) {
         val resolvedProfile = profile ?: run {
             clearAll()
             return
         }
-        val (startGen, filter, cat, query) = synchronized(lock) {
+        val params = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsImportTriagePresentation(isLocked = cur.isLocked) || !cur.isAuthenticated) {
                 clearLocked()
@@ -1121,33 +1246,78 @@ class NativeImportTriageStore(
             }
             val sameVault = cur.vaultId == vaultId && cur.hostId == hostId
             if (!sameVault) {
+                stateGeneration += 1L
                 jobPollJob?.cancel()
                 jobPollJob = null
+                searchJob?.cancel()
+                searchJob = null
             }
+            listRequestGeneration += 1L
+            val resumeJob = if (resumeActiveJobPolling &&
+                sameVault &&
+                cur.activeJob?.status == NativeVaultImportJobStatus.RUNNING &&
+                jobPollJob?.isActive != true
+            ) {
+                cur.activeJob
+            } else {
+                null
+            }
+            val pollTarget = scope ?: pollScope
+            val willResumePoll = resumeJob != null && pollTarget != null
             _state.value = cur.copy(
                 vaultId = vaultId,
                 vaultName = vaultName,
                 hostId = hostId,
                 items = if (sameVault) cur.items else emptyList(),
                 activeJob = if (sameVault) cur.activeJob else null,
+                isPollingJob = when {
+                    !sameVault -> false
+                    willResumePoll -> true
+                    else -> jobPollJob?.isActive == true
+                },
                 isLoading = true,
                 errorMessage = if (preserveErrorMessage) cur.errorMessage else null,
             )
-            LoadParams(stateGeneration, cur.statusFilter, cur.categoryFilter, cur.searchQuery)
+            LoadParams(
+                startGen = stateGeneration,
+                listGen = listRequestGeneration,
+                filter = cur.statusFilter,
+                category = cur.categoryFilter,
+                query = cur.searchQuery,
+                resumeJobId = if (willResumePoll) resumeJob.jobId else null,
+                resumePollScope = if (willResumePoll) pollTarget else null,
+            )
+        }
+
+        if (params.resumeJobId != null && params.resumePollScope != null) {
+            startPollingJob(
+                jobId = params.resumeJobId,
+                vaultId = vaultId,
+                hostId = hostId,
+                profile = resolvedProfile,
+                startGen = params.startGen,
+                pollScope = params.resumePollScope,
+                immediateFirstPoll = true,
+            )
         }
 
         try {
             val list = service.listImports(
                 profile = resolvedProfile,
                 vaultId = vaultId,
-                status = filter,
-                category = cat,
-                searchQuery = query.takeIf { it.isNotBlank() },
+                status = params.filter,
+                category = params.category,
+                searchQuery = params.query.takeIf { it.isNotBlank() },
                 hostId = hostId,
             )
             synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen) return
+                if (cur.isLocked ||
+                    stateGeneration != params.startGen ||
+                    listRequestGeneration != params.listGen
+                ) {
+                    return
+                }
                 _state.value = cur.copy(
                     items = list.items,
                     totalCount = list.total,
@@ -1162,7 +1332,12 @@ class NativeImportTriageStore(
         } catch (err: NativeNotesError) {
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != startGen) return
+                    if (_state.value.isLocked ||
+                        stateGeneration != params.startGen ||
+                        listRequestGeneration != params.listGen
+                    ) {
+                        return
+                    }
                     clearLocked(authenticated = false)
                     true
                 }
@@ -1170,7 +1345,10 @@ class NativeImportTriageStore(
             } else {
                 synchronized(lock) {
                     val cur = _state.value
-                    if (!cur.isLocked && stateGeneration == startGen) {
+                    if (!cur.isLocked &&
+                        stateGeneration == params.startGen &&
+                        listRequestGeneration == params.listGen
+                    ) {
                         _state.value = cur.copy(isLoading = false, errorMessage = err.userMessage)
                     }
                 }
@@ -1178,7 +1356,10 @@ class NativeImportTriageStore(
         } catch (err: Exception) {
             synchronized(lock) {
                 val cur = _state.value
-                if (!cur.isLocked && stateGeneration == startGen) {
+                if (!cur.isLocked &&
+                    stateGeneration == params.startGen &&
+                    listRequestGeneration == params.listGen
+                ) {
                     _state.value = cur.copy(
                         isLoading = false,
                         errorMessage = err.message ?: "Could not load import queue.",
@@ -1188,13 +1369,46 @@ class NativeImportTriageStore(
         }
     }
 
-    suspend fun refresh(profile: ServerProfile?, preserveErrorMessage: Boolean = false) {
+    suspend fun refresh(
+        profile: ServerProfile?,
+        preserveErrorMessage: Boolean = false,
+        pollScope: CoroutineScope? = null,
+        resumeActiveJobPolling: Boolean = true,
+    ) {
         val (vId, vName, hId) = synchronized(lock) {
             val cur = _state.value
             Triple(cur.vaultId, cur.vaultName, cur.hostId)
         }
         if (vId == null || vName == null) return
-        load(profile, vId, vName, hId, preserveErrorMessage)
+        load(profile, vId, vName, hId, preserveErrorMessage, pollScope, resumeActiveJobPolling)
+    }
+
+    /**
+     * Executes a deck swipe gesture and reports whether the card actually left the active deck
+     * ([NativeImportSwipeOutcome.DISMISSED_FROM_DECK]) or must snap back to settled
+     * ([NativeImportSwipeOutcome.REVERT_TO_SETTLED] on failure, refusal, or when the item remains
+     * visible under the active filter such as `ALL`).
+     */
+    suspend fun handleDeckSwipe(
+        item: NativeVaultImportItem,
+        direction: NativeImportSwipeDirection,
+        profile: ServerProfile?,
+    ): NativeImportSwipeOutcome {
+        val result = when (direction) {
+            NativeImportSwipeDirection.APPROVE -> acceptItem(item, profile = profile)
+            NativeImportSwipeDirection.SKIP -> skipItem(item, profile = profile)
+        }
+        val succeeded = result != null &&
+            result.updatedCount > 0 &&
+            result.refused.none { it.id == item.id }
+        val stillInDeck = synchronized(lock) {
+            _state.value.deckItems.any { it.id == item.id }
+        }
+        return if (succeeded && !stillInDeck) {
+            NativeImportSwipeOutcome.DISMISSED_FROM_DECK
+        } else {
+            NativeImportSwipeOutcome.REVERT_TO_SETTLED
+        }
     }
 
     suspend fun acceptItem(
@@ -1258,7 +1472,10 @@ class NativeImportTriageStore(
     ): NativeVaultImportBatchResult? {
         val ctx = synchronized(lock) {
             val cur = _state.value
-            if (!AppLockPolicy.allowsImportTriageMutation(isLocked = cur.isLocked) || !cur.isAuthenticated) {
+            if (!AppLockPolicy.allowsImportTriageMutation(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                cur.isMutating
+            ) {
                 return null
             }
             val resolvedProfile = profile ?: return null
@@ -1478,7 +1695,7 @@ class NativeImportTriageStore(
     suspend fun startMaterialize(
         itemIds: List<String>? = null,
         profile: ServerProfile?,
-        pollScope: CoroutineScope? = scope,
+        pollScope: CoroutineScope? = null,
     ) {
         val (resolvedProfile, vId, hId, startGen) = synchronized(lock) {
             val cur = _state.value
@@ -1491,7 +1708,8 @@ class NativeImportTriageStore(
 
         try {
             val job = service.startMaterialize(resolvedProfile, vId, itemIds, hId)
-            val isRunning = synchronized(lock) {
+            val targetPollScope = scope ?: pollScope
+            val shouldPoll = synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != startGen) return
                 val running = job.status == NativeVaultImportJobStatus.RUNNING
@@ -1500,12 +1718,24 @@ class NativeImportTriageStore(
                     job.total == 0 -> "No approved items ready to materialize."
                     else -> "Materialized ${job.succeeded} item(s)."
                 }
-                _state.value = cur.copy(activeJob = job, statusMessage = msg)
+                _state.value = cur.copy(
+                    activeJob = job,
+                    isPollingJob = running && targetPollScope != null,
+                    statusMessage = msg,
+                )
                 running
             }
-            if (isRunning && pollScope != null) {
-                startPollingJob(job.jobId, vId, hId, resolvedProfile, startGen, pollScope)
-            } else if (!isRunning) {
+            if (shouldPoll && targetPollScope != null) {
+                startPollingJob(
+                    jobId = job.jobId,
+                    vaultId = vId,
+                    hostId = hId,
+                    profile = resolvedProfile,
+                    startGen = startGen,
+                    pollScope = targetPollScope,
+                    immediateFirstPoll = false,
+                )
+            } else if (!shouldPoll) {
                 refresh(resolvedProfile)
             }
         } catch (ce: CancellationException) {
@@ -1536,6 +1766,18 @@ class NativeImportTriageStore(
         }
     }
 
+    private fun isRetryablePollError(err: Exception): Boolean = when (err) {
+        is NativeNotesError.Offline -> true
+        is NativeNotesError.ServerError -> err.statusCode == 408 || err.statusCode == 429 || err.statusCode >= 500
+        is NativeNotesError.Unauthorized -> false
+        is NativeNotesError.ForbiddenPath -> false
+        is NativeNotesError.CrossOriginRedirectRefused -> false
+        is NativeNotesError.NotConfigured -> false
+        is NativeNotesError.DecodingError -> false
+        is IOException -> true
+        else -> true
+    }
+
     private fun startPollingJob(
         jobId: String,
         vaultId: String,
@@ -1543,14 +1785,26 @@ class NativeImportTriageStore(
         profile: ServerProfile,
         startGen: Long,
         pollScope: CoroutineScope,
+        immediateFirstPoll: Boolean,
     ) {
-        val launched = pollScope.launch {
-            repeat(180) {
-                delay(pollIntervalMs)
+        val attempts = maxPollAttempts.coerceAtLeast(1)
+        val failureLimit = maxConsecutivePollFailures.coerceAtLeast(1)
+        val backoffCeiling = maxPollBackoffMs.coerceAtLeast(pollIntervalMs)
+        var launchedRef: Job? = null
+        val launched = pollScope.launch(start = CoroutineStart.LAZY) {
+            var consecutiveFailures = 0
+            var nextDelayMs = if (immediateFirstPoll) 0L else pollIntervalMs
+            var reachedTerminal = false
+            for (attempt in 0 until attempts) {
+                if (nextDelayMs > 0L) {
+                    delay(nextDelayMs)
+                }
                 val active = synchronized(lock) { !_state.value.isLocked && stateGeneration == startGen }
                 if (!active) return@launch
                 try {
                     val progress = service.getJobProgress(profile, vaultId, jobId, hostId)
+                    consecutiveFailures = 0
+                    nextDelayMs = pollIntervalMs
                     val doneAndError = synchronized(lock) {
                         val cur = _state.value
                         if (cur.isLocked || stateGeneration != startGen) return@launch
@@ -1565,42 +1819,151 @@ class NativeImportTriageStore(
                             } else {
                                 null
                             }
-                            _state.value = cur.copy(activeJob = progress, statusMessage = msg, errorMessage = err)
+                            _state.value = cur.copy(
+                                activeJob = progress,
+                                isPollingJob = false,
+                                statusMessage = msg,
+                                errorMessage = err,
+                            )
                             true to (err != null)
                         } else {
-                            _state.value = cur.copy(activeJob = progress)
+                            _state.value = cur.copy(
+                                activeJob = progress,
+                                isPollingJob = true,
+                                errorMessage = null,
+                            )
                             false to false
                         }
                     }
                     if (doneAndError.first) {
+                        reachedTerminal = true
                         refresh(profile, preserveErrorMessage = doneAndError.second)
                         return@launch
                     }
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (err: Exception) {
-                    synchronized(lock) {
-                        val cur = _state.value
-                        if (!cur.isLocked && stateGeneration == startGen) {
-                            _state.value = cur.copy(
-                                errorMessage = (err as? NativeNotesError)?.userMessage
-                                    ?: err.message
-                                    ?: "Could not poll materialization job.",
-                            )
+                } catch (err: NativeNotesError) {
+                    if (err == NativeNotesError.Unauthorized) {
+                        val notify = synchronized(lock) {
+                            if (_state.value.isLocked || stateGeneration != startGen) return@launch
+                            clearLocked(authenticated = false)
+                            true
                         }
+                        if (notify) onUnauthorized?.invoke()
+                        reachedTerminal = true
+                        return@launch
                     }
-                    return@launch
+                    if (err is NativeNotesError.ServerError && err.statusCode == 404) {
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (!cur.isLocked && stateGeneration == startGen) {
+                                _state.value = cur.copy(
+                                    activeJob = null,
+                                    isPollingJob = false,
+                                    errorMessage = "Materialization job is no longer available on the server.",
+                                )
+                            }
+                        }
+                        reachedTerminal = true
+                        refresh(profile, preserveErrorMessage = true)
+                        return@launch
+                    }
+                    if (!isRetryablePollError(err)) {
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (!cur.isLocked && stateGeneration == startGen) {
+                                _state.value = cur.copy(
+                                    activeJob = null,
+                                    isPollingJob = false,
+                                    errorMessage = err.userMessage,
+                                )
+                            }
+                        }
+                        reachedTerminal = true
+                        return@launch
+                    }
+                    consecutiveFailures += 1
+                    if (consecutiveFailures >= failureLimit) {
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (!cur.isLocked && stateGeneration == startGen) {
+                                _state.value = cur.copy(
+                                    isPollingJob = false,
+                                    errorMessage = "${err.userMessage} Tap Refresh or Check Status to resume.",
+                                )
+                            }
+                        }
+                        reachedTerminal = true
+                        return@launch
+                    }
+                    val shift = (consecutiveFailures - 1).coerceAtMost(4)
+                    nextDelayMs = (pollIntervalMs * (1L shl shift)).coerceAtMost(backoffCeiling)
+                } catch (err: Exception) {
+                    consecutiveFailures += 1
+                    if (consecutiveFailures >= failureLimit) {
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (!cur.isLocked && stateGeneration == startGen) {
+                                _state.value = cur.copy(
+                                    isPollingJob = false,
+                                    errorMessage = "${err.message ?: "Could not poll materialization job."} Tap Refresh or Check Status to resume.",
+                                )
+                            }
+                        }
+                        reachedTerminal = true
+                        return@launch
+                    }
+                    val shift = (consecutiveFailures - 1).coerceAtMost(4)
+                    nextDelayMs = (pollIntervalMs * (1L shl shift)).coerceAtMost(backoffCeiling)
+                }
+            }
+            if (!reachedTerminal) {
+                val shouldRefresh = synchronized(lock) {
+                    if (jobPollJob === launchedRef) {
+                        jobPollJob = null
+                    }
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(
+                            isPollingJob = false,
+                            errorMessage = "Materialization is still running on the server. Tap Check Status or Refresh to resume.",
+                        )
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRefresh) {
+                    refresh(profile, preserveErrorMessage = true, resumeActiveJobPolling = false)
                 }
             }
         }
-        synchronized(lock) {
+        launchedRef = launched
+        val registered = synchronized(lock) {
             jobPollJob?.cancel()
             if (stateGeneration == startGen && !_state.value.isLocked) {
                 jobPollJob = launched
+                true
             } else {
-                launched.cancel()
+                false
             }
         }
+        if (!registered) {
+            launched.cancel()
+            return
+        }
+        launched.invokeOnCompletion {
+            synchronized(lock) {
+                if (jobPollJob === launched) {
+                    jobPollJob = null
+                    val cur = _state.value
+                    if (cur.isPollingJob) {
+                        _state.value = cur.copy(isPollingJob = false)
+                    }
+                }
+            }
+        }
+        launched.start()
     }
 
     private fun applyLocalBatchSuccess(
@@ -1665,8 +2028,11 @@ class NativeImportTriageStore(
 
     private fun clearLocked(authenticated: Boolean = _state.value.isAuthenticated) {
         stateGeneration += 1L
+        listRequestGeneration += 1L
         jobPollJob?.cancel()
         jobPollJob = null
+        searchJob?.cancel()
+        searchJob = null
         _state.value = NativeImportTriageUiState(
             isLocked = _state.value.isLocked,
             isAuthenticated = authenticated,
@@ -1675,9 +2041,19 @@ class NativeImportTriageStore(
 
     private data class LoadParams(
         val startGen: Long,
+        val listGen: Long,
         val filter: NativeVaultImportStatusFilter,
         val category: String?,
         val query: String,
+        val resumeJobId: String?,
+        val resumePollScope: CoroutineScope?,
+    )
+
+    private data class PollResumeCtx(
+        val jobId: String,
+        val vaultId: String,
+        val hostId: String?,
+        val startGen: Long,
     )
 
     private data class BatchCtx(

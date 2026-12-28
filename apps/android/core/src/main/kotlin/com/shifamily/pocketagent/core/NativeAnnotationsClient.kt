@@ -248,6 +248,26 @@ object NativeAnnotationsAskAIFormatter {
             endOffset = end,
         )
     }
+
+    /**
+     * Strict host + vault match check for 1-tap "Ask Vault AI" pre-fill.
+     *
+     * Never allows falling back to an unrelated workspace or a different host so note quotes
+     * cannot accidentally be pre-filled into the wrong chat.
+     */
+    fun matchesVaultChat(
+        chatHostId: String?,
+        chatWorkspaceId: String?,
+        targetHostId: String?,
+        targetVaultId: String,
+    ): Boolean {
+        val cleanTargetVault = targetVaultId.trim()
+        if (cleanTargetVault.isEmpty()) return false
+        val normalizedChatHost = chatHostId?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedTargetHost = targetHostId?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedChatWorkspace = chatWorkspaceId?.trim()?.takeIf { it.isNotEmpty() }
+        return normalizedChatHost == normalizedTargetHost && normalizedChatWorkspace == cleanTargetVault
+    }
 }
 
 // ---- Sidecar JSON Decoder & Request Builder ----
@@ -894,12 +914,16 @@ class NativeAnnotationsStore(
     var onUnauthorized: (() -> Unit)? = null
 
     private var stateGeneration: Long = 0L
+    private var noteScopeGeneration: Long = 0L
+    private var loadRequestGeneration: Long = 0L
 
     fun clearAll() = synchronized(lock) { clearLocked() }
 
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
             stateGeneration += 1L
+            noteScopeGeneration += 1L
+            loadRequestGeneration += 1L
             _state.value = NativeAnnotationsUiState(
                 isLocked = true,
                 isAuthenticated = _state.value.isAuthenticated,
@@ -912,6 +936,8 @@ class NativeAnnotationsStore(
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
             stateGeneration += 1L
+            noteScopeGeneration += 1L
+            loadRequestGeneration += 1L
             _state.value = NativeAnnotationsUiState(
                 isLocked = _state.value.isLocked,
                 isAuthenticated = false,
@@ -940,13 +966,17 @@ class NativeAnnotationsStore(
             clearAll()
             return
         }
-        val startGen = synchronized(lock) {
+        val (startGen, startScopeGen, startLoadGen) = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsAnnotationsPresentation(isLocked = cur.isLocked) || !cur.isAuthenticated) {
                 clearLocked()
                 return
             }
             val same = cur.matches(vaultId, hostId, cleanPath)
+            if (!same) {
+                noteScopeGeneration += 1L
+            }
+            loadRequestGeneration += 1L
             _state.value = cur.copy(
                 notePath = cleanPath,
                 vaultId = vaultId,
@@ -956,16 +986,25 @@ class NativeAnnotationsStore(
                 sidecarState = if (same) cur.sidecarState else NativeNoteAnnotationSidecarState.OK,
                 sidecarError = if (same) cur.sidecarError else null,
                 isLoading = true,
+                isMutating = if (same) cur.isMutating else false,
                 errorMessage = null,
+                statusMessage = if (same) cur.statusMessage else null,
             )
-            stateGeneration
+            Triple(stateGeneration, noteScopeGeneration, loadRequestGeneration)
         }
 
         try {
             val list = service.listAnnotations(resolvedProfile, vaultId, cleanPath, hostId)
             synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen || !cur.matches(vaultId, hostId, cleanPath)) return
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    noteScopeGeneration != startScopeGen ||
+                    loadRequestGeneration != startLoadGen ||
+                    !cur.matches(vaultId, hostId, cleanPath)
+                ) {
+                    return
+                }
                 _state.value = cur.copy(
                     annotations = list.annotations,
                     sidecarVersion = list.version,
@@ -979,7 +1018,13 @@ class NativeAnnotationsStore(
         } catch (err: NativeNotesError) {
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != startGen) return
+                    if (_state.value.isLocked ||
+                        stateGeneration != startGen ||
+                        noteScopeGeneration != startScopeGen ||
+                        loadRequestGeneration != startLoadGen
+                    ) {
+                        return
+                    }
                     clearLocked(authenticated = false)
                     true
                 }
@@ -987,7 +1032,12 @@ class NativeAnnotationsStore(
             } else {
                 synchronized(lock) {
                     val cur = _state.value
-                    if (!cur.isLocked && stateGeneration == startGen) {
+                    if (!cur.isLocked &&
+                        stateGeneration == startGen &&
+                        noteScopeGeneration == startScopeGen &&
+                        loadRequestGeneration == startLoadGen &&
+                        cur.matches(vaultId, hostId, cleanPath)
+                    ) {
                         _state.value = cur.copy(isLoading = false, errorMessage = err.userMessage)
                     }
                 }
@@ -995,7 +1045,12 @@ class NativeAnnotationsStore(
         } catch (err: Exception) {
             synchronized(lock) {
                 val cur = _state.value
-                if (!cur.isLocked && stateGeneration == startGen) {
+                if (!cur.isLocked &&
+                    stateGeneration == startGen &&
+                    noteScopeGeneration == startScopeGen &&
+                    loadRequestGeneration == startLoadGen &&
+                    cur.matches(vaultId, hostId, cleanPath)
+                ) {
                     _state.value = cur.copy(
                         isLoading = false,
                         errorMessage = err.message ?: "Could not load annotations.",
@@ -1068,12 +1123,13 @@ class NativeAnnotationsStore(
             )
             return@synchronized null
         }
+        if (cur.isMutating) return@synchronized null
         val resolvedProfile = profile ?: return@synchronized null
         val vId = cur.vaultId ?: return@synchronized null
         val path = cur.notePath ?: return@synchronized null
         if (requireVersion && cur.sidecarVersion == null) return@synchronized null
         _state.value = cur.copy(isMutating = true, errorMessage = null, statusMessage = null)
-        MutationCtx(resolvedProfile, vId, path, cur.hostId, cur.sidecarVersion, stateGeneration)
+        MutationCtx(resolvedProfile, vId, path, cur.hostId, cur.sidecarVersion, stateGeneration, noteScopeGeneration)
     }
 
     private fun mutationRejection(profile: ServerProfile?, requireVersion: Boolean): NativeAnnotationActionOutcome {
@@ -1085,6 +1141,9 @@ class NativeAnnotationsStore(
             return NativeAnnotationActionOutcome.ReadOnlyInvalidSidecar(
                 cur.sidecarError ?: "Annotation sidecar is invalid and read-only.",
             )
+        }
+        if (cur.isMutating) {
+            return NativeAnnotationActionOutcome.Failed("Another annotation save is already in progress.")
         }
         if (profile == null || cur.vaultId == null || cur.notePath == null) {
             return NativeAnnotationActionOutcome.Failed("No note is open.")
@@ -1103,8 +1162,16 @@ class NativeAnnotationsStore(
         var notifyUnauthorized = false
         synchronized(lock) {
             val cur = _state.value
-            if (cur.isLocked || stateGeneration != ctx.startGen) {
+            if (cur.isLocked) {
                 return NativeAnnotationActionOutcome.DeniedWhileLocked
+            }
+            if (stateGeneration != ctx.startGen ||
+                noteScopeGeneration != ctx.startScopeGen ||
+                !cur.matches(ctx.vaultId, ctx.hostId, ctx.notePath)
+            ) {
+                // User switched note/vault/host or server while mutation was in flight:
+                // drop stale mutation result without mutating the active view.
+                return outcome
             }
             when (outcome) {
                 is NativeAnnotationActionOutcome.Saved -> {
@@ -1175,7 +1242,11 @@ class NativeAnnotationsStore(
             load(ctx.profile, ctx.vaultId, ctx.notePath, ctx.hostId)
             synchronized(lock) {
                 val cur = _state.value
-                if (!cur.isLocked && stateGeneration == ctx.startGen) {
+                if (!cur.isLocked &&
+                    stateGeneration == ctx.startGen &&
+                    noteScopeGeneration == ctx.startScopeGen &&
+                    cur.matches(ctx.vaultId, ctx.hostId, ctx.notePath)
+                ) {
                     _state.value = cur.copy(errorMessage = "$shouldReloadConflict Reloaded latest annotations.")
                 }
             }
@@ -1185,6 +1256,8 @@ class NativeAnnotationsStore(
 
     private fun clearLocked(authenticated: Boolean = _state.value.isAuthenticated) {
         stateGeneration += 1L
+        noteScopeGeneration += 1L
+        loadRequestGeneration += 1L
         _state.value = NativeAnnotationsUiState(
             isLocked = _state.value.isLocked,
             isAuthenticated = authenticated,
@@ -1198,5 +1271,6 @@ class NativeAnnotationsStore(
         val hostId: String?,
         val sidecarVersion: String?,
         val startGen: Long,
+        val startScopeGen: Long,
     )
 }

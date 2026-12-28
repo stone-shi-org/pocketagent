@@ -1,5 +1,7 @@
 package com.shifamily.pocketagent.ui.docs
 
+import android.content.Context
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -37,9 +39,11 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,6 +53,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.PrimaryScrollableTabRow
@@ -58,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -65,23 +71,29 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import com.shifamily.pocketagent.BuildConfig
+import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.NativeDocFileEntry
 import com.shifamily.pocketagent.core.NativeDocFileKind
 import com.shifamily.pocketagent.core.NativeDocFilePreview
 import com.shifamily.pocketagent.core.NativeDocSearchHit
 import com.shifamily.pocketagent.core.NativeDocWorkspacePathPolicy
+import com.shifamily.pocketagent.core.NativeDocWorkspacesMarkupExportHelper
 import com.shifamily.pocketagent.core.NativeDocWorkspacesRequestBuilder
 import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
@@ -91,10 +103,14 @@ import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.StagedQuickLookFile
 import com.shifamily.pocketagent.ui.notes.NotesStatusBanner
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Native Document Workspaces Browser (`PA-414`, mirroring iOS PA-402).
@@ -123,9 +139,22 @@ fun NativeDocWorkspacesScreen(
     if (isLocked) return
 
     val uiState by store.state.collectAsState()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val latestIsLocked by rememberUpdatedState(isLocked)
     var activeViewerRequest by remember(profile.id, workspaceId, hostId) {
         mutableStateOf<QuickLookRequest?>(null)
+    }
+    var stagedMarkupExport by remember(profile.id, workspaceId, hostId) {
+        mutableStateOf<Pair<StagedQuickLookFile, String>?>(null)
+    }
+
+    fun clearStagedMarkupExport() {
+        val current = stagedMarkupExport
+        stagedMarkupExport = null
+        if (current != null) {
+            quickLookTempStaging.cleanup(current.first.previewDir)
+        }
     }
 
     LaunchedEffect(profile.id, workspaceId, hostId, isLocked) {
@@ -142,7 +171,14 @@ fun NativeDocWorkspacesScreen(
     LaunchedEffect(isLocked) {
         if (isLocked) {
             activeViewerRequest = null
+            clearStagedMarkupExport()
             store.dismissInlinePreview()
+        }
+    }
+
+    DisposableEffect(profile.id, workspaceId, hostId) {
+        onDispose {
+            clearStagedMarkupExport()
         }
     }
 
@@ -421,8 +457,99 @@ fun NativeDocWorkspacesScreen(
                 staging = quickLookTempStaging,
                 cookieHeaderProvider = cookieHeaderProvider,
                 isLocked = isLocked,
-                onResult = { activeViewerRequest = null },
+                onResult = { payload ->
+                    activeViewerRequest = null
+                    if (!latestIsLocked && payload.status == "done" && payload.annotated) {
+                        scope.launch {
+                            val staged = withContext(Dispatchers.IO) {
+                                NativeDocWorkspacesMarkupExportHelper.stageMarkedUpExport(
+                                    payload = payload,
+                                    staging = quickLookTempStaging,
+                                )
+                            }
+                            if (staged != null) {
+                                if (latestIsLocked) {
+                                    quickLookTempStaging.cleanup(staged.first.previewDir)
+                                } else {
+                                    clearStagedMarkupExport()
+                                    stagedMarkupExport = staged
+                                    onHaptic(NativeHapticStyle.SUCCESS)
+                                }
+                            }
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // ---- Temporary Export / Share Dialog for Marked-Up Document Copy (Never Writes Into Workspace) ----
+        val markupExport = stagedMarkupExport
+        if (markupExport != null && !isLocked) {
+            val (stagedFile, exportMime) = markupExport
+            AlertDialog(
+                onDismissRequest = { clearStagedMarkupExport() },
+                title = { Text("Marked-up copy ready", fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "${stagedFile.file.name} (${formatDocBytes(stagedFile.file.length().toInt())})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = PocketColors.Text,
+                        )
+                        Text(
+                            text = "Share or open this temporary copy in another app. The original file in the Document Workspace is untouched, and this temporary copy is wiped when you tap Done or lock the app.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.TextDim,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (!latestIsLocked) {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        shareDocMarkupFile(context, stagedFile.file, exportMime)
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PocketColors.Accent,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.testTag("docWorkspaces.markupExport.shareButton"),
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (!latestIsLocked) {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        openDocMarkupFileWith(context, stagedFile.file, exportMime)
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.testTag("docWorkspaces.markupExport.openWithButton"),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open With")
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { clearStagedMarkupExport() },
+                        modifier = Modifier.testTag("docWorkspaces.markupExport.doneButton"),
+                    ) {
+                        Text("Done")
+                    }
+                },
             )
         }
     }
@@ -655,4 +782,40 @@ private fun formatDocBytes(bytes: Int): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "${bytes / 1024} KB"
     else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+}
+
+private fun shareDocMarkupFile(context: Context, file: File, mimeType: String) {
+    try {
+        (context.applicationContext as? PocketAgentApplication)
+            ?.appLockManager
+            ?.markOneShotExternalActivityLaunched()
+        val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, file.name).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+    } catch (_: Exception) {
+    }
+}
+
+private fun openDocMarkupFileWith(context: Context, file: File, mimeType: String) {
+    try {
+        (context.applicationContext as? PocketAgentApplication)
+            ?.appLockManager
+            ?.markOneShotExternalActivityLaunched()
+        val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(viewIntent, "Open with").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+    } catch (_: Exception) {
+    }
 }

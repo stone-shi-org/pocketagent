@@ -59,6 +59,7 @@ import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.ImportTriageOpenRequest
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.LiveTextScanRequest
+import com.shifamily.pocketagent.core.NativeAnnotationsAskAIFormatter
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
 import com.shifamily.pocketagent.core.NativeBrowserStore
@@ -2083,9 +2084,14 @@ private fun handleAskVaultAIFromNotes(
         return
     }
     val chats = services.nativeHomeStore.currentState.plannerChats
-    val matching = chats.firstOrNull { it.hostId == hostId && it.workspaceId == vaultId }
-        ?: chats.firstOrNull { it.hostId == hostId }
-        ?: chats.firstOrNull()
+    val matching = chats.firstOrNull {
+        NativeAnnotationsAskAIFormatter.matchesVaultChat(
+            chatHostId = it.hostId,
+            chatWorkspaceId = it.workspaceId,
+            targetHostId = hostId,
+            targetVaultId = vaultId,
+        )
+    }
     if (matching != null) {
         val target = FastPathTargetSelection.PlannerChat(
             chatId = matching.chatId,
