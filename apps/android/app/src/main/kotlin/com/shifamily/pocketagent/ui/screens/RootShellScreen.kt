@@ -137,6 +137,8 @@ import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeFleetAdminClient
 import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeFleetAdminTab
+import com.shifamily.pocketagent.core.NativeBrowserClient
+import com.shifamily.pocketagent.core.NativeBrowserStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeImportTriageClient
@@ -433,6 +435,18 @@ fun RootShellScreen(
             service = NativeTerminalClient(
                 transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                 webSocketFactory = FastPathNetworkFactory.createTerminalWebSocketFactory(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeBrowserStore: NativeBrowserStore = remember(sessionCookieMirror) {
+        NativeBrowserStore(
+            service = NativeBrowserClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                webSocketFactory = FastPathNetworkFactory.createBrowserWebSocketFactory(),
                 cookieHeaderProvider = { origin ->
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
@@ -1818,6 +1832,7 @@ fun RootShellScreen(
                                 nativeHomeStore = nativeHomeStore,
                                 nativeChatStore = nativeChatStore,
                                 nativeTerminalStore = nativeTerminalStore,
+                                nativeBrowserStore = nativeBrowserStore,
                                 nativeNotesStore = nativeNotesStore,
                                 nativeStudyDeckStore = nativeStudyDeckStore,
                                 nativeNoteEditorStore = nativeNoteEditorStore,
@@ -1859,6 +1874,7 @@ fun RootShellScreen(
                             nativeHomeStore.setAuthenticated(true)
                             nativeChatStore.setAuthenticated(true)
                             nativeTerminalStore.setAuthenticated(true)
+                            nativeBrowserStore.setAuthenticated(true)
                             nativeNotesStore.setAuthenticated(true)
                             nativeStudyDeckStore.setAuthenticated(true)
                             nativeFileBrowserStore.setAuthenticated(true)
@@ -2345,6 +2361,9 @@ fun RootShellScreen(
                 isOnline = payload.online,
                 profile = latestActiveProfile,
             )
+            if (payload.online && !appLockManager.isLocked) {
+                nativeBrowserStore.handleNetworkPathRecovered()
+            }
         }
     }
 
@@ -2519,6 +2538,7 @@ fun RootShellScreen(
             nativeHomeStore.handleServerSwitched()
             nativeChatStore.handleServerSwitched()
             nativeTerminalStore.handleServerSwitched()
+            nativeBrowserStore.handleServerSwitched()
             nativeNotesStore.handleServerSwitched()
             nativeStudyDeckStore.handleServerSwitched()
             nativeFileBrowserStore.handleServerSwitched()
@@ -2663,6 +2683,7 @@ fun RootShellScreen(
             nativeHomeStore.setLocked(true)
             nativeChatStore.setLocked(true)
             nativeTerminalStore.setLocked(true)
+            nativeBrowserStore.setLocked(true)
             nativeNotesStore.setLocked(true)
             nativeStudyDeckStore.setLocked(true)
             nativeFileBrowserStore.setLocked(true)
@@ -2862,6 +2883,7 @@ fun RootShellScreen(
         nativeHomeStore,
         nativeChatStore,
         nativeTerminalStore,
+        nativeBrowserStore,
         nativeNotesStore,
         nativeStudyDeckStore,
         nativeNoteEditorStore,
@@ -2912,6 +2934,7 @@ fun RootShellScreen(
             nativeHomeStore = nativeHomeStore,
             nativeChatStore = nativeChatStore,
             nativeTerminalStore = nativeTerminalStore,
+            nativeBrowserStore = nativeBrowserStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,

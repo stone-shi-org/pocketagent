@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.AccountTree
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dashboard
@@ -137,6 +138,8 @@ import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeTerminalStore
+import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
+import com.shifamily.pocketagent.core.NativeBrowserTreeEntry
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
@@ -151,6 +154,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.display.KeepAwakeManager
+import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
 import com.shifamily.pocketagent.ui.docs.NativeDocWorkspacesScreen
@@ -231,6 +235,7 @@ fun NativeHomeScreen(
     isDesktopOrFreeform: Boolean = false,
     onAskAgent: ((DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome)? = null,
     onOpenWorktreeManager: ((hostId: String?, focusedCwd: String?) -> Unit)? = null,
+    onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -319,6 +324,7 @@ fun NativeHomeScreen(
             onOpenNativeTarget = { target -> onSelectTarget(target) },
             onOpenWebRoute = onOpenWebViewRoute,
             onOpenDiffViewer = onOpenDiffViewer,
+            onOpenBrowser = onOpenBrowser,
             onOpenNewSession = { kind, hostId ->
                 val resolvedHost = hostId ?: homeState.selectedHostId
                 if (onOpenNewSession != null) {
@@ -528,6 +534,7 @@ fun NativeHomeScreen(
                     onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
                     onOpenDiffViewer = onOpenDiffViewer,
                     onOpenFileBrowser = onOpenFileBrowser,
+                    onOpenBrowser = onOpenBrowser,
                     onOpenVoiceMode = onOpenVoiceMode,
                     onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
                     onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
@@ -876,6 +883,7 @@ fun NativeHomeScreen(
                 val shells = homeState.filteredShells
                 val plannerChats = homeState.filteredPlannerChats
                 val projects = homeState.filteredProjects
+                val browsers = homeState.filteredBrowsers
                 val docWorkspaces = docsState?.filteredWorkspaces(homeState.searchQuery).orEmpty()
 
                 LazyColumn(
@@ -1055,36 +1063,65 @@ fun NativeHomeScreen(
                             )
                         }
                         items(approvals, key = { "appr:${it.id}" }) { approval ->
-                            HomePendingApprovalRow(
-                                item = approval,
-                                colorBadge = HostColorTagResolver.resolveBadge(
-                                    profile = profile,
-                                    hostId = approval.hostId,
-                                    hostLabel = approval.hostLabel,
-                                ),
-                                isBusy = approval.id in homeState.inFlightActionIds,
-                                onOpenNativeChat = { onSelectTarget(approval.nativeChatTarget) },
-                                onOpenFullView = {
-                                    onOpenWebViewRoute(approval.route, WebViewHandoffReason.FULL_WEB_VIEW)
-                                },
-                                onDecide = { allow ->
-                                    scope.launch {
-                                        val outcome = homeStore.resolveApproval(
-                                            itemId = approval.id,
-                                            allow = allow,
-                                            explicitUserAction = true,
-                                            profile = profile,
-                                        )
-                                        when (outcome) {
-                                            is AttentionApprovalActionOutcome.Resolved ->
-                                                onHaptic(if (allow) NativeHapticStyle.SUCCESS else NativeHapticStyle.WARNING)
-                                            is AttentionApprovalActionOutcome.RequiresInApp ->
-                                                onOpenWebViewRoute(outcome.route, WebViewHandoffReason.FULL_WEB_VIEW)
-                                            else -> Unit
+                            val browserHelpReq = approval.browserOpenRequest
+                            if (approval.isBrowserHelp && browserHelpReq != null) {
+                                NativeBrowserHelpInlineCard(
+                                    title = approval.title.ifBlank { "Shared Browser" },
+                                    reason = approval.browserHelpReason
+                                        ?: "An agent is waiting for you in the shared browser.",
+                                    subtitle = approval.hostLabel,
+                                    hostBadge = HostColorTagResolver.resolveBadge(
+                                        profile = profile,
+                                        hostId = approval.hostId,
+                                        hostLabel = approval.hostLabel,
+                                    ),
+                                    pendingCount = approval.safePendingCount,
+                                    onOpenBrowser = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        if (onOpenBrowser != null) {
+                                            onOpenBrowser(browserHelpReq)
+                                        } else {
+                                            onOpenWebViewRoute(browserHelpReq.fullWebHashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
                                         }
-                                    }
-                                },
-                            )
+                                    },
+                                    onOpenFullWeb = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        onOpenWebViewRoute(browserHelpReq.fullWebHashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
+                                    },
+                                    testTagPrefix = "fastpath.home.browserHelp.${approval.id}",
+                                )
+                            } else {
+                                HomePendingApprovalRow(
+                                    item = approval,
+                                    colorBadge = HostColorTagResolver.resolveBadge(
+                                        profile = profile,
+                                        hostId = approval.hostId,
+                                        hostLabel = approval.hostLabel,
+                                    ),
+                                    isBusy = approval.id in homeState.inFlightActionIds,
+                                    onOpenNativeChat = { onSelectTarget(approval.nativeChatTarget) },
+                                    onOpenFullView = {
+                                        onOpenWebViewRoute(approval.route, WebViewHandoffReason.FULL_WEB_VIEW)
+                                    },
+                                    onDecide = { allow ->
+                                        scope.launch {
+                                            val outcome = homeStore.resolveApproval(
+                                                itemId = approval.id,
+                                                allow = allow,
+                                                explicitUserAction = true,
+                                                profile = profile,
+                                            )
+                                            when (outcome) {
+                                                is AttentionApprovalActionOutcome.Resolved ->
+                                                    onHaptic(if (allow) NativeHapticStyle.SUCCESS else NativeHapticStyle.WARNING)
+                                                is AttentionApprovalActionOutcome.RequiresInApp ->
+                                                    onOpenWebViewRoute(outcome.route, WebViewHandoffReason.FULL_WEB_VIEW)
+                                                else -> Unit
+                                            }
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
 
@@ -1348,6 +1385,45 @@ fun NativeHomeScreen(
                                     }
                                 } else {
                                     null
+                                },
+                                onOpenBrowser = project.browserId?.let { bid ->
+                                    {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        val req = NativeBrowserOpenRequest(
+                                            browserId = bid,
+                                            hostId = project.hostId ?: homeState.selectedHostId,
+                                            hostLabel = project.hostLabel,
+                                            label = project.name,
+                                        )
+                                        if (onOpenBrowser != null) {
+                                            onOpenBrowser(req)
+                                        } else {
+                                            onOpenWebViewRoute(req.fullWebHashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    if (browsers.isNotEmpty()) {
+                        item(key = "header.browsers") {
+                            HomeSectionHeader(
+                                title = "Shared Browsers",
+                                count = browsers.size,
+                                accentColor = if (browsers.any { it.safePendingHelp > 0 }) PocketColors.Warn else PocketColors.Accent,
+                            )
+                        }
+                        items(browsers, key = { "browser:${it.stableId}" }) { browser ->
+                            HomeBrowserRow(
+                                entry = browser,
+                                onClick = {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    if (onOpenBrowser != null) {
+                                        onOpenBrowser(browser.openRequest)
+                                    } else {
+                                        onOpenWebViewRoute(browser.openRequest.fullWebHashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
+                                    }
                                 },
                             )
                         }
@@ -1628,6 +1704,7 @@ fun NativeHomeScreen(
                                 onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
                                 onOpenDiffViewer = onOpenDiffViewer,
                                 onOpenFileBrowser = onOpenFileBrowser,
+                                onOpenBrowser = onOpenBrowser,
                                 onOpenVoiceMode = onOpenVoiceMode,
                                 onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
                                 onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
@@ -2669,6 +2746,7 @@ private fun HomeProjectRow(
     onBrowseFiles: (() -> Unit)? = null,
     onNewSessionHere: (() -> Unit)? = null,
     onManageWorktrees: (() -> Unit)? = null,
+    onOpenBrowser: (() -> Unit)? = null,
 ) {
     var expanded by remember(project.id) { mutableStateOf(false) }
     var menuExpanded by remember(project.id) { mutableStateOf(false) }
@@ -2796,6 +2874,17 @@ private fun HomeProjectRow(
                                     onManageWorktrees()
                                 },
                                 modifier = Modifier.testTag("fastpath.home.project.manageWorktrees.${project.name}"),
+                            )
+                        }
+                        if (onOpenBrowser != null) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.Public, contentDescription = null) },
+                                text = { Text("Open Shared Browser") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenBrowser()
+                                },
+                                modifier = Modifier.testTag("fastpath.home.project.openBrowser.${project.name}"),
                             )
                         }
                         DropdownMenuItem(
@@ -3044,3 +3133,67 @@ private fun buildWorkspaceSplitContext(target: FastPathTargetSelection): Workspa
         is FastPathTargetSelection.DocWorkspace,
         -> null
     }
+
+@Composable
+private fun HomeBrowserRow(
+    entry: NativeBrowserTreeEntry,
+    onClick: () -> Unit,
+) {
+    val dotColor = when {
+        entry.safePendingHelp > 0 -> PocketColors.Warn
+        entry.state.isActive -> PocketColors.Ok
+        else -> PocketColors.TextDim
+    }
+    val statusText = when {
+        entry.safePendingHelp > 0 -> "Waiting for help (${entry.safePendingHelp})"
+        else -> entry.state.displayLabel
+    }
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = PocketColors.Background,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (entry.safePendingHelp > 0) PocketColors.Warn.copy(alpha = 0.45f) else PocketColors.Border,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("fastpath.home.browser.${entry.id}"),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Public,
+                contentDescription = null,
+                tint = dotColor,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = entry.label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = PocketColors.Text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(modifier = Modifier.size(6.dp).background(dotColor, CircleShape))
+                    Text(
+                        text = listOfNotNull(entry.hostLabel, statusText).joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (entry.safePendingHelp > 0) PocketColors.Warn else PocketColors.TextDim,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}

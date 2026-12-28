@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.FrontHand
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Lock
@@ -111,10 +112,12 @@ import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
+import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.OpsCiBuildState
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
@@ -149,6 +152,7 @@ fun AttentionInboxScreen(
     onOpenCiLogViewer: ((CiLogViewerRequest) -> Unit)? = null,
     onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Unit)? = null,
     onOpenDeviceApproval: (() -> Unit)? = null,
+    onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
     onOpenImportTriage: (() -> Unit)? = null,
     onStartFlashcardStudy: ((vaultId: String, vaultName: String, hostId: String?, focusPath: String?) -> Unit)? = null,
     onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
@@ -732,6 +736,52 @@ fun AttentionInboxScreen(
                                             )
                                         }
                                     }
+                                }
+                            }
+
+                            // ---- Section 0: Shared Browser Help Needed ----
+                            if (uiState.browserHelps.isNotEmpty()) {
+                                item(key = "section.browserHelps") {
+                                    InboxSectionHeader(
+                                        title = "Browser Help Needed",
+                                        icon = Icons.Rounded.Public,
+                                        accent = PocketColors.Warn,
+                                        badgeText = "${uiState.browserHelps.size}",
+                                        testTag = "inbox.browserHelpsSection",
+                                    )
+                                }
+                                items(
+                                    items = uiState.browserHelps,
+                                    key = { "browserHelp.${it.id}" },
+                                ) { help ->
+                                    NativeBrowserHelpInlineCard(
+                                        title = help.chatTitle,
+                                        reason = help.reason,
+                                        subtitle = help.hostLabel,
+                                        hostBadge = profile?.let {
+                                            HostColorTagResolver.resolveBadge(
+                                                profile = it,
+                                                hostId = help.hostId,
+                                                hostLabel = help.hostLabel,
+                                            )
+                                        },
+                                        pendingCount = help.safePendingCount,
+                                        onOpenBrowser = {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            if (onOpenBrowser != null) {
+                                                onOpenBrowser(help.openRequest)
+                                            } else {
+                                                onDismiss()
+                                                onOpenRoute(help.route)
+                                            }
+                                        },
+                                        onOpenFullWeb = {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            onDismiss()
+                                            onOpenRoute(help.route)
+                                        },
+                                        testTagPrefix = "inbox.browserHelp.${help.id}",
+                                    )
                                 }
                             }
 

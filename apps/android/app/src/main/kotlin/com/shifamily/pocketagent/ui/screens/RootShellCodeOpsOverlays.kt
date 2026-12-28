@@ -53,6 +53,8 @@ import com.shifamily.pocketagent.core.ImportTriageOpenRequest
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.LiveTextScanRequest
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
+import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
+import com.shifamily.pocketagent.core.NativeBrowserStore
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
@@ -119,6 +121,7 @@ import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.ui.admin.NativeDeviceApprovalScreen
 import com.shifamily.pocketagent.ui.admin.NativeFleetAdminScreen
+import com.shifamily.pocketagent.ui.browser.NativeBrowserScreen
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
@@ -167,6 +170,7 @@ internal class RootShellCodeOpsState {
     var showingDeviceApproval by mutableStateOf(false)
     var activeImportTriageRequest by mutableStateOf<ImportTriageOpenRequest?>(null)
     var activeWorktreeManagerRequest by mutableStateOf<WorktreeManagerOpenRequest?>(null)
+    var activeBrowserRequest by mutableStateOf<NativeBrowserOpenRequest?>(null)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
@@ -177,7 +181,8 @@ internal class RootShellCodeOpsState {
             activeFleetAdminRequest != null ||
             showingDeviceApproval ||
             activeImportTriageRequest != null ||
-            activeWorktreeManagerRequest != null
+            activeWorktreeManagerRequest != null ||
+            activeBrowserRequest != null
 
     fun clearAll() {
         activeFileBrowserRequest = null
@@ -189,6 +194,7 @@ internal class RootShellCodeOpsState {
         showingDeviceApproval = false
         activeImportTriageRequest = null
         activeWorktreeManagerRequest = null
+        activeBrowserRequest = null
     }
 }
 
@@ -209,6 +215,7 @@ internal class RootShellOverlayServices(
     val nativeHomeStore: NativeHomeStore,
     val nativeChatStore: NativeChatStore,
     val nativeTerminalStore: NativeTerminalStore,
+    val nativeBrowserStore: NativeBrowserStore,
     val nativeNotesStore: NativeNotesBrowserStore,
     val nativeStudyDeckStore: NativeStudyDeckStore,
     val nativeNoteEditorStore: NativeNoteEditorStore,
@@ -393,6 +400,7 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.attentionInboxStore.handleServerDeleted()
     services.diffViewerStoreRegistry.handleServerDeleted()
     services.nativeTerminalStore.handleServerDeleted()
+    services.nativeBrowserStore.handleServerDeleted()
     services.nativeNotesStore.handleServerDeleted()
     services.nativeStudyDeckStore.handleServerDeleted()
     services.nativeNoteEditorStore.handleServerDeleted()
@@ -888,6 +896,13 @@ internal fun RootShellNativeHomeSlot(
                 )
             }
         },
+        onOpenBrowser = { req ->
+            if (!isLockedLiveProvider() &&
+                AppLockPolicy.allowsNativeBrowserPresentation(isLocked = false)
+            ) {
+                services.codeOpsState.activeBrowserRequest = req
+            }
+        },
         onHaptic = onHaptic,
         modifier = Modifier.fillMaxSize(),
     )
@@ -990,6 +1005,12 @@ internal fun RootShellSecondaryOverlays(
                 if (AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = isLockedLiveProvider())) {
                     onDismissAttentionInbox()
                     services.codeOpsState.showingDeviceApproval = true
+                }
+            },
+            onOpenBrowser = { req ->
+                if (AppLockPolicy.allowsNativeBrowserPresentation(isLocked = isLockedLiveProvider())) {
+                    onDismissAttentionInbox()
+                    services.codeOpsState.activeBrowserRequest = req
                 }
             },
             onOpenImportTriage = {
@@ -1296,6 +1317,46 @@ internal fun RootShellSecondaryOverlays(
                 onDismissOnDeviceSummary()
                 summaryMgr.clearAll()
             },
+        )
+    }
+
+    val browserReq = services.codeOpsState.activeBrowserRequest
+    if (browserReq != null &&
+        activeProfile != null &&
+        AppLockPolicy.allowsNativeBrowserPresentation(isLocked = isLocked)
+    ) {
+        NativeBrowserScreen(
+            browserStore = services.nativeBrowserStore,
+            profile = activeProfile,
+            request = browserReq,
+            isLocked = isLocked,
+            isAppLockEnabled = isAppLockEnabled,
+            onOpenFullWebView = { hashRoute ->
+                val needsAuth = services.nativeBrowserStore.currentState.requiresWebLogin
+                services.codeOpsState.activeBrowserRequest = null
+                services.nativeBrowserStore.disconnectAndWipe()
+                if (!needsAuth) {
+                    services.fastPathRouter.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+                }
+                onDispatchResolvedRoute(hashRoute, null, false, activeProfile)
+            },
+            onHelpResolved = { helpId, outcome ->
+                services.nativeChatStore.markBrowserHelpResolvedLocally(helpId, outcome)
+                services.attentionInboxStore.removeBrowserHelpLocally(helpId, browserReq.browserId)
+                coroutineScope.launch {
+                    services.nativeHomeStore.refresh(profile = activeProfile)
+                    services.attentionInboxStore.refresh(
+                        profile = activeProfile,
+                        activeHostId = services.lastRouteStore.snapshot(activeProfile.id).lastHostId,
+                    )
+                }
+            },
+            onHaptic = onHaptic,
+            onDismiss = {
+                services.codeOpsState.activeBrowserRequest = null
+                services.nativeBrowserStore.disconnectAndWipe()
+            },
+            modifier = Modifier.fillMaxSize(),
         )
     }
 }

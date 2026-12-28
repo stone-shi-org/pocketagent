@@ -67,6 +67,20 @@ data class NativeChatTurnStats(
         }
 }
 
+/**
+ * An inline `browser_help_request` card surfaced inside `NativeChatScreen` when a
+ * Pocket Agent pauses on a login wall, 2FA prompt, or CAPTCHA (`PA-412`, mirroring iOS PA-400).
+ */
+data class NativeChatBrowserHelpRequest(
+    val id: String,
+    val browserId: String,
+    val reason: String,
+    val resolvedOutcome: String? = null,
+) {
+    val isResolved: Boolean
+        get() = resolvedOutcome != null
+}
+
 sealed class NativeChatTimelineItem {
     abstract val stableId: String
 
@@ -91,6 +105,10 @@ sealed class NativeChatTimelineItem {
 
     data class ToolCall(val tool: NativeChatToolCallItem) : NativeChatTimelineItem() {
         override val stableId: String = "tool:${tool.id}"
+    }
+
+    data class BrowserHelp(val request: NativeChatBrowserHelpRequest) : NativeChatTimelineItem() {
+        override val stableId: String = "browserHelp:${request.id}"
     }
 
     data class Notice(
@@ -379,6 +397,7 @@ data class NativeChatUiState(
     val target: FastPathTargetSelection? = null,
     val timeline: List<NativeChatTimelineItem> = emptyList(),
     val pendingApprovals: List<NativeChatApprovalRequest> = emptyList(),
+    val pendingBrowserHelps: List<NativeChatBrowserHelpRequest> = emptyList(),
     val isLoadingHistory: Boolean = false,
     val isStreaming: Boolean = false,
     val isSending: Boolean = false,
@@ -722,6 +741,30 @@ class NativeChatStore(
             clearPromptQueueStore = true,
             deferSessionEditSocketClose = false,
         )
+    }
+
+    /**
+     * Optimistically marks a `browser_help_request` resolved in this chat timeline
+     * right after the user taps "Done — Hand Back to Agent" (or Cancel) in `NativeBrowserScreen`.
+     */
+    fun markBrowserHelpResolvedLocally(helpId: String, outcome: NativeBrowserHelpOutcome) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        val remaining = cur.pendingBrowserHelps.filterNot { it.id == helpId }
+        val updatedTimeline = cur.timeline.map { item ->
+            if (item is NativeChatTimelineItem.BrowserHelp && item.request.id == helpId) {
+                item.copy(request = item.request.copy(resolvedOutcome = outcome.wireValue))
+            } else {
+                item
+            }
+        }
+        if (remaining.size != cur.pendingBrowserHelps.size || updatedTimeline != cur.timeline) {
+            _state.value = cur.copy(
+                timeline = updatedTimeline,
+                pendingBrowserHelps = remaining,
+                streamTick = cur.streamTick + 1L,
+            )
+        }
     }
 
     fun setLocked(locked: Boolean) = synchronized(lock) {
@@ -2235,6 +2278,7 @@ class NativeChatStore(
         var hapticToEmit: NativeHapticStyle? = null
         val timeline = cur.timeline.toMutableList()
         var pendingApprovals = cur.pendingApprovals
+        var pendingBrowserHelps = cur.pendingBrowserHelps
         var isStreaming = cur.isStreaming
         var queuedPromptCount = cur.queuedPromptCount
 
@@ -2451,13 +2495,42 @@ class NativeChatStore(
             }
 
             is NativeChatEvent.BrowserHelpRequest -> {
-                timeline.add(
-                    NativeChatTimelineItem.Notice(
+                if (NativeBrowserIdValidator.isValid(event.browserId)) {
+                    val req = NativeChatBrowserHelpRequest(
                         id = event.id,
-                        level = "warn",
-                        text = "Browser input needed: ${event.reason} (Open Full View)",
-                    ),
-                )
+                        browserId = event.browserId,
+                        reason = event.reason,
+                    )
+                    if (timeline.none { it is NativeChatTimelineItem.BrowserHelp && it.request.id == event.id }) {
+                        timeline.add(NativeChatTimelineItem.BrowserHelp(req))
+                    }
+                    if (pendingBrowserHelps.none { it.id == event.id }) {
+                        pendingBrowserHelps = pendingBrowserHelps + req
+                    }
+                    if (!isReplayOrHistory) {
+                        hapticToEmit = NativeHapticStyle.WARNING
+                    }
+                } else {
+                    timeline.add(
+                        NativeChatTimelineItem.Notice(
+                            id = event.id,
+                            level = "warn",
+                            text = "Browser input needed: ${event.reason} (Open Full View)",
+                        ),
+                    )
+                }
+            }
+
+            is NativeChatEvent.BrowserHelpResolved -> {
+                pendingBrowserHelps = pendingBrowserHelps.filterNot { it.id == event.id }
+                for (idx in timeline.indices) {
+                    val item = timeline[idx]
+                    if (item is NativeChatTimelineItem.BrowserHelp && item.request.id == event.id) {
+                        timeline[idx] = item.copy(
+                            request = item.request.copy(resolvedOutcome = event.outcome),
+                        )
+                    }
+                }
             }
 
             is NativeChatEvent.PromptQueue -> {
@@ -2470,9 +2543,7 @@ class NativeChatStore(
                 }
             }
 
-            is NativeChatEvent.BrowserHelpResolved,
-            is NativeChatEvent.Unknown,
-            -> return null
+            is NativeChatEvent.Unknown -> return null
         }
 
         val liveKey = activeSessionKeyLocked()
@@ -2490,6 +2561,7 @@ class NativeChatStore(
         _state.value = cur.copy(
             timeline = timeline,
             pendingApprovals = pendingApprovals,
+            pendingBrowserHelps = pendingBrowserHelps,
             isStreaming = isStreaming,
             queuedPromptCount = effectiveQueuedCount,
             queuedPrompts = liveQueuedItems,
@@ -2532,6 +2604,7 @@ class NativeChatStore(
                         _state.value = cur.copy(
                             timeline = emptyList(),
                             pendingApprovals = emptyList(),
+                            pendingBrowserHelps = emptyList(),
                         )
                     }
                     if (frame.epoch != null) {
@@ -3070,6 +3143,7 @@ class NativeChatStore(
             _state.value = _state.value.copy(
                 timeline = emptyList(),
                 pendingApprovals = emptyList(),
+                pendingBrowserHelps = emptyList(),
                 isStreaming = false,
             )
             for (ev in history) {

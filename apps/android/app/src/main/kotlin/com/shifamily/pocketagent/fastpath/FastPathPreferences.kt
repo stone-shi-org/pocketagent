@@ -5,6 +5,12 @@ import com.shifamily.pocketagent.actions.OkHttpHeadlessTransport
 import com.shifamily.pocketagent.core.FastPathPreferenceStore
 import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.HeadlessHttpTransport
+import com.shifamily.pocketagent.core.NativeBrowserClient
+import com.shifamily.pocketagent.core.NativeBrowserError
+import com.shifamily.pocketagent.core.NativeBrowserRequestBuilder
+import com.shifamily.pocketagent.core.NativeBrowserServerMessage
+import com.shifamily.pocketagent.core.NativeBrowserSocket
+import com.shifamily.pocketagent.core.NativeBrowserWebSocketFactory
 import com.shifamily.pocketagent.core.NativeChatError
 import com.shifamily.pocketagent.core.NativeChatProtocolConstants
 import com.shifamily.pocketagent.core.NativeChatRequestBuilder
@@ -258,6 +264,38 @@ object FastPathNetworkFactory {
                 initialRows = initialRows,
                 forceResize = forceResize,
                 onFrame = onFrame,
+                onClosed = onClosed,
+            ).also { it.start() }
+        }
+    }
+
+    /**
+     * Production OkHttp WebSocket factory for the 60 fps native Shared Browser viewer (`PA-412`).
+     * Enforces `CookieJar.NO_COOKIES`, `followRedirects(false)`, mTLS client certs,
+     * [OriginGuard], explicit `Cookie` + `Origin` headers, and a strict serial FIFO pre-open queue.
+     */
+    fun createBrowserWebSocketFactory(): NativeBrowserWebSocketFactory {
+        val wsClient = MTLSClientRegistry.applyMtls(
+            OkHttpClient.Builder()
+                .cookieJar(CookieJar.NO_COOKIES)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .pingInterval(20, TimeUnit.SECONDS),
+        ).build()
+
+        return NativeBrowserWebSocketFactory { wsUrl, cookieHeader, originGuard, onMessage, onClosed ->
+            if (!NativeBrowserRequestBuilder.isWebSocketSameOrigin(wsUrl, originGuard)) {
+                throw NativeBrowserError.CrossOriginRedirectRefused
+            }
+            OkHttpNativeBrowserSocket(
+                client = wsClient,
+                wsUrl = wsUrl,
+                cookieHeader = cookieHeader,
+                originSerialized = originGuard.allowedOrigin.serialized,
+                onMessage = onMessage,
                 onClosed = onClosed,
             ).also { it.start() }
         }
@@ -569,6 +607,133 @@ private class OkHttpNativeTerminalSocket(
     }
 
     private fun emitClosedIfNeeded(error: NativeTerminalError?) {
+        if (closedByClient.get()) return
+        if (!notifiedClosed.compareAndSet(false, true)) return
+        synchronized(sendLock) {
+            pendingBeforeOpen.clear()
+            isOpen = false
+            webSocket = null
+        }
+        onClosed(error)
+    }
+}
+
+private class OkHttpNativeBrowserSocket(
+    private val client: OkHttpClient,
+    private val wsUrl: String,
+    private val cookieHeader: String,
+    private val originSerialized: String,
+    private val onMessage: (NativeBrowserServerMessage) -> Unit,
+    private val onClosed: (NativeBrowserError?) -> Unit,
+) : NativeBrowserSocket {
+
+    private val sendLock = Any()
+    private val pendingBeforeOpen = ArrayDeque<String>()
+    private var isOpen: Boolean = false
+    private val closedByClient = AtomicBoolean(false)
+    private val notifiedClosed = AtomicBoolean(false)
+
+    @Volatile
+    private var webSocket: WebSocket? = null
+
+    fun start() {
+        val request = Request.Builder()
+            .url(wsUrl)
+            .header("Cookie", cookieHeader)
+            .header("Origin", originSerialized)
+            .build()
+
+        webSocket = client.newWebSocket(
+            request,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    synchronized(sendLock) {
+                        if (closedByClient.get()) return
+                        isOpen = true
+                        while (pendingBeforeOpen.isNotEmpty()) {
+                            webSocket.send(pendingBeforeOpen.removeFirst())
+                        }
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (closedByClient.get()) return
+                    val parsed = NativeBrowserServerMessage.parse(text) ?: return
+                    onMessage(parsed)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    emitClosedIfNeeded(
+                        NativeBrowserClient.mapWebSocketCloseError(
+                            closeCode = code,
+                            reason = reason,
+                        ),
+                    )
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    emitClosedIfNeeded(
+                        if (code == 1000) {
+                            null
+                        } else {
+                            NativeBrowserClient.mapWebSocketCloseError(
+                                closeCode = code,
+                                reason = reason,
+                            )
+                        },
+                    )
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val mapped = NativeBrowserClient.mapWebSocketCloseError(
+                        closeCode = null,
+                        reason = "",
+                        httpStatusCode = response?.code,
+                        detail = t.message.orEmpty(),
+                    )
+                    emitClosedIfNeeded(mapped)
+                }
+            },
+        )
+    }
+
+    override suspend fun sendFrame(jsonString: String) {
+        synchronized(sendLock) {
+            if (closedByClient.get()) {
+                throw NativeBrowserError.NetworkError("Browser socket is closed.")
+            }
+            if (!isOpen) {
+                pendingBeforeOpen.addLast(jsonString)
+                return
+            }
+            val ws = webSocket ?: throw NativeBrowserError.NetworkError("Browser socket is not connected.")
+            if (!ws.send(jsonString)) {
+                throw NativeBrowserError.NetworkError("Failed to queue browser input frame.")
+            }
+        }
+    }
+
+    override fun close() {
+        val ws: WebSocket?
+        synchronized(sendLock) {
+            if (!closedByClient.compareAndSet(false, true)) return
+            pendingBeforeOpen.clear()
+            isOpen = false
+            ws = webSocket
+            webSocket = null
+        }
+        try {
+            ws?.close(1000, "client_closed")
+        } catch (_: Exception) {
+            try {
+                ws?.cancel()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun emitClosedIfNeeded(error: NativeBrowserError?) {
         if (closedByClient.get()) return
         if (!notifiedClosed.compareAndSet(false, true)) return
         synchronized(sendLock) {

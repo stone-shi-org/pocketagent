@@ -1352,6 +1352,7 @@ private fun BreakoutShellScreen(
             app.nativeImportTriageStore.setLocked(true)
             app.nativeDocWorkspacesStore.setLocked(true)
             app.nativeTerminalStore.setLocked(true)
+            app.nativeBrowserStore.setLocked(true)
             app.workspaceInspectorRegistry.setLocked(true)
             app.nativeWorktreeManagerStore.setLocked(true)
             dropOverlayState.clear()

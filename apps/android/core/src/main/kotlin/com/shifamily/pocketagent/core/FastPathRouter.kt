@@ -297,6 +297,12 @@ object FastPathRouteBuilder {
         return if (serverKind == ServerKind.HUB) "#/hub/agents" else "#/agents"
     }
 
+    fun browserHash(browserId: String, hostId: String? = null): String {
+        val leaf = "browser/${encodeSegment(browserId)}"
+        val safeHost = sanitizeSegment(hostId) ?: return "#/$leaf"
+        return "#/h/${encodeSegment(safeHost)}/$leaf"
+    }
+
     fun classifyWebHandoffReason(hashRoute: String): WebViewHandoffReason {
         val normalized = DeepLinkRouter.normalizeHashRoute(hashRoute) ?: hashRoute
         val withoutHost = if (normalized.startsWith("#/h/")) {
@@ -312,7 +318,8 @@ object FastPathRouteBuilder {
                 withoutHost.startsWith("#/breakout/ink/") ||
                 withoutHost.startsWith("#/hub/notes") -> WebViewHandoffReason.NOTES
             withoutHost.startsWith("#/new") -> WebViewHandoffReason.COMPOSE
-            withoutHost.startsWith("#/s/") -> WebViewHandoffReason.FULL_WEB_VIEW
+            withoutHost.startsWith("#/s/") ||
+                withoutHost.startsWith("#/browser/") -> WebViewHandoffReason.FULL_WEB_VIEW
             else -> WebViewHandoffReason.ROUTE
         }
     }

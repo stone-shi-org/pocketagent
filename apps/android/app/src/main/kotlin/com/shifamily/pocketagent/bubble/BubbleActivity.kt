@@ -72,6 +72,7 @@ import com.shifamily.pocketagent.MainActivity
 import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AttentionApprovalItem
+import com.shifamily.pocketagent.core.AttentionBrowserHelpItem
 import com.shifamily.pocketagent.core.BubbleApprovalDecision
 import com.shifamily.pocketagent.core.BubbleApprovalGateResult
 import com.shifamily.pocketagent.core.BubbleKind
@@ -82,12 +83,15 @@ import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DesktopWindowInstanceState
 import com.shifamily.pocketagent.core.DesktopWindowRole
 import com.shifamily.pocketagent.core.HostColorTagResolver
+import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
+import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
+import com.shifamily.pocketagent.ui.browser.NativeBrowserScreen
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
@@ -193,6 +197,7 @@ class BubbleActivity : AppCompatActivity() {
         if (AppLockPolicy.shouldLockOnBackground(app.appLockManager.isEnabled)) {
             applyFlagSecure(true)
             applyWindowTaskTitle(this, WindowTitlePayload.DEFAULT)
+            app.nativeBrowserStore.setLocked(true)
         }
     }
 
@@ -260,6 +265,7 @@ private fun BubbleOverlayScreen(
     var activeTab by remember(initialKind) { mutableStateOf(initialKind) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var inFlightIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var activeBrowserRequest by remember { mutableStateOf<NativeBrowserOpenRequest?>(null) }
 
     val serverMismatch = remember(activeProfile, requestedServerId, requestedOrigin) {
         if (activeProfile == null) {
@@ -275,11 +281,17 @@ private fun BubbleOverlayScreen(
 
     // Close immediately when Floating Bubbles are disabled, signed out, or server changed/deleted.
     LaunchedEffect(bubbleState.effectiveSurfaceMode, serverMismatch, appLockState.isLocked) {
+        if (appLockState.isLocked) {
+            activeBrowserRequest = null
+            app.nativeBrowserStore.setLocked(true)
+        }
         if (!appLockState.isLocked &&
             (bubbleState.effectiveSurfaceMode == BubbleSurfaceMode.DISABLED ||
                 bubbleState.effectiveSurfaceMode == BubbleSurfaceMode.SIGNED_OUT ||
                 serverMismatch)
         ) {
+            activeBrowserRequest = null
+            app.nativeBrowserStore.disconnectAndWipe()
             onCloseSelf()
         }
     }
@@ -325,6 +337,51 @@ private fun BubbleOverlayScreen(
                 BubbleNeutralDismissCard(
                     message = "Floating bubble closed for security.",
                     onClose = onCloseSelf,
+                )
+            }
+
+            activeBrowserRequest != null &&
+                AppLockPolicy.allowsNativeBrowserPresentation(isLocked = appLockState.isLocked) -> {
+                val browserReq = activeBrowserRequest!!
+                NativeBrowserScreen(
+                    browserStore = app.nativeBrowserStore,
+                    profile = activeProfile,
+                    request = browserReq,
+                    isLocked = appLockState.isLocked,
+                    isAppLockEnabled = app.appLockManager.isEnabled,
+                    applySystemBarPadding = false,
+                    onOpenFullWebView = { hashRoute ->
+                        activeBrowserRequest = null
+                        app.nativeBrowserStore.disconnectAndWipe()
+                        onOpenInMainApp(activeProfile, hashRoute, false)
+                    },
+                    onHelpResolved = { helpId, outcome ->
+                        app.nativeChatStore.markBrowserHelpResolvedLocally(helpId, outcome)
+                        app.attentionInboxStore.removeBrowserHelpLocally(helpId, browserReq.browserId)
+                        statusMessage = if (outcome == com.shifamily.pocketagent.core.NativeBrowserHelpOutcome.DONE) {
+                            "Browser handed back to agent."
+                        } else {
+                            "Browser handoff cancelled."
+                        }
+                        coroutineScope.launch {
+                            app.attentionInboxStore.refresh(
+                                profile = activeProfile,
+                                activeHostId = app.lastRouteStore.snapshot(activeProfile.id).lastHostId,
+                            )
+                        }
+                    },
+                    onHaptic = { style ->
+                        app.hapticsManager.trigger(
+                            style = style,
+                            isLocked = app.appLockManager.isLocked,
+                            view = null,
+                        )
+                    },
+                    onDismiss = {
+                        activeBrowserRequest = null
+                        app.nativeBrowserStore.disconnectAndWipe()
+                    },
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
 
@@ -467,7 +524,7 @@ private fun BubbleOverlayScreen(
                             selected = activeTab == BubbleKind.APPROVAL,
                             onClick = { activeTab = BubbleKind.APPROVAL },
                             label = {
-                                val count = mergedApprovals.size
+                                val count = mergedApprovals.size + inboxState.browserHelps.size
                                 Text(if (count > 0) "Approvals ($count)" else "Approvals")
                             },
                             leadingIcon = {
@@ -513,8 +570,19 @@ private fun BubbleOverlayScreen(
                             BubbleApprovalList(
                                 profile = activeProfile,
                                 approvals = mergedApprovals,
+                                browserHelps = inboxState.browserHelps,
                                 isLoading = inboxState.isLoading,
                                 inFlightIds = inFlightIds,
+                                onOpenBrowser = { req ->
+                                    if (!app.appLockManager.isLocked &&
+                                        AppLockPolicy.allowsNativeBrowserPresentation(isLocked = false)
+                                    ) {
+                                        activeBrowserRequest = req
+                                    }
+                                },
+                                onOpenBrowserInMainApp = { route ->
+                                    onOpenInMainApp(activeProfile, route, false)
+                                },
                                 onExplicitDecision = { item, decision ->
                                     if (decision == BubbleApprovalDecision.OPEN_IN_APP) {
                                         onOpenInMainApp(activeProfile, item.route, true)
@@ -673,11 +741,14 @@ private fun BubbleNeutralDismissCard(
 private fun BubbleApprovalList(
     profile: ServerProfile,
     approvals: List<AttentionApprovalItem>,
+    browserHelps: List<AttentionBrowserHelpItem>,
     isLoading: Boolean,
     inFlightIds: Set<String>,
+    onOpenBrowser: (NativeBrowserOpenRequest) -> Unit,
+    onOpenBrowserInMainApp: (String) -> Unit,
     onExplicitDecision: (AttentionApprovalItem, BubbleApprovalDecision) -> Unit,
 ) {
-    if (isLoading && approvals.isEmpty()) {
+    if (isLoading && approvals.isEmpty() && browserHelps.isEmpty()) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
@@ -687,7 +758,7 @@ private fun BubbleApprovalList(
         return
     }
 
-    if (approvals.isEmpty()) {
+    if (approvals.isEmpty() && browserHelps.isEmpty()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -720,6 +791,22 @@ private fun BubbleApprovalList(
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        items(browserHelps, key = { "browserHelp.${it.id}" }) { help ->
+            NativeBrowserHelpInlineCard(
+                title = help.chatTitle,
+                reason = help.reason,
+                subtitle = help.hostLabel,
+                hostBadge = HostColorTagResolver.resolveBadge(
+                    profile = profile,
+                    hostId = help.hostId,
+                    hostLabel = help.hostLabel,
+                ),
+                pendingCount = help.safePendingCount,
+                onOpenBrowser = { onOpenBrowser(help.openRequest) },
+                onOpenFullWeb = { onOpenBrowserInMainApp(help.route) },
+                testTagPrefix = "bubble.browserHelp.${help.id}",
+            )
+        }
         items(approvals, key = { it.id }) { item ->
             val key = item.approvalId ?: item.id
             val busy = key in inFlightIds

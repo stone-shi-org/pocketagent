@@ -11,6 +11,7 @@ import java.time.format.DateTimeFormatter
 /** Strictly memory-only immutable UI snapshot emitted by [AttentionInboxStore]. */
 data class AttentionInboxUiState(
     val approvals: List<AttentionApprovalItem> = emptyList(),
+    val browserHelps: List<AttentionBrowserHelpItem> = emptyList(),
     val ciFailures: List<AttentionCIFailureItem> = emptyList(),
     val dueReviews: List<AttentionDueReviewItem> = emptyList(),
     val digest: AttentionDigestDocument? = null,
@@ -27,11 +28,12 @@ data class AttentionInboxUiState(
         get() = if (isLocked) {
             0
         } else {
-            approvals.size + ciFailures.size + dueReviews.size + (digest?.uncheckedCount ?: 0)
+            approvals.size + browserHelps.size + ciFailures.size + dueReviews.size + (digest?.uncheckedCount ?: 0)
         }
 
     val isEmpty: Boolean
         get() = approvals.isEmpty() &&
+            browserHelps.isEmpty() &&
             ciFailures.isEmpty() &&
             dueReviews.isEmpty() &&
             (digest?.items?.isEmpty() != false)
@@ -122,6 +124,21 @@ class AttentionInboxStore(
         clearAll()
     }
 
+    /** Optimistically removes a `browser_help_request` card after handoff completes in `NativeBrowserScreen`. */
+    fun removeBrowserHelpLocally(helpId: String, browserId: String? = null) {
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked) return
+            val filtered = cur.browserHelps.filterNot { item ->
+                item.helpId == helpId || (item.helpId == null && browserId != null && item.browserId == browserId && item.safePendingCount <= 1)
+            }
+            if (filtered.size != cur.browserHelps.size) {
+                mutationVersion += 1L
+                _state.value = cur.copy(browserHelps = filtered)
+            }
+        }
+    }
+
     // ---- Refresh (Pull-to-Refresh & Initial Open) ----
 
     suspend fun refresh(
@@ -185,6 +202,7 @@ class AttentionInboxStore(
                     }
                     _state.value = cur.copy(
                         approvals = snapshot.approvals,
+                        browserHelps = snapshot.browserHelps,
                         ciFailures = snapshot.ciFailures,
                         dueReviews = snapshot.dueReviews,
                         digest = snapshot.digest,

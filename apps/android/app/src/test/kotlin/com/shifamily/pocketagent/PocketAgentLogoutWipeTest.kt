@@ -16,6 +16,9 @@ import com.shifamily.pocketagent.core.MissionControlCardKind
 import com.shifamily.pocketagent.core.MissionControlSnapshot
 import com.shifamily.pocketagent.core.NativeAnnotationsClient
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
+import com.shifamily.pocketagent.core.NativeBrowserClient
+import com.shifamily.pocketagent.core.NativeBrowserStore
+import com.shifamily.pocketagent.core.NativeBrowserWebSocketFactory
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
@@ -148,6 +151,10 @@ class PocketAgentLogoutWipeTest {
 
     private val noopTerminalWs = NativeTerminalWebSocketFactory { _, _, _, _, _, _, _, _, _, _, _ ->
         error("Unexpected terminal WebSocket call")
+    }
+
+    private val noopBrowserWs = NativeBrowserWebSocketFactory { _, _, _, _, _ ->
+        error("Unexpected browser WebSocket call")
     }
 
     private val fakeNotesService = object : NativeNotesService {
@@ -464,6 +471,20 @@ class PocketAgentLogoutWipeTest {
             ),
         )
 
+        val browserStore = NativeBrowserStore(
+            service = NativeBrowserClient(
+                transport = noopHeadless,
+                webSocketFactory = noopBrowserWs,
+                cookieHeaderProvider = noCookies,
+            ),
+            initialLocked = false,
+        )
+        browserStore.applyZoomAndPan(
+            scale = 2.5,
+            pan = com.shifamily.pocketagent.core.NativeBrowserPoint(40.0, 20.0),
+            viewportSize = com.shifamily.pocketagent.core.NativeBrowserSize(400.0, 800.0),
+        )
+
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -497,6 +518,7 @@ class PocketAgentLogoutWipeTest {
                 ),
                 initialLocked = false,
             ),
+            nativeBrowserStore = browserStore,
             nativeNotesStore = notesStore,
             nativeStudyDeckStore = studyStore,
             nativeNoteEditorStore = noteEditorStore,
@@ -579,5 +601,10 @@ class PocketAgentLogoutWipeTest {
         assertNull(worktreeStore.currentState.entryPendingDeleteConfirmation)
         assertNull(worktreeStore.currentState.pendingRemoteBranchOffer)
         assertTrue(worktreeStore.currentState.repositories.isEmpty())
+
+        assertTrue(browserStore.currentState.requiresWebLogin)
+        assertFalse(browserStore.currentState.hasFrame)
+        assertFalse(browserStore.hasActiveFrameBuffer)
+        assertEquals(1.0, browserStore.currentState.zoomScale, 0.0001)
     }
 }

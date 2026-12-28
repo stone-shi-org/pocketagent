@@ -23,6 +23,8 @@ import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.NativeAnnotationsClient
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
+import com.shifamily.pocketagent.core.NativeBrowserClient
+import com.shifamily.pocketagent.core.NativeBrowserStore
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
@@ -214,6 +216,9 @@ class PocketAgentApplication : Application() {
     lateinit var nativeTerminalStore: NativeTerminalStore
         private set
 
+    lateinit var nativeBrowserStore: NativeBrowserStore
+        private set
+
     lateinit var nativeNotesStore: NativeNotesBrowserStore
         private set
 
@@ -336,6 +341,9 @@ class PocketAgentApplication : Application() {
                 keepAwakeManager.setNetworkConnected(isOnline)
                 if (::nativeTerminalStore.isInitialized) {
                     nativeTerminalStore.recordNetworkReachability(isOnline)
+                }
+                if (::nativeBrowserStore.isInitialized && isOnline && !appLockManager.isLocked) {
+                    nativeBrowserStore.handleNetworkPathRecovered()
                 }
                 if (::workspaceInspectorRegistry.isInitialized) {
                     workspaceInspectorRegistry.recordNetworkReachability(isOnline)
@@ -532,6 +540,17 @@ class PocketAgentApplication : Application() {
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
             store.networkOnlineProvider = { connectivityObserver.uiState.value.isOnline }
+        }
+        nativeBrowserStore = NativeBrowserStore(
+            service = NativeBrowserClient(
+                transport = fastPathTransport,
+                webSocketFactory = FastPathNetworkFactory.createBrowserWebSocketFactory(),
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
         val notesHttpTransport = OkHttpSameOriginTransport()
         nativeNotesStore = NativeNotesBrowserStore(
@@ -773,6 +792,7 @@ class PocketAgentApplication : Application() {
                     nativeHomeStore.setLocked(state.isLocked)
                     nativeChatStore.setLocked(state.isLocked)
                     nativeTerminalStore.setLocked(state.isLocked)
+                    nativeBrowserStore.setLocked(state.isLocked)
                     nativeNotesStore.setLocked(state.isLocked)
                     nativeStudyDeckStore.setLocked(state.isLocked)
                     nativeFileBrowserStore.setLocked(state.isLocked)
@@ -815,6 +835,7 @@ class PocketAgentApplication : Application() {
             nativeHomeStore = nativeHomeStore,
             nativeChatStore = nativeChatStore,
             nativeTerminalStore = nativeTerminalStore,
+            nativeBrowserStore = nativeBrowserStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
@@ -869,6 +890,7 @@ class PocketAgentApplication : Application() {
                         nativeHomeStore.handleServerSwitched()
                         nativeChatStore.handleServerSwitched()
                         nativeTerminalStore.handleServerSwitched()
+                        nativeBrowserStore.handleServerSwitched()
                         nativeNotesStore.handleServerSwitched()
                         nativeStudyDeckStore.handleServerSwitched()
                         nativeNoteEditorStore.handleServerSwitched()
@@ -894,6 +916,7 @@ class PocketAgentApplication : Application() {
                         nativeHomeStore.handleServerDeleted()
                         nativeChatStore.handleServerDeleted()
                         nativeTerminalStore.handleServerDeleted()
+                        nativeBrowserStore.handleServerDeleted()
                         nativeNotesStore.handleServerDeleted()
                         nativeStudyDeckStore.handleServerDeleted()
                         nativeNoteEditorStore.handleServerDeleted()
@@ -957,6 +980,7 @@ class PocketAgentApplication : Application() {
             nativeHomeStore = nativeHomeStore,
             nativeChatStore = nativeChatStore,
             nativeTerminalStore = nativeTerminalStore,
+            nativeBrowserStore = nativeBrowserStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
@@ -993,6 +1017,7 @@ class PocketAgentApplication : Application() {
             nativeHomeStore: NativeHomeStore,
             nativeChatStore: NativeChatStore,
             nativeTerminalStore: NativeTerminalStore,
+            nativeBrowserStore: NativeBrowserStore,
             nativeNotesStore: NativeNotesBrowserStore,
             nativeStudyDeckStore: NativeStudyDeckStore,
             nativeNoteEditorStore: NativeNoteEditorStore,
@@ -1017,6 +1042,7 @@ class PocketAgentApplication : Application() {
             nativeHomeStore.setAuthenticated(false)
             nativeChatStore.setAuthenticated(false)
             nativeTerminalStore.setAuthenticated(false)
+            nativeBrowserStore.setAuthenticated(false)
             nativeNotesStore.setAuthenticated(false)
             nativeStudyDeckStore.setAuthenticated(false)
             nativeNoteEditorStore.setAuthenticated(false)
@@ -1058,6 +1084,7 @@ class PocketAgentApplication : Application() {
             nativeHomeStore: NativeHomeStore? = null,
             nativeChatStore: NativeChatStore? = null,
             nativeTerminalStore: NativeTerminalStore? = null,
+            nativeBrowserStore: NativeBrowserStore? = null,
             nativeNotesStore: NativeNotesBrowserStore? = null,
             nativeStudyDeckStore: NativeStudyDeckStore? = null,
             nativeNoteEditorStore: NativeNoteEditorStore? = null,
@@ -1084,6 +1111,7 @@ class PocketAgentApplication : Application() {
                     nativeHomeStore?.setLocked(true)
                     nativeChatStore?.setLocked(true)
                     nativeTerminalStore?.setLocked(true)
+                    nativeBrowserStore?.setLocked(true)
                     nativeNotesStore?.setLocked(true)
                     nativeStudyDeckStore?.setLocked(true)
                     nativeNoteEditorStore?.setLocked(true)
@@ -1107,6 +1135,7 @@ class PocketAgentApplication : Application() {
                     nativeHomeStore?.setLocked(false)
                     nativeChatStore?.setLocked(false)
                     nativeTerminalStore?.setLocked(false)
+                    nativeBrowserStore?.setLocked(false)
                     nativeNotesStore?.setLocked(false)
                     nativeStudyDeckStore?.setLocked(false)
                     nativeNoteEditorStore?.setLocked(false)

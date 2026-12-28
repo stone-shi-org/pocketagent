@@ -106,12 +106,14 @@ import com.shifamily.pocketagent.core.MissionControlBuckets
 import com.shifamily.pocketagent.core.MissionControlCard
 import com.shifamily.pocketagent.core.MissionControlCardKind
 import com.shifamily.pocketagent.core.MissionControlColumn
+import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.WebViewHandoffReason
+import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.composeColor
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -146,6 +148,7 @@ fun NativeMissionControlScreen(
     onOpenWebRoute: (String, WebViewHandoffReason) -> Unit,
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
     onOpenNewSession: (NativeSessionLaunchKind, String?) -> Unit,
+    onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -625,6 +628,14 @@ fun NativeMissionControlScreen(
                                 onHaptic(NativeHapticStyle.LIGHT)
                                 onOpenDiffViewer(req)
                             },
+                            onOpenBrowser = { req ->
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                if (onOpenBrowser != null) {
+                                    onOpenBrowser(req)
+                                } else {
+                                    onOpenWebRoute(req.fullWebHashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
+                                }
+                            },
                             onRequestStop = { card ->
                                 onHaptic(NativeHapticStyle.LIGHT)
                                 cardPendingStop = card
@@ -766,6 +777,14 @@ fun NativeMissionControlScreen(
                             onHaptic(NativeHapticStyle.LIGHT)
                             onOpenDiffViewer(req)
                         },
+                        onOpenBrowser = { req ->
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            if (onOpenBrowser != null) {
+                                onOpenBrowser(req)
+                            } else {
+                                onOpenWebRoute(req.fullWebHashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
+                            }
+                        },
                         onRequestStop = { card ->
                             onHaptic(NativeHapticStyle.LIGHT)
                             cardPendingStop = card
@@ -858,6 +877,7 @@ private fun ColumnBody(
     onRefresh: () -> Unit,
     onOpenCard: (MissionControlCard) -> Unit,
     onOpenDiff: (DiffViewerOpenRequest) -> Unit,
+    onOpenBrowser: (NativeBrowserOpenRequest) -> Unit,
     onRequestStop: (MissionControlCard) -> Unit,
     onResolveApproval: (MissionControlCard, String, Boolean, Boolean) -> Unit,
     onOpenFullView: (String) -> Unit,
@@ -1002,6 +1022,7 @@ private fun ColumnBody(
                             onToggleExpandApproval = onToggleExpandApproval,
                             onOpen = { onOpenCard(card) },
                             onOpenDiff = { card.diffViewerRequest?.let(onOpenDiff) },
+                            onOpenBrowser = { card.browserOpenRequest?.let(onOpenBrowser) },
                             onRequestStop = { onRequestStop(card) },
                             onResolveApproval = { approvalId, allow, isExpanded ->
                                 onResolveApproval(card, approvalId, allow, isExpanded)
@@ -1026,6 +1047,7 @@ private fun MissionCardView(
     onToggleExpandApproval: (String) -> Unit,
     onOpen: () -> Unit,
     onOpenDiff: () -> Unit,
+    onOpenBrowser: () -> Unit,
     onRequestStop: () -> Unit,
     onResolveApproval: (String, Boolean, Boolean) -> Unit,
     onOpenFullView: (String) -> Unit,
@@ -1182,17 +1204,29 @@ private fun MissionCardView(
                 }
             }
 
-            // Needs You: inline approval preview & explicit Allow / Deny controls
+            // Needs You: inline browser help or approval preview & explicit Allow / Deny controls
             if (isNeedsYou) {
-                ApprovalControlsSection(
-                    card = card,
-                    isBusyAction = isBusyAction,
-                    isLocked = isLocked,
-                    expandedApprovalKeys = expandedApprovalKeys,
-                    onToggleExpandApproval = onToggleExpandApproval,
-                    onResolveApproval = onResolveApproval,
-                    onOpenFullView = onOpenFullView,
-                )
+                val browserReq = card.browserOpenRequest
+                if (card.isBrowserHelpPending && browserReq != null) {
+                    NativeBrowserHelpInlineCard(
+                        title = "Browser help needed",
+                        reason = card.pendingBrowserHelpReason
+                            ?: "This agent is waiting for you in the shared browser.",
+                        onOpenBrowser = onOpenBrowser,
+                        onOpenFullWeb = { onOpenFullView(browserReq.fullWebHashRoute) },
+                        testTagPrefix = "missionControl.browserHelp.${card.itemId}",
+                    )
+                } else {
+                    ApprovalControlsSection(
+                        card = card,
+                        isBusyAction = isBusyAction,
+                        isLocked = isLocked,
+                        expandedApprovalKeys = expandedApprovalKeys,
+                        onToggleExpandApproval = onToggleExpandApproval,
+                        onResolveApproval = onResolveApproval,
+                        onOpenFullView = onOpenFullView,
+                    )
+                }
             }
 
             // Footer action row: Open / PTY, Diff / Files, Stop

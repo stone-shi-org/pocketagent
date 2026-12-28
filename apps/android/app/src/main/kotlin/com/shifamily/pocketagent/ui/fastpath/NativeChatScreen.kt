@@ -129,6 +129,7 @@ import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatApprovalChoice
+import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
 import com.shifamily.pocketagent.core.NativeChatApprovalRequest
 import com.shifamily.pocketagent.core.NativeChatComposerAttachment
 import com.shifamily.pocketagent.core.NativeChatEntryRole
@@ -149,6 +150,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.SharePayloadExtractor
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -185,6 +187,7 @@ fun NativeChatScreen(
     onOpenFullWebView: (hashRoute: String) -> Unit,
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
     onOpenFileBrowser: ((FileBrowserOpenRequest) -> Unit)? = null,
+    onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcr: () -> Unit,
     onShareRouteQr: (() -> Unit)? = null,
@@ -495,7 +498,7 @@ fun NativeChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val dotColor = when {
-                            uiState.pendingApprovals.isNotEmpty() -> PocketColors.Warn
+                            uiState.pendingApprovals.isNotEmpty() || uiState.pendingBrowserHelps.isNotEmpty() -> PocketColors.Warn
                             uiState.isReconnecting -> PocketColors.Warn
                             uiState.isConnectedStream -> PocketColors.Ok
                             !uiState.sessionIsLive -> PocketColors.TextDim
@@ -507,6 +510,7 @@ fun NativeChatScreen(
                                 .background(dotColor, CircleShape),
                         )
                         val statusSuffix = when {
+                            uiState.pendingBrowserHelps.isNotEmpty() -> " · Browser help needed"
                             uiState.pendingApprovals.isNotEmpty() -> " · Approval needed"
                             uiState.isReconnecting -> " · Reconnecting…"
                             uiState.isStreaming -> " · Streaming…"
@@ -746,6 +750,38 @@ fun NativeChatScreen(
                             is NativeChatTimelineItem.Thinking -> CollapsibleThinkingPill(item = item)
 
                             is NativeChatTimelineItem.ToolCall -> CollapsibleToolCallPill(tool = item.tool)
+
+                            is NativeChatTimelineItem.BrowserHelp -> {
+                                val helpReq = item.request
+                                val openReq = NativeBrowserOpenRequest(
+                                    browserId = helpReq.browserId,
+                                    hostId = target.hostId,
+                                    label = target.displayTitle,
+                                    initialHelpId = helpReq.id,
+                                    initialHelpReason = helpReq.reason,
+                                    initialChatId = (target as? FastPathTargetSelection.PlannerChat)?.chatId,
+                                    initialChatTitle = target.displayTitle,
+                                )
+                                NativeBrowserHelpInlineCard(
+                                    title = "Browser help needed",
+                                    reason = helpReq.reason,
+                                    hostBadge = colorBadge,
+                                    resolvedOutcome = helpReq.resolvedOutcome,
+                                    onOpenBrowser = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        if (onOpenBrowser != null) {
+                                            onOpenBrowser(openReq)
+                                        } else {
+                                            onOpenFullWebView(openReq.fullWebHashRoute)
+                                        }
+                                    },
+                                    onOpenFullWeb = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        onOpenFullWebView(openReq.fullWebHashRoute)
+                                    },
+                                    testTagPrefix = "nativeChat.browserHelp.${helpReq.id}",
+                                )
+                            }
 
                             is NativeChatTimelineItem.Notice -> NoticePillRow(item = item)
 

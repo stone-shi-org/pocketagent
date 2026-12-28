@@ -15,6 +15,7 @@ data class NativeHomeUiState(
     val plannerChats: List<FleetPlannerChatItem> = emptyList(),
     val projects: List<FleetProjectItem> = emptyList(),
     val vaults: List<FleetVaultItem> = emptyList(),
+    val browsers: List<NativeBrowserTreeEntry> = emptyList(),
     val searchQuery: String = "",
     val isLoading: Boolean = false,
     val hasLoadedOnce: Boolean = false,
@@ -109,6 +110,18 @@ data class NativeHomeUiState(
             return vaults.filter { it.name.lowercase().contains(q) }
         }
 
+    val filteredBrowsers: List<NativeBrowserTreeEntry>
+        get() {
+            if (isLocked) return emptyList()
+            val q = normalizedQuery
+            if (q.isEmpty()) return browsers
+            return browsers.filter { b ->
+                b.label.lowercase().contains(q) ||
+                    b.id.lowercase().contains(q) ||
+                    (b.hostLabel?.lowercase()?.contains(q) == true)
+            }
+        }
+
     val isEffectivelyEmpty: Boolean
         get() = filteredPendingApprovals.isEmpty() &&
             filteredHosts.isEmpty() &&
@@ -116,7 +129,8 @@ data class NativeHomeUiState(
             filteredShells.isEmpty() &&
             filteredPlannerChats.isEmpty() &&
             filteredProjects.isEmpty() &&
-            filteredVaults.isEmpty()
+            filteredVaults.isEmpty() &&
+            filteredBrowsers.isEmpty()
 
     val selectedHostLabel: String?
         get() = selectedHostId?.let { id ->
@@ -256,6 +270,7 @@ class NativeHomeStore(
                         plannerChats = snapshot.plannerChats,
                         projects = snapshot.projects,
                         vaults = snapshot.vaults,
+                        browsers = snapshot.browsers,
                         partialWarnings = snapshot.partialWarnings,
                         isLoading = false,
                         hasLoadedOnce = true,

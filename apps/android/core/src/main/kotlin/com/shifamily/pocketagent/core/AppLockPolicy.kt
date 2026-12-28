@@ -1112,4 +1112,31 @@ object AppLockPolicy {
      * refused while App Lock is active (`PA-413`).
      */
     fun allowsWorktreeMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native 60 fps Shared Browser Live Viewer (`PA-412`, mirroring iOS PA-400) must stay
+     * hidden and immediately zero/wipe its strictly in-memory frame buffer while App Lock is active.
+     */
+    fun allowsNativeBrowserPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Shared Browser REST & WebSocket network activity (list, start/stop, screencast WS,
+     * reconnect) is strictly refused while App Lock is active (`PA-412`).
+     */
+    fun allowsNativeBrowserNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Explicit manual user input forwarding (taps, drags, scrolling, typing, navigation)
+     * to the shared browser is strictly refused while App Lock is active (`PA-412`).
+     */
+    fun allowsNativeBrowserInput(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.BRIDGE_ACTION, isLocked = isLocked)
+
+    /**
+     * Resolving a `browser_help_request` ("Done — Hand Back to Agent" / Cancel) requires explicit
+     * human confirmation and is strictly refused while App Lock is active (`PA-412`).
+     */
+    fun allowsNativeBrowserHelpResolution(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.BRIDGE_ACTION, isLocked = isLocked)
 }
