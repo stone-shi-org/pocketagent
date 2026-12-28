@@ -1294,6 +1294,157 @@ class NativeNotesAndDocsBatch8DTest {
     }
 
     @Test
+    fun importTriageApplyBatchCancellationResetsIsMutatingAndAllowsSubsequentBatch() = runTest {
+        val firstBatchGate = CompletableDeferred<Unit>()
+        var batchCalls = 0
+        val item1 = NativeVaultImportItem("i1", "v1", "rss", title = "Clip 1", status = NativeVaultImportItemStatus.PENDING)
+        val item2 = NativeVaultImportItem("i2", "v1", "rss", title = "Clip 2", status = NativeVaultImportItemStatus.PENDING)
+        val service = object : NativeImportTriageService {
+            override suspend fun listImports(
+                profile: ServerProfile, vaultId: String, status: NativeVaultImportStatusFilter, category: String?, searchQuery: String?, hostId: String?,
+            ) = NativeVaultImportsList(
+                vaultId = vaultId, total = 2, limit = 100, offset = 0, hasMore = false,
+                items = listOf(item1, item2),
+                byStatus = NativeVaultImportStatusCounts(pending = 2),
+            )
+            override suspend fun syncSource(
+                profile: ServerProfile, vaultId: String, sourceId: String, mode: NativeVaultImportSyncMode, hostId: String?,
+            ) = NativeVaultImportSyncResult(true, sourceId, 0)
+            override suspend fun batchUpdate(
+                profile: ServerProfile, vaultId: String, patch: NativeImportBatchPatch, hostId: String?,
+            ): NativeVaultImportBatchResult {
+                batchCalls += 1
+                if (batchCalls == 1) {
+                    firstBatchGate.await()
+                }
+                return NativeVaultImportBatchResult(vaultId, patch.ids.size, patch.ids)
+            }
+            override suspend fun classifyPending(
+                profile: ServerProfile, vaultId: String, ids: List<String>?, hostId: String?,
+            ) = NativeVaultImportClassifyResult(null, 0, 0)
+            override suspend fun startMaterialize(
+                profile: ServerProfile, vaultId: String, itemIds: List<String>?, hostId: String?,
+            ) = NativeVaultImportJobProgress("j1", vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+            override suspend fun getJobProgress(
+                profile: ServerProfile, vaultId: String, jobId: String, hostId: String?,
+            ) = NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+        }
+
+        val store = NativeImportTriageStore(service = service)
+        store.load(profile, "v1", "Vault", null)
+        assertFalse(store.currentState.isMutating)
+
+        // Start a button-tap mutation and cancel it mid-flight (e.g. user presses Back).
+        val buttonJob = async { store.acceptItem(item1, profile = profile) }
+        runCurrent()
+        assertTrue(store.currentState.isMutating)
+
+        buttonJob.cancel()
+        runCurrent()
+        assertFalse("Cancellation of applyBatch must reset isMutating", store.currentState.isMutating)
+
+        // A subsequent applyBatch must NOT be blocked and must succeed cleanly.
+        val second = store.acceptItem(item1, profile = profile)
+        assertNotNull(second)
+        assertEquals(1, second!!.updatedCount)
+        assertFalse(store.currentState.isMutating)
+        assertFalse(store.currentState.deckItems.any { it.id == "i1" })
+        assertEquals(1, store.currentState.statusCounts.approved)
+    }
+
+    @Test
+    fun importTriageDeckSwipeUsesStoreScopeAndRevertsOnFailureOrServerRefusal() = runTest {
+        val firstPatchGate = CompletableDeferred<Unit>()
+        var mode = "slowSuccess"
+        val item1 = NativeVaultImportItem("i1", "v1", "rss", title = "Clip 1", status = NativeVaultImportItemStatus.PENDING)
+        val item2 = NativeVaultImportItem("i2", "v1", "rss", title = "Clip 2", status = NativeVaultImportItemStatus.PENDING)
+        val service = object : NativeImportTriageService {
+            override suspend fun listImports(
+                profile: ServerProfile, vaultId: String, status: NativeVaultImportStatusFilter, category: String?, searchQuery: String?, hostId: String?,
+            ) = NativeVaultImportsList(
+                vaultId = vaultId, total = 2, limit = 100, offset = 0, hasMore = false,
+                items = listOf(item1, item2),
+                byStatus = NativeVaultImportStatusCounts(pending = 2),
+            )
+            override suspend fun syncSource(
+                profile: ServerProfile, vaultId: String, sourceId: String, mode: NativeVaultImportSyncMode, hostId: String?,
+            ) = NativeVaultImportSyncResult(true, sourceId, 0)
+            override suspend fun batchUpdate(
+                profile: ServerProfile, vaultId: String, patch: NativeImportBatchPatch, hostId: String?,
+            ): NativeVaultImportBatchResult = when (mode) {
+                "slowSuccess" -> {
+                    firstPatchGate.await()
+                    NativeVaultImportBatchResult(vaultId, patch.ids.size, patch.ids)
+                }
+                "serverRefusal" -> NativeVaultImportBatchResult(
+                    vaultId = vaultId,
+                    updatedCount = 0,
+                    updated = emptyList(),
+                    refused = listOf(
+                        NativeVaultImportRefusal(
+                            id = patch.ids.first(),
+                            reason = NativeVaultImportRefusalReason.INVALID_TRANSITION,
+                            message = "Refused by server",
+                        ),
+                    ),
+                )
+                else -> throw NativeNotesError.Offline("Temporary drop")
+            }
+            override suspend fun classifyPending(
+                profile: ServerProfile, vaultId: String, ids: List<String>?, hostId: String?,
+            ) = NativeVaultImportClassifyResult(null, 0, 0)
+            override suspend fun startMaterialize(
+                profile: ServerProfile, vaultId: String, itemIds: List<String>?, hostId: String?,
+            ) = NativeVaultImportJobProgress("j1", vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+            override suspend fun getJobProgress(
+                profile: ServerProfile, vaultId: String, jobId: String, hostId: String?,
+            ) = NativeVaultImportJobProgress(jobId, vaultId, NativeVaultImportJobStatus.COMPLETED, 0)
+        }
+
+        val longLivedScope = CoroutineScope(coroutineContext + SupervisorJob())
+        val transientUiScope = CoroutineScope(coroutineContext + Job())
+        try {
+            val store = NativeImportTriageStore(service = service, scope = longLivedScope)
+            store.load(profile, "v1", "Vault", null)
+
+            // 1. Cancelling the UI scope mid-swipe must NOT cancel the store-scoped PATCH or leave isMutating stuck.
+            val uiSwipe = transientUiScope.async {
+                store.handleDeckSwipe(item1, NativeImportSwipeDirection.APPROVE, profile)
+            }
+            runCurrent()
+            assertTrue(store.currentState.isMutating)
+            transientUiScope.cancel()
+            runCurrent()
+            firstPatchGate.complete(Unit)
+            runCurrent()
+            assertFalse(store.currentState.isMutating)
+            assertFalse("Store-scoped swipe should have completed and removed item1", store.currentState.deckItems.any { it.id == "i1" })
+            assertTrue(uiSwipe.isCancelled)
+
+            // 2. Server refusal reverts the swipe and keeps item2 in the deck with isMutating reset.
+            mode = "serverRefusal"
+            assertEquals(
+                NativeImportSwipeOutcome.REVERT_TO_SETTLED,
+                store.handleDeckSwipe(item2, NativeImportSwipeDirection.APPROVE, profile),
+            )
+            assertFalse(store.currentState.isMutating)
+            assertTrue(store.currentState.deckItems.any { it.id == "i2" })
+            assertEquals("Refused by server", store.currentState.errorMessage)
+
+            // 3. Network failure reverts the swipe and keeps item2 in the deck with isMutating reset.
+            mode = "offline"
+            assertEquals(
+                NativeImportSwipeOutcome.REVERT_TO_SETTLED,
+                store.handleDeckSwipe(item2, NativeImportSwipeDirection.SKIP, profile),
+            )
+            assertFalse(store.currentState.isMutating)
+            assertTrue(store.currentState.deckItems.any { it.id == "i2" })
+        } finally {
+            longLivedScope.cancel()
+        }
+    }
+
+    @Test
     fun importTriageSearchAndVaultSwitchDropStaleResponses() = runTest {
         val slowSearchGate = CompletableDeferred<Unit>()
         val slowVaultAGate = CompletableDeferred<Unit>()

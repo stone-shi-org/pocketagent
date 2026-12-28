@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -1276,6 +1277,9 @@ class NativeImportTriageStore(
                     else -> jobPollJob?.isActive == true
                 },
                 isLoading = true,
+                isSyncing = if (sameVault) cur.isSyncing else false,
+                isClassifying = if (sameVault) cur.isClassifying else false,
+                isMutating = if (sameVault) cur.isMutating else false,
                 errorMessage = if (preserveErrorMessage) cur.errorMessage else null,
             )
             LoadParams(
@@ -1301,6 +1305,7 @@ class NativeImportTriageStore(
             )
         }
 
+        var loadFinished = false
         try {
             val list = service.listImports(
                 profile = resolvedProfile,
@@ -1316,6 +1321,7 @@ class NativeImportTriageStore(
                     stateGeneration != params.startGen ||
                     listRequestGeneration != params.listGen
                 ) {
+                    loadFinished = true
                     return
                 }
                 _state.value = cur.copy(
@@ -1326,10 +1332,12 @@ class NativeImportTriageStore(
                     cursors = list.cursors,
                     isLoading = false,
                 )
+                loadFinished = true
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: NativeNotesError) {
+            loadFinished = true
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
                     if (_state.value.isLocked ||
@@ -1354,6 +1362,7 @@ class NativeImportTriageStore(
                 }
             }
         } catch (err: Exception) {
+            loadFinished = true
             synchronized(lock) {
                 val cur = _state.value
                 if (!cur.isLocked &&
@@ -1364,6 +1373,19 @@ class NativeImportTriageStore(
                         isLoading = false,
                         errorMessage = err.message ?: "Could not load import queue.",
                     )
+                }
+            }
+        } finally {
+            if (!loadFinished) {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked &&
+                        stateGeneration == params.startGen &&
+                        listRequestGeneration == params.listGen &&
+                        cur.isLoading
+                    ) {
+                        _state.value = cur.copy(isLoading = false)
+                    }
                 }
             }
         }
@@ -1384,12 +1406,30 @@ class NativeImportTriageStore(
     }
 
     /**
-     * Executes a deck swipe gesture and reports whether the card actually left the active deck
+     * Executes a deck swipe gesture in the store's long-lived [scope] (when configured) so card
+     * gesture state changes or screen navigation cannot cancel the in-flight PATCH request.
+     *
+     * Reports whether the card actually left the active deck
      * ([NativeImportSwipeOutcome.DISMISSED_FROM_DECK]) or must snap back to settled
      * ([NativeImportSwipeOutcome.REVERT_TO_SETTLED] on failure, refusal, or when the item remains
      * visible under the active filter such as `ALL`).
      */
     suspend fun handleDeckSwipe(
+        item: NativeVaultImportItem,
+        direction: NativeImportSwipeDirection,
+        profile: ServerProfile?,
+    ): NativeImportSwipeOutcome {
+        val longLivedScope = scope
+        return if (longLivedScope != null) {
+            longLivedScope.async {
+                performDeckSwipe(item, direction, profile)
+            }.await()
+        } else {
+            performDeckSwipe(item, direction, profile)
+        }
+    }
+
+    private suspend fun performDeckSwipe(
         item: NativeVaultImportItem,
         direction: NativeImportSwipeDirection,
         profile: ServerProfile?,
@@ -1518,12 +1558,16 @@ class NativeImportTriageStore(
             )
         }
 
+        var batchFinished = false
         return try {
             val result = service.batchUpdate(ctx.profile, ctx.vaultId, ctx.patch, ctx.hostId)
             val combinedRefusals = ctx.localRefusals + result.refused
             synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != ctx.startGen) return null
+                if (cur.isLocked || stateGeneration != ctx.startGen) {
+                    batchFinished = true
+                    return null
+                }
                 val (updatedItems, updatedCounts) = applyLocalBatchSuccess(cur, result, ctx.patch)
                 val statusMsg = if (result.updatedCount > 0) {
                     successLabel ?: "Updated ${result.updatedCount} item(s)."
@@ -1539,6 +1583,7 @@ class NativeImportTriageStore(
                     statusMessage = statusMsg,
                     errorMessage = errMsg,
                 )
+                batchFinished = true
             }
             NativeVaultImportBatchResult(
                 vaultId = result.vaultId,
@@ -1549,6 +1594,7 @@ class NativeImportTriageStore(
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: NativeNotesError) {
+            batchFinished = true
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
                     if (_state.value.isLocked || stateGeneration != ctx.startGen) return null
@@ -1566,6 +1612,7 @@ class NativeImportTriageStore(
             }
             null
         } catch (err: Exception) {
+            batchFinished = true
             synchronized(lock) {
                 val cur = _state.value
                 if (!cur.isLocked && stateGeneration == ctx.startGen) {
@@ -1576,6 +1623,15 @@ class NativeImportTriageStore(
                 }
             }
             null
+        } finally {
+            if (!batchFinished) {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == ctx.startGen && cur.isMutating) {
+                        _state.value = cur.copy(isMutating = false)
+                    }
+                }
+            }
         }
     }
 
@@ -1593,11 +1649,15 @@ class NativeImportTriageStore(
             ActionCtx(p, v, cur.hostId, stateGeneration)
         }
 
+        var syncFinished = false
         try {
             val res = service.syncSource(resolvedProfile, vId, sourceId, mode, hId)
             val hadError = synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen) return
+                if (cur.isLocked || stateGeneration != startGen) {
+                    syncFinished = true
+                    return
+                }
                 val err = when {
                     res.authRequired -> "Source \"$sourceId\" requires authentication in Full Web View."
                     !res.error.isNullOrBlank() -> res.error
@@ -1609,12 +1669,14 @@ class NativeImportTriageStore(
                     null
                 }
                 _state.value = cur.copy(isSyncing = false, errorMessage = err, statusMessage = msg)
+                syncFinished = true
                 err != null
             }
             refresh(resolvedProfile, preserveErrorMessage = hadError)
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: NativeNotesError) {
+            syncFinished = true
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
                     if (_state.value.isLocked || stateGeneration != startGen) return
@@ -1631,10 +1693,20 @@ class NativeImportTriageStore(
                 }
             }
         } catch (err: Exception) {
+            syncFinished = true
             synchronized(lock) {
                 val cur = _state.value
                 if (!cur.isLocked && stateGeneration == startGen) {
                     _state.value = cur.copy(isSyncing = false, errorMessage = err.message ?: "Sync failed.")
+                }
+            }
+        } finally {
+            if (!syncFinished) {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen && cur.isSyncing) {
+                        _state.value = cur.copy(isSyncing = false)
+                    }
                 }
             }
         }
@@ -1650,23 +1722,29 @@ class NativeImportTriageStore(
             ActionCtx(p, v, cur.hostId, stateGeneration)
         }
 
+        var classifyFinished = false
         try {
             val res = service.classifyPending(resolvedProfile, vId, null, hId)
             val hadError = synchronized(lock) {
                 val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen) return
+                if (cur.isLocked || stateGeneration != startGen) {
+                    classifyFinished = true
+                    return
+                }
                 val firstErr = res.errors.firstOrNull()
                 _state.value = cur.copy(
                     isClassifying = false,
                     statusMessage = "Classified ${res.classifiedCount} of ${res.attemptedCount} pending item(s).",
                     errorMessage = firstErr,
                 )
+                classifyFinished = true
                 firstErr != null
             }
             refresh(resolvedProfile, preserveErrorMessage = hadError)
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: NativeNotesError) {
+            classifyFinished = true
             if (err == NativeNotesError.Unauthorized) {
                 val notify = synchronized(lock) {
                     if (_state.value.isLocked || stateGeneration != startGen) return
@@ -1683,10 +1761,20 @@ class NativeImportTriageStore(
                 }
             }
         } catch (err: Exception) {
+            classifyFinished = true
             synchronized(lock) {
                 val cur = _state.value
                 if (!cur.isLocked && stateGeneration == startGen) {
                     _state.value = cur.copy(isClassifying = false, errorMessage = err.message ?: "Classification failed.")
+                }
+            }
+        } finally {
+            if (!classifyFinished) {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen && cur.isClassifying) {
+                        _state.value = cur.copy(isClassifying = false)
+                    }
                 }
             }
         }
@@ -1971,7 +2059,12 @@ class NativeImportTriageStore(
         result: NativeVaultImportBatchResult,
         patch: NativeImportBatchPatch,
     ): Pair<List<NativeVaultImportItem>, NativeVaultImportStatusCounts> {
-        val updatedSet = (if (result.updated.isEmpty()) patch.ids else result.updated).toSet()
+        val refusedIds = result.refused.mapTo(HashSet()) { it.id }
+        val updatedSet = when {
+            result.updatedCount <= 0 -> emptySet()
+            result.updated.isNotEmpty() -> result.updated.filterNot { it in refusedIds }.toSet()
+            else -> patch.ids.filterNot { it in refusedIds }.toSet()
+        }
         val newStatus = when (patch.status) {
             NativeVaultImportBatchStatus.PENDING -> NativeVaultImportItemStatus.PENDING
             NativeVaultImportBatchStatus.APPROVED -> NativeVaultImportItemStatus.APPROVED

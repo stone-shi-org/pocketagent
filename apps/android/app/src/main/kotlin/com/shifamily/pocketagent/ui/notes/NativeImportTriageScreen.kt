@@ -454,34 +454,37 @@ fun NativeImportTriageScreen(
                                     val latestTop by rememberUpdatedState(top)
                                     val latestProfile by rememberUpdatedState(profile)
                                     val dismissState = rememberSwipeToDismissBoxState()
-                                    LaunchedEffect(top.id, dismissState.currentValue) {
-                                        val direction = when (dismissState.currentValue) {
-                                            SwipeToDismissBoxValue.StartToEnd -> NativeImportSwipeDirection.APPROVE
-                                            SwipeToDismissBoxValue.EndToStart -> NativeImportSwipeDirection.SKIP
-                                            SwipeToDismissBoxValue.Settled -> null
-                                        }
-                                        if (direction != null) {
-                                            onHaptic(
-                                                if (direction == NativeImportSwipeDirection.APPROVE) {
-                                                    NativeHapticStyle.SUCCESS
-                                                } else {
-                                                    NativeHapticStyle.WARNING
-                                                },
-                                            )
-                                            val outcome = store.handleDeckSwipe(
-                                                item = latestTop,
-                                                direction = direction,
-                                                profile = latestProfile,
-                                            )
-                                            if (outcome == NativeImportSwipeOutcome.REVERT_TO_SETTLED) {
-                                                dismissState.reset()
-                                            }
-                                        }
-                                    }
                                     SwipeToDismissBox(
                                         state = dismissState,
-                                        enableDismissFromStartToEnd = !uiState.isMutating,
-                                        enableDismissFromEndToStart = !uiState.isMutating,
+                                        enableDismissFromStartToEnd = true,
+                                        enableDismissFromEndToStart = true,
+                                        gesturesEnabled = !uiState.isMutating,
+                                        onDismiss = { dismissedValue ->
+                                            val direction = when (dismissedValue) {
+                                                SwipeToDismissBoxValue.StartToEnd -> NativeImportSwipeDirection.APPROVE
+                                                SwipeToDismissBoxValue.EndToStart -> NativeImportSwipeDirection.SKIP
+                                                SwipeToDismissBoxValue.Settled -> null
+                                            }
+                                            if (direction != null) {
+                                                onHaptic(
+                                                    if (direction == NativeImportSwipeDirection.APPROVE) {
+                                                        NativeHapticStyle.SUCCESS
+                                                    } else {
+                                                        NativeHapticStyle.WARNING
+                                                    },
+                                                )
+                                                scope.launch {
+                                                    val outcome = store.handleDeckSwipe(
+                                                        item = latestTop,
+                                                        direction = direction,
+                                                        profile = latestProfile,
+                                                    )
+                                                    if (outcome == NativeImportSwipeOutcome.REVERT_TO_SETTLED) {
+                                                        dismissState.reset()
+                                                    }
+                                                }
+                                            }
+                                        },
                                         backgroundContent = {
                                             val isApprove = dismissState.targetValue == SwipeToDismissBoxValue.StartToEnd
                                             val isSkip = dismissState.targetValue == SwipeToDismissBoxValue.EndToStart
