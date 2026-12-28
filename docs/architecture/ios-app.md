@@ -611,14 +611,46 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       chats; enforces `skipPermissions == false` by default with explicit disclosure banner (resetting on agent, host,
       or mode switch, and clearing host-scoped options on `switchHost` failure); queues optional initial prompts
       strictly in memory via `NativeChatStore.queueInitialPromptForLaunch` when Fast-Path is enabled; and routes into
-      `MacNativeChatView` or `WKWebView` via `MacFastPathPolicy.resolveNewSessionDestination` (with PTY sessions
-      routing to WebView until M2's native terminal lands).
+      `MacNativeChatView`, `MacNativeTerminalView`, or `WKWebView` via `MacFastPathPolicy.resolveNewSessionDestination`
+      (honoring `FastPathRouter.shouldUseNativeTerminal`).
     - `MacUsageView` (`MacApp/FastPath/`): concentric SwiftUI quota rings (`MacUsageRingGauge`) embedded in
       `MacNativeHomeView`'s sidebar header plus an expandable detail `.popover` (`MacUsageDetailPopover`) showing
       per-host/per-provider windows, live reset countdowns (display-only 30 s `TimelineView`), and spend/token
       breakdown (ignoring unknown providers cleanly via `NativeUsageParser`).
     - All stores, popovers, sheets, and pending shell presentations (`MacPendingShellPresentation`) remain strictly
       memory-only and wipe/dismiss immediately on App Lock, logout, server switch, origin edit, or server deletion.
+  - **M1D True Native 120 Hz PTY Terminal Renderer & Macro Strip (PA-420):** Mirrors iOS Batch 7B (PA-394) and Batch 6B
+    macro strip (PA-362) with zero new backend endpoints, zero paid entitlements (`CoreText.framework` and
+    `QuartzCore.framework` linked in `apps/ios/project.yml` under `PocketAgentMac`), and `apps/ios/MacApp/Terminal/`:
+    - `MacTerminalInput.swift` (`PocketAgentCore`, Foundation-only): `MacTerminalPreferencesStore` (non-secret
+      `optionAsMetaEnabled` boolean, default `false`), `MacTerminalFontZoom` (`9...28 pt`, default `13 pt`),
+      `MacTerminalPasteSanitizer` (strips `\x1b[200~`/`\x1b[201~` markers, `ESC`, `C0` except `\t`/`\r`/`\n`, `DEL`,
+      and `C1` `0x80...0x9F`, normalizing `\r\n`/`\n` to `\r` before optional bracketed paste wrapping),
+      `MacTerminalIMEBuffer` (`NSTextInputClient` composing text state machine preventing premature emission and
+      duplicate commits), `MacTerminalKeyMapper` (Option-as-Meta vs macOS accents, Ctrl/Cmd shortcuts, arrows in normal
+      and DECCKM modes, F1–F12, AppKit PUA `0xF700...0xF8FF` rejection, App Lock refusal), `MacTerminalSelection`
+      (drag/word/line selection with soft-wrap joining, wide CJK handling, and scrollback eviction adjustment), and
+      `MacTerminalTokenHitTester` (column-aware URL and Git commit-hash hit testing).
+    - `MacCoreTextTerminalView.swift` (`MacApp/Terminal/`): `NSView` + CoreText `CTLineDraw` renderer paced by
+      `NSView.displayLink(target:selector:)` (`CADisplayLink`, 60–120 Hz via `WeakDisplayLinkProxy`, restarted on screen
+      changes) inside an `NSScrollView` over `TerminalBufferEngine` (VT100/xterm-256color/truecolor, 5,000-line bounded
+      memory-only scrollback, alternate screen, bracketed paste, write-only OSC 52) and `NativeTerminalClient`
+      (`WS [/h/<hostId>]/api/ws?v=21`, `afterSeq`/`epoch` replay on `MacNetworkPathObserver` recovery). Implements
+      `NSTextInputClient` (inline composing overlay + `firstRect` cursor anchor), `NSUserInterfaceValidations`
+      (`copy:`/`paste:`/`selectAll:`), `⌘+`/`⌘-`/`⌘0` zoom, native mouse drag/double-click/triple-click selection with
+      edge auto-scroll, `⌘`-click URL/commit-hash copy (`⇧⌘`-click opens `http(s)` URL), and context menu.
+    - `MacNativeTerminalView.swift` & `MacTerminalMacroBarView.swift` (`MacApp/Terminal/`): dark `#0b0e13` chrome,
+      write-only OSC 52 toast (`"Copied from terminal"`, never logging clipboard, refusing `?` reads), toolbar controls
+      (**⌥ Meta**, **Links** copy popover, **Diff**, **Files**, **Inspector**, **Wake** ref-counted `MacKeepAwakeManager`
+      lease, 1-click **Web** xterm.js fallback, **Stop** confirmation dialog), editable `TerminalMacroStore` macro strip
+      & native macOS editor sheet (non-secret local commands only), and shared `MacCompactTerminalView` upgrading the
+      **Terminal** tab in `MacWorkspaceInspectorView` (replacing the plain-text snapshot and single-line command field).
+    - Preferences & PTY routing: **Native PTY Terminal (120 Hz CoreText)** (defaults ON when Fast-Path is enabled via
+      `FastPathRouter.shouldUseNativeTerminal`) and **Use Option (⌥) as Meta Key** toggles in `MacPreferencesView` /
+      `MacAppState`; sidebar PTY entries, project PTY rows, `MacMissionControlView`, and `MacNewSessionSheet` route PTY
+      sessions into `MacNativeTerminalView` when enabled and fall back to `WKWebView` otherwise. Strictly memory-only
+      buffers (plus IME & selection state) wipe immediately on dismiss, App Lock, logout, server switch, origin edit,
+      or deletion (including disabling Fast-Path or Native Terminal).
 - **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
     Stages sequential bounded truncation-tolerant AAC-in-CAF (`.caf`) segments (default 5-minute chunks, capped at

@@ -182,6 +182,7 @@ public final class MacAppState: ObservableObject {
     /// Individual `MacShellWindowView` scenes mirror `isFastPathEnabled` while keeping
     /// independent per-window `activeSurface`, `selectedTarget`, and `warmupState`.
     public let fastPathRouter: FastPathRouter
+    public let terminalPreferencesStore: MacTerminalPreferencesStore
 
     @Published public private(set) var summarySnapshot: WidgetSummarySnapshot?
     @Published public private(set) var hubHosts: [MacMenuBarHostRow] = []
@@ -192,6 +193,9 @@ public final class MacAppState: ObservableObject {
     @Published public private(set) var lastFlushMessage: String?
     @Published public private(set) var hotkeyConfiguration: MacHotkeyConfiguration
     @Published public private(set) var hotkeyErrorMessage: String?
+    /// Non-secret preference: when true, macOS Option (⌥) sends ESC-prefixed Meta
+    /// sequences in the native CoreText PTY terminal instead of composed accents (PA-420).
+    @Published public private(set) var terminalOptionAsMeta: Bool
     /// Tracks current Touch ID / password App Lock state (`true` = locked, fail-closed).
     @Published public private(set) var isLocked: Bool
     /// Monotonic counter incremented on every App Lock, logout, server switch,
@@ -286,6 +290,9 @@ public final class MacAppState: ObservableObject {
         self.keepAwakeManager = wakeManager
         self.diagnosticsHealthTracker = healthTracker
         self.fastPathRouter = router
+        let termPrefs = MacTerminalPreferencesStore()
+        self.terminalPreferencesStore = termPrefs
+        self.terminalOptionAsMeta = termPrefs.loadOptionAsMeta()
         self.isLocked = lockManager.isLocked
         self.commandPaletteState = CommandPaletteIndexState(isLocked: lockManager.isLocked)
         self.transport = httpTransport
@@ -375,6 +382,20 @@ public final class MacAppState: ObservableObject {
     public func setFastPathEnabled(_ enabled: Bool) {
         guard !isLocked else { return }
         fastPathRouter.setFastPathEnabled(enabled)
+    }
+
+    /// Toggles the opt-in Native 120 Hz CoreText PTY Terminal renderer (defaults ON when
+    /// Native Fast-Path is enabled; persisted strictly as a single boolean, PA-420).
+    public func setNativeTerminalEnabled(_ enabled: Bool) {
+        guard !isLocked else { return }
+        fastPathRouter.setNativeTerminalEnabled(enabled)
+    }
+
+    /// Toggles Option-as-Meta in the native macOS PTY terminal (non-secret boolean only).
+    public func setTerminalOptionAsMeta(_ enabled: Bool) {
+        guard !isLocked, terminalOptionAsMeta != enabled else { return }
+        terminalOptionAsMeta = enabled
+        terminalPreferencesStore.saveOptionAsMeta(enabled)
     }
 
     private func handleLockStateChanged(_ locked: Bool) {

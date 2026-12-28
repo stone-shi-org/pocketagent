@@ -73,11 +73,13 @@ public struct MacWorkspaceInspectorView: View {
                 service: NativeFileBrowserClient(cookieProvider: cookieProvider)
             )
         )
-        _pairedTerminalStore = StateObject(
-            wrappedValue: NativeTerminalStore(
-                service: NativeTerminalClient(cookieProvider: cookieProvider)
-            )
+        let paired = NativeTerminalStore(
+            service: NativeTerminalClient(cookieProvider: cookieProvider)
         )
+        paired.setLocked(appState.isLocked)
+        let netObserver = appState.networkObserver
+        paired.configureNetworkOnlineProvider { netObserver.isOnline }
+        _pairedTerminalStore = StateObject(wrappedValue: paired)
         _sessionState = State(initialValue: MacInspectorSessionState(activeProfileID: profile.id))
     }
 
@@ -203,8 +205,17 @@ public struct MacWorkspaceInspectorView: View {
             wipeAllMemory(nextProfileID: profile.id)
         }
         .onChange(of: appState.isLocked) { _, locked in
+            pairedTerminalStore.setLocked(locked)
             if locked {
                 wipeAllMemory(nextProfileID: nil)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)) { _ in
+            let online = appState.networkObserver.isOnline
+            if appState.isAuthenticated && !appState.isLocked && inspectorStore.selectedTab == .terminal {
+                pairedTerminalStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+            } else {
+                pairedTerminalStore.recordNetworkReachability(isOnline: online)
             }
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
@@ -585,72 +596,26 @@ public struct MacWorkspaceInspectorView: View {
         }
     }
 
-    // MARK: - Tab 3: Paired PTY Terminal
+    // MARK: - Tab 3: Paired PTY Terminal (120 Hz CoreText)
 
     @ViewBuilder
     private var terminalTabView: some View {
         if let binding = inspectorStore.pairedTerminal {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(pairedTerminalStore.connectionState == .connected ? Color.green : Color.orange)
-                        .frame(width: 7, height: 7)
-                    Text(binding.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Web") {
-                        onOpenRouteInWindow(FastPathRouteBuilder.sessionHash(sessionID: binding.sessionID, hostID: binding.hostID))
-                    }
-                    .controlSize(.mini)
-                    Button("Detach") {
-                        pairedTerminalStore.disconnectAndWipe()
-                        inspectorStore.clearPairedTerminal()
-                    }
-                    .controlSize(.mini)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color(red: 0x14 / 255.0, green: 0x19 / 255.0, blue: 0x22 / 255.0))
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        let renderedText = pairedTerminalStore.engine.exportRecentPlainText(maxLines: 400)
-                        Text(renderedText.isEmpty ? "Connected to \(binding.title)…" : renderedText)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(Color(red: 0xE6 / 255.0, green: 0xED / 255.0, blue: 0xF3 / 255.0))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                            .id("terminalBottom")
-                    }
-                    .onChange(of: pairedTerminalStore.bufferRevision) { _, _ in
-                        proxy.scrollTo("terminalBottom", anchor: .bottom)
-                    }
-                }
-                .background(Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0))
-
-                HStack(spacing: 6) {
-                    TextField("Send command to shell…", text: $sessionState.terminalCommandDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                        .font(.system(size: 12, design: .monospaced))
-                        .onSubmit { sendTerminalCommandDraft() }
-
-                    Button("Send") { sendTerminalCommandDraft() }
-                        .controlSize(.small)
-                        .disabled(!pairedTerminalStore.canSendInput)
-                    Button("^C") { pairedTerminalStore.sendSignal(.sigint) }
-                        .controlSize(.small)
-                        .disabled(!pairedTerminalStore.canSendInput)
-                    Button("Esc") { _ = pairedTerminalStore.sendInput("\u{1b}") }
-                        .controlSize(.small)
-                        .disabled(!pairedTerminalStore.canSendInput)
-                }
-                .padding(8)
-                .background(Color(nsColor: .controlBackgroundColor))
-            }
+            MacCompactTerminalView(
+                appState: appState,
+                terminalStore: pairedTerminalStore,
+                macroStore: .shared,
+                title: binding.title,
+                onOpenWeb: {
+                    onOpenRouteInWindow(FastPathRouteBuilder.sessionHash(sessionID: binding.sessionID, hostID: binding.hostID))
+                },
+                onDetach: {
+                    pairedTerminalStore.disconnectAndWipe()
+                    inspectorStore.clearPairedTerminal()
+                },
+                onToast: onToast
+            )
+            .id("\(profile.id.uuidString):\(binding.hostID ?? ""):\(binding.sessionID)")
             .task(id: "\(profile.id.uuidString):\(binding.hostID ?? ""):\(binding.sessionID)") {
                 attachPairedTerminal(binding)
             }
@@ -986,7 +951,7 @@ public struct MacWorkspaceInspectorView: View {
     }
 
     private func attachPairedTerminal(_ binding: WorkspacePairedTerminalBinding) {
-        guard appState.isAuthenticated else { return }
+        guard appState.isAuthenticated, !appState.isLocked else { return }
         pairedTerminalStore.attach(
             profile: profile,
             sessionID: binding.sessionID,
@@ -998,14 +963,6 @@ public struct MacWorkspaceInspectorView: View {
             adopted: binding.adopted,
             skipPermissionsEnabled: binding.skipPermissionsEnabled
         )
-    }
-
-    private func sendTerminalCommandDraft() {
-        let cmd = sessionState.terminalCommandDraft
-        guard !cmd.isEmpty else { return }
-        if pairedTerminalStore.sendInput(cmd + "\r") {
-            sessionState.terminalCommandDraft = ""
-        }
     }
 
     private func openArtifactPreview(_ item: DiffViewerArtifactItem) async {

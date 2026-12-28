@@ -133,6 +133,36 @@ private struct MacGeneralPreferencesTab: View {
                 Text("Opens a native macOS sidebar and streaming chat on launch while silently pre-warming the full web view in the background for instant handoff. Home lists, transcripts, queues, and drafts remain strictly in memory and wipe immediately on App Lock, logout, server switch, or deletion. Defaults to Off.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Toggle(
+                    "Native PTY Terminal (120 Hz CoreText)",
+                    isOn: Binding(
+                        get: { appState.fastPathRouter.isNativeTerminalEnabled },
+                        set: { appState.setNativeTerminalEnabled($0) }
+                    )
+                )
+                .disabled(appState.isLocked || !appState.fastPathRouter.isFastPathEnabled)
+                .accessibilityIdentifier("preferences.nativeTerminalToggle")
+
+                Text("Defaults to On when Native Fast-Path is enabled. Renders interactive shells directly with CoreText instead of xterm.js, with a 1-click Web fallback in the terminal toolbar. Terminal buffers stay strictly memory-only and wipe on dismiss, lock, logout, server switch, or deletion.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Terminal") {
+                Toggle(
+                    "Use Option (⌥) as Meta Key",
+                    isOn: Binding(
+                        get: { appState.terminalOptionAsMeta },
+                        set: { appState.setTerminalOptionAsMeta($0) }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.terminalOptionAsMetaToggle")
+
+                Text("When enabled, Option+key sends ESC-prefixed Meta sequences (e.g. ⌥B, ⌥F, ⌥D) instead of macOS accented characters. Also toggleable directly from the terminal toolbar and context menu.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Startup & Power") {

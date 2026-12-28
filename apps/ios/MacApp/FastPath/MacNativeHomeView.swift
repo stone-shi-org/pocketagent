@@ -11,7 +11,7 @@ import SwiftUI
 ///   unloaded/truncated inputs, questions -> Full Web)
 /// - **Hosts** (Hub deployments, with per-host safety color tags)
 /// - **Coding Agents & Sessions** (structured sessions inline in `MacNativeChatView`;
-///   PTY terminal shells hand off to pre-warmed `WKWebView`)
+///   PTY terminal shells inline in `MacNativeTerminalView` when enabled or pre-warmed `WKWebView`)
 /// - **Pocket Agents** (inline SSE streaming in `MacNativeChatView`)
 /// - **Notes Vaults** (1-click handoff to pre-warmed `WKWebView`)
 /// - **Projects** (expandable rows with git branch & chats)
@@ -23,6 +23,7 @@ public struct MacNativeHomeView: View {
     @ObservedObject var router: FastPathRouter
     @ObservedObject var homeStore: NativeHomeStore
     @ObservedObject var chatStore: NativeChatStore
+    @ObservedObject var terminalStore: NativeTerminalStore
     @ObservedObject var missionControlStore: NativeMissionControlStore
     @ObservedObject var usageStore: NativeUsageStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
@@ -53,6 +54,7 @@ public struct MacNativeHomeView: View {
         router: FastPathRouter,
         homeStore: NativeHomeStore,
         chatStore: NativeChatStore,
+        terminalStore: NativeTerminalStore,
         missionControlStore: NativeMissionControlStore,
         usageStore: NativeUsageStore,
         bridgeController: MacShellWindowBridgeController,
@@ -76,6 +78,7 @@ public struct MacNativeHomeView: View {
         self.router = router
         self.homeStore = homeStore
         self.chatStore = chatStore
+        self.terminalStore = terminalStore
         self.missionControlStore = missionControlStore
         self.usageStore = usageStore
         self.bridgeController = bridgeController
@@ -116,7 +119,7 @@ public struct MacNativeHomeView: View {
                     profile: profile,
                     knownHosts: homeStore.hosts,
                     isPresentedAsSheet: false,
-                    useNativeTerminal: false,
+                    useNativeTerminal: router.shouldUseNativeTerminal,
                     onBackToHome: {
                         router.closeMissionControl()
                     },
@@ -1017,40 +1020,59 @@ public struct MacNativeHomeView: View {
         }
     }
 
+    @ViewBuilder
     private func terminalShellRow(_ shell: FleetSessionItem) -> some View {
-        Button {
-            onOpenWebRoute(shell.hashRoute, .terminal)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "terminal.fill")
-                    .font(.caption)
-                    .foregroundStyle(shell.isLive ? .green : .secondary)
-                    .frame(width: 14)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        if shell.pinned {
-                            Image(systemName: "pin.fill")
-                                .font(.caption2)
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        Text(shell.displayTitle)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
+        let nativeTarget = shell.nativeTerminalTarget
+        let useNative = router.shouldUseNativeTerminal && nativeTarget != nil
+        let rowContent = HStack(spacing: 8) {
+            Image(systemName: "terminal.fill")
+                .font(.caption)
+                .foregroundStyle(shell.isLive ? .green : .secondary)
+                .frame(width: 14)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    if shell.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
                     }
-                    Text(shell.workspaceLabel.isEmpty ? "Terminal (Web)" : "\(shell.workspaceLabel) · Terminal")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    Text(shell.displayTitle)
+                        .font(.subheadline.weight(.medium))
                         .lineLimit(1)
                 }
-                Spacer(minLength: 4)
+                Text(
+                    shell.workspaceLabel.isEmpty
+                        ? (useNative ? "Native Terminal" : "Terminal (Web)")
+                        : "\(shell.workspaceLabel) · \(useNative ? "Native PTY" : "Terminal")"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if !useNative {
                 Image(systemName: "arrow.up.right.square")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+
+        Group {
+            if useNative, let nativeTarget {
+                NavigationLink(value: nativeTarget) {
+                    rowContent
+                }
+            } else {
+                Button {
+                    onOpenWebRoute(shell.hashRoute, .terminal)
+                } label: {
+                    rowContent
+                }
+                .buttonStyle(.plain)
+            }
+        }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 Task { @MainActor in
@@ -1072,15 +1094,22 @@ public struct MacNativeHomeView: View {
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
             } label: {
-                Label("Full Web", systemImage: "safari")
+                Label("Web Terminal", systemImage: "safari")
             }
             .tint(.indigo)
         }
         .contextMenu {
+            if let nativeTarget {
+                Button {
+                    router.selectNativeTarget(nativeTarget)
+                } label: {
+                    Label("Open Native Terminal", systemImage: "terminal.fill")
+                }
+            }
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
             } label: {
-                Label("Open Full Web", systemImage: "safari")
+                Label("Open in Web Terminal", systemImage: "safari")
             }
             Button {
                 onOpenInNewWindow(shell.hashRoute)
@@ -1089,7 +1118,7 @@ public struct MacNativeHomeView: View {
             }
             if let diffReq = shell.diffViewerRequest {
                 Button {
-                    onOpenDiffViewer(diffReq, nil)
+                    onOpenDiffViewer(diffReq, nativeTarget)
                 } label: {
                     Label("View Diff", systemImage: "doc.text.magnifyingglass")
                 }
@@ -1391,6 +1420,27 @@ public struct MacNativeHomeView: View {
                     }
                 }
             }
+        } else if router.shouldUseNativeTerminal, let termTarget = ref.nativeTerminalTarget {
+            NavigationLink(value: termTarget) {
+                content
+            }
+            .contextMenu {
+                Button {
+                    router.selectNativeTarget(termTarget)
+                } label: {
+                    Label("Open Native Terminal", systemImage: "terminal.fill")
+                }
+                Button {
+                    onOpenWebRoute(ref.hashRoute, .terminal)
+                } label: {
+                    Label("Open in Web Terminal", systemImage: "safari")
+                }
+                Button {
+                    onOpenInNewWindow(ref.hashRoute)
+                } label: {
+                    Label("Open in New Window", systemImage: "rectangle.badge.plus")
+                }
+            }
         } else {
             Button {
                 onOpenWebRoute(ref.hashRoute, .terminal)
@@ -1399,6 +1449,13 @@ public struct MacNativeHomeView: View {
             }
             .buttonStyle(.plain)
             .contextMenu {
+                if let termTarget = ref.nativeTerminalTarget {
+                    Button {
+                        router.selectNativeTarget(termTarget)
+                    } label: {
+                        Label("Open Native Terminal", systemImage: "terminal.fill")
+                    }
+                }
                 Button {
                     onOpenWebRoute(ref.hashRoute, .terminal)
                 } label: {
@@ -1445,9 +1502,51 @@ public struct MacNativeHomeView: View {
                 )
                 .id(target.id)
 
-            case .terminalSession, .notesVault, .docWorkspace:
+            case .terminalSession(
+                let sessionID,
+                let hostID,
+                let title,
+                let agentDisplayName,
+                let cwd,
+                let isLive,
+                let adopted,
+                let skipPermissionsEnabled
+            ):
+                MacNativeTerminalView(
+                    appState: appState,
+                    terminalStore: terminalStore,
+                    macroStore: .shared,
+                    profile: profile,
+                    sessionID: sessionID,
+                    hostID: hostID,
+                    initialTitle: title,
+                    agentDisplayName: agentDisplayName,
+                    cwd: cwd,
+                    isLive: isLive,
+                    adopted: adopted,
+                    skipPermissionsEnabled: skipPermissionsEnabled,
+                    isInspectorOpen: isInspectorOpen,
+                    onOpenWebFallback: { hashRoute in
+                        onOpenWebRoute(hashRoute, .terminal)
+                    },
+                    onOpenDiffViewer: { diffReq in
+                        onOpenDiffViewer(diffReq, target)
+                    },
+                    onOpenFilesInspector: onOpenFilesInspector,
+                    onToggleInspector: onToggleInspector,
+                    onToast: onToast,
+                    onSessionStopped: {
+                        Task { @MainActor in
+                            await homeStore.refresh(for: profile)
+                            await appState.refreshAll()
+                        }
+                    }
+                )
+                .id(target.id)
+
+            case .notesVault, .docWorkspace:
                 VStack(spacing: 12) {
-                    Image(systemName: target.isTerminalSession ? "terminal.fill" : "safari")
+                    Image(systemName: "safari")
                         .font(.system(size: 32, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                     Text(target.displayTitle)
@@ -1456,7 +1555,7 @@ public struct MacNativeHomeView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button {
-                        let reason: WebViewHandoffReason = target.isTerminalSession ? .terminal : (target.isNotesVault ? .notes : .fullWebView)
+                        let reason: WebViewHandoffReason = target.isNotesVault ? .notes : .fullWebView
                         onOpenWebRoute(target.fullWebHashRoute, reason)
                     } label: {
                         Label("Open Full Web", systemImage: "safari")
@@ -1492,7 +1591,7 @@ public struct MacNativeHomeView: View {
                 .foregroundStyle(approvalCount > 0 ? .orange : .secondary)
             }
 
-            Text("Select a Pocket Agent chat or structured coding session from the sidebar to stream natively, or switch to Full Web anytime.")
+            Text("Select a Pocket Agent chat, structured coding session, or PTY terminal from the sidebar, or switch to Full Web anytime.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

@@ -1257,6 +1257,7 @@ public struct MacShellWindowView: View {
     @StateObject private var fastPathRouter: FastPathRouter
     @StateObject private var nativeHomeStore: NativeHomeStore
     @StateObject private var nativeChatStore: NativeChatStore
+    @StateObject private var nativeTerminalStore: NativeTerminalStore
     @StateObject private var missionControlStore: NativeMissionControlStore
     @StateObject private var sessionLauncherStore: NativeSessionLauncherStore
     @StateObject private var usageStore: NativeUsageStore
@@ -1296,6 +1297,11 @@ public struct MacShellWindowView: View {
         chat.setLocked(appState.isLocked)
         let netObserver = appState.networkObserver
         chat.configureNetworkOnlineProvider { netObserver.isOnline }
+        let terminal = NativeTerminalStore(
+            service: NativeTerminalClient(cookieProvider: appState.cookieProvider)
+        )
+        terminal.setLocked(appState.isLocked)
+        terminal.configureNetworkOnlineProvider { netObserver.isOnline }
         let mission = NativeMissionControlStore(
             service: NativeMissionControlClient(cookieProvider: appState.cookieProvider)
         )
@@ -1311,6 +1317,7 @@ public struct MacShellWindowView: View {
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
         _nativeChatStore = StateObject(wrappedValue: chat)
+        _nativeTerminalStore = StateObject(wrappedValue: terminal)
         _missionControlStore = StateObject(wrappedValue: mission)
         _sessionLauncherStore = StateObject(wrappedValue: launcher)
         _usageStore = StateObject(wrappedValue: usage)
@@ -1436,6 +1443,7 @@ public struct MacShellWindowView: View {
                                         router: fastPathRouter,
                                         homeStore: nativeHomeStore,
                                         chatStore: nativeChatStore,
+                                        terminalStore: nativeTerminalStore,
                                         missionControlStore: missionControlStore,
                                         usageStore: usageStore,
                                         bridgeController: bridgeController,
@@ -1911,7 +1919,7 @@ public struct MacShellWindowView: View {
                     profile: profile,
                     knownHosts: nativeHomeStore.hosts,
                     isPresentedAsSheet: true,
-                    useNativeTerminal: false,
+                    useNativeTerminal: fastPathRouter.shouldUseNativeTerminal,
                     onBackToHome: {
                         showMissionControlSheet = false
                     },
@@ -1969,6 +1977,7 @@ public struct MacShellWindowView: View {
             let online = appState.networkObserver.isOnline
             if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
                 nativeChatStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+                nativeTerminalStore.handleNetworkPathChanged(isOnline: online, profile: profile)
                 if online {
                     Task { @MainActor in
                         await nativeHomeStore.refresh(for: profile)
@@ -1982,6 +1991,7 @@ public struct MacShellWindowView: View {
                 }
             } else {
                 nativeChatStore.recordNetworkReachability(isOnline: online)
+                nativeTerminalStore.recordNetworkReachability(isOnline: online)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
@@ -2021,6 +2031,7 @@ public struct MacShellWindowView: View {
                 fastPathRouter.handleServerDeleted(remainingEmpty: appState.serverStore.profiles.isEmpty)
                 nativeHomeStore.handleServerDeleted()
                 nativeChatStore.handleServerDeleted()
+                nativeTerminalStore.handleServerDeleted()
                 missionControlStore.handleServerDeleted()
                 sessionLauncherStore.handleServerDeleted()
                 usageStore.handleServerDeleted()
@@ -2028,6 +2039,7 @@ public struct MacShellWindowView: View {
                 fastPathRouter.handleServerSwitched()
                 nativeHomeStore.handleServerSwitched()
                 nativeChatStore.handleServerSwitched()
+                nativeTerminalStore.handleServerSwitched()
                 missionControlStore.handleServerSwitched()
                 sessionLauncherStore.handleServerSwitched()
                 usageStore.handleServerSwitched()
@@ -2040,6 +2052,7 @@ public struct MacShellWindowView: View {
             inspectedMissionCardURL = nil
             nativeHomeStore.handleServerSwitched()
             nativeChatStore.handleServerSwitched()
+            nativeTerminalStore.handleServerSwitched()
             missionControlStore.handleServerSwitched()
             sessionLauncherStore.handleServerSwitched()
             usageStore.handleServerSwitched()
@@ -2051,10 +2064,18 @@ public struct MacShellWindowView: View {
                 nativeHomeStore.clearAll()
                 nativeChatStore.clearAll()
                 nativeChatStore.promptQueueStore.clearAll()
+                nativeTerminalStore.disconnectAndWipe()
                 missionControlStore.clearAll()
                 usageStore.clearAll()
                 bridgeController.nativeTargetURL = nil
                 inspectedMissionCardURL = nil
+            }
+            syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: appState.fastPathRouter.isNativeTerminalEnabled) { _, enabled in
+            fastPathRouter.setNativeTerminalEnabled(enabled)
+            if !enabled {
+                nativeTerminalStore.disconnectAndWipe()
             }
             syncFastPathBridgeAndTitle()
         }
@@ -2089,6 +2110,7 @@ public struct MacShellWindowView: View {
             }
             nativeHomeStore.setAuthenticated(true)
             nativeChatStore.setAuthenticated(true)
+            nativeTerminalStore.setAuthenticated(true)
             missionControlStore.setAuthenticated(true)
             sessionLauncherStore.setAuthenticated(true)
             usageStore.setAuthenticated(true)
@@ -2100,11 +2122,13 @@ public struct MacShellWindowView: View {
             bridgeController.pendingNavigation = nil
             bridgeController.nativeTargetURL = nil
             nativeHomeStore.clearAll()
+            nativeTerminalStore.disconnectAndWipe()
             missionControlStore.clearAll()
             sessionLauncherStore.clearAll()
             usageStore.clearAll()
             if appState.isLocked {
                 nativeChatStore.setLocked(true)
+                nativeTerminalStore.setLocked(true)
                 missionControlStore.setLocked(true)
                 sessionLauncherStore.setLocked(true)
                 usageStore.setLocked(true)
@@ -2119,6 +2143,7 @@ public struct MacShellWindowView: View {
             fastPathRouter.setLocked(locked)
             nativeHomeStore.setLocked(locked)
             nativeChatStore.setLocked(locked)
+            nativeTerminalStore.setLocked(locked)
             missionControlStore.setLocked(locked)
             sessionLauncherStore.setLocked(locked)
             usageStore.setLocked(locked)
@@ -2141,6 +2166,7 @@ public struct MacShellWindowView: View {
             nativeHomeStore.clearAll()
             nativeChatStore.clearAll()
             nativeChatStore.promptQueueStore.clearAll()
+            nativeTerminalStore.disconnectAndWipe()
             missionControlStore.clearAll()
             sessionLauncherStore.clearAll()
             usageStore.clearAll()
@@ -2197,6 +2223,9 @@ public struct MacShellWindowView: View {
         nativeChatStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
+        nativeTerminalStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
         missionControlStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
@@ -2231,6 +2260,7 @@ public struct MacShellWindowView: View {
         inspectedMissionCardURL = nil
         nativeHomeStore.setAuthenticated(false)
         nativeChatStore.setAuthenticated(false)
+        nativeTerminalStore.setAuthenticated(false)
         missionControlStore.setAuthenticated(false)
         sessionLauncherStore.setAuthenticated(false)
         usageStore.setAuthenticated(false)
@@ -2522,7 +2552,7 @@ public struct MacShellWindowView: View {
         let destination = MacFastPathPolicy.resolveNewSessionDestination(
             result: result,
             isFastPathEnabled: fastPathRouter.isFastPathEnabled,
-            useNativeTerminal: false
+            useNativeTerminal: fastPathRouter.shouldUseNativeTerminal
         )
         switch destination {
         case .nativeChat(let target, let initialPrompt):
