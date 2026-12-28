@@ -177,6 +177,24 @@ final class PocketAgentMacAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.servicesProvider = servicesProvider
     }
 
+    #if PAID_RELEASE
+    func application(
+        _ application: NSApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        _ = application
+        MacRemotePushManager.shared.didRegisterForRemoteNotifications(deviceToken: deviceToken)
+    }
+
+    func application(
+        _ application: NSApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        _ = application
+        MacRemotePushManager.shared.didFailToRegisterForRemoteNotifications(error: error)
+    }
+    #endif
+
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         dockMenuController.buildMenu()
     }

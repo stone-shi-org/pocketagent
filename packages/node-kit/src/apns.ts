@@ -80,6 +80,8 @@ export {
  */
 
 export const DEFAULT_APNS_BUNDLE_ID = 'com.shifamily.pocketagent';
+/** PA-429: Default PaidRelease macOS APNs topic (`PocketAgentMacPaid`). */
+export const DEFAULT_MACOS_APNS_BUNDLE_ID = 'com.shifamily.pocketagent.macos';
 export const APNS_APPROVAL_CATEGORY = 'APPROVAL_CATEGORY';
 /** Open-only foreground category for approval alerts without an `approvalId` (e.g. local or AskUserQuestion). */
 export const APNS_APPROVAL_OPEN_CATEGORY = 'APPROVAL_OPEN_CATEGORY';
@@ -162,12 +164,17 @@ export interface ApnsDirectConfig {
   readonly keyId: string;
   readonly teamId: string;
   readonly bundleId: string;
+  /** PA-429: Optional PaidRelease macOS APNs topic (defaults to `<bundleId>.macos`). */
+  readonly macosBundleId?: string;
+  /** Operator-pinned APNs topics allowed in direct delivery (prevents arbitrary topic spoofing). */
+  readonly allowedBundleIds?: readonly string[];
 }
 
 export interface ApnsConfig {
   readonly direct: ApnsDirectConfig | null;
   readonly relayUrl: string | null;
   readonly bundleId: string;
+  readonly macosBundleId?: string;
 }
 
 export class ApnsConfigError extends Error {
@@ -344,6 +351,7 @@ export function parseApnsEnvConfig(
   const keyId = env[`${prefix}KEY_ID`]?.trim() ?? '';
   const teamId = env[`${prefix}TEAM_ID`]?.trim() ?? '';
   const bundleIdRaw = env[`${prefix}BUNDLE_ID`]?.trim() ?? '';
+  const macosBundleIdRaw = env[`${prefix}MACOS_BUNDLE_ID`]?.trim() ?? '';
   const relayUrlRaw = env[`${prefix}RELAY_URL`]?.trim() ?? '';
 
   const bundleId = bundleIdRaw || DEFAULT_APNS_BUNDLE_ID;
@@ -352,6 +360,15 @@ export function parseApnsEnvConfig(
       `${prefix}BUNDLE_ID must be a valid reverse-DNS bundle identifier, got ${JSON.stringify(bundleIdRaw)}.`,
     );
   }
+
+  const macosBundleId =
+    macosBundleIdRaw || (bundleId.endsWith('.macos') ? bundleId : `${bundleId}.macos`);
+  if (!BUNDLE_ID_RE.test(macosBundleId)) {
+    throw new ApnsConfigError(
+      `${prefix}MACOS_BUNDLE_ID must be a valid reverse-DNS bundle identifier, got ${JSON.stringify(macosBundleIdRaw)}.`,
+    );
+  }
+  const allowedBundleIds = macosBundleId === bundleId ? [bundleId] : [bundleId, macosBundleId];
 
   let direct: ApnsDirectConfig | null = null;
   const hasAnyDirect = keyPath !== '' || keyId !== '' || teamId !== '';
@@ -380,6 +397,8 @@ export function parseApnsEnvConfig(
       keyId,
       teamId,
       bundleId,
+      macosBundleId,
+      allowedBundleIds,
     };
   }
 
@@ -406,7 +425,28 @@ export function parseApnsEnvConfig(
     return null;
   }
 
-  return { direct, relayUrl, bundleId };
+  return { direct, relayUrl, bundleId, macosBundleId };
+}
+
+/**
+ * Resolves the `apns-topic` header for direct APNs delivery (PA-429).
+ *
+ * Allows both the operator's iOS bundle ID (`direct.bundleId`, default
+ * `com.shifamily.pocketagent`) and macOS PaidRelease bundle ID
+ * (`direct.macosBundleId`, default `com.shifamily.pocketagent.macos`) under the
+ * same team-wide `.p8` key, while still pinning any unknown/spoofed client
+ * `bundleId` back to `direct.bundleId`.
+ */
+export function resolveDirectApnsTopic(
+  deviceBundleId: string,
+  direct: ApnsDirectConfig,
+): string {
+  const allowed =
+    direct.allowedBundleIds ??
+    (direct.macosBundleId && direct.macosBundleId !== direct.bundleId
+      ? [direct.bundleId, direct.macosBundleId]
+      : [direct.bundleId]);
+  return allowed.includes(deviceBundleId) ? deviceBundleId : direct.bundleId;
 }
 
 /**
@@ -1561,7 +1601,7 @@ export class NativePushService {
     const expiration = Math.floor(this.now() / 1000) + APNS_EXPIRATION_SECONDS;
     const headers: Record<string, string> = {
       authorization: `bearer ${jwt}`,
-      'apns-topic': direct.bundleId,
+      'apns-topic': resolveDirectApnsTopic(device.bundleId, direct),
       'apns-push-type': notification.pushType,
       'apns-priority': String(notification.priority),
       'apns-expiration': String(expiration),

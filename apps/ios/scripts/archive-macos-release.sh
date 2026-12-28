@@ -16,6 +16,7 @@ set -euo pipefail
 # Optional build/packaging env vars:
 #   MARKETING_VERSION             SemVer string, e.g. 1.0.0 (defaults to project.yml)
 #   CURRENT_PROJECT_VERSION       Positive integer build number (defaults to UTC YYYYMMDDHHMM)
+#   APNS_RELAY_URL                Optional public https:// stateless APNs relay URL (no credentials)
 #   OUTPUT_DIR / ARCHIVE_DIR      Output directory (defaults to apps/ios/build/macos-release)
 #   DERIVED_DATA_DIR              Optional Xcode DerivedData path
 #   DMG_VOLUME_NAME               Volume name for the exported DMG (defaults to PocketAgent)
@@ -62,7 +63,7 @@ set -euo pipefail
 #   DEVELOPMENT_TEAM=ABCDE12345 ./scripts/archive-macos-release.sh --skip-notarize
 
 print_help() {
-  sed -n '4,62p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,63p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 SKIP_NOTARIZE=0
@@ -164,6 +165,13 @@ fi
 if [[ -n "${MARKETING_VERSION:-}" ]]; then
   if [[ ! "${MARKETING_VERSION}" =~ ^[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.-]+)?$ ]]; then
     echo "error: MARKETING_VERSION must be a valid version string (got: ${MARKETING_VERSION})." >&2
+    exit 1
+  fi
+fi
+
+if [[ -n "${APNS_RELAY_URL:-}" ]]; then
+  if [[ ! "${APNS_RELAY_URL}" =~ ^https:// ]] || [[ "${APNS_RELAY_URL}" == *"@"* ]]; then
+    echo "error: APNS_RELAY_URL must be an https:// URL without embedded credentials." >&2
     exit 1
   fi
 fi
@@ -325,6 +333,12 @@ if [[ ! -d "${ARCHIVE_PATH}" ]]; then
   exit 1
 fi
 
+if [[ -n "${APNS_RELAY_URL:-}" ]]; then
+  echo "==> Embedding PocketAgentAPNsRelayURL into archived Info.plist"
+  plutil -replace PocketAgentAPNsRelayURL -string "${APNS_RELAY_URL}" \
+    "${ARCHIVE_PATH}/Products/Applications/PocketAgent.app/Contents/Info.plist"
+fi
+
 if [[ "$ARCHIVE_ONLY" -eq 1 ]]; then
   echo "==> Archive complete (--archive-only): ${ARCHIVE_PATH}"
   exit 0
@@ -403,7 +417,10 @@ for required_ent in \
   com.apple.security.app-sandbox \
   com.apple.security.network.client \
   group.com.shifamily.pocketagent \
-  com.shifamily.pocketagent.shared; do
+  com.shifamily.pocketagent.shared \
+  com.apple.developer.aps-environment \
+  com.apple.developer.ubiquity-kvstore-identifier \
+  com.apple.developer.usernotifications.time-sensitive; do
   if ! echo "${ENTITLEMENTS_XML}" | grep -Fq "${required_ent}"; then
     echo "error: expected entitlement missing from signed PocketAgentMacPaid: ${required_ent}" >&2
     exit 1
@@ -475,6 +492,15 @@ verify_embedded_extension() {
     echo "error: forbidden debug entitlement com.apple.security.get-task-allow found in ${appex_name}" >&2
     exit 1
   fi
+  for forbidden_ext_ent in \
+    com.apple.developer.aps-environment \
+    aps-environment \
+    com.apple.developer.ubiquity-kvstore-identifier; do
+    if echo "${ext_ent}" | grep -Fq "${forbidden_ext_ent}"; then
+      echo "error: forbidden app-only entitlement ${forbidden_ext_ent} found in ${appex_name}" >&2
+      exit 1
+    fi
+  done
 }
 
 verify_embedded_extension \

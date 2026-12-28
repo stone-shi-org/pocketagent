@@ -130,63 +130,6 @@ struct MacScopedAttentionAction: Sendable {
     let payload: AttentionInboxWebEventPayload
 }
 
-/// Local macOS notification center wrapper (never auto-approves; clicking opens the window).
-@MainActor
-final class MacLocalNotificationManager: NSObject, UNUserNotificationCenterDelegate {
-    static let shared = MacLocalNotificationManager()
-
-    var onOpenRoute: ((String) -> Void)?
-    private var configured = false
-
-    func configure() {
-        guard !configured else { return }
-        configured = true
-        let center = UNUserNotificationCenter.current()
-        center.delegate = self
-    }
-
-    func post(_ payload: NativeNotificationPayload) {
-        let title = payload.title
-        let body = payload.body
-        let url = payload.url
-        let identifier = payload.tag ?? UUID().uuidString
-        Task { @MainActor in
-            let center = UNUserNotificationCenter.current()
-            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            content.sound = .default
-            content.userInfo = ["url": url]
-            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-            try? await center.add(request)
-        }
-    }
-
-    nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
-    ) {
-        completionHandler([.banner, .sound])
-    }
-
-    nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
-    ) {
-        let route = response.notification.request.content.userInfo["url"] as? String
-        Task { @MainActor in
-            if let route, !route.isEmpty {
-                MacLocalNotificationManager.shared.onOpenRoute?(route)
-            }
-        }
-        completionHandler()
-    }
-}
-
 /// Central `@MainActor` coordinator shared by `MenuBarExtra`, floating `NSPanel`s,
 /// `Settings`, and every native `MacShellWindowView` window.
 ///
@@ -221,6 +164,10 @@ public final class MacAppState: ObservableObject {
     public let floatingMonitor: MacFloatingMiniMonitorController
     /// Opt-in macOS 26+ Apple Intelligence on-device summarizer (default OFF, memory-only, PA-426).
     public let summaryManager: MacOnDeviceSummaryManager
+    /// Opt-in `PaidRelease` iCloud KVS non-secret server profile & macro sync manager (default OFF, PA-429).
+    public let iCloudSyncManager: MacICloudProfileSyncManager
+    /// Native macOS `PaidRelease` APNs push registration & lock-gated notification action manager (PA-429).
+    public let remotePushManager: MacRemotePushManager
     /// Opt-in per-server Offline Notes LRU cache (strictly OFF by default, `0600`/`0700`
     /// POSIX permissions + `isExcludedFromBackup = true`, PA-423).
     public let offlineNotesCache: OfflineNotesCache
@@ -370,6 +317,8 @@ public final class MacAppState: ObservableObject {
         let handoff = HandoffManager.shared
         let monitor = MacFloatingMiniMonitorController.shared
         let summary = MacOnDeviceSummaryManager.shared
+        let iCloudSync = MacICloudProfileSyncManager.shared
+        let remotePush = MacRemotePushManager.shared
         self.audioCoordinator = audioCoord
         self.spokenCues = cues
         self.meetingRecorder = recorder
@@ -377,6 +326,8 @@ public final class MacAppState: ObservableObject {
         self.handoffManager = handoff
         self.floatingMonitor = monitor
         self.summaryManager = summary
+        self.iCloudSyncManager = iCloudSync
+        self.remotePushManager = remotePush
         let notesCache = OfflineNotesCache()
         let studyQueue = OfflineStudySyncQueue()
         let macOfflineStore = MacOfflineNotesStore(
@@ -439,6 +390,13 @@ public final class MacAppState: ObservableObject {
         monitor.setLocked(lockManager.isLocked)
         monitor.setAuthenticated(self.serverStore.activeProfile != nil)
         summary.setLocked(lockManager.isLocked)
+        remotePush.setLocked(lockManager.isLocked, activeProfile: self.serverStore.activeProfile)
+        iCloudSync.bind(
+            serverStore: self.serverStore,
+            macroStore: TerminalMacroStore.shared,
+            cleanupHandler: self,
+            isLockedProvider: { [weak self] in self?.isLocked ?? true }
+        )
 
         // Mirror sub-store changes so menu-bar, menu commands, and settings views stay live.
         serverStore.objectWillChange
@@ -486,6 +444,12 @@ public final class MacAppState: ObservableObject {
         summary.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        iCloudSync.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        remotePush.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: MacPendingIntentRouter.headlessCaptureCompletedNotification)
             .sink { [weak self] _ in
@@ -531,9 +495,15 @@ public final class MacAppState: ObservableObject {
                 guard let self else { return }
                 self.consumePendingWidgetLaunchIfAny()
                 self.refreshCaptureCounts()
-                if !self.isLocked && self.pendingCaptureCount > 0 {
-                    Task { @MainActor [weak self] in
-                        await self?.flushOfflineCaptures()
+                if !self.isLocked {
+                    self.iCloudSyncManager.syncNow(isLocked: false)
+                    if self.isAuthenticated {
+                        self.remotePushManager.syncRegistration(for: self.serverStore.activeProfile)
+                    }
+                    if self.pendingCaptureCount > 0 {
+                        Task { @MainActor [weak self] in
+                            await self?.flushOfflineCaptures()
+                        }
                     }
                 }
             }
@@ -553,6 +523,7 @@ public final class MacAppState: ObservableObject {
             .store(in: &cancellables)
         netObserver.start()
 
+        MacLocalNotificationManager.shared.appState = self
         MacLocalNotificationManager.shared.configure()
         MacLocalNotificationManager.shared.onOpenRoute = { [weak self] route in
             guard let self else { return }
@@ -621,6 +592,12 @@ public final class MacAppState: ObservableObject {
         offlineNotesStore.receiveOfflineNote(request, for: profile, isLocked: isLocked)
     }
 
+    /// Toggles opt-in `PaidRelease` iCloud KVS non-secret profile & macro sync (default OFF, PA-429).
+    public func setICloudSyncEnabled(_ enabled: Bool) {
+        guard !isLocked else { return }
+        iCloudSyncManager.setEnabled(enabled, isLocked: isLocked)
+    }
+
     private func handleLockStateChanged(_ locked: Bool) {
         if locked {
             refreshGeneration &+= 1
@@ -636,6 +613,7 @@ public final class MacAppState: ObservableObject {
             handoffManager.setLocked(true)
             floatingMonitor.setLocked(true)
             summaryManager.setLocked(true)
+            remotePushManager.setLocked(true, activeProfile: serverStore.activeProfile)
             attentionInboxStore.setLocked(true)
             attentionInboxStore.clearAll()
             commandPaletteState.clearAll()
@@ -665,6 +643,8 @@ public final class MacAppState: ObservableObject {
             floatingMonitor.setLocked(false)
             summaryManager.setLocked(false)
             summaryManager.refreshAvailability()
+            remotePushManager.setLocked(false, activeProfile: serverStore.activeProfile)
+            iCloudSyncManager.syncNow(isLocked: false)
             if needsResync {
                 NotificationCenter.default.post(name: .pocketAgentMacCommandPaletteResync, object: nil)
             }
@@ -779,6 +759,7 @@ public final class MacAppState: ObservableObject {
             handoffManager.setConnected(true)
             handoffManager.setAuthenticated(true)
             floatingMonitor.setAuthenticated(true)
+            remotePushManager.setAuthenticated(true, for: profile)
             async let hostsTask: [MacMenuBarHostRow] = fetchHubHostRows(for: profile)
             async let inboxTask: Void = attentionInboxStore.refresh(for: profile)
             let fetchedHosts = await hostsTask
@@ -802,6 +783,8 @@ public final class MacAppState: ObservableObject {
             handoffManager.setConnected(false)
             floatingMonitor.applySummary(snapshot: outcome.snapshot)
         } else if outcome.snapshot.reachability == .unauthenticated {
+            let fallbackCookie = profile.origin.flatMap { keychain.load(for: $0)?.cookieHeader }
+            remotePushManager.setAuthenticated(false, for: profile, fallbackCookieHeader: fallbackCookie)
             if let origin = profile.origin {
                 keychain.delete(for: origin)
             }
@@ -957,6 +940,7 @@ public final class MacAppState: ObservableObject {
                 }
                 self.lastAuthenticatedProfileID = expectedProfileID
                 self.authLoginSequence &+= 1
+                self.remotePushManager.setAuthenticated(true, for: profile)
                 await self.refreshCaptureHints(for: profile)
                 await self.refreshEntityCache(for: profile)
                 await self.offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: self.isLocked)
@@ -968,6 +952,8 @@ public final class MacAppState: ObservableObject {
             if affectsActiveProfile {
                 fastPathRouter.handleAuthenticatedChanged(false)
             }
+            let fallbackCookie = profile.origin.flatMap { keychain.load(for: $0)?.cookieHeader }
+            remotePushManager.setAuthenticated(false, for: profile, fallbackCookieHeader: fallbackCookie)
             if let origin = profile.origin {
                 keychain.delete(for: origin)
             }
@@ -1003,6 +989,8 @@ public final class MacAppState: ObservableObject {
     public func selectServer(id: UUID) {
         guard !isLocked else { return }
         let previousID = serverStore.activeProfileID
+        let previousProfile = previousID.flatMap { serverStore.profile(id: $0) }
+        let previousCookie = previousProfile?.origin.flatMap { keychain.load(for: $0)?.cookieHeader }
         guard serverStore.select(id: id) else { return }
         if let previousID, previousID != id {
             refreshGeneration &+= 1
@@ -1028,6 +1016,11 @@ public final class MacAppState: ObservableObject {
             widgetSnapshotStore.clear()
             widgetThrottleStore.clear()
         }
+        remotePushManager.syncRegistration(
+            for: serverStore.activeProfile,
+            force: previousID != id,
+            previousServerFallbackCookie: previousCookie
+        )
         syncSharedServerSnapshot()
         reloadWidgets()
         offlineNotesStore.refresh(for: serverStore.activeProfile)
@@ -1074,6 +1067,10 @@ public final class MacAppState: ObservableObject {
                     oldOrigin: previous.origin,
                     newOrigin: updated.origin
                 )
+            }
+            if plan.unregisterPushAndLiveActivities {
+                let fallbackCookie = previous.origin.flatMap { keychain.load(for: $0)?.cookieHeader }
+                remotePushManager.unregister(from: previous, fallbackCookieHeader: fallbackCookie)
             }
             if plan.clearMirroredCookies, let oldOrigin = previous.origin {
                 let stillUsed = remaining.contains { $0.origin == oldOrigin }
@@ -1148,6 +1145,8 @@ public final class MacAppState: ObservableObject {
         memoryWipeSequence &+= 1
         pendingShellPresentation = nil
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
+        let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
+        remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)
         if let oldOrigin {
             let stillUsed = serverStore.profiles.contains { $0.id != id && $0.origin == oldOrigin }
             if !stillUsed {
@@ -1181,8 +1180,12 @@ public final class MacAppState: ObservableObject {
         diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()
+        // Record iCloud deletion tombstone before removing from `serverStore` so the
+        // `$profiles` Combine push publishes the tombstone atomically without the profile.
+        iCloudSyncManager.recordProfileDeleted(id: id, pushImmediately: false)
         serverStore.delete(id: id)
         let remaining = serverStore.profiles
+        remotePushManager.syncRegistration(for: serverStore.activeProfile)
         keepAwakeManager.handleServerDeleted(
             profileID: id,
             wasActiveProfile: wasActive,
@@ -2112,6 +2115,162 @@ public final class MacAppState: ObservableObject {
     /// preserving `HttpOnly` login cookies in `WKWebsiteDataStore.default()`.
     public func clearWebCachePreservingCookies() async {
         await webCacheManager.clearAllWebCache()
+    }
+}
+
+// MARK: - Remote iCloud Merge Lifecycle Cleanup (PA-429)
+
+extension MacAppState: ServerProfileCleanupHandling {
+    public func handleServerDeleted(
+        _ profile: ServerProfile,
+        remainingProfiles: [ServerProfile],
+        wasActive: Bool
+    ) {
+        let oldOrigin = profile.origin
+        let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
+        remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)
+        if let oldOrigin {
+            let stillUsed = remainingProfiles.contains { $0.origin == oldOrigin }
+            if !stillUsed {
+                keychain.delete(for: oldOrigin)
+            }
+        }
+        ClientIdentityStore.shared.handleServerDeleted(profile)
+        let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+            previousProfile: profile,
+            mutation: .deleted
+        )
+        _ = queueStore.detachItemsFromServer(
+            forProfileID: profile.id,
+            previousProfileName: profile.name,
+            previousOrigin: profile.origin,
+            reason: detachReason
+        )
+        meetingRecorder.handleServerDeleted(profile)
+        hintsStore.remove(forProfileID: profile.id)
+        entityCacheStore.clear(forProfileID: profile.id)
+        spotlightManager.handleServerDeleted(profile)
+        handoffManager.handleServerDeleted(profile)
+        floatingMonitor.resetOnServerSwitchOrDelete()
+        summaryManager.clearAll()
+        lastEntityCacheRefreshAt = nil
+        spokenCues.handleServerDeleted()
+        spokenCueEventDetector.reset()
+        offlineNotesStore.handleServerDeleted(profile)
+        diagnosticsHealthTracker.remove(for: profile.id)
+        commandPaletteState.handleServerDeleted(serverID: profile.id.uuidString)
+        attentionInboxStore.handleServerDeleted()
+        keepAwakeManager.handleServerDeleted(
+            profileID: profile.id,
+            wasActiveProfile: wasActive,
+            remainingProfilesEmpty: remainingProfiles.isEmpty
+        )
+        if wasActive {
+            refreshGeneration &+= 1
+            memoryWipeSequence &+= 1
+            authLogoutSequence &+= 1
+            pendingShellPresentation = nil
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
+            fastPathRouter.handleServerDeleted(remainingEmpty: remainingProfiles.isEmpty)
+            hubHosts = []
+            summarySnapshot = nil
+        }
+        if widgetSnapshotStore.load()?.profileID == profile.id || remainingProfiles.isEmpty {
+            widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
+        }
+        syncSharedServerSnapshot()
+        reloadWidgets()
+        offlineNotesStore.refresh(for: serverStore.activeProfile)
+        refreshCaptureCounts()
+        remotePushManager.syncRegistration(for: serverStore.activeProfile)
+        Task { @MainActor [weak self] in
+            await self?.webCacheManager.evictCache(forOrigin: oldOrigin, remainingProfiles: remainingProfiles)
+            await self?.refreshAll()
+        }
+    }
+
+    public func handleServerOriginChanged(
+        previous: ServerProfile,
+        updated: ServerProfile,
+        remainingProfiles: [ServerProfile],
+        wasActive: Bool
+    ) {
+        let plan = ServerLifecycleCleanupPolicy.planForEdit(previous: previous, updated: updated)
+        guard plan.hasAnyAction else { return }
+
+        if plan.revokeMTLSIdentity {
+            ClientIdentityStore.shared.handleServerOriginChanged(
+                profileID: previous.id,
+                oldOrigin: previous.origin,
+                newOrigin: updated.origin
+            )
+        }
+        if plan.unregisterPushAndLiveActivities {
+            let fallbackCookie = previous.origin.flatMap { keychain.load(for: $0)?.cookieHeader }
+            remotePushManager.unregister(from: previous, fallbackCookieHeader: fallbackCookie)
+        }
+        if plan.clearMirroredCookies, let oldOrigin = previous.origin {
+            let stillUsed = remainingProfiles.contains { $0.origin == oldOrigin }
+            if !stillUsed {
+                keychain.delete(for: oldOrigin)
+            }
+        }
+        if plan.detachUnsentDataToPreviousOrigin {
+            let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+                previousProfile: previous,
+                mutation: .originChanged
+            )
+            _ = queueStore.detachItemsFromServer(
+                forProfileID: previous.id,
+                previousProfileName: previous.name,
+                previousOrigin: previous.origin,
+                reason: detachReason
+            )
+            meetingRecorder.handleServerOriginChanged(previous: previous, updated: updated)
+        }
+        if plan.clearReadOnlyCaches {
+            hintsStore.remove(forProfileID: previous.id)
+            entityCacheStore.clear(forProfileID: previous.id)
+            spotlightManager.handleServerOriginChanged(previous: previous)
+            handoffManager.handleServerSwitched()
+            floatingMonitor.resetOnServerSwitchOrDelete()
+            summaryManager.clearAll()
+            lastEntityCacheRefreshAt = nil
+            spokenCues.handleServerSwitched()
+            spokenCueEventDetector.reset()
+            offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
+            commandPaletteState.handleServerSwitched(fromServerID: previous.id.uuidString)
+            attentionInboxStore.handleServerSwitched()
+            diagnosticsHealthTracker.remove(for: previous.id)
+            keepAwakeManager.handleServerSwitched(from: previous.id)
+            if let oldOrigin = previous.origin {
+                Task { @MainActor [weak self] in
+                    await self?.webCacheManager.evictCache(forOrigin: oldOrigin, remainingProfiles: remainingProfiles)
+                }
+            }
+        }
+        if wasActive {
+            refreshGeneration &+= 1
+            memoryWipeSequence &+= 1
+            authLogoutSequence &+= 1
+            pendingShellPresentation = nil
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
+            fastPathRouter.handleServerSwitched()
+            hubHosts = []
+            summarySnapshot = nil
+        }
+        if widgetSnapshotStore.load()?.profileID == previous.id {
+            widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
+        }
+        syncSharedServerSnapshot()
+        reloadWidgets()
+        refreshCaptureCounts()
+        remotePushManager.syncRegistration(for: serverStore.activeProfile, force: wasActive)
+        Task { @MainActor [weak self] in
+            await self?.refreshAll()
+        }
     }
 }
 #endif

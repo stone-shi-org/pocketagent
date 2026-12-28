@@ -1028,7 +1028,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 onAuthenticationChanged(authenticated)
 
             case .notify(let payload):
-                MacLocalNotificationManager.shared.post(payload)
+                MacLocalNotificationManager.shared.post(payload, serverOrigin: profile.origin)
                 switch payload.kind {
                 case .approval:
                     appState.spokenCues.announce(

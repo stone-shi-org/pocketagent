@@ -2,11 +2,18 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- PaidRelease macOS entitlements (PA-427, `PocketAgentMacPaid` only).
+	<!-- PaidRelease macOS entitlements (PA-427 / PA-429, `PocketAgentMacPaid` only).
 	     `PocketAgentMac` (`FreeDev` / `FreeRelease`) intentionally omits entitlements
 	     and keeps `ENABLE_APP_SANDBOX: NO` and `ENABLE_HARDENED_RUNTIME: NO`.
-	     iCloud KVS (`com.apple.developer.ubiquity-kvstore-identifier`) and APNs
-	     (`aps-environment`) are isolated to PA-429. -->
+	     macOS APNs uses `com.apple.developer.aps-environment` (production) and shares
+	     the iCloud KVS identifier `$(TeamIdentifierPrefix)com.shifamily.pocketagent`
+	     with iOS `PocketAgentPaid` for non-secret server list & terminal macro sync. -->
+	<key>com.apple.developer.aps-environment</key>
+	<string>production</string>
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)com.shifamily.pocketagent</string>
+	<key>com.apple.developer.usernotifications.time-sensitive</key>
+	<true/>
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
 	<key>com.apple.security.network.client</key>

@@ -4,6 +4,7 @@ import {
   ANDROID_PUSH_CHANNEL_APPROVALS,
   DEFAULT_ANDROID_PACKAGE_ID,
   DEFAULT_IOS_BUNDLE_ID,
+  DEFAULT_MACOS_BUNDLE_ID,
   NativePushAndroidRelayEnvelope,
   NativePushRelayEnvelope,
   type PushPayload,
@@ -72,6 +73,23 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
         POCKETAGENT_HUB_APNS_RELAY_URL: 'https://relay.example.com/apns',
       }).apns?.relayUrl,
     ).toBe('https://relay.example.com/apns');
+    expect(
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_APNS_KEY_PATH: '/tmp/AuthKey.p8',
+        POCKETAGENT_HUB_APNS_KEY_ID: 'ABC1234567',
+        POCKETAGENT_HUB_APNS_TEAM_ID: 'TEAM123456',
+      }).apns?.direct?.allowedBundleIds,
+    ).toEqual([DEFAULT_IOS_BUNDLE_ID, DEFAULT_MACOS_BUNDLE_ID]);
+    expect(
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_APNS_KEY_PATH: '/tmp/AuthKey.p8',
+        POCKETAGENT_HUB_APNS_KEY_ID: 'ABC1234567',
+        POCKETAGENT_HUB_APNS_TEAM_ID: 'TEAM123456',
+        POCKETAGENT_HUB_APNS_MACOS_BUNDLE_ID: 'com.custom.pocketagent.macos',
+      }).apns?.direct?.allowedBundleIds,
+    ).toEqual([DEFAULT_IOS_BUNDLE_ID, 'com.custom.pocketagent.macos']);
 
     expect(() =>
       loadHubConfig({
@@ -83,6 +101,15 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
       loadHubConfig({
         ...baseEnv,
         POCKETAGENT_HUB_APNS_RELAY_URL: 'http://relay.example.com/apns',
+      }),
+    ).toThrow(HubConfigError);
+    expect(() =>
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_APNS_KEY_PATH: '/tmp/AuthKey.p8',
+        POCKETAGENT_HUB_APNS_KEY_ID: 'ABC1234567',
+        POCKETAGENT_HUB_APNS_TEAM_ID: 'TEAM123456',
+        POCKETAGENT_HUB_APNS_MACOS_BUNDLE_ID: 'invalid mac bundle!',
       }),
     ).toThrow(HubConfigError);
   });

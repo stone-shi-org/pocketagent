@@ -11,6 +11,8 @@ import { z } from 'zod';
  */
 
 export const DEFAULT_IOS_BUNDLE_ID = 'com.shifamily.pocketagent';
+/** PA-429: Default PaidRelease macOS APNs bundle ID / topic (`PocketAgentMacPaid`). */
+export const DEFAULT_MACOS_BUNDLE_ID = 'com.shifamily.pocketagent.macos';
 export const DEFAULT_ANDROID_PACKAGE_ID = 'com.shifamily.pocketagent';
 export const NATIVE_PUSH_APPROVAL_CATEGORY = 'APPROVAL_CATEGORY';
 /** PA-337: Open-only foreground category used for approval alerts lacking an `approvalId` (local or AskUserQuestion). */

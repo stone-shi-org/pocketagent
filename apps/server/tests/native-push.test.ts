@@ -8,6 +8,7 @@ import {
   ANDROID_PUSH_CHANNEL_CI,
   DEFAULT_ANDROID_PACKAGE_ID,
   DEFAULT_IOS_BUNDLE_ID,
+  DEFAULT_MACOS_BUNDLE_ID,
   MCP_SCOPES,
   NativePushAndroidRelayEnvelope,
   NativePushRegisterBody,
@@ -35,6 +36,7 @@ import {
   parseAndroidPushEnvConfig,
   parseApnsEnvConfig,
   parseFcmServiceAccountJson,
+  resolveDirectApnsTopic,
   type AndroidPushSender,
   type ApnsHttp2Request,
 } from '@pocketagent/node-kit';
@@ -1622,5 +1624,166 @@ describe('PA-371: Android push (FCM HTTP v1, UnifiedPush/ntfy relay, pluggable s
 
     service.close();
     db.close();
+  });
+});
+
+describe('PA-429: macOS PaidRelease APNs topic support alongside iOS', () => {
+  let tempDir: string | undefined;
+  let testApp: TestApp | undefined;
+
+  afterEach(async () => {
+    await testApp?.cleanup();
+    testApp = undefined;
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      tempDir = undefined;
+    }
+  });
+
+  it('defaults macosBundleId to <bundleId>.macos, allows custom override, and rejects invalid bundle IDs', () => {
+    const defaultCfg = parseApnsEnvConfig(
+      {
+        POCKETAGENT_APNS_KEY_PATH: '/tmp/AuthKey.p8',
+        POCKETAGENT_APNS_KEY_ID: 'TEST123456',
+        POCKETAGENT_APNS_TEAM_ID: 'TEAM654321',
+      },
+      'POCKETAGENT_APNS_',
+    );
+    expect(defaultCfg?.bundleId).toBe(DEFAULT_IOS_BUNDLE_ID);
+    expect(defaultCfg?.macosBundleId).toBe(DEFAULT_MACOS_BUNDLE_ID);
+    expect(defaultCfg?.direct?.allowedBundleIds).toEqual([
+      DEFAULT_IOS_BUNDLE_ID,
+      DEFAULT_MACOS_BUNDLE_ID,
+    ]);
+
+    const customCfg = parseApnsEnvConfig(
+      {
+        POCKETAGENT_APNS_KEY_PATH: '/tmp/AuthKey.p8',
+        POCKETAGENT_APNS_KEY_ID: 'TEST123456',
+        POCKETAGENT_APNS_TEAM_ID: 'TEAM654321',
+        POCKETAGENT_APNS_BUNDLE_ID: 'com.acme.pocketagent',
+        POCKETAGENT_APNS_MACOS_BUNDLE_ID: 'com.acme.pocketagent.desktop',
+      },
+      'POCKETAGENT_APNS_',
+    );
+    expect(customCfg?.direct?.allowedBundleIds).toEqual([
+      'com.acme.pocketagent',
+      'com.acme.pocketagent.desktop',
+    ]);
+    expect(resolveDirectApnsTopic('com.acme.pocketagent.desktop', customCfg!.direct!)).toBe(
+      'com.acme.pocketagent.desktop',
+    );
+    expect(resolveDirectApnsTopic('com.spoofed.other', customCfg!.direct!)).toBe(
+      'com.acme.pocketagent',
+    );
+
+    expect(() =>
+      parseApnsEnvConfig(
+        {
+          POCKETAGENT_APNS_KEY_PATH: '/tmp/AuthKey.p8',
+          POCKETAGENT_APNS_KEY_ID: 'TEST123456',
+          POCKETAGENT_APNS_TEAM_ID: 'TEAM654321',
+          POCKETAGENT_APNS_MACOS_BUNDLE_ID: 'bad bundle id!',
+        },
+        'POCKETAGENT_APNS_',
+      ),
+    ).toThrow(ApnsConfigError);
+  });
+
+  it('delivers iOS and macOS APNs topics simultaneously under one .p8 key while pinning spoofed topics', async () => {
+    const { privatePem } = generateTestApnsKeyPair();
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-macos-apns-test-'));
+    const keyPath = path.join(tempDir, 'AuthKey_MAC1234567.p8');
+    fs.writeFileSync(keyPath, privatePem, { mode: 0o600 });
+
+    const requests: ApnsHttp2Request[] = [];
+    const sendStub = vi.fn(async (req: ApnsHttp2Request) => {
+      requests.push(req);
+      return { status: 200 };
+    });
+
+    testApp = await createTestApp(
+      {
+        POCKETAGENT_APNS_KEY_PATH: keyPath,
+        POCKETAGENT_APNS_KEY_ID: 'MAC1234567',
+        POCKETAGENT_APNS_TEAM_ID: 'TEAM654321',
+        POCKETAGENT_APNS_BUNDLE_ID: DEFAULT_IOS_BUNDLE_ID,
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { apnsHttp2Send: sendStub } },
+    );
+
+    const iosToken = '1122334455667788'.repeat(4);
+    const macToken = 'aabbccddeeff0011'.repeat(4);
+    const spoofedToken = 'deadbeefcafebabe'.repeat(4);
+
+    // Register via existing POST /api/push/native/register (zero new endpoints)
+    for (const body of [
+      {
+        platform: 'ios',
+        deviceToken: iosToken,
+        environment: 'production',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      },
+      {
+        platform: 'ios',
+        deviceToken: macToken,
+        environment: 'production',
+        bundleId: DEFAULT_MACOS_BUNDLE_ID,
+      },
+      {
+        platform: 'ios',
+        deviceToken: spoofedToken,
+        environment: 'production',
+        bundleId: 'com.spoofed.other',
+      },
+    ]) {
+      const regRes = await testApp.app.inject({
+        method: 'POST',
+        url: '/api/push/native/register',
+        headers: { cookie: testApp.cookie },
+        payload: body,
+      });
+      expect(regRes.statusCode).toBe(200);
+    }
+
+    const result = await testApp.context.push.send({
+      title: 'PocketAgent — approval needed',
+      body: 'NEVER-LEAK-SECRET-CMD',
+      url: '/#/s/sess-mac-1',
+      tag: 'approval-sess-mac-1',
+      approvalId: 'req-mac-1',
+    });
+
+    expect(result).toEqual({ sent: 3, pruned: 0 });
+    const iosReq = requests.find((r) => r.path === `/3/device/${iosToken}`)!;
+    const macReq = requests.find((r) => r.path === `/3/device/${macToken}`)!;
+    const spoofedReq = requests.find((r) => r.path === `/3/device/${spoofedToken}`)!;
+
+    expect(iosReq.headers['apns-topic']).toBe(DEFAULT_IOS_BUNDLE_ID);
+    expect(macReq.headers['apns-topic']).toBe(DEFAULT_MACOS_BUNDLE_ID);
+    expect(spoofedReq.headers['apns-topic']).toBe(DEFAULT_IOS_BUNDLE_ID);
+    expect(macReq.body).not.toContain('NEVER-LEAK-SECRET-CMD');
+
+    const macParsed = JSON.parse(macReq.body) as Record<string, unknown>;
+    expect(macParsed).toMatchObject({
+      kind: 'approval',
+      url: '/#/s/sess-mac-1',
+      sessionId: 'sess-mac-1',
+      approvalId: 'req-mac-1',
+      aps: {
+        category: APNS_APPROVAL_CATEGORY,
+        'interruption-level': 'time-sensitive',
+      },
+    });
   });
 });

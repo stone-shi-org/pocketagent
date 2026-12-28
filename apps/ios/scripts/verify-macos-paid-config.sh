@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform static verification for PA-427 & PA-428 (macOS PaidRelease
-# isolation, embedded Desktop WidgetKit & Share extensions, plists, entitlements,
-# PrivacyInfo.xcprivacy, project.yml, Package.swift, and release scripts).
+# Cross-platform static verification for PA-427, PA-428 & PA-429 (macOS PaidRelease
+# isolation, embedded Desktop WidgetKit & Share extensions, PaidRelease iCloud KVS &
+# APNs entitlements/guards, plists, PrivacyInfo.xcprivacy, project.yml, Package.swift,
+# and release scripts).
 #
 # Safe to run on both Linux and macOS (performs zero signing, zero notarization,
 # and requires zero Apple credentials).
@@ -33,6 +34,7 @@ echo "==> 2. Script CLI guard checks (archive-macos-release.sh)"
 HELP_OUT="$("${SCRIPT_DIR}/archive-macos-release.sh" --help)"
 for expected in \
   "DEVELOPMENT_TEAM" \
+  "APNS_RELAY_URL" \
   "NOTARY_KEYCHAIN_PROFILE" \
   "ASC_API_KEY_PATH" \
   "APPLE_APP_SPECIFIC_PASSWORD" \
@@ -107,7 +109,7 @@ for key, val in mac_free_info.items():
         f"MacApp/Info-PaidRelease.plist diverged from MacApp/Info.plist on key {key!r}"
     )
 
-# 4b. Mac PaidRelease entitlements
+# 4b. Mac PaidRelease entitlements (PA-427 + PA-429: Sandbox, App Group, Keychain, APNs, iCloud KVS)
 mac_ent = load_plist("MacApp/PocketAgentMac-PaidRelease.entitlements")
 assert mac_ent.get("com.apple.security.app-sandbox") is True
 assert mac_ent.get("com.apple.security.network.client") is True
@@ -116,15 +118,26 @@ assert mac_ent.get("com.apple.security.device.microphone") is True
 assert mac_ent.get("com.apple.security.device.audio-input") is True
 assert mac_ent.get("com.apple.security.application-groups") == ["group.com.shifamily.pocketagent"]
 assert mac_ent.get("keychain-access-groups") == ["$(AppIdentifierPrefix)com.shifamily.pocketagent.shared"]
+# PA-429: macOS APNs uses `com.apple.developer.aps-environment` (production) and shares the
+# iCloud KVS identifier `$(TeamIdentifierPrefix)com.shifamily.pocketagent` with iOS PaidRelease.
+assert mac_ent.get("com.apple.developer.aps-environment") == "production", (
+    "MacApp/PocketAgentMac-PaidRelease.entitlements must set com.apple.developer.aps-environment = production"
+)
+assert mac_ent.get("com.apple.developer.usernotifications.time-sensitive") is True, (
+    "MacApp/PocketAgentMac-PaidRelease.entitlements must enable com.apple.developer.usernotifications.time-sensitive"
+)
+assert mac_ent.get("com.apple.developer.ubiquity-kvstore-identifier") == "$(TeamIdentifierPrefix)com.shifamily.pocketagent", (
+    "MacApp/PocketAgentMac-PaidRelease.entitlements must share $(TeamIdentifierPrefix)com.shifamily.pocketagent with iOS"
+)
 
 for forbidden_key in (
     "com.apple.security.get-task-allow",
     "com.apple.security.cs.disable-library-validation",
     "com.apple.security.cs.allow-unsigned-executable-memory",
+    # Bare `aps-environment` is iOS-only; macOS must use `com.apple.developer.aps-environment`.
     "aps-environment",
-    "com.apple.developer.ubiquity-kvstore-identifier",
 ):
-    assert forbidden_key not in mac_ent, f"unexpected entitlement in PA-427 entitlements: {forbidden_key}"
+    assert forbidden_key not in mac_ent, f"unexpected entitlement in PaidRelease macOS entitlements: {forbidden_key}"
 
 # 4c. Mac PrivacyInfo.xcprivacy
 mac_privacy = load_plist("MacApp/PrivacyInfo.xcprivacy")
@@ -174,6 +187,8 @@ for ext_ent_path in (
         "com.apple.security.cs.disable-library-validation",
         "com.apple.security.cs.allow-unsigned-executable-memory",
         "aps-environment",
+        "com.apple.developer.aps-environment",
+        "com.apple.developer.usernotifications.time-sensitive",
         "com.apple.developer.ubiquity-kvstore-identifier",
         "com.apple.security.device.microphone",
         "com.apple.security.device.camera",
@@ -298,6 +313,77 @@ assert "SharedAppLockStateChecker" in widget_swift
 for forbidden_widget_token in ("resolveApproval", "approvalAllow", "approvalDeny", "POST /api/permissions"):
     assert forbidden_widget_token not in widget_swift, f"Widget extension must never contain {forbidden_widget_token}"
 
+# PA-429 static source isolation: every non-comment reference to NSUbiquitousKeyValueStore or
+# registerForRemoteNotifications in MacApp must sit strictly inside `#if PAID_RELEASE`, and
+# zero references may appear in macOS extension targets.
+def assert_paid_release_guarded(swift_path: pathlib.Path, guarded_tokens: tuple[str, ...]) -> None:
+    cond_stack: list[tuple[str, bool]] = []  # (directive_expr, is_in_else_branch)
+    in_block_comment = False
+    for lineno, raw_line in enumerate(swift_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line
+        if in_block_comment:
+            end_idx = line.find("*/")
+            if end_idx == -1:
+                continue
+            line = line[end_idx + 2 :]
+            in_block_comment = False
+        while "/*" in line:
+            start_idx = line.index("/*")
+            end_idx = line.find("*/", start_idx + 2)
+            if end_idx == -1:
+                line = line[:start_idx]
+                in_block_comment = True
+                break
+            line = line[:start_idx] + line[end_idx + 2 :]
+        code = line.split("//", 1)[0].strip()
+        if not code:
+            continue
+        if code.startswith("#if "):
+            cond_stack.append((code[4:].strip(), False))
+            continue
+        if code.startswith("#elseif "):
+            if cond_stack:
+                cond_stack[-1] = (code[8:].strip(), False)
+            continue
+        if code == "#else":
+            if cond_stack:
+                expr, _ = cond_stack[-1]
+                cond_stack[-1] = (expr, True)
+            continue
+        if code.startswith("#endif"):
+            if cond_stack:
+                cond_stack.pop()
+            continue
+        in_paid_branch = any(
+            ("PAID_RELEASE" in expr) and (not is_else) for expr, is_else in cond_stack
+        )
+        for token in guarded_tokens:
+            if token in code:
+                assert in_paid_branch, (
+                    f"{swift_path.relative_to(ios_dir)}:{lineno} references {token!r} outside #if PAID_RELEASE"
+                )
+
+mac_paid_tokens = ("NSUbiquitousKeyValueStore", "registerForRemoteNotifications")
+mac_app_swift_files = sorted((ios_dir / "MacApp").rglob("*.swift"))
+assert mac_app_swift_files, "expected MacApp Swift sources"
+found_kvs_in_mac = False
+found_apns_in_mac = False
+for swift_file in mac_app_swift_files:
+    assert_paid_release_guarded(swift_file, mac_paid_tokens)
+    text = swift_file.read_text(encoding="utf-8")
+    if "NSUbiquitousKeyValueStore" in text:
+        found_kvs_in_mac = True
+    if "registerForRemoteNotifications" in text:
+        found_apns_in_mac = True
+assert found_kvs_in_mac, "expected PaidRelease-guarded NSUbiquitousKeyValueStore usage in MacApp"
+assert found_apns_in_mac, "expected PaidRelease-guarded registerForRemoteNotifications usage in MacApp"
+
+for ext_dir in ("Extensions/MacWidgetExtension", "Extensions/MacShareExtension"):
+    for swift_file in sorted((ios_dir / ext_dir).rglob("*.swift")):
+        text = swift_file.read_text(encoding="utf-8")
+        for token in mac_paid_tokens:
+            assert token not in text, f"{swift_file.relative_to(ios_dir)} must not reference {token}"
+
 # Verify no hardcoded 10-char Team IDs in project.yml
 for line in project_text.splitlines():
     if "DEVELOPMENT_TEAM:" in line:
@@ -326,7 +412,7 @@ for rel in (
     assert "BEGIN PRIVATE KEY" not in content, f"private key marker found in {rel}"
     assert "BEGIN EC PRIVATE KEY" not in content, f"EC private key marker found in {rel}"
 
-print("All PA-427 & PA-428 plist, entitlements, privacy manifest, extension, and project.yml assertions passed.")
+print("All PA-427, PA-428 & PA-429 plist, entitlements, privacy manifest, extension, source-guard, and project.yml assertions passed.")
 PY
 
-echo "==> PA-427 & PA-428 static & script verification PASSED."
+echo "==> PA-427, PA-428 & PA-429 static & script verification PASSED."

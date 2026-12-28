@@ -563,6 +563,8 @@ private struct MacIntegrationsPreferencesTab: View {
     @ObservedObject private var handoff: HandoffManager
     @ObservedObject private var floatingMonitor: MacFloatingMiniMonitorController
     @ObservedObject private var summaryManager: MacOnDeviceSummaryManager
+    @ObservedObject private var iCloudSync: MacICloudProfileSyncManager
+    @ObservedObject private var remotePush: MacRemotePushManager
     @State private var statusNotice: String?
     @State private var isRefreshingEntities = false
 
@@ -572,6 +574,8 @@ private struct MacIntegrationsPreferencesTab: View {
         self._handoff = ObservedObject(wrappedValue: appState.handoffManager)
         self._floatingMonitor = ObservedObject(wrappedValue: appState.floatingMonitor)
         self._summaryManager = ObservedObject(wrappedValue: appState.summaryManager)
+        self._iCloudSync = ObservedObject(wrappedValue: appState.iCloudSyncManager)
+        self._remotePush = ObservedObject(wrappedValue: appState.remotePushManager)
     }
 
     private var entityCountsText: String {
@@ -584,6 +588,97 @@ private struct MacIntegrationsPreferencesTab: View {
 
     var body: some View {
         Form {
+            #if PAID_RELEASE
+            Section("iCloud Sync (PaidRelease)") {
+                Toggle(
+                    "Sync Server List & Macros via iCloud",
+                    isOn: Binding(
+                        get: { iCloudSync.isEnabled },
+                        set: { enabled in
+                            appState.setICloudSyncEnabled(enabled)
+                            statusNotice = enabled
+                                ? "iCloud KVS sync enabled for non-secret server profiles and terminal macros."
+                                : "iCloud KVS sync disabled."
+                        }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.iCloudSyncToggle")
+
+                if iCloudSync.isEnabled {
+                    HStack(spacing: 8) {
+                        if iCloudSync.isSyncing {
+                            ProgressView().controlSize(.small)
+                            Text("Syncing…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if let syncedAt = iCloudSync.lastSyncedAt {
+                            Text("Last synced ")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            + Text(syncedAt, style: .relative)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Ready to sync")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Sync Now") {
+                            iCloudSync.syncNow(isLocked: appState.isLocked)
+                        }
+                        .controlSize(.small)
+                        .disabled(appState.isLocked || iCloudSync.isSyncing)
+                        .accessibilityIdentifier("preferences.iCloudSyncNowButton")
+                    }
+
+                    if let err = iCloudSync.lastErrorMessage, !err.isEmpty {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    if let warning = iCloudSync.lastWarningMessage, !warning.isEmpty {
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                Text("Off by default. Syncs strictly non-secret saved server URLs, display labels, host colors, and custom terminal command macros via iCloud Key-Value Storage (com.shifamily.pocketagent) with last-writer-wins and 30-day tombstone pruning. Cookies, session IDs, tokens, APNs tokens, mTLS client certificates, Spotlight indexes, notes, transcripts, and offline captures NEVER leave this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Native Push Notifications (APNs · PaidRelease)") {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(remotePush.diagnosticsAPNsState.displayLabel)
+                            .font(.subheadline.weight(.medium))
+                        if let prefix = remotePush.redactedTokenPrefix {
+                            Text("Device token prefix: \(prefix)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("Sync Registration") {
+                        guard !appState.isLocked, appState.isAuthenticated else { return }
+                        remotePush.requestAuthorizationAndRegister()
+                        remotePush.syncRegistration(for: appState.serverStore.activeProfile, force: true)
+                        statusNotice = "Requested macOS APNs push registration refresh."
+                    }
+                    .controlSize(.small)
+                    .disabled(appState.isLocked || !appState.isAuthenticated || appState.serverStore.activeProfile == nil)
+                    .accessibilityIdentifier("preferences.apnsSyncButton")
+                }
+
+                Text("Registers this Mac with your active PocketAgent server/Hub over POST /api/push/native/register. Alerts carry only fixed generic titles/bodies and opaque routing metadata — never commands, diffs, prompts, or file paths. Approval Allow/Deny actions require an explicit click while unlocked (failing closed under App Lock and never auto-approving) and automatically unregister on logout, server switch, or server delete.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            #endif
+
             Section("On-Device CoreSpotlight Search") {
                 Toggle(
                     "Index Titles in On-Device Spotlight",

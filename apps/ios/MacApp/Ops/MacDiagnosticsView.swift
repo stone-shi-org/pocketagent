@@ -88,6 +88,8 @@ public struct MacDiagnosticsView: View {
     @ObservedObject private var webCache: MacWebCacheManager
     @ObservedObject private var keepAwake: MacKeepAwakeManager
     @ObservedObject private var healthTracker: MacDiagnosticsHealthTracker
+    @ObservedObject private var remotePush: MacRemotePushManager
+    @ObservedObject private var iCloudSync: MacICloudProfileSyncManager
 
     public let onDismiss: () -> Void
 
@@ -109,6 +111,8 @@ public struct MacDiagnosticsView: View {
         self._webCache = ObservedObject(wrappedValue: appState.webCacheManager)
         self._keepAwake = ObservedObject(wrappedValue: appState.keepAwakeManager)
         self._healthTracker = ObservedObject(wrappedValue: appState.diagnosticsHealthTracker)
+        self._remotePush = ObservedObject(wrappedValue: appState.remotePushManager)
+        self._iCloudSync = ObservedObject(wrappedValue: appState.iCloudSyncManager)
         self.onDismiss = onDismiss
     }
 
@@ -170,9 +174,9 @@ public struct MacDiagnosticsView: View {
         let push = DiagnosticsPushSnapshot(
             buildTier: BuildTier.current,
             notificationAuthorization: notificationAuth,
-            apnsState: .unavailableInBuildTier,
-            apnsRawOrPrefixedToken: nil,
-            apnsLastSyncedAt: nil,
+            apnsState: remotePush.diagnosticsAPNsState,
+            apnsRawOrPrefixedToken: remotePush.redactedTokenPrefix,
+            apnsLastSyncedAt: remotePush.lastSyncedAt(for: profile),
             activeLiveActivityCount: 0
         )
 
@@ -301,6 +305,16 @@ public struct MacDiagnosticsView: View {
                             AppGroupConfig.isPaidRelease ? "Widgets & Share (PaidRelease)" : "Excluded (Free)"
                         )
                         row("Notifications", snapshot.push.notificationAuthorization.rawValue)
+                        row("APNs Registration", snapshot.push.apnsState.displayLabel)
+                        if let tokenPrefix = snapshot.push.apnsTokenPrefix {
+                            row("APNs Token Prefix", tokenPrefix, monospaced: true)
+                        }
+                        row(
+                            "iCloud KVS Sync",
+                            MacICloudProfileSyncManager.isSupportedOnCurrentBuild
+                                ? (iCloudSync.isEnabled ? "On (Non-Secret Profiles & Macros)" : "Off")
+                                : "Disabled (PaidRelease only)"
+                        )
                         row("App Lock", appState.appLock.isEnabled ? "Enabled (\(appState.appLock.biometryDisplayName))" : "Off")
                         row("Keep Awake", keepAwake.isAssertionActive ? "Active (\(keepAwake.activeLeaseCount) lease\(keepAwake.activeLeaseCount == 1 ? "" : "s"))" : "Inactive")
                         if let profile = activeProfile,

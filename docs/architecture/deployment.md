@@ -91,7 +91,8 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_APNS_KEY_PATH` | unset | Boot-time path to Apple APNs `.p8` (PKCS#8 EC P-256) key for direct HTTP/2 push (PA-337). Requires `KEY_ID` and `TEAM_ID`. Never bundle in images. |
 | `POCKETAGENT_APNS_KEY_ID` | unset | 10-character Apple APNs Key ID (required with `POCKETAGENT_APNS_KEY_PATH`). |
 | `POCKETAGENT_APNS_TEAM_ID` | unset | 10-character Apple Developer Team ID (required with `POCKETAGENT_APNS_KEY_PATH`). |
-| `POCKETAGENT_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | APNs `apns-topic` bundle identifier used for direct APNs delivery. |
+| `POCKETAGENT_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | Primary iOS APNs `apns-topic` bundle identifier used for direct APNs delivery. |
+| `POCKETAGENT_APNS_MACOS_BUNDLE_ID` | `<bundleId>.macos` (`com.shifamily.pocketagent.macos`) | Optional `PaidRelease` macOS APNs `apns-topic` bundle identifier allowed alongside iOS under the same `.p8` key (PA-429). |
 | `POCKETAGENT_APNS_RELAY_URL` | unset | Optional stateless `https://` APNs relay URL (no credentials) used when direct APNs is unset. |
 | `POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH` | unset | Boot-time path to Google FCM HTTP v1 service-account JSON for direct Android push (PA-371). Mutually exclusive with `POCKETAGENT_FCM_SERVICE_ACCOUNT_JSON`. Never commit or bundle in images. |
 | `POCKETAGENT_FCM_SERVICE_ACCOUNT_JSON` | unset | Boot-time inline Google FCM HTTP v1 service-account JSON string (PA-371). Mutually exclusive with `POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH`. Never stored in DB or exposed via API. |
@@ -122,7 +123,8 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_HUB_APNS_KEY_PATH` | unset | Boot-time path to Apple APNs `.p8` key for direct Hub HTTP/2 push (PA-337). Requires `KEY_ID` and `TEAM_ID`. |
 | `POCKETAGENT_HUB_APNS_KEY_ID` | unset | 10-character Apple APNs Key ID for Hub direct APNs. |
 | `POCKETAGENT_HUB_APNS_TEAM_ID` | unset | 10-character Apple Developer Team ID for Hub direct APNs. |
-| `POCKETAGENT_HUB_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | APNs `apns-topic` bundle identifier for Hub direct APNs. |
+| `POCKETAGENT_HUB_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | Primary iOS APNs `apns-topic` bundle identifier for Hub direct APNs. |
+| `POCKETAGENT_HUB_APNS_MACOS_BUNDLE_ID` | `<bundleId>.macos` (`com.shifamily.pocketagent.macos`) | Optional `PaidRelease` macOS APNs `apns-topic` bundle identifier for Hub direct APNs alongside iOS (PA-429). |
 | `POCKETAGENT_HUB_APNS_RELAY_URL` | unset | Optional stateless `https://` APNs relay URL for Hub when direct APNs is unset. |
 | `POCKETAGENT_HUB_FCM_SERVICE_ACCOUNT_PATH` | unset | Boot-time path to Google FCM HTTP v1 service-account JSON for Hub Android push (PA-371). Never commit or bundle in images. |
 | `POCKETAGENT_HUB_FCM_SERVICE_ACCOUNT_JSON` | unset | Boot-time inline Google FCM HTTP v1 service-account JSON for Hub Android push (PA-371). |
