@@ -65,7 +65,7 @@ import com.shifamily.pocketagent.core.NativeWorktreeManagerStore
 import com.shifamily.pocketagent.core.PdfAnnotationClient
 import com.shifamily.pocketagent.core.PdfAnnotationLimits
 import com.shifamily.pocketagent.core.PdfAnnotationService
-import com.shifamily.pocketagent.core.PdfAnnotationStore
+import com.shifamily.pocketagent.core.PdfAnnotationStoreRegistry
 import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
@@ -243,7 +243,7 @@ class PocketAgentApplication : Application() {
     lateinit var pdfAnnotationService: PdfAnnotationService
         private set
 
-    lateinit var pdfAnnotationStore: PdfAnnotationStore
+    lateinit var pdfAnnotationStoreRegistry: PdfAnnotationStoreRegistry
         private set
 
     lateinit var nativeImportTriageStore: NativeImportTriageStore
@@ -634,12 +634,10 @@ class PocketAgentApplication : Application() {
             transport = pdfHttpTransport,
             cookieHeaderProvider = fastPathCookieProvider,
         )
-        pdfAnnotationStore = PdfAnnotationStore(
+        pdfAnnotationStoreRegistry = PdfAnnotationStoreRegistry(
             service = pdfAnnotationService,
             initialLocked = appLockManager.isLocked,
-        ).also { store ->
-            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
-        }
+        )
         nativeImportTriageStore = NativeImportTriageStore(
             service = NativeImportTriageClient(
                 transport = notesBatch8DTransport,
@@ -835,7 +833,7 @@ class PocketAgentApplication : Application() {
                     nativeGlobalSearchStore.setLocked(state.isLocked)
                     nativeNotesStore.setLocked(state.isLocked)
                     nativeStudyDeckStore.setLocked(state.isLocked)
-                    pdfAnnotationStore.setLocked(state.isLocked)
+                    pdfAnnotationStoreRegistry.setLocked(state.isLocked)
                     nativeFileBrowserStore.setLocked(state.isLocked)
                     nativeCiLogStore.setLocked(state.isLocked)
                     nativeOpsConsoleStore.setLocked(state.isLocked)
@@ -882,7 +880,7 @@ class PocketAgentApplication : Application() {
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
             nativeAnnotationsStore = nativeAnnotationsStore,
-            pdfAnnotationStore = pdfAnnotationStore,
+            pdfAnnotationStoreRegistry = pdfAnnotationStoreRegistry,
             nativeImportTriageStore = nativeImportTriageStore,
             nativeDocWorkspacesStore = nativeDocWorkspacesStore,
             nativeFileBrowserStore = nativeFileBrowserStore,
@@ -939,7 +937,7 @@ class PocketAgentApplication : Application() {
                         nativeStudyDeckStore.handleServerSwitched()
                         nativeNoteEditorStore.handleServerSwitched()
                         nativeAnnotationsStore.handleServerSwitched()
-                        pdfAnnotationStore.handleServerSwitched()
+                        pdfAnnotationStoreRegistry.handleServerSwitched()
                         nativeImportTriageStore.handleServerSwitched()
                         nativeDocWorkspacesStore.handleServerSwitched()
                         appScope.launch(Dispatchers.IO) { quickLookTempStaging.cleanupAll() }
@@ -967,7 +965,7 @@ class PocketAgentApplication : Application() {
                         nativeStudyDeckStore.handleServerDeleted()
                         nativeNoteEditorStore.handleServerDeleted()
                         nativeAnnotationsStore.handleServerDeleted()
-                        pdfAnnotationStore.handleServerDeleted()
+                        pdfAnnotationStoreRegistry.handleServerDeleted()
                         nativeImportTriageStore.handleServerDeleted()
                         nativeDocWorkspacesStore.handleServerDeleted()
                         appScope.launch(Dispatchers.IO) { quickLookTempStaging.cleanupAll() }
@@ -1033,7 +1031,7 @@ class PocketAgentApplication : Application() {
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
             nativeAnnotationsStore = nativeAnnotationsStore,
-            pdfAnnotationStore = pdfAnnotationStore,
+            pdfAnnotationStoreRegistry = pdfAnnotationStoreRegistry,
             nativeImportTriageStore = nativeImportTriageStore,
             nativeDocWorkspacesStore = nativeDocWorkspacesStore,
             nativeFileBrowserStore = nativeFileBrowserStore,
@@ -1072,7 +1070,7 @@ class PocketAgentApplication : Application() {
             nativeStudyDeckStore: NativeStudyDeckStore,
             nativeNoteEditorStore: NativeNoteEditorStore,
             nativeAnnotationsStore: NativeAnnotationsStore,
-            pdfAnnotationStore: PdfAnnotationStore,
+            pdfAnnotationStoreRegistry: PdfAnnotationStoreRegistry,
             nativeImportTriageStore: NativeImportTriageStore,
             nativeDocWorkspacesStore: NativeDocWorkspacesStore,
             nativeFileBrowserStore: NativeFileBrowserStore,
@@ -1099,7 +1097,7 @@ class PocketAgentApplication : Application() {
             nativeStudyDeckStore.setAuthenticated(false)
             nativeNoteEditorStore.setAuthenticated(false)
             nativeAnnotationsStore.setAuthenticated(false)
-            pdfAnnotationStore.setAuthenticated(false)
+            pdfAnnotationStoreRegistry.setAuthenticated(false)
             nativeImportTriageStore.setAuthenticated(false)
             nativeDocWorkspacesStore.setAuthenticated(false)
             nativeFileBrowserStore.setAuthenticated(false)
@@ -1143,7 +1141,7 @@ class PocketAgentApplication : Application() {
             nativeStudyDeckStore: NativeStudyDeckStore? = null,
             nativeNoteEditorStore: NativeNoteEditorStore? = null,
             nativeAnnotationsStore: NativeAnnotationsStore? = null,
-            pdfAnnotationStore: PdfAnnotationStore? = null,
+            pdfAnnotationStoreRegistry: PdfAnnotationStoreRegistry? = null,
             nativeImportTriageStore: NativeImportTriageStore? = null,
             nativeDocWorkspacesStore: NativeDocWorkspacesStore? = null,
             nativeFileBrowserStore: NativeFileBrowserStore? = null,
@@ -1172,7 +1170,7 @@ class PocketAgentApplication : Application() {
                     nativeStudyDeckStore?.setLocked(true)
                     nativeNoteEditorStore?.setLocked(true)
                     nativeAnnotationsStore?.setLocked(true)
-                    pdfAnnotationStore?.setLocked(true)
+                    pdfAnnotationStoreRegistry?.setLocked(true)
                     nativeImportTriageStore?.setLocked(true)
                     nativeDocWorkspacesStore?.setLocked(true)
                     nativeFileBrowserStore?.setLocked(true)
@@ -1198,7 +1196,7 @@ class PocketAgentApplication : Application() {
                     nativeStudyDeckStore?.setLocked(false)
                     nativeNoteEditorStore?.setLocked(false)
                     nativeAnnotationsStore?.setLocked(false)
-                    pdfAnnotationStore?.setLocked(false)
+                    pdfAnnotationStoreRegistry?.setLocked(false)
                     nativeImportTriageStore?.setLocked(false)
                     nativeDocWorkspacesStore?.setLocked(false)
                     nativeFileBrowserStore?.setLocked(false)

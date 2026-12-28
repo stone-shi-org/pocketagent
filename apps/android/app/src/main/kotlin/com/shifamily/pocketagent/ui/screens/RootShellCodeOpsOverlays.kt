@@ -99,7 +99,7 @@ import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.OpsConsoleOpenRequest
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PdfAnnotationService
-import com.shifamily.pocketagent.core.PdfAnnotationStore
+import com.shifamily.pocketagent.core.PdfAnnotationStoreRegistry
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
@@ -258,7 +258,7 @@ internal class RootShellOverlayServices(
     val nativeNoteEditorStore: NativeNoteEditorStore,
     val nativeAnnotationsStore: NativeAnnotationsStore,
     val pdfAnnotationService: PdfAnnotationService,
-    val pdfAnnotationStore: PdfAnnotationStore,
+    val pdfAnnotationStoreRegistry: PdfAnnotationStoreRegistry,
     val nativeImportTriageStore: NativeImportTriageStore,
     val nativeDocWorkspacesStore: NativeDocWorkspacesStore,
     val nativeFileBrowserStore: NativeFileBrowserStore,
@@ -494,7 +494,7 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.nativeStudyDeckStore.handleServerDeleted()
     services.nativeNoteEditorStore.handleServerDeleted()
     services.nativeAnnotationsStore.handleServerDeleted()
-    services.pdfAnnotationStore.handleServerDeleted()
+    services.pdfAnnotationStoreRegistry.handleServerDeleted()
     services.nativeImportTriageStore.handleServerDeleted()
     services.nativeDocWorkspacesStore.handleServerDeleted()
     services.nativeFileBrowserStore.handleServerDeleted()
@@ -866,11 +866,15 @@ internal fun RootShellNativeHomeSlot(
                 )
             }
         },
-        onOpenPdfAnnotator = { req ->
-            if (AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLockedLiveProvider())) {
-                services.codeOpsState.activePdfAnnotatorFromBridge = false
-                services.codeOpsState.activePdfAnnotatorRequest = req
+        onOpenPdfAnnotator = if (services.supportsNativeInk) {
+            { req ->
+                if (AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLockedLiveProvider())) {
+                    services.codeOpsState.activePdfAnnotatorFromBridge = false
+                    services.codeOpsState.activePdfAnnotatorRequest = req
+                }
             }
+        } else {
+            null
         },
         onAskVaultAI = { vId, promptText, hId ->
             handleAskVaultAIFromNotes(
@@ -1358,7 +1362,7 @@ internal fun RootShellSecondaryOverlays(
                 request = pdfReq,
                 profile = activeProfile,
                 service = services.pdfAnnotationService,
-                store = services.pdfAnnotationStore,
+                storeRegistry = services.pdfAnnotationStoreRegistry,
                 isLocked = isLocked,
                 onClose = { payload ->
                     val fromBridge = services.codeOpsState.activePdfAnnotatorFromBridge
@@ -1371,11 +1375,10 @@ internal fun RootShellSecondaryOverlays(
                     }
                 },
                 onOpenFullWeb = { hashRoute ->
-                    services.codeOpsState.activePdfAnnotatorRequest = null
-                    services.codeOpsState.activePdfAnnotatorFromBridge = false
                     services.fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
                     onDispatchResolvedRoute(hashRoute, null, false, activeProfile)
                 },
+                onUnauthorized = { services.fastPathRouter.handleUnauthorizedHandoff() },
                 onHaptic = onHaptic,
             )
         }
@@ -1624,11 +1627,15 @@ private fun RootShellGlobalSearchTargetOverlay(
                             )
                         }
                     },
-                    onOpenPdfAnnotator = { req ->
-                        if (AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLockedLiveProvider())) {
-                            services.codeOpsState.activePdfAnnotatorFromBridge = false
-                            services.codeOpsState.activePdfAnnotatorRequest = req
+                    onOpenPdfAnnotator = if (services.supportsNativeInk) {
+                        { req ->
+                            if (AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLockedLiveProvider())) {
+                                services.codeOpsState.activePdfAnnotatorFromBridge = false
+                                services.codeOpsState.activePdfAnnotatorRequest = req
+                            }
                         }
+                    } else {
+                        null
                     },
                     onResumeDraftTarget = { vId, vName, hId, nPath ->
                         services.nativeNotesStore.bumpOpenNoteRequestNonce()

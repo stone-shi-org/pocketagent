@@ -968,12 +968,58 @@ object PdfAnnotatorRequestValidator {
         return NativeNotesPathPolicy.isMarkdownPath(clean)
     }
 
-    /** Derives the default companion `<dir>/<stem>.ink.md` path for a vault PDF path. */
-    fun companionNotebookPathForPdf(pdfPath: String): String? {
+    private val windowsReservedNameRegex = Regex("""^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Mirrors `buildNewInkNotebookPaths` in `packages/protocol/src/ink-notebook.ts` so the client
+     * predicts the exact `.ink.md` path the server creates for any raw PDF or notebook name.
+     */
+    fun sanitizeNotebookBaseName(rawName: String): String {
+        var cleaned = rawName.trim()
+            .replace(Regex("""\.pdf$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""[/\\:\u0000*?<>|"]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        // Strip trailing .ink.md or .ink extension matching stripInkNotebookExtension
+        cleaned = cleaned
+            .replace(Regex("""\.ink\.md$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\.ink$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        val bounded = (cleaned.ifBlank { "Untitled Notebook" }).take(120).trimEnd()
+        val base = bounded.ifBlank { "Untitled Notebook" }
+        return if (windowsReservedNameRegex.matches(base)) "${base}_" else base
+    }
+
+    /**
+     * Computes `(notebookName, notebookRelPath)` matching `buildNewInkNotebookPaths` for [pdfPath]
+     * and an optional disambiguation [suffixIndex] (`0` = default stem, `1` = `"(PDF)"`, `2+` = `"(PDF N)"`).
+     */
+    fun companionNotebookCandidate(pdfPath: String, suffixIndex: Int = 0): Pair<String, String>? {
         val clean = NativeNotesPathPolicy.normalizeSafeVaultPath(pdfPath) ?: return null
         if (!clean.lowercase(Locale.US).endsWith(".pdf") || clean.length <= 4) return null
-        return clean.dropLast(4) + ".ink.md"
+        val dir = NativeNotesPathPolicy.parentDir(clean)
+        val rawStem = NativeNotesPathPolicy.baseName(clean).dropLast(4)
+        val base = sanitizeNotebookBaseName(rawStem)
+        val candidateName = when {
+            suffixIndex <= 0 -> base
+            suffixIndex == 1 -> {
+                val suffix = " (PDF)"
+                sanitizeNotebookBaseName("${base.take((120 - suffix.length).coerceAtLeast(1)).trimEnd()}$suffix")
+            }
+
+            else -> {
+                val suffix = " (PDF $suffixIndex)"
+                sanitizeNotebookBaseName("${base.take((120 - suffix.length).coerceAtLeast(1)).trimEnd()}$suffix")
+            }
+        }
+        val relPath = if (dir.isEmpty()) "$candidateName.ink.md" else "$dir/$candidateName.ink.md"
+        val normalized = NativeNotesPathPolicy.normalizeSafeVaultPath(relPath) ?: return null
+        return candidateName to normalized
     }
+
+    /** Derives the default companion `<dir>/<sanitizedStem>.ink.md` path for a vault PDF path. */
+    fun companionNotebookPathForPdf(pdfPath: String): String? =
+        companionNotebookCandidate(pdfPath, 0)?.second
 
     @Throws(BridgeMessageError::class)
     fun decode(obj: JsonObject): PdfAnnotatorOpenRequest {

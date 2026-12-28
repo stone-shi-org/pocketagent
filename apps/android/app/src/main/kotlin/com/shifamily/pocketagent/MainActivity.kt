@@ -176,7 +176,7 @@ class MainActivity : AppCompatActivity() {
                     workspaceInspectorRegistry = app.workspaceInspectorRegistry,
                     nativeWorktreeManagerStore = app.nativeWorktreeManagerStore,
                     pdfAnnotationService = app.pdfAnnotationService,
-                    pdfAnnotationStore = app.pdfAnnotationStore,
+                    pdfAnnotationStoreRegistry = app.pdfAnnotationStoreRegistry,
                     onDeviceSummaryManager = app.onDeviceSummaryManager,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,

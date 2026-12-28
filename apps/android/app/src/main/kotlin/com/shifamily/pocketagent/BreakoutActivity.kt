@@ -2225,7 +2225,7 @@ private fun BreakoutShellScreen(
                 request = pdfRequest,
                 profile = liveProfile,
                 service = app.pdfAnnotationService,
-                store = app.pdfAnnotationStore,
+                storeRegistry = app.pdfAnnotationStoreRegistry,
                 isLocked = appLockState.isLocked,
                 onClose = { payload ->
                     if (activePdfAnnotatorRequest?.requestId == pdfRequest.requestId) {

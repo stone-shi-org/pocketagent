@@ -593,7 +593,7 @@ fun InAppWebSheet(
                         request = pdfRequest,
                         profile = profile,
                         service = appCtx.pdfAnnotationService,
-                        store = appCtx.pdfAnnotationStore,
+                        storeRegistry = appCtx.pdfAnnotationStoreRegistry,
                         isLocked = isLockedProvider(),
                         onClose = { payload ->
                             if (activePdfAnnotatorRequest?.requestId == pdfRequest.requestId) {

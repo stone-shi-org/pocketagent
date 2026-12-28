@@ -48,6 +48,9 @@ class InMemoryPdfDocument private constructor(
 
     private val closed = AtomicBoolean(false)
     private val renderMutex = Mutex()
+    private val resourceLock = Any()
+    private var activeRenders: Int = 0
+    private var resourcesReleased: Boolean = false
 
     // Bounded ~24 MiB in-memory rendered page bitmap cache; never calls Bitmap.recycle() so
     // Compose RenderThread finishes drawing safely before ART collects evicted bitmaps.
@@ -81,6 +84,15 @@ class InMemoryPdfDocument private constructor(
                         if (!cached.isRecycled) return@withLock cached
                     }
                 }
+                val acquired = synchronized(resourceLock) {
+                    if (closed.get() || resourcesReleased) {
+                        false
+                    } else {
+                        activeRenders += 1
+                        true
+                    }
+                }
+                if (!acquired) return@withLock null
                 try {
                     renderer.openPage(pageIndex).use { page ->
                         val pageW = max(1, page.width)
@@ -110,17 +122,48 @@ class InMemoryPdfDocument private constructor(
                     null
                 } catch (_: Exception) {
                     null
+                } finally {
+                    val shouldRelease = synchronized(resourceLock) {
+                        activeRenders -= 1
+                        if (closed.get() && activeRenders == 0 && !resourcesReleased) {
+                            resourcesReleased = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldRelease) {
+                        releaseNativeResources()
+                    }
                 }
             }
         }
     }
 
-    /** Immediately clears cached bitmaps, closes `PdfRenderer`/`PFD`, and zeros RAM PDF bytes. */
+    /**
+     * Immediately marks the document closed and evicts cached bitmaps. Safely closes `PdfRenderer`,
+     * `ParcelFileDescriptor`, proxy thread, and zeros RAM PDF bytes once any in-flight `renderPage`
+     * finishes so `PdfRenderer` is never closed concurrently while rendering.
+     */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         synchronized(bitmapCache) {
             bitmapCache.evictAll()
         }
+        val shouldReleaseNow = synchronized(resourceLock) {
+            if (activeRenders == 0 && !resourcesReleased) {
+                resourcesReleased = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldReleaseNow) {
+            releaseNativeResources()
+        }
+    }
+
+    private fun releaseNativeResources() {
         try {
             renderer.close()
         } catch (_: Exception) {

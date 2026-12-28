@@ -2316,25 +2316,31 @@ export default function InkNotebookView({
     setCalendarOpen(false);
     setSearchOpen(false);
     setNativeInkBusy(true);
-    void nativeBridge
-      .openPdfAnnotator({
-        vaultId,
-        pdfPath: backgroundPath,
-        notebookPath: path,
-        ...(hubHostId ? { hostId: hubHostId } : {}),
-        initialPage: currentPage,
-        title: notebookTitle,
-        drawingPolicy: touchDraw ? 'anyInput' : 'pencilOnly',
-      })
-      .then((result) => {
+    void (async () => {
+      try {
+        // Flush any pending web ink edits before opening the native annotator so the
+        // native layer reads fresh server state and post-close reload never clobbers edits.
+        saveQueueRef.current?.flushAll();
+        await saveQueueRef.current?.waitForIdle();
+        const result = await nativeBridge.openPdfAnnotator({
+          vaultId,
+          pdfPath: backgroundPath,
+          notebookPath: path,
+          ...(hubHostId ? { hostId: hubHostId } : {}),
+          initialPage: currentPage,
+          title: notebookTitle,
+          drawingPolicy: touchDraw ? 'anyInput' : 'pencilOnly',
+        });
         if (result.status !== 'done') return;
         const pagesToReload =
           result.savedPages && result.savedPages.length > 0 ? result.savedPages : [currentPage];
         for (const p of pagesToReload) {
           void loadPageFromServer(p, true, String(p));
         }
-      })
-      .finally(() => setNativeInkBusy(false));
+      } finally {
+        setNativeInkBusy(false);
+      }
+    })();
   }, [
     backgroundPath,
     currentPage,

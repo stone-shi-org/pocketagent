@@ -132,7 +132,7 @@ import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.PdfAnnotationClient
 import com.shifamily.pocketagent.core.PdfAnnotationLimits
 import com.shifamily.pocketagent.core.PdfAnnotationService
-import com.shifamily.pocketagent.core.PdfAnnotationStore
+import com.shifamily.pocketagent.core.PdfAnnotationStoreRegistry
 import com.shifamily.pocketagent.core.PdfAnnotatorCancelReason
 import com.shifamily.pocketagent.core.PdfAnnotatorResultPayload
 import com.shifamily.pocketagent.core.NativeChatStore
@@ -556,8 +556,8 @@ fun RootShellScreen(
             },
         )
     },
-    pdfAnnotationStore: PdfAnnotationStore = remember(pdfAnnotationService) {
-        PdfAnnotationStore(
+    pdfAnnotationStoreRegistry: PdfAnnotationStoreRegistry = remember(pdfAnnotationService) {
+        PdfAnnotationStoreRegistry(
             service = pdfAnnotationService,
             initialLocked = appLockManager.isLocked,
         )
@@ -1949,7 +1949,7 @@ fun RootShellScreen(
                                 nativeStudyDeckStore = nativeStudyDeckStore,
                                 nativeNoteEditorStore = nativeNoteEditorStore,
                                 nativeAnnotationsStore = nativeAnnotationsStore,
-                                pdfAnnotationStore = pdfAnnotationStore,
+                                pdfAnnotationStoreRegistry = pdfAnnotationStoreRegistry,
                                 nativeImportTriageStore = nativeImportTriageStore,
                                 nativeDocWorkspacesStore = nativeDocWorkspacesStore,
                                 nativeFileBrowserStore = nativeFileBrowserStore,
@@ -2682,7 +2682,7 @@ fun RootShellScreen(
             }
             activeDiffViewerRequest = null
             codeOpsState.clearAll()
-            pdfAnnotationStore.setLocked(true)
+            pdfAnnotationStoreRegistry.handleServerSwitched()
             activeFlashcardStudyRequest = null
             activeRouteHandoffPayload = null
             showingOnDeviceSummary = false
@@ -2839,7 +2839,7 @@ fun RootShellScreen(
             }
             activeDiffViewerRequest = null
             codeOpsState.clearAll()
-            pdfAnnotationStore.setLocked(true)
+            pdfAnnotationStoreRegistry.setLocked(true)
             activeFlashcardStudyRequest = null
             activeRouteHandoffPayload = null
             showingOnDeviceSummary = false
@@ -2893,6 +2893,7 @@ fun RootShellScreen(
             }
         } else {
             didAutoPromptUnlock = false
+            pdfAnnotationStoreRegistry.setLocked(false)
             when (val deferred = deferredUnlock.takeIfUnlocked(isLocked = false)) {
                 is DeferredUnlockEvent.DeepLink -> handleDeepLinkNow(deferred.link)
                 is DeferredUnlockEvent.NotificationTap -> handleNotificationTapNow(deferred)
@@ -3059,7 +3060,7 @@ fun RootShellScreen(
         nativeNoteEditorStore,
         nativeAnnotationsStore,
         pdfAnnotationService,
-        pdfAnnotationStore,
+        pdfAnnotationStoreRegistry,
         nativeImportTriageStore,
         nativeDocWorkspacesStore,
         nativeFileBrowserStore,
@@ -3113,7 +3114,7 @@ fun RootShellScreen(
             nativeNoteEditorStore = nativeNoteEditorStore,
             nativeAnnotationsStore = nativeAnnotationsStore,
             pdfAnnotationService = pdfAnnotationService,
-            pdfAnnotationStore = pdfAnnotationStore,
+            pdfAnnotationStoreRegistry = pdfAnnotationStoreRegistry,
             nativeImportTriageStore = nativeImportTriageStore,
             nativeDocWorkspacesStore = nativeDocWorkspacesStore,
             nativeFileBrowserStore = nativeFileBrowserStore,

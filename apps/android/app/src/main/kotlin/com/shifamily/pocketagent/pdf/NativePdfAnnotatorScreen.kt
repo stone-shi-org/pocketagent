@@ -111,6 +111,7 @@ import com.shifamily.pocketagent.core.PdfAnnotationPersistenceTarget
 import com.shifamily.pocketagent.core.PdfAnnotationSaveOutcome
 import com.shifamily.pocketagent.core.PdfAnnotationService
 import com.shifamily.pocketagent.core.PdfAnnotationStore
+import com.shifamily.pocketagent.core.PdfAnnotationStoreRegistry
 import com.shifamily.pocketagent.core.PdfAnnotationTool
 import com.shifamily.pocketagent.core.PdfAnnotatorCancelReason
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
@@ -127,12 +128,14 @@ import com.shifamily.pocketagent.core.StylusHoverState
 import com.shifamily.pocketagent.core.StylusQuickPaletteState
 import com.shifamily.pocketagent.ink.NativeInkSizePreset
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 private val PdfInkSwatchColors: List<Pair<String, Int>> = listOf(
@@ -150,21 +153,30 @@ private sealed class PdfDocLoadState {
     data class Error(val message: String, val cancelReason: PdfAnnotatorCancelReason) : PdfDocLoadState()
 }
 
+private sealed class PendingExitAction {
+    data object Close : PendingExitAction()
+    data class OpenFullWeb(val hashRoute: String) : PendingExitAction()
+}
+
 /**
  * Native multi-page `PdfRenderer` + low-latency Jetpack Ink (`androidx.ink`) PDF annotation layer
  * for Android tablets and foldables (`PA-382`, mirroring iOS Phase 4F `PA-355`).
  *
  * - Renders multi-page vault PDFs strictly in RAM via [InMemoryPdfDocument] (`StorageManager`
  *   proxy FD — zero unencrypted temp files on disk, bytes zeroed on close or App Lock).
+ * - Acquires its own isolated [PdfAnnotationStore] from [storeRegistry] per open session so
+ *   multi-window main + breakout annotators never interfere while App Lock / logout / server
+ *   switch / server delete fan out wipes to all active sessions.
  * - Pairs smooth vertical multi-page scrolling (`LazyColumn`) with per-page dry-ink vector
  *   rendering and a front-buffered [PdfInkPageOverlayView] (`InProgressStrokesView` +
- *   `MotionEventPredictor`) on the active page.
+ *   `MotionEventPredictor`) on the active page (honoring notebook `hiddenPages`).
  * - Supports S Pen / USI hover cursor preview (`ACTION_HOVER_MOVE`), barrel-button gestures
  *   (`BUTTON_STYLUS_PRIMARY`: hold-to-erase + hover-tap floating quick palette, configurable),
  *   and palm rejection / stylus-only finger scroll passthrough.
  * - Persists vector strokes cleanly via existing PocketAgent Notes sidecar endpoints
  *   (`/api/notes/vaults/:id/notebooks/page` or `/api/notes/vaults/:id/annotations`) with
- *   `baseVersion` `409 version_conflict` merge / reload / explicit overwrite handling.
+ *   `baseVersion` `409 version_conflict` merge / reload / explicit overwrite handling and
+ *   explicit discard confirmation before closing with unsaved ink.
  * - Immediately closes, zeros RAM PDF bytes, wipes strokes, and hides whenever [isLocked] is true.
  */
 @OptIn(ExperimentalComposeUiApi::class)
@@ -173,10 +185,11 @@ fun NativePdfAnnotatorScreen(
     request: PdfAnnotatorOpenRequest,
     profile: ServerProfile,
     service: PdfAnnotationService,
-    store: PdfAnnotationStore,
+    storeRegistry: PdfAnnotationStoreRegistry,
     isLocked: Boolean,
     onClose: (PdfAnnotatorResultPayload) -> Unit,
     onOpenFullWeb: ((hashRoute: String) -> Unit)? = null,
+    onUnauthorized: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -185,6 +198,12 @@ fun NativePdfAnnotatorScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val sessionOwnerId = remember(request.requestId) { "pdf-${request.requestId}-${UUID.randomUUID()}" }
+    val store: PdfAnnotationStore = remember(storeRegistry, sessionOwnerId) {
+        storeRegistry.acquireStore(sessionOwnerId).also { acquired ->
+            acquired.onUnauthorized = onUnauthorized
+        }
+    }
     val uiState by store.state.collectAsState()
 
     var docLoadState by remember(request.requestId) { mutableStateOf<PdfDocLoadState>(PdfDocLoadState.Loading) }
@@ -203,6 +222,8 @@ fun NativePdfAnnotatorScreen(
     var isHoldingBarrelEraser by remember(request.requestId) { mutableStateOf(false) }
     var currentHoverState by remember(request.requestId) { mutableStateOf(StylusHoverState.HIDDEN) }
     var pendingOverwriteConflictPage by remember(request.requestId) { mutableStateOf<Int?>(null) }
+    var pendingDiscardExit by remember(request.requestId) { mutableStateOf<PendingExitAction?>(null) }
+    var isFlushingForExit by remember(request.requestId) { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
@@ -212,53 +233,71 @@ fun NativePdfAnnotatorScreen(
         doc?.close()
     }
 
-    fun finishOnce(payload: PdfAnnotatorResultPayload) {
-        if (didFinish) return
-        didFinish = true
-        quickPalette = StylusQuickPaletteState.CLOSED
-        releaseInMemoryPdf()
-        store.closeSession()
-        onClose(payload)
+    fun buildClosePayload(finalState: com.shifamily.pocketagent.core.PdfAnnotationUiState): PdfAnnotatorResultPayload {
+        val currentTarget = finalState.target
+        val saved = finalState.savedPages.toList().sorted()
+        return if (saved.isNotEmpty()) {
+            PdfAnnotatorResultPayload.done(
+                requestId = request.requestId,
+                savedPages = saved,
+                totalStrokes = finalState.totalStrokeCount,
+                notebookPath = (currentTarget as? PdfAnnotationPersistenceTarget.InkNotebook)?.notebookPath,
+                notePath = (currentTarget as? PdfAnnotationPersistenceTarget.NoteSidecar)?.notePath,
+            )
+        } else {
+            PdfAnnotatorResultPayload.cancelled(request.requestId, PdfAnnotatorCancelReason.USER)
+        }
     }
 
-    fun closeWithFlush() {
+    fun finishOnce(payload: PdfAnnotatorResultPayload, afterCloseFullWebHash: String? = null) {
         if (didFinish) return
-        val dirty = store.currentState.dirtyPages
-        val currentTarget = store.currentState.target
-        if (dirty.isNotEmpty() && !isLocked && store.currentState.conflict == null && store.currentState.sidecarReadOnlyError == null) {
-            scope.launch {
+        didFinish = true
+        pendingDiscardExit = null
+        quickPalette = StylusQuickPaletteState.CLOSED
+        releaseInMemoryPdf()
+        storeRegistry.releaseStore(sessionOwnerId)
+        onClose(payload)
+        if (afterCloseFullWebHash != null && onOpenFullWeb != null) {
+            onOpenFullWeb(afterCloseFullWebHash)
+        }
+    }
+
+    fun attemptExit(action: PendingExitAction) {
+        if (didFinish || isFlushingForExit) return
+        val fullWebHash = (action as? PendingExitAction.OpenFullWeb)?.hashRoute
+        val cur = store.currentState
+        if (isLocked) {
+            finishOnce(PdfAnnotatorResultPayload.cancelled(request.requestId, PdfAnnotatorCancelReason.LOCKED))
+            return
+        }
+        // If there are no unsaved edits and nothing is currently saving, close/navigate immediately.
+        if (cur.dirtyPages.isEmpty() && !cur.isSaving) {
+            finishOnce(buildClosePayload(cur), afterCloseFullWebHash = fullWebHash)
+            return
+        }
+        // If there is an unresolved conflict or read-only sidecar with dirty local ink, NEVER drop
+        // local strokes silently — require explicit user confirmation before discarding.
+        if (cur.conflict != null || cur.sidecarReadOnlyError != null) {
+            pendingDiscardExit = action
+            return
+        }
+        // Otherwise flush all dirty pages first; only exit/navigate if flush finishes with zero
+        // remaining dirty pages, else keep the screen open and prompt before discarding.
+        isFlushingForExit = true
+        scope.launch {
+            val flushed = try {
                 store.saveAllDirtyPages(profile)
-                val finalState = store.currentState
-                val saved = finalState.savedPages.toList().sorted()
-                finishOnce(
-                    if (saved.isNotEmpty()) {
-                        PdfAnnotatorResultPayload.done(
-                            requestId = request.requestId,
-                            savedPages = saved,
-                            totalStrokes = finalState.totalStrokeCount,
-                            notebookPath = (currentTarget as? PdfAnnotationPersistenceTarget.InkNotebook)?.notebookPath,
-                            notePath = (currentTarget as? PdfAnnotationPersistenceTarget.NoteSidecar)?.notePath,
-                        )
-                    } else {
-                        PdfAnnotatorResultPayload.cancelled(request.requestId, PdfAnnotatorCancelReason.USER)
-                    },
-                )
+            } finally {
+                isFlushingForExit = false
             }
-        } else {
-            val saved = store.currentState.savedPages.toList().sorted()
-            finishOnce(
-                if (saved.isNotEmpty()) {
-                    PdfAnnotatorResultPayload.done(
-                        requestId = request.requestId,
-                        savedPages = saved,
-                        totalStrokes = store.currentState.totalStrokeCount,
-                        notebookPath = (currentTarget as? PdfAnnotationPersistenceTarget.InkNotebook)?.notebookPath,
-                        notePath = (currentTarget as? PdfAnnotationPersistenceTarget.NoteSidecar)?.notePath,
-                    )
-                } else {
-                    PdfAnnotatorResultPayload.cancelled(request.requestId, PdfAnnotatorCancelReason.USER)
-                },
-            )
+            if (didFinish || isLocked) return@launch
+            val finalState = store.currentState
+            if (flushed && finalState.dirtyPages.isEmpty() && finalState.conflict == null) {
+                finishOnce(buildClosePayload(finalState), afterCloseFullWebHash = fullWebHash)
+            } else {
+                onHaptic(NativeHapticStyle.WARNING)
+                pendingDiscardExit = action
+            }
         }
     }
 
@@ -269,15 +308,15 @@ fun NativePdfAnnotatorScreen(
         }
     }
 
-    DisposableEffect(request.requestId) {
+    DisposableEffect(sessionOwnerId) {
         onDispose {
             releaseInMemoryPdf()
-            store.closeSession()
+            storeRegistry.releaseStore(sessionOwnerId)
         }
     }
 
-    BackHandler(enabled = !uiState.isSaving) {
-        closeWithFlush()
+    BackHandler(enabled = !isFlushingForExit) {
+        attemptExit(PendingExitAction.Close)
     }
 
     // 1. Download PDF strictly into RAM -> open InMemoryPdfDocument -> hydrate sidecar strokes
@@ -310,13 +349,21 @@ fun NativePdfAnnotatorScreen(
                 request = request,
                 pageMetrics = openedDoc.pageMetrics,
             )
-            if (!sessionOk && isLocked) {
+            if (!sessionOk) {
                 openedDoc.close()
                 pdfDocRef = null
+                if (!isLocked) {
+                    val err = store.currentState.errorMessage ?: "Could not open PDF annotations."
+                    docLoadState = PdfDocLoadState.Error(err, PdfAnnotatorCancelReason.FETCH_FAILED)
+                }
                 return@LaunchedEffect
             }
             docLoadState = PdfDocLoadState.Ready(openedDoc)
-            val targetIdx = (request.initialPage - 1).coerceIn(0, max(0, openedDoc.pageCount - 1))
+            val hidden = store.currentState.hiddenPages
+            val visiblePages = openedDoc.pageMetrics.filterNot { it.pageNumber in hidden }
+                .ifEmpty { openedDoc.pageMetrics }
+            val targetIdx = visiblePages.indexOfFirst { it.pageNumber == store.currentState.activePageNumber }
+                .takeIf { it >= 0 } ?: 0
             if (targetIdx > 0) {
                 listState.scrollToItem(targetIdx)
             }
@@ -342,24 +389,46 @@ fun NativePdfAnnotatorScreen(
         }
     }
 
-    // 2. Debounced auto-save whenever pages become dirty (paused on conflict or read-only sidecar)
-    val dirtySnapshot = uiState.dirtyPages
-    LaunchedEffect(dirtySnapshot, uiState.conflict, uiState.sidecarReadOnlyError, isLocked) {
-        if (isLocked || dirtySnapshot.isEmpty() || uiState.conflict != null || uiState.sidecarReadOnlyError != null) {
-            return@LaunchedEffect
-        }
-        delay(650L)
-        if (!isLocked && store.currentState.conflict == null) {
-            store.saveAllDirtyPages(profile)
+    // 2. Non-cancelling debounced autosave delegated to store-owned scope:
+    // drawing on another page only resets the debounce timer and NEVER cancels an in-flight save.
+    LaunchedEffect(
+        uiState.mutationRevision,
+        uiState.dirtyPages,
+        uiState.conflict,
+        uiState.sidecarReadOnlyError,
+        isLocked,
+    ) {
+        if (!isLocked &&
+            uiState.dirtyPages.isNotEmpty() &&
+            uiState.conflict == null &&
+            uiState.sidecarReadOnlyError == null
+        ) {
+            store.scheduleAutosave(profile = profile, debounceMs = 650L)
         }
     }
 
-    // Sync active page indicator when scrolling
-    LaunchedEffect(listState.firstVisibleItemIndex, docLoadState) {
+    // Track the most-visible page in the viewport so scrolling >50% onto the next page
+    // pre-activates its Jetpack Ink overlay before the first stylus/finger stroke lands.
+    LaunchedEffect(listState, docLoadState, uiState.hiddenPages) {
         val ready = docLoadState as? PdfDocLoadState.Ready ?: return@LaunchedEffect
-        val pageNum = (listState.firstVisibleItemIndex + 1).coerceIn(1, ready.document.pageCount)
-        if (pageNum != store.currentState.activePageNumber) {
-            store.setActivePage(pageNum)
+        val visibleMetrics = ready.document.pageMetrics
+            .filterNot { it.pageNumber in uiState.hiddenPages }
+            .ifEmpty { ready.document.pageMetrics }
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val vpStart = info.viewportStartOffset
+            val vpEnd = info.viewportEndOffset
+            val best = info.visibleItemsInfo.maxByOrNull { item ->
+                val top = max(item.offset, vpStart)
+                val bottom = min(item.offset + item.size, vpEnd)
+                (bottom - top).coerceAtLeast(0)
+            }
+            best?.index ?: listState.firstVisibleItemIndex
+        }.collect { bestIndex ->
+            val pageNum = visibleMetrics.getOrNull(bestIndex)?.pageNumber ?: return@collect
+            if (pageNum != store.currentState.activePageNumber) {
+                store.setActivePage(pageNum)
+            }
         }
     }
 
@@ -448,8 +517,8 @@ fun NativePdfAnnotatorScreen(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 IconButton(
-                    onClick = { closeWithFlush() },
-                    enabled = !uiState.isSaving,
+                    onClick = { attemptExit(PendingExitAction.Close) },
+                    enabled = !isFlushingForExit,
                     modifier = Modifier.testTag("pdfAnnotator.closeButton"),
                 ) {
                     Icon(Icons.Rounded.Close, contentDescription = "Close PDF annotator", tint = PocketColors.Text)
@@ -541,35 +610,46 @@ fun NativePdfAnnotatorScreen(
                     )
                 }
 
-                if (uiState.pageCount > 1) {
+                val readyDoc = (docLoadState as? PdfDocLoadState.Ready)?.document
+                val visibleNavPages = remember(readyDoc, uiState.hiddenPages) {
+                    readyDoc?.pageMetrics
+                        ?.map { it.pageNumber }
+                        ?.filterNot { it in uiState.hiddenPages }
+                        ?.ifEmpty { readyDoc.pageMetrics.map { it.pageNumber } }
+                        ?: (1..uiState.pageCount).toList()
+                }
+                val currentNavIdx = visibleNavPages.indexOf(uiState.activePageNumber).coerceAtLeast(0)
+                if (visibleNavPages.size > 1) {
                     IconButton(
                         onClick = {
-                            val prev = (uiState.activePageNumber - 1).coerceAtLeast(1)
-                            store.setActivePage(prev)
-                            scope.launch { listState.animateScrollToItem(prev - 1) }
+                            val prevIdx = (currentNavIdx - 1).coerceAtLeast(0)
+                            val prevPage = visibleNavPages[prevIdx]
+                            store.setActivePage(prevPage)
+                            scope.launch { listState.animateScrollToItem(prevIdx) }
                         },
-                        enabled = uiState.activePageNumber > 1,
+                        enabled = currentNavIdx > 0,
                         modifier = Modifier.testTag("pdfAnnotator.prevPageButton"),
                     ) {
                         Icon(
                             Icons.AutoMirrored.Rounded.NavigateBefore,
                             contentDescription = "Previous page",
-                            tint = if (uiState.activePageNumber > 1) PocketColors.Text else PocketColors.TextDim.copy(alpha = 0.4f),
+                            tint = if (currentNavIdx > 0) PocketColors.Text else PocketColors.TextDim.copy(alpha = 0.4f),
                         )
                     }
                     IconButton(
                         onClick = {
-                            val next = (uiState.activePageNumber + 1).coerceAtMost(uiState.pageCount)
-                            store.setActivePage(next)
-                            scope.launch { listState.animateScrollToItem(next - 1) }
+                            val nextIdx = (currentNavIdx + 1).coerceAtMost(visibleNavPages.lastIndex)
+                            val nextPage = visibleNavPages[nextIdx]
+                            store.setActivePage(nextPage)
+                            scope.launch { listState.animateScrollToItem(nextIdx) }
                         },
-                        enabled = uiState.activePageNumber < uiState.pageCount,
+                        enabled = currentNavIdx < visibleNavPages.lastIndex,
                         modifier = Modifier.testTag("pdfAnnotator.nextPageButton"),
                     ) {
                         Icon(
                             Icons.AutoMirrored.Rounded.NavigateNext,
                             contentDescription = "Next page",
-                            tint = if (uiState.activePageNumber < uiState.pageCount) PocketColors.Text else PocketColors.TextDim.copy(alpha = 0.4f),
+                            tint = if (currentNavIdx < visibleNavPages.lastIndex) PocketColors.Text else PocketColors.TextDim.copy(alpha = 0.4f),
                         )
                     }
                 }
@@ -607,9 +687,9 @@ fun NativePdfAnnotatorScreen(
                                 notePath = webTargetPath,
                                 hostId = request.hostId,
                             )
-                            closeWithFlush()
-                            onOpenFullWeb(hash)
+                            attemptExit(PendingExitAction.OpenFullWeb(hash))
                         },
+                        enabled = !isFlushingForExit,
                         modifier = Modifier.testTag("pdfAnnotator.fullWebButton"),
                     ) {
                         Icon(
@@ -999,6 +1079,12 @@ fun NativePdfAnnotatorScreen(
                             (basePageWidthDp.toPx() * 1.25f).roundToInt().coerceIn(480, 2048)
                         }
 
+                        val visiblePageMetrics = remember(doc, uiState.hiddenPages) {
+                            doc.pageMetrics
+                                .filterNot { it.pageNumber in uiState.hiddenPages }
+                                .ifEmpty { doc.pageMetrics }
+                        }
+
                         LazyColumn(
                             state = listState,
                             contentPadding = PaddingValues(vertical = 16.dp, horizontal = horizontalPadding),
@@ -1009,17 +1095,18 @@ fun NativePdfAnnotatorScreen(
                                 .testTag("pdfAnnotator.pageList"),
                         ) {
                             itemsIndexed(
-                                items = doc.pageMetrics,
+                                items = visiblePageMetrics,
                                 key = { _, pm -> pm.pageNumber },
-                            ) { index, pm ->
+                            ) { _, pm ->
                                 val pageNumber = pm.pageNumber
+                                val pdfPageIndex = (pageNumber - 1).coerceIn(0, max(0, doc.pageCount - 1))
                                 val pageData = uiState.pages[pageNumber]
                                 val isActivePage = pageNumber == uiState.activePageNumber
                                 val aspect = (pm.widthPt / max(1.0, pm.heightPt)).toFloat().coerceIn(0.3f, 3.0f)
 
                                 PdfAnnotatedPageCard(
                                     document = doc,
-                                    pageIndex = index,
+                                    pageIndex = pdfPageIndex,
                                     pageMetrics = pm,
                                     pageData = pageData,
                                     isActivePage = isActivePage,
@@ -1106,6 +1193,55 @@ fun NativePdfAnnotatorScreen(
             dismissButton = {
                 TextButton(onClick = { pendingOverwriteConflictPage = null }) {
                     Text("Cancel")
+                }
+            },
+        )
+    }
+
+    // Explicit unsaved-ink confirmation dialog so closing or switching to Full Web never drops
+    // unsaved strokes silently after a failed save, 409 conflict, or read-only sidecar.
+    val discardExit = pendingDiscardExit
+    if (discardExit != null) {
+        val fullWebHash = (discardExit as? PendingExitAction.OpenFullWeb)?.hashRoute
+        val discardLabel = if (fullWebHash != null) "Discard & Open Web" else "Discard & Close"
+        val detail = uiState.conflict?.message
+            ?: uiState.sidecarReadOnlyError
+            ?: uiState.errorMessage
+            ?: "Some pages still have unsaved ink annotations."
+        AlertDialog(
+            onDismissRequest = { pendingDiscardExit = null },
+            title = { Text("Unsaved ink annotations") },
+            text = { Text("$detail\n\nLeaving now will discard your unsaved strokes.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDiscardExit = null
+                        finishOnce(buildClosePayload(store.currentState), afterCloseFullWebHash = fullWebHash)
+                    },
+                    modifier = Modifier.testTag("pdfAnnotator.confirmDiscardButton"),
+                ) {
+                    Text(discardLabel, color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (uiState.conflict == null && uiState.sidecarReadOnlyError == null) {
+                        TextButton(
+                            onClick = {
+                                pendingDiscardExit = null
+                                attemptExit(discardExit)
+                            },
+                            modifier = Modifier.testTag("pdfAnnotator.retrySaveOnExitButton"),
+                        ) {
+                            Text("Retry Save")
+                        }
+                    }
+                    TextButton(
+                        onClick = { pendingDiscardExit = null },
+                        modifier = Modifier.testTag("pdfAnnotator.keepEditingButton"),
+                    ) {
+                        Text("Keep Editing")
+                    }
                 }
             },
         )

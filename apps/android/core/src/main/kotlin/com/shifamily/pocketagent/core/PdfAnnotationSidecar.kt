@@ -1,9 +1,17 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -797,8 +805,24 @@ object PdfAnnotationConflictMerger {
     fun mergePages(
         local: PdfPageAnnotationData,
         remote: PdfPageAnnotationData,
+        isNoteSidecar: Boolean = false,
     ): PdfPageAnnotationData {
         val merged = LinkedHashMap<String, Entry>()
+
+        // Note Sidecar v1 stores one whole-annotation updatedAt (no per-stroke timestamps or
+        // wire tombstones), so a newer remote save touching another stroke stamps every surviving
+        // stroke with the newer file timestamp. Local explicit erases must therefore win over
+        // remote strokes with the same ID instead of letting file-level updatedAt resurrect them.
+        val localLiveIds = local.strokes.mapTo(HashSet(local.strokes.size)) { it.id }
+        val localErasedIds = if (isNoteSidecar) {
+            local.tombstones
+                .asSequence()
+                .map { it.id }
+                .filterNot { it in localLiveIds }
+                .toHashSet()
+        } else {
+            emptySet()
+        }
 
         fun applyAll(strokes: List<PdfVectorStroke>, tombstones: List<PdfStrokeTombstone>) {
             for (s in strokes) {
@@ -813,7 +837,12 @@ object PdfAnnotationConflictMerger {
             }
         }
 
-        applyAll(remote.strokes, remote.tombstones)
+        val effectiveRemoteStrokes = if (localErasedIds.isEmpty()) {
+            remote.strokes
+        } else {
+            remote.strokes.filterNot { it.id in localErasedIds }
+        }
+        applyAll(effectiveRemoteStrokes, remote.tombstones)
         applyAll(local.strokes, local.tombstones)
 
         val liveStrokes = merged.values
@@ -832,7 +861,9 @@ object PdfAnnotationConflictMerger {
             strokes = liveStrokes,
             tombstones = tombstones,
             baseVersion = remote.baseVersion,
-            sidecarAnnotationId = remote.sidecarAnnotationId ?: local.sidecarAnnotationId,
+            // Remote server is authoritative for whether a sidecar annotation still exists;
+            // if the remote sidecar deleted it (null), never retain a stale local ID that would 404.
+            sidecarAnnotationId = remote.sidecarAnnotationId,
             state = PdfSidecarState.OK,
             preservedExtras = remote.preservedExtras,
             updatedAt = maxTimestamp(local.updatedAt, remote.updatedAt),
@@ -942,6 +973,7 @@ object PdfAnnotationRequestBuilder {
         vaultId: String,
         pdfPath: String,
         cookieHeader: String,
+        customName: String? = null,
     ): HttpRequest? {
         if (!OfflineNoteRequestValidator.isValidOpaqueId(vaultId)) return null
         val cleanPdf = NativeNotesPathPolicy.normalizeSafeVaultPath(pdfPath)
@@ -949,7 +981,9 @@ object PdfAnnotationRequestBuilder {
             ?: return null
         val (normalized, origin, guard) = resolveOrigin(baseUrlString) ?: return null
         val dir = NativeNotesPathPolicy.parentDir(cleanPdf)
-        val baseName = NativeNotesPathPolicy.baseName(cleanPdf).dropLast(4).ifBlank { "PDF Notebook" }
+        val rawName = customName?.takeIf { it.isNotBlank() }
+            ?: NativeNotesPathPolicy.baseName(cleanPdf).dropLast(4)
+        val baseName = PdfAnnotatorRequestValidator.sanitizeNotebookBaseName(rawName)
         val body = buildJsonObject {
             put("kind", "pdf")
             put("name", baseName)
@@ -1209,6 +1243,7 @@ private data class PdfSidecarErrorEnvelopeDto(
     data class Inner(
         val code: String? = null,
         val message: String? = null,
+        val currentVersion: String? = null,
         val details: Details? = null,
     )
 
@@ -1260,49 +1295,88 @@ class PdfAnnotationClient(
         pdfPath: String,
         hostId: String?,
     ): String {
-        val candidate = PdfAnnotatorRequestValidator.companionNotebookPathForPdf(pdfPath)
+        val cleanPdf = NativeNotesPathPolicy.normalizeSafeVaultPath(pdfPath)
+            ?.takeIf { PdfAnnotatorRequestValidator.isValidPdfPath(it) }
             ?: throw NativeNotesError.ForbiddenPath(pdfPath)
-        val existingManifest = try {
-            loadNotebookManifest(profile, vaultId, candidate, hostId)
-        } catch (err: NativeNotesError.Unauthorized) {
-            throw err
-        } catch (_: Exception) {
-            null
-        }
-        if (existingManifest != null && existingManifest.pdfRelPath == pdfPath) {
-            return candidate
-        }
 
         val (guard, cookie) = authContext(profile)
-        val req = PdfAnnotationRequestBuilder.createCompanionNotebookRequest(
-            baseUrlString = profile.urlString,
-            hostId = hostId,
-            vaultId = vaultId,
-            pdfPath = pdfPath,
-            cookieHeader = cookie,
-        ) ?: throw NativeNotesError.ForbiddenPath(pdfPath)
 
-        val resp = perform(req, guard)
-        if (resp.statusCode == 401 || resp.statusCode == 403) throw NativeNotesError.Unauthorized
-        val bodyStr = resp.body.toString(Charsets.UTF_8)
-        if (resp.statusCode == 409) {
-            // Companion notebook already created concurrently — reuse candidate path.
-            return candidate
+        for (attempt in 0 until MAX_COMPANION_DISAMBIGUATION_ATTEMPTS) {
+            val (candidateName, candidatePath) = PdfAnnotatorRequestValidator.companionNotebookCandidate(
+                pdfPath = cleanPdf,
+                suffixIndex = attempt,
+            ) ?: throw NativeNotesError.ForbiddenPath(cleanPdf)
+
+            // 1. Check if this exact sanitized candidate already exists and backs the same PDF.
+            val existingManifest = try {
+                loadNotebookManifest(profile, vaultId, candidatePath, hostId)
+            } catch (err: NativeNotesError.Unauthorized) {
+                throw err
+            } catch (_: Exception) {
+                null
+            }
+            if (existingManifest != null && existingManifest.pdfRelPath == cleanPdf) {
+                return candidatePath
+            }
+
+            // 2. Otherwise attempt creation under this candidate name.
+            val req = PdfAnnotationRequestBuilder.createCompanionNotebookRequest(
+                baseUrlString = profile.urlString,
+                hostId = hostId,
+                vaultId = vaultId,
+                pdfPath = cleanPdf,
+                cookieHeader = cookie,
+                customName = candidateName,
+            ) ?: throw NativeNotesError.ForbiddenPath(cleanPdf)
+
+            val resp = perform(req, guard)
+            if (resp.statusCode == 401 || resp.statusCode == 403) throw NativeNotesError.Unauthorized
+            val bodyStr = resp.body.toString(Charsets.UTF_8)
+            if (resp.statusCode == 409) {
+                // Re-read the manifest at the sanitized candidate path and ONLY reuse it if it
+                // is genuinely a PDF notebook backed by this exact PDF. Otherwise (paper notebook,
+                // different PDF, or missing/corrupt manifest), try a disambiguated suffix instead
+                // of clobbering an unrelated notebook.
+                val conflictManifest = try {
+                    loadNotebookManifest(profile, vaultId, candidatePath, hostId)
+                } catch (err: NativeNotesError.Unauthorized) {
+                    throw err
+                } catch (_: Exception) {
+                    null
+                }
+                if (conflictManifest != null && conflictManifest.pdfRelPath == cleanPdf) {
+                    return candidatePath
+                }
+                continue
+            }
+            if (resp.statusCode !in 200..299) {
+                val env = parseError(bodyStr)
+                throw NativeNotesError.ServerError(
+                    resp.statusCode,
+                    env?.error?.message ?: "Could not initialize PDF ink notebook (HTTP ${resp.statusCode}).",
+                )
+            }
+            val parsedPath = try {
+                json.parseToJsonElement(bodyStr).jsonObject["notebook"]
+                    ?.jsonObject?.get("path")?.jsonPrimitive?.contentOrNull
+            } catch (_: Exception) {
+                null
+            }
+            val resolved = parsedPath?.let { NativeNotesPathPolicy.normalizeSafeVaultPath(it) } ?: candidatePath
+            if (!PdfAnnotatorRequestValidator.isValidInkNotebookPath(resolved)) {
+                throw NativeNotesError.DecodingError("Server returned an invalid companion notebook path.")
+            }
+            return resolved
         }
-        if (resp.statusCode !in 200..299) {
-            val env = parseError(bodyStr)
-            throw NativeNotesError.ServerError(
-                resp.statusCode,
-                env?.error?.message ?: "Could not initialize PDF ink notebook (HTTP ${resp.statusCode}).",
-            )
-        }
-        val parsedPath = try {
-            json.parseToJsonElement(bodyStr).jsonObject["notebook"]
-                ?.jsonObject?.get("path")?.jsonPrimitive?.contentOrNull
-        } catch (_: Exception) {
-            null
-        }
-        return parsedPath?.let { NativeNotesPathPolicy.normalizeSafeVaultPath(it) } ?: candidate
+
+        throw NativeNotesError.ServerError(
+            409,
+            "Could not create a companion PDF ink notebook because existing notebooks conflict with the filename.",
+        )
+    }
+
+    private companion object {
+        private const val MAX_COMPANION_DISAMBIGUATION_ATTEMPTS: Int = 10
     }
 
     override suspend fun loadNotebookManifest(
@@ -1578,7 +1652,7 @@ class PdfAnnotationClient(
             }
             return PdfAnnotationSaveOutcome.VersionConflict(
                 pageNumber = pageNumber,
-                currentServerVersion = env?.error?.details?.currentVersion,
+                currentServerVersion = env?.error?.currentVersion ?: env?.error?.details?.currentVersion,
                 message = msg,
             )
         }
@@ -1675,9 +1749,11 @@ data class PdfAnnotationUiState(
     val title: String = "",
     val pageCount: Int = 0,
     val activePageNumber: Int = 1,
+    val hiddenPages: Set<Int> = emptySet(),
     val pages: Map<Int, PdfPageAnnotationData> = emptyMap(),
     val dirtyPages: Set<Int> = emptySet(),
     val savedPages: Set<Int> = emptySet(),
+    val mutationRevision: Long = 0L,
     val isSaving: Boolean = false,
     val sidecarVersion: String? = null,
     val sidecarReadOnlyError: String? = null,
@@ -1694,14 +1770,26 @@ data class PdfAnnotationUiState(
 /**
  * Pure-JVM, strictly in-memory state store coordinating multi-page PDF annotations across
  * both PocketAgent persistence backends (`InkNotebook` page-NNNN.json and `NoteSidecar`
- * `.annotations/`), enforcing `baseVersion` conflict awareness, per-page undo/redo, and
- * immediate RAM wipes on App Lock, logout, server switch, or server delete.
+ * `.annotations/`), enforcing serialized mutex-guarded saves, per-page revision tracking so
+ * in-flight strokes are never lost, store-owned non-restarting autosave, `baseVersion`
+ * conflict awareness, per-page undo/redo, and immediate RAM wipes on App Lock, logout,
+ * server switch, or server delete.
  */
 class PdfAnnotationStore(
     private val service: PdfAnnotationService,
     initialLocked: Boolean = false,
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
+    autosaveScope: CoroutineScope? = null,
 ) {
+    private val stateLock = Any()
+    private val saveMutex = Mutex()
+    private val ownedScope: CoroutineScope? = if (autosaveScope == null) {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    } else {
+        null
+    }
+    private val effectiveAutosaveScope: CoroutineScope = autosaveScope ?: ownedScope!!
+
     private val _state = MutableStateFlow(PdfAnnotationUiState(isLocked = initialLocked))
     val state: StateFlow<PdfAnnotationUiState> = _state.asStateFlow()
 
@@ -1712,58 +1800,127 @@ class PdfAnnotationStore(
 
     private var stateGeneration: Long = 0L
     private var isLocked: Boolean = initialLocked
+    private var globalMutationRevision: Long = 0L
+    private val pageRevisions = HashMap<Int, Long>()
     private val historyByPage = HashMap<Int, NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>>()
+    private var autosaveTimerJob: Job? = null
+    private val activeSaveJobs = LinkedHashSet<Job>()
 
     fun setLocked(locked: Boolean) {
-        isLocked = locked
-        if (locked) {
-            wipeAll(locked = true)
-        } else {
-            _state.value = _state.value.copy(isLocked = false)
+        synchronized(stateLock) {
+            isLocked = locked
+            if (locked) {
+                wipeAllLocked(locked = true)
+            } else {
+                _state.value = _state.value.copy(isLocked = false)
+            }
         }
     }
 
     fun setAuthenticated(authenticated: Boolean) {
         if (!authenticated) {
-            wipeAll(locked = isLocked)
+            synchronized(stateLock) { wipeAllLocked(locked = isLocked) }
         }
     }
 
-    fun handleServerSwitched() = wipeAll(locked = isLocked)
-    fun handleServerDeleted() = wipeAll(locked = isLocked)
-    fun closeSession() = wipeAll(locked = isLocked)
+    fun handleServerSwitched() = synchronized(stateLock) { wipeAllLocked(locked = isLocked) }
+    fun handleServerDeleted() = synchronized(stateLock) { wipeAllLocked(locked = isLocked) }
+    fun closeSession() = synchronized(stateLock) { wipeAllLocked(locked = isLocked) }
 
     /**
-     * Opens a PDF annotation session, resolving the persistence target (either explicit
-     * `InkNotebook`, explicit `NoteSidecar`, or auto-creating a companion `.ink.md` for a
-     * standalone vault `.pdf`), and loads existing annotations for [pageMetrics].
+     * Schedules a debounced autosave on the store's own non-restarting coroutine scope.
+     * Cancels ONLY a pending debounce timer — NEVER an already in-flight network save — so
+     * drawing on a second page while page 1 is saving cannot cancel page 1's request or leave
+     * `isSaving` stuck true.
+     */
+    fun scheduleAutosave(
+        profile: ServerProfile,
+        debounceMs: Long = DEFAULT_AUTOSAVE_DEBOUNCE_MS,
+    ) {
+        val gen: Long
+        synchronized(stateLock) {
+            autosaveTimerJob?.cancel()
+            autosaveTimerJob = null
+            val st = _state.value
+            if (isLocked ||
+                st.dirtyPages.isEmpty() ||
+                st.conflict != null ||
+                st.sidecarReadOnlyError != null ||
+                st.target == null
+            ) {
+                return
+            }
+            gen = stateGeneration
+            autosaveTimerJob = effectiveAutosaveScope.launch {
+                if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+                val shouldRun = synchronized(stateLock) {
+                    gen == stateGeneration &&
+                        !isLocked &&
+                        _state.value.conflict == null &&
+                        _state.value.sidecarReadOnlyError == null &&
+                        _state.value.dirtyPages.isNotEmpty()
+                }
+                if (!shouldRun) return@launch
+                launchSerializedSaveJob(profile, gen)
+            }
+        }
+    }
+
+    private fun launchSerializedSaveJob(profile: ServerProfile, gen: Long) {
+        synchronized(stateLock) {
+            if (gen != stateGeneration || isLocked) return
+            val job = effectiveAutosaveScope.launch {
+                saveAllDirtyPages(profile)
+            }
+            activeSaveJobs.add(job)
+            job.invokeOnCompletion {
+                synchronized(stateLock) {
+                    activeSaveJobs.remove(job)
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens a PDF annotation session, resolving and verifying the persistence target (either
+     * explicit `InkNotebook` verified against its `.ink.md` manifest, explicit `NoteSidecar`,
+     * or auto-creating a companion `.ink.md` for a standalone vault `.pdf`), and loads existing
+     * annotations for [pageMetrics].
      */
     suspend fun openSession(
         profile: ServerProfile,
         request: PdfAnnotatorOpenRequest,
         pageMetrics: List<PdfPageMetrics>,
     ): Boolean {
-        if (!AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked) ||
-            !AppLockPolicy.allowsPdfAnnotatorNetworkActivity(isLocked)
-        ) {
-            wipeAll(locked = true)
-            return false
-        }
-
-        val gen = ++stateGeneration
-        historyByPage.clear()
+        val gen: Long
         val displayTitle = request.title ?: NativeNotesPathPolicy.baseName(request.pdfPath)
         val clampedInitial = request.initialPage.coerceIn(1, max(1, pageMetrics.size))
-        _state.value = PdfAnnotationUiState(
-            isLocked = false,
-            isLoading = true,
-            title = displayTitle,
-            pageCount = pageMetrics.size,
-            activePageNumber = clampedInitial,
-        )
+        synchronized(stateLock) {
+            if (!AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked) ||
+                !AppLockPolicy.allowsPdfAnnotatorNetworkActivity(isLocked)
+            ) {
+                wipeAllLocked(locked = true)
+                return false
+            }
+            cancelAutosaveJobsLocked()
+            gen = ++stateGeneration
+            historyByPage.clear()
+            pageRevisions.clear()
+            globalMutationRevision = 0L
+            _state.value = PdfAnnotationUiState(
+                isLocked = false,
+                isLoading = true,
+                title = displayTitle,
+                pageCount = pageMetrics.size,
+                activePageNumber = clampedInitial,
+            )
+        }
 
         return try {
-            val resolvedTarget = request.explicitTarget() ?: run {
+            val explicitTarget = request.explicitTarget()
+            val resolvedTarget = explicitTarget ?: run {
                 val nbPath = service.resolveOrCreateCompanionNotebook(
                     profile = profile,
                     vaultId = request.vaultId,
@@ -1777,7 +1934,7 @@ class PdfAnnotationStore(
                     hostId = request.hostId,
                 )
             }
-            if (gen != stateGeneration || isLocked) return false
+            if (!isGenerationLive(gen)) return false
 
             val initialPages = LinkedHashMap<Int, PdfPageAnnotationData>()
             for (pm in pageMetrics) {
@@ -1790,6 +1947,7 @@ class PdfAnnotationStore(
 
             var sidecarVer: String? = null
             var readOnlyErr: String? = null
+            var hiddenPages: Set<Int> = emptySet()
 
             when (resolvedTarget) {
                 is PdfAnnotationPersistenceTarget.NoteSidecar -> {
@@ -1800,7 +1958,7 @@ class PdfAnnotationStore(
                         pdfPath = resolvedTarget.pdfPath,
                         hostId = resolvedTarget.hostId,
                     )
-                    if (gen != stateGeneration || isLocked) return false
+                    if (!isGenerationLive(gen)) return false
                     sidecarVer = decoded.version
                     if (decoded.state == PdfSidecarState.INVALID) {
                         readOnlyErr = decoded.error ?: "Annotation sidecar is invalid; opened read-only."
@@ -1817,16 +1975,54 @@ class PdfAnnotationStore(
                 }
 
                 is PdfAnnotationPersistenceTarget.InkNotebook -> {
+                    val manifest = service.loadNotebookManifest(
+                        profile = profile,
+                        vaultId = resolvedTarget.vaultId,
+                        notebookPath = resolvedTarget.notebookPath,
+                        hostId = resolvedTarget.hostId,
+                    )
+                    if (!isGenerationLive(gen)) return false
+
+                    // Never allow saving strokes into a paper notebook or a notebook backed by
+                    // a different PDF. Explicit notebookPath targets MUST have a verified matching
+                    // PDF manifest; companion notebooks with a readable manifest must also match.
+                    if (explicitTarget != null) {
+                        if (manifest == null || manifest.pdfRelPath != resolvedTarget.pdfPath) {
+                            synchronized(stateLock) {
+                                if (gen == stateGeneration && !isLocked) {
+                                    _state.value = _state.value.copy(
+                                        isLoading = false,
+                                        target = null,
+                                        errorMessage = "Selected ink notebook does not match this PDF.",
+                                    )
+                                }
+                            }
+                            return false
+                        }
+                    } else if (manifest != null && manifest.pdfRelPath != resolvedTarget.pdfPath) {
+                        synchronized(stateLock) {
+                            if (gen == stateGeneration && !isLocked) {
+                                _state.value = _state.value.copy(
+                                    isLoading = false,
+                                    target = null,
+                                    errorMessage = "Companion ink notebook points to a different PDF.",
+                                )
+                            }
+                        }
+                        return false
+                    }
+                    hiddenPages = manifest?.hiddenPages.orEmpty()
+
                     val written = service.listNotebookWrittenPages(
                         profile = profile,
                         vaultId = resolvedTarget.vaultId,
                         notebookPath = resolvedTarget.notebookPath,
                         hostId = resolvedTarget.hostId,
                     )
-                    if (gen != stateGeneration || isLocked) return false
+                    if (!isGenerationLive(gen)) return false
                     // Load written pages eagerly (bounded; sparse storage means only annotated pages exist)
                     for (pageNum in written.sorted()) {
-                        if (gen != stateGeneration || isLocked) return false
+                        if (!isGenerationLive(gen)) return false
                         val pm = pageMetrics.firstOrNull { it.pageNumber == pageNum }
                         val loaded = service.readNotebookPage(
                             profile = profile,
@@ -1837,7 +2033,7 @@ class PdfAnnotationStore(
                             fallbackHeightPt = pm?.heightPt ?: 792.0,
                             hostId = resolvedTarget.hostId,
                         )
-                        if (gen != stateGeneration || isLocked) return false
+                        if (!isGenerationLive(gen)) return false
                         initialPages[pageNum] = loaded.copy(
                             widthPt = pm?.widthPt ?: loaded.widthPt,
                             heightPt = pm?.heightPt ?: loaded.heightPt,
@@ -1846,69 +2042,89 @@ class PdfAnnotationStore(
                 }
             }
 
-            for ((pageNum, pageData) in initialPages) {
-                val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
-                    maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
-                )
-                stack.resetBaseline(listOf(pageData.strokes to pageData.tombstones))
-                historyByPage[pageNum] = stack
+            val visibleInitial = if (clampedInitial !in hiddenPages) {
+                clampedInitial
+            } else {
+                pageMetrics.firstOrNull { it.pageNumber !in hiddenPages }?.pageNumber ?: clampedInitial
             }
 
-            _state.value = PdfAnnotationUiState(
-                isLocked = false,
-                isLoading = false,
-                target = resolvedTarget,
-                title = displayTitle,
-                pageCount = pageMetrics.size,
-                activePageNumber = clampedInitial,
-                pages = initialPages,
-                sidecarVersion = sidecarVer,
-                sidecarReadOnlyError = readOnlyErr,
-                canUndoActivePage = false,
-                canRedoActivePage = false,
-            )
+            synchronized(stateLock) {
+                if (gen != stateGeneration || isLocked) return false
+                for ((pageNum, pageData) in initialPages) {
+                    val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
+                        maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
+                    )
+                    stack.resetBaseline(listOf(pageData.strokes to pageData.tombstones))
+                    historyByPage[pageNum] = stack
+                    pageRevisions[pageNum] = 0L
+                }
+
+                _state.value = PdfAnnotationUiState(
+                    isLocked = false,
+                    isLoading = false,
+                    target = resolvedTarget,
+                    title = displayTitle,
+                    pageCount = pageMetrics.size,
+                    activePageNumber = visibleInitial,
+                    hiddenPages = hiddenPages,
+                    pages = initialPages,
+                    sidecarVersion = sidecarVer,
+                    sidecarReadOnlyError = readOnlyErr,
+                    canUndoActivePage = false,
+                    canRedoActivePage = false,
+                )
+            }
             true
         } catch (err: CancellationException) {
             throw err
         } catch (_: NativeNotesError.Unauthorized) {
-            if (gen == stateGeneration && !isLocked) {
-                _state.value = _state.value.copy(
-                    isLoading = false,
-                    errorMessage = "Sign in required to access PDF annotations.",
-                )
-                onUnauthorized?.invoke()
+            val notify = synchronized(stateLock) {
+                if (gen == stateGeneration && !isLocked) {
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        errorMessage = "Sign in required to access PDF annotations.",
+                    )
+                    true
+                } else {
+                    false
+                }
             }
+            if (notify) onUnauthorized?.invoke()
             false
         } catch (err: NativeNotesError) {
-            if (gen == stateGeneration && !isLocked) {
-                _state.value = _state.value.copy(isLoading = false, errorMessage = err.userMessage)
+            synchronized(stateLock) {
+                if (gen == stateGeneration && !isLocked) {
+                    _state.value = _state.value.copy(isLoading = false, errorMessage = err.userMessage)
+                }
             }
             false
         } catch (_: Exception) {
-            if (gen == stateGeneration && !isLocked) {
-                _state.value = _state.value.copy(
-                    isLoading = false,
-                    errorMessage = "Could not load PDF annotations.",
-                )
+            synchronized(stateLock) {
+                if (gen == stateGeneration && !isLocked) {
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        errorMessage = "Could not load PDF annotations.",
+                    )
+                }
             }
             false
         }
     }
 
-    fun setActivePage(pageNumber: Int) {
-        if (isLocked) return
+    fun setActivePage(pageNumber: Int) = synchronized(stateLock) {
+        if (isLocked) return@synchronized
         val cur = _state.value
         val clamped = pageNumber.coerceIn(1, max(1, cur.pageCount))
         val stack = historyByPage[clamped]
         _state.value = cur.copy(
             activePageNumber = clamped,
-            canUndoActivePage = (stack?.canUndo == true) && (stack.currentItems.size > 0 && hasHistoryDepth(clamped)),
+            canUndoActivePage = hasHistoryDepthLocked(clamped),
             canRedoActivePage = stack?.canRedo == true,
         )
     }
 
     /** Appends one finalized vector stroke to [pageNumber] in memory and marks the page dirty. */
-    fun addStroke(pageNumber: Int, stroke: PdfVectorStroke): Boolean {
+    fun addStroke(pageNumber: Int, stroke: PdfVectorStroke): Boolean = synchronized(stateLock) {
         if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) return false
         val cur = _state.value
         if (cur.sidecarReadOnlyError != null) return false
@@ -1917,12 +2133,12 @@ class PdfAnnotationStore(
 
         val nextStrokes = page.strokes + stroke
         val nextTombstones = page.tombstones.filterNot { it.id == stroke.id }
-        commitPageMutation(pageNumber, nextStrokes, nextTombstones)
-        return true
+        commitPageMutationLocked(pageNumber, nextStrokes, nextTombstones)
+        true
     }
 
     /** Erases strokes matching [erasedStrokeIds] on [pageNumber] and records tombstones. */
-    fun eraseStrokes(pageNumber: Int, erasedStrokeIds: Set<String>): Boolean {
+    fun eraseStrokes(pageNumber: Int, erasedStrokeIds: Set<String>): Boolean = synchronized(stateLock) {
         if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) return false
         if (erasedStrokeIds.isEmpty()) return false
         val cur = _state.value
@@ -1936,196 +2152,279 @@ class PdfAnnotationStore(
         val addedTombstones = erasedStrokeIds.map { PdfStrokeTombstone(id = it, deletedAt = nowIso) }
         val nextTombstones = (page.tombstones.filterNot { it.id in erasedStrokeIds } + addedTombstones)
             .sortedBy { it.id }
-        commitPageMutation(pageNumber, remaining, nextTombstones)
-        return true
+        commitPageMutationLocked(pageNumber, remaining, nextTombstones)
+        true
     }
 
     fun clearPage(pageNumber: Int): Boolean {
-        val page = _state.value.pages[pageNumber] ?: return false
-        return eraseStrokes(pageNumber, page.strokes.map { it.id }.toSet())
+        val ids = synchronized(stateLock) {
+            _state.value.pages[pageNumber]?.strokes?.map { it.id }?.toSet()
+        } ?: return false
+        return eraseStrokes(pageNumber, ids)
     }
 
-    fun undo(pageNumber: Int = _state.value.activePageNumber): Boolean {
+    fun undo(pageNumber: Int = _state.value.activePageNumber): Boolean = synchronized(stateLock) {
         if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) return false
         val stack = historyByPage[pageNumber] ?: return false
-        if (!hasHistoryDepth(pageNumber)) return false
+        if (!hasHistoryDepthLocked(pageNumber)) return false
         val restored = stack.undo()?.firstOrNull() ?: return false
-        applyHistorySnapshot(pageNumber, restored.first, restored.second)
-        return true
+        applyHistorySnapshotLocked(pageNumber, restored.first, restored.second)
+        true
     }
 
-    fun redo(pageNumber: Int = _state.value.activePageNumber): Boolean {
+    fun redo(pageNumber: Int = _state.value.activePageNumber): Boolean = synchronized(stateLock) {
         if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) return false
         val stack = historyByPage[pageNumber] ?: return false
         val restored = stack.redo()?.firstOrNull() ?: return false
-        applyHistorySnapshot(pageNumber, restored.first, restored.second)
-        return true
+        applyHistorySnapshotLocked(pageNumber, restored.first, restored.second)
+        true
     }
 
-    /** Persists a single dirty [pageNumber] with optimistic-concurrency `baseVersion` checking. */
+    /**
+     * Persists a single dirty [pageNumber] serialized under [saveMutex] with per-page revision
+     * tracking and optimistic-concurrency `baseVersion` checking. Always clears `isSaving` in
+     * `finally`, even if cancelled mid-flight.
+     */
     suspend fun savePage(
         profile: ServerProfile,
         pageNumber: Int,
-    ): PdfAnnotationSaveOutcome {
-        if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked) ||
-            !AppLockPolicy.allowsPdfAnnotatorNetworkActivity(isLocked)
-        ) {
-            return PdfAnnotationSaveOutcome.DeniedWhileLocked
-        }
-        val cur = _state.value
-        val target = cur.target ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "No active PDF session.")
-        if (cur.sidecarReadOnlyError != null) {
-            return PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar(pageNumber, cur.sidecarReadOnlyError)
-        }
-        val page = cur.pages[pageNumber]
-            ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "Page $pageNumber not loaded.")
-        if (page.isReadOnly) {
-            return PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar(
-                pageNumber,
-                page.invalidError ?: "Page $pageNumber is read-only.",
-            )
-        }
+        onlyIfDirty: Boolean = false,
+    ): PdfAnnotationSaveOutcome = saveMutex.withLock {
+        val gen: Long
+        val target: PdfAnnotationPersistenceTarget
+        val page: PdfPageAnnotationData
+        val sentRevision: Long
+        val curSidecarVersion: String?
 
-        val gen = stateGeneration
-        _state.value = cur.copy(isSaving = true, errorMessage = null, statusMessage = "Saving page $pageNumber…")
-
-        val outcome = when (target) {
-            is PdfAnnotationPersistenceTarget.InkNotebook -> service.saveNotebookPage(
-                profile = profile,
-                vaultId = target.vaultId,
-                notebookPath = target.notebookPath,
-                pageData = page,
-                baseVersion = page.baseVersion,
-                hostId = target.hostId,
-            )
-
-            is PdfAnnotationPersistenceTarget.NoteSidecar -> service.saveNoteSidecarPage(
-                profile = profile,
-                vaultId = target.vaultId,
-                notePath = target.notePath,
-                pdfPath = target.pdfPath,
-                pageData = page,
-                baseVersion = cur.sidecarVersion,
-                hostId = target.hostId,
-            )
+        synchronized(stateLock) {
+            if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked) ||
+                !AppLockPolicy.allowsPdfAnnotatorNetworkActivity(isLocked)
+            ) {
+                return@withLock PdfAnnotationSaveOutcome.DeniedWhileLocked
+            }
+            val cur = _state.value
+            val t = cur.target
+                ?: return@withLock PdfAnnotationSaveOutcome.Failed(pageNumber, "No active PDF session.")
+            if (cur.sidecarReadOnlyError != null) {
+                return@withLock PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar(pageNumber, cur.sidecarReadOnlyError)
+            }
+            val p = cur.pages[pageNumber]
+                ?: return@withLock PdfAnnotationSaveOutcome.Failed(pageNumber, "Page $pageNumber not loaded.")
+            if (p.isReadOnly) {
+                return@withLock PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar(
+                    pageNumber,
+                    p.invalidError ?: "Page $pageNumber is read-only.",
+                )
+            }
+            if (onlyIfDirty && pageNumber !in cur.dirtyPages) {
+                val ver = if (t is PdfAnnotationPersistenceTarget.NoteSidecar) cur.sidecarVersion else p.baseVersion
+                return@withLock PdfAnnotationSaveOutcome.Saved(pageNumber, ver, p.sidecarAnnotationId)
+            }
+            gen = stateGeneration
+            target = t
+            page = p
+            sentRevision = pageRevisions[pageNumber] ?: 0L
+            curSidecarVersion = cur.sidecarVersion
+            _state.value = cur.copy(isSaving = true, errorMessage = null, statusMessage = "Saving page $pageNumber…")
         }
 
-        if (gen != stateGeneration || isLocked) {
-            return PdfAnnotationSaveOutcome.DeniedWhileLocked
-        }
+        var notifyUnauthorized = false
+        try {
+            val outcome = when (target) {
+                is PdfAnnotationPersistenceTarget.InkNotebook -> service.saveNotebookPage(
+                    profile = profile,
+                    vaultId = target.vaultId,
+                    notebookPath = target.notebookPath,
+                    pageData = page,
+                    baseVersion = page.baseVersion,
+                    hostId = target.hostId,
+                )
 
-        val latest = _state.value
-        when (outcome) {
-            is PdfAnnotationSaveOutcome.Saved -> {
-                val updatedPages = latest.pages.toMutableMap()
-                val latestPage = updatedPages[pageNumber]
-                if (latestPage != null) {
-                    updatedPages[pageNumber] = latestPage.copy(
-                        baseVersion = outcome.newVersion,
-                        sidecarAnnotationId = outcome.annotationId ?: latestPage.sidecarAnnotationId,
-                    )
+                is PdfAnnotationPersistenceTarget.NoteSidecar -> service.saveNoteSidecarPage(
+                    profile = profile,
+                    vaultId = target.vaultId,
+                    notePath = target.notePath,
+                    pdfPath = target.pdfPath,
+                    pageData = page,
+                    baseVersion = curSidecarVersion,
+                    hostId = target.hostId,
+                )
+            }
+
+            synchronized(stateLock) {
+                if (gen != stateGeneration || isLocked) {
+                    return@withLock PdfAnnotationSaveOutcome.DeniedWhileLocked
                 }
-                // For NoteSidecar, all pages share the single sidecar SHA-256 version.
-                val nextSidecarVer = if (target is PdfAnnotationPersistenceTarget.NoteSidecar) {
-                    outcome.newVersion
-                } else {
-                    latest.sidecarVersion
+
+                val latest = _state.value
+                when (outcome) {
+                    is PdfAnnotationSaveOutcome.Saved -> {
+                        val currentRev = pageRevisions[pageNumber] ?: 0L
+                        val revUnchanged = currentRev == sentRevision
+                        val updatedPages = latest.pages.toMutableMap()
+                        val latestPage = updatedPages[pageNumber]
+                        if (latestPage != null) {
+                            val nextSidecarAnnId = if (target is PdfAnnotationPersistenceTarget.NoteSidecar) {
+                                // Explicitly replace with outcome.annotationId (null after DELETE)
+                                // so a deleted annotation's stale ID is never PATCHed again.
+                                outcome.annotationId
+                            } else {
+                                latestPage.sidecarAnnotationId
+                            }
+                            val nextTombstones = if (target is PdfAnnotationPersistenceTarget.NoteSidecar &&
+                                outcome.annotationId == null &&
+                                latestPage.strokes.isEmpty() &&
+                                revUnchanged
+                            ) {
+                                emptyList()
+                            } else {
+                                latestPage.tombstones
+                            }
+                            updatedPages[pageNumber] = latestPage.copy(
+                                baseVersion = outcome.newVersion,
+                                sidecarAnnotationId = nextSidecarAnnId,
+                                tombstones = nextTombstones,
+                            )
+                        }
+                        // For NoteSidecar, all pages share the single sidecar SHA-256 version.
+                        val nextSidecarVer = if (target is PdfAnnotationPersistenceTarget.NoteSidecar) {
+                            outcome.newVersion
+                        } else {
+                            latest.sidecarVersion
+                        }
+                        // Only clear dirty flag if no newer local edits arrived while save was in flight.
+                        val nextDirty = if (revUnchanged) {
+                            latest.dirtyPages - pageNumber
+                        } else {
+                            latest.dirtyPages + pageNumber
+                        }
+                        _state.value = latest.copy(
+                            isSaving = false,
+                            pages = updatedPages,
+                            dirtyPages = nextDirty,
+                            savedPages = latest.savedPages + pageNumber,
+                            sidecarVersion = nextSidecarVer,
+                            conflict = if (latest.conflict?.pageNumber == pageNumber) null else latest.conflict,
+                            statusMessage = if (revUnchanged) "Saved page $pageNumber" else "Syncing newer edits…",
+                            errorMessage = null,
+                        )
+                    }
+
+                    is PdfAnnotationSaveOutcome.VersionConflict -> {
+                        _state.value = latest.copy(
+                            isSaving = false,
+                            conflict = PdfAnnotationConflictState(
+                                pageNumber = pageNumber,
+                                message = outcome.message,
+                                serverVersion = outcome.currentServerVersion,
+                            ),
+                            statusMessage = null,
+                            errorMessage = null,
+                        )
+                    }
+
+                    is PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar -> {
+                        val updatedPages = latest.pages.toMutableMap()
+                        updatedPages[pageNumber]?.let { p ->
+                            updatedPages[pageNumber] = p.copy(state = PdfSidecarState.INVALID, invalidError = outcome.message)
+                        }
+                        _state.value = latest.copy(
+                            isSaving = false,
+                            pages = updatedPages,
+                            sidecarReadOnlyError = if (target is PdfAnnotationPersistenceTarget.NoteSidecar) {
+                                outcome.message
+                            } else {
+                                latest.sidecarReadOnlyError
+                            },
+                            statusMessage = null,
+                            errorMessage = outcome.message,
+                        )
+                    }
+
+                    is PdfAnnotationSaveOutcome.TooLarge -> {
+                        _state.value = latest.copy(isSaving = false, statusMessage = null, errorMessage = outcome.message)
+                    }
+
+                    PdfAnnotationSaveOutcome.Unauthorized -> {
+                        _state.value = latest.copy(
+                            isSaving = false,
+                            statusMessage = null,
+                            errorMessage = "Sign in required to save annotations.",
+                        )
+                        notifyUnauthorized = true
+                    }
+
+                    PdfAnnotationSaveOutcome.DeniedWhileLocked -> {
+                        wipeAllLocked(locked = true)
+                    }
+
+                    is PdfAnnotationSaveOutcome.Failed -> {
+                        _state.value = latest.copy(isSaving = false, statusMessage = null, errorMessage = outcome.message)
+                    }
                 }
-                _state.value = latest.copy(
-                    isSaving = false,
-                    pages = updatedPages,
-                    dirtyPages = latest.dirtyPages - pageNumber,
-                    savedPages = latest.savedPages + pageNumber,
-                    sidecarVersion = nextSidecarVer,
-                    conflict = if (latest.conflict?.pageNumber == pageNumber) null else latest.conflict,
-                    statusMessage = "Saved page $pageNumber",
-                    errorMessage = null,
-                )
             }
-
-            is PdfAnnotationSaveOutcome.VersionConflict -> {
-                _state.value = latest.copy(
-                    isSaving = false,
-                    conflict = PdfAnnotationConflictState(
-                        pageNumber = pageNumber,
-                        message = outcome.message,
-                        serverVersion = outcome.currentServerVersion,
-                    ),
-                    statusMessage = null,
-                    errorMessage = null,
-                )
-            }
-
-            is PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar -> {
-                val updatedPages = latest.pages.toMutableMap()
-                updatedPages[pageNumber]?.let { p ->
-                    updatedPages[pageNumber] = p.copy(state = PdfSidecarState.INVALID, invalidError = outcome.message)
-                }
-                _state.value = latest.copy(
-                    isSaving = false,
-                    pages = updatedPages,
-                    sidecarReadOnlyError = if (target is PdfAnnotationPersistenceTarget.NoteSidecar) outcome.message else latest.sidecarReadOnlyError,
-                    statusMessage = null,
-                    errorMessage = outcome.message,
-                )
-            }
-
-            is PdfAnnotationSaveOutcome.TooLarge -> {
-                _state.value = latest.copy(isSaving = false, statusMessage = null, errorMessage = outcome.message)
-            }
-
-            PdfAnnotationSaveOutcome.Unauthorized -> {
-                _state.value = latest.copy(
-                    isSaving = false,
-                    statusMessage = null,
-                    errorMessage = "Sign in required to save annotations.",
-                )
+            if (notifyUnauthorized) {
                 onUnauthorized?.invoke()
             }
-
-            PdfAnnotationSaveOutcome.DeniedWhileLocked -> {
-                wipeAll(locked = true)
-            }
-
-            is PdfAnnotationSaveOutcome.Failed -> {
-                _state.value = latest.copy(isSaving = false, statusMessage = null, errorMessage = outcome.message)
+            return@withLock outcome
+        } finally {
+            synchronized(stateLock) {
+                if (gen == stateGeneration && _state.value.isSaving) {
+                    _state.value = _state.value.copy(isSaving = false)
+                }
             }
         }
-        return outcome
     }
 
-    /** Saves every currently dirty page sequentially (stops immediately on conflict, lock, or 401). */
+    /**
+     * Saves every currently dirty page sequentially, looping so any strokes drawn while an
+     * earlier page save was in flight are also persisted before returning `true`. Stops
+     * immediately on conflict, error, lock, or HTTP 401.
+     */
     suspend fun saveAllDirtyPages(profile: ServerProfile): Boolean {
-        val dirty = _state.value.dirtyPages.sorted()
-        if (dirty.isEmpty()) return true
-        for (pageNum in dirty) {
-            when (savePage(profile, pageNum)) {
-                is PdfAnnotationSaveOutcome.Saved -> continue
-                else -> return false
+        for (pass in 0 until MAX_FLUSH_PASSES) {
+            val dirty = synchronized(stateLock) {
+                if (isLocked) return false
+                _state.value.dirtyPages.sorted()
+            }
+            if (dirty.isEmpty()) return true
+            for (pageNum in dirty) {
+                when (savePage(profile, pageNum, onlyIfDirty = true)) {
+                    is PdfAnnotationSaveOutcome.Saved -> continue
+                    else -> return false
+                }
             }
         }
-        return true
+        return synchronized(stateLock) { !isLocked && _state.value.dirtyPages.isEmpty() }
     }
 
     /**
      * Explicit `409 version_conflict` resolution #1: fetch latest server state for [pageNumber],
-     * deterministically merge local + remote strokes/tombstones, and retry save with fresh `baseVersion`.
+     * deterministically merge local + remote strokes/tombstones (honoring local erases on Note
+     * Sidecar and clearing stale deleted annotation IDs), and retry save with fresh `baseVersion`.
      */
     suspend fun resolveConflictMergeAndSave(
         profile: ServerProfile,
         pageNumber: Int,
     ): PdfAnnotationSaveOutcome {
-        if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) {
-            return PdfAnnotationSaveOutcome.DeniedWhileLocked
+        val gen: Long
+        val target: PdfAnnotationPersistenceTarget
+        val localPage: PdfPageAnnotationData
+        synchronized(stateLock) {
+            if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) {
+                return PdfAnnotationSaveOutcome.DeniedWhileLocked
+            }
+            autosaveTimerJob?.cancel()
+            autosaveTimerJob = null
+            val cur = _state.value
+            target = cur.target ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "No active session.")
+            localPage = cur.pages[pageNumber] ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "Page not found.")
+            gen = stateGeneration
         }
-        val cur = _state.value
-        val target = cur.target ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "No active session.")
-        val localPage = cur.pages[pageNumber] ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "Page not found.")
-        val gen = stateGeneration
 
         val remoteFetch = fetchLatestRemotePage(profile, target, localPage)
             ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "Could not fetch latest server annotations.")
-        if (gen != stateGeneration || isLocked) return PdfAnnotationSaveOutcome.DeniedWhileLocked
+        if (!isGenerationLive(gen)) return PdfAnnotationSaveOutcome.DeniedWhileLocked
         if (remoteFetch.first.isReadOnly) {
             return PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar(
                 pageNumber,
@@ -2133,14 +2432,26 @@ class PdfAnnotationStore(
             )
         }
 
-        val merged = PdfAnnotationConflictMerger.mergePages(local = localPage, remote = remoteFetch.first)
-        val updatedPages = _state.value.pages.toMutableMap()
-        updatedPages[pageNumber] = merged
-        _state.value = _state.value.copy(
-            pages = updatedPages,
-            sidecarVersion = remoteFetch.second ?: _state.value.sidecarVersion,
-            conflict = null,
-        )
+        val isNoteSidecar = target is PdfAnnotationPersistenceTarget.NoteSidecar
+        synchronized(stateLock) {
+            if (gen != stateGeneration || isLocked) return PdfAnnotationSaveOutcome.DeniedWhileLocked
+            val latestLocal = _state.value.pages[pageNumber] ?: localPage
+            val merged = PdfAnnotationConflictMerger.mergePages(
+                local = latestLocal,
+                remote = remoteFetch.first,
+                isNoteSidecar = isNoteSidecar,
+            )
+            val updatedPages = _state.value.pages.toMutableMap()
+            updatedPages[pageNumber] = merged
+            bumpPageRevisionLocked(pageNumber)
+            _state.value = _state.value.copy(
+                pages = updatedPages,
+                dirtyPages = _state.value.dirtyPages + pageNumber,
+                mutationRevision = globalMutationRevision,
+                sidecarVersion = remoteFetch.second ?: _state.value.sidecarVersion,
+                conflict = null,
+            )
+        }
         return savePage(profile, pageNumber)
     }
 
@@ -2152,40 +2463,50 @@ class PdfAnnotationStore(
         profile: ServerProfile,
         pageNumber: Int,
     ): Boolean {
-        if (!AppLockPolicy.allowsPdfAnnotatorNetworkActivity(isLocked)) return false
-        val cur = _state.value
-        val target = cur.target ?: return false
-        val localPage = cur.pages[pageNumber] ?: return false
-        val gen = stateGeneration
+        val gen: Long
+        val target: PdfAnnotationPersistenceTarget
+        val localPage: PdfPageAnnotationData
+        synchronized(stateLock) {
+            if (!AppLockPolicy.allowsPdfAnnotatorNetworkActivity(isLocked)) return false
+            autosaveTimerJob?.cancel()
+            autosaveTimerJob = null
+            val cur = _state.value
+            target = cur.target ?: return false
+            localPage = cur.pages[pageNumber] ?: return false
+            gen = stateGeneration
+        }
 
         val remoteFetch = fetchLatestRemotePage(profile, target, localPage) ?: return false
-        if (gen != stateGeneration || isLocked) return false
+        synchronized(stateLock) {
+            if (gen != stateGeneration || isLocked) return false
 
-        val remotePage = remoteFetch.first
-        val updatedPages = _state.value.pages.toMutableMap()
-        updatedPages[pageNumber] = remotePage
-        val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
-            maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
-        )
-        stack.resetBaseline(listOf(remotePage.strokes to remotePage.tombstones))
-        historyByPage[pageNumber] = stack
-        _state.value = _state.value.copy(
-            pages = updatedPages,
-            dirtyPages = _state.value.dirtyPages - pageNumber,
-            sidecarVersion = remoteFetch.second ?: _state.value.sidecarVersion,
-            conflict = null,
-            statusMessage = "Reloaded server annotations for page $pageNumber",
-            errorMessage = null,
-            canUndoActivePage = if (_state.value.activePageNumber == pageNumber) false else _state.value.canUndoActivePage,
-            canRedoActivePage = if (_state.value.activePageNumber == pageNumber) false else _state.value.canRedoActivePage,
-        )
-        return true
+            val remotePage = remoteFetch.first
+            val updatedPages = _state.value.pages.toMutableMap()
+            updatedPages[pageNumber] = remotePage
+            val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
+                maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
+            )
+            stack.resetBaseline(listOf(remotePage.strokes to remotePage.tombstones))
+            historyByPage[pageNumber] = stack
+            bumpPageRevisionLocked(pageNumber)
+            _state.value = _state.value.copy(
+                pages = updatedPages,
+                dirtyPages = _state.value.dirtyPages - pageNumber,
+                sidecarVersion = remoteFetch.second ?: _state.value.sidecarVersion,
+                conflict = null,
+                statusMessage = "Reloaded server annotations for page $pageNumber",
+                errorMessage = null,
+                canUndoActivePage = if (_state.value.activePageNumber == pageNumber) false else _state.value.canUndoActivePage,
+                canRedoActivePage = if (_state.value.activePageNumber == pageNumber) false else _state.value.canRedoActivePage,
+            )
+            return true
+        }
     }
 
     /**
      * Explicit `409 version_conflict` resolution #3: requires [explicitConfirmation] == `true`,
-     * refreshes the latest server `baseVersion` (preserving remote stickers/textBoxes), and
-     * overwrites strokes with local strokes.
+     * refreshes the latest server `baseVersion` and authoritative `sidecarAnnotationId`
+     * (preserving remote stickers/textBoxes), and overwrites strokes with local strokes.
      */
     suspend fun resolveConflictKeepMine(
         profile: ServerProfile,
@@ -2195,17 +2516,24 @@ class PdfAnnotationStore(
         if (!explicitConfirmation) {
             return PdfAnnotationSaveOutcome.Failed(pageNumber, "Explicit confirmation required to overwrite server annotations.")
         }
-        if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) {
-            return PdfAnnotationSaveOutcome.DeniedWhileLocked
+        val gen: Long
+        val target: PdfAnnotationPersistenceTarget
+        val localPage: PdfPageAnnotationData
+        synchronized(stateLock) {
+            if (!AppLockPolicy.allowsPdfAnnotatorMutation(isLocked)) {
+                return PdfAnnotationSaveOutcome.DeniedWhileLocked
+            }
+            autosaveTimerJob?.cancel()
+            autosaveTimerJob = null
+            val cur = _state.value
+            target = cur.target ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "No active session.")
+            localPage = cur.pages[pageNumber] ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "Page not found.")
+            gen = stateGeneration
         }
-        val cur = _state.value
-        val target = cur.target ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "No active session.")
-        val localPage = cur.pages[pageNumber] ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "Page not found.")
-        val gen = stateGeneration
 
         val remoteFetch = fetchLatestRemotePage(profile, target, localPage)
             ?: return PdfAnnotationSaveOutcome.Failed(pageNumber, "Could not fetch latest server version.")
-        if (gen != stateGeneration || isLocked) return PdfAnnotationSaveOutcome.DeniedWhileLocked
+        if (!isGenerationLive(gen)) return PdfAnnotationSaveOutcome.DeniedWhileLocked
         if (remoteFetch.first.isReadOnly) {
             return PdfAnnotationSaveOutcome.ReadOnlyInvalidSidecar(
                 pageNumber,
@@ -2213,17 +2541,25 @@ class PdfAnnotationStore(
             )
         }
 
-        val updatedPages = _state.value.pages.toMutableMap()
-        updatedPages[pageNumber] = localPage.copy(
-            baseVersion = remoteFetch.first.baseVersion,
-            sidecarAnnotationId = remoteFetch.first.sidecarAnnotationId ?: localPage.sidecarAnnotationId,
-            preservedExtras = remoteFetch.first.preservedExtras,
-        )
-        _state.value = _state.value.copy(
-            pages = updatedPages,
-            sidecarVersion = remoteFetch.second ?: _state.value.sidecarVersion,
-            conflict = null,
-        )
+        synchronized(stateLock) {
+            if (gen != stateGeneration || isLocked) return PdfAnnotationSaveOutcome.DeniedWhileLocked
+            val latestLocal = _state.value.pages[pageNumber] ?: localPage
+            val updatedPages = _state.value.pages.toMutableMap()
+            updatedPages[pageNumber] = latestLocal.copy(
+                baseVersion = remoteFetch.first.baseVersion,
+                // Remote is authoritative: if remote deleted the annotation, clear stale ID so save POSTs.
+                sidecarAnnotationId = remoteFetch.first.sidecarAnnotationId,
+                preservedExtras = remoteFetch.first.preservedExtras,
+            )
+            bumpPageRevisionLocked(pageNumber)
+            _state.value = _state.value.copy(
+                pages = updatedPages,
+                dirtyPages = _state.value.dirtyPages + pageNumber,
+                mutationRevision = globalMutationRevision,
+                sidecarVersion = remoteFetch.second ?: _state.value.sidecarVersion,
+                conflict = null,
+            )
+        }
         return savePage(profile, pageNumber)
     }
 
@@ -2260,6 +2596,7 @@ class PdfAnnotationStore(
                         widthPt = localPage.widthPt,
                         heightPt = localPage.heightPt,
                         baseVersion = decoded.version,
+                        sidecarAnnotationId = null,
                         state = decoded.state,
                         invalidError = decoded.error,
                     )
@@ -2272,7 +2609,11 @@ class PdfAnnotationStore(
         null
     }
 
-    private fun commitPageMutation(
+    private fun isGenerationLive(gen: Long): Boolean = synchronized(stateLock) {
+        gen == stateGeneration && !isLocked
+    }
+
+    private fun commitPageMutationLocked(
         pageNumber: Int,
         strokes: List<PdfVectorStroke>,
         tombstones: List<PdfStrokeTombstone>,
@@ -2286,16 +2627,17 @@ class PdfAnnotationStore(
             }
         }
         stack.commit(listOf(strokes to tombstones))
-        applyHistorySnapshot(pageNumber, strokes, tombstones)
+        applyHistorySnapshotLocked(pageNumber, strokes, tombstones)
     }
 
-    private fun applyHistorySnapshot(
+    private fun applyHistorySnapshotLocked(
         pageNumber: Int,
         strokes: List<PdfVectorStroke>,
         tombstones: List<PdfStrokeTombstone>,
     ) {
         val cur = _state.value
         val existing = cur.pages[pageNumber] ?: return
+        bumpPageRevisionLocked(pageNumber)
         val updatedPages = cur.pages.toMutableMap()
         updatedPages[pageNumber] = existing.copy(
             strokes = strokes,
@@ -2307,20 +2649,155 @@ class PdfAnnotationStore(
         _state.value = cur.copy(
             pages = updatedPages,
             dirtyPages = cur.dirtyPages + pageNumber,
+            mutationRevision = globalMutationRevision,
             statusMessage = null,
-            canUndoActivePage = hasHistoryDepth(activePage),
+            canUndoActivePage = hasHistoryDepthLocked(activePage),
             canRedoActivePage = activeStack?.canRedo == true,
         )
     }
 
-    private fun hasHistoryDepth(pageNumber: Int): Boolean {
+    private fun bumpPageRevisionLocked(pageNumber: Int) {
+        pageRevisions[pageNumber] = (pageRevisions[pageNumber] ?: 0L) + 1L
+        globalMutationRevision += 1L
+    }
+
+    private fun hasHistoryDepthLocked(pageNumber: Int): Boolean {
         val stack = historyByPage[pageNumber] ?: return false
         return stack.canUndo
     }
 
-    private fun wipeAll(locked: Boolean) {
+    private fun cancelAutosaveJobsLocked() {
+        autosaveTimerJob?.cancel()
+        autosaveTimerJob = null
+        val snapshot = activeSaveJobs.toList()
+        activeSaveJobs.clear()
+        for (job in snapshot) {
+            job.cancel()
+        }
+    }
+
+    private fun wipeAllLocked(locked: Boolean) {
+        cancelAutosaveJobsLocked()
         stateGeneration += 1L
         historyByPage.clear()
+        pageRevisions.clear()
+        globalMutationRevision = 0L
         _state.value = PdfAnnotationUiState(isLocked = locked)
+    }
+
+    private companion object {
+        private const val DEFAULT_AUTOSAVE_DEBOUNCE_MS: Long = 650L
+        private const val MAX_FLUSH_PASSES: Int = 12
+    }
+}
+
+/**
+ * Process-scoped registry (mirroring [DiffViewerStoreRegistry]) issuing an isolated
+ * [PdfAnnotationStore] per open annotator session/window so side-by-side main and breakout
+ * windows never overwrite each other's PDF target or strokes, while App Lock, logout,
+ * server switch, and server deletion fan out immediate RAM wipes to every live annotator.
+ */
+class PdfAnnotationStoreRegistry(
+    private val service: PdfAnnotationService,
+    initialLocked: Boolean = false,
+    private val nowProvider: () -> Long = { System.currentTimeMillis() },
+    private val autosaveScope: CoroutineScope? = null,
+) {
+    private val lock = Any()
+    private val stores = LinkedHashMap<String, PdfAnnotationStore>()
+
+    @Volatile
+    private var isLocked: Boolean = initialLocked
+
+    val activeStoreCount: Int
+        get() = synchronized(lock) { stores.size }
+
+    val locked: Boolean
+        get() = isLocked
+
+    /**
+     * Creates and registers an isolated [PdfAnnotationStore] owned by [ownerId].
+     * If an older store was still registered under the same [ownerId], closes and replaces it.
+     */
+    fun acquireStore(ownerId: String = "pdf-${UUID.randomUUID()}"): PdfAnnotationStore {
+        val replaced: PdfAnnotationStore?
+        val created = synchronized(lock) {
+            val fresh = PdfAnnotationStore(
+                service = service,
+                initialLocked = isLocked,
+                nowProvider = nowProvider,
+                autosaveScope = autosaveScope,
+            )
+            replaced = stores.put(ownerId, fresh)
+            fresh
+        }
+        replaced?.closeSession()
+        return created
+    }
+
+    /** Registers an externally constructed [PdfAnnotationStore] under [ownerId] and syncs lock state. */
+    fun registerExternalStore(ownerId: String, store: PdfAnnotationStore) {
+        val replaced: PdfAnnotationStore?
+        val lockedNow: Boolean
+        synchronized(lock) {
+            lockedNow = isLocked
+            replaced = stores.put(ownerId, store)
+        }
+        if (replaced != null && replaced !== store) {
+            replaced.closeSession()
+        }
+        store.setLocked(lockedNow)
+    }
+
+    /**
+     * Unregisters and closes ONLY the store identified by [ownerId], leaving all other open
+     * annotator windows completely untouched.
+     */
+    fun releaseStore(ownerId: String): Boolean {
+        val removed = synchronized(lock) { stores.remove(ownerId) } ?: return false
+        removed.closeSession()
+        return true
+    }
+
+    fun setLocked(locked: Boolean) {
+        val snapshot = synchronized(lock) {
+            isLocked = locked
+            stores.values.toList()
+        }
+        for (store in snapshot) {
+            store.setLocked(locked)
+        }
+    }
+
+    fun setAuthenticated(authenticated: Boolean) {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.setAuthenticated(authenticated)
+        }
+    }
+
+    fun handleServerSwitched() {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.handleServerSwitched()
+        }
+    }
+
+    fun handleServerDeleted() {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.handleServerDeleted()
+        }
+    }
+
+    fun closeAll() {
+        val snapshot = synchronized(lock) {
+            val copy = stores.values.toList()
+            stores.clear()
+            copy
+        }
+        for (store in snapshot) {
+            store.closeSession()
+        }
     }
 }

@@ -17,7 +17,7 @@ import com.shifamily.pocketagent.core.MissionControlSnapshot
 import com.shifamily.pocketagent.core.NativeAnnotationsClient
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.PdfAnnotationClient
-import com.shifamily.pocketagent.core.PdfAnnotationStore
+import com.shifamily.pocketagent.core.PdfAnnotationStoreRegistry
 import com.shifamily.pocketagent.core.NativeBrowserClient
 import com.shifamily.pocketagent.core.NativeBrowserStore
 import com.shifamily.pocketagent.core.NativeBrowserWebSocketFactory
@@ -499,13 +499,15 @@ class PocketAgentLogoutWipeTest {
             ),
             initialLocked = false,
         )
-        val pdfAnnotationStore = PdfAnnotationStore(
+        val pdfAnnotationStoreRegistry = PdfAnnotationStoreRegistry(
             service = PdfAnnotationClient(
                 transport = noopHttp,
                 cookieHeaderProvider = noCookies,
             ),
             initialLocked = false,
         )
+        val mainPdfStore = pdfAnnotationStoreRegistry.acquireStore("main-window")
+        val breakoutPdfStore = pdfAnnotationStoreRegistry.acquireStore("breakout-window")
         globalSearchStore.seedKnownVaultNames(listOf("Private Vault"))
         globalSearchStore.setQuery("secret deployment token")
         globalSearchStore.setScope(NativeGlobalSearchScope.CHATS)
@@ -551,7 +553,7 @@ class PocketAgentLogoutWipeTest {
             nativeStudyDeckStore = studyStore,
             nativeNoteEditorStore = noteEditorStore,
             nativeAnnotationsStore = annotationsStore,
-            pdfAnnotationStore = pdfAnnotationStore,
+            pdfAnnotationStoreRegistry = pdfAnnotationStoreRegistry,
             nativeImportTriageStore = importTriageStore,
             nativeDocWorkspacesStore = docWorkspacesStore,
             nativeFileBrowserStore = NativeFileBrowserStore(
@@ -617,8 +619,10 @@ class PocketAgentLogoutWipeTest {
         assertFalse(noteEditorStore.currentState.isAuthenticated)
         assertTrue(annotationsStore.currentState.annotations.isEmpty())
         assertFalse(annotationsStore.currentState.isAuthenticated)
-        assertTrue(pdfAnnotationStore.currentState.pages.isEmpty())
-        assertNull(pdfAnnotationStore.currentState.target)
+        assertTrue(mainPdfStore.currentState.pages.isEmpty())
+        assertNull(mainPdfStore.currentState.target)
+        assertTrue(breakoutPdfStore.currentState.pages.isEmpty())
+        assertNull(breakoutPdfStore.currentState.target)
         assertEquals("", importTriageStore.currentState.searchQuery)
         assertFalse(importTriageStore.currentState.isAuthenticated)
         assertEquals("", docWorkspacesStore.currentState.searchQuery)
