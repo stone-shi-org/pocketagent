@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import PocketAgentCore
@@ -576,5 +577,176 @@ final class MacPaidExtensionsTests: XCTestCase {
         """.utf8)
         let caught = MacAppGroupPrivacyAudit.forbiddenKeyPaths(in: tainted)
         XCTAssertEqual(caught, ["cookieHeader", "nested.chatTitles", "nested.terminalLogs"])
+    }
+
+    // MARK: - 5. Combine @Published willSet Snapshot Sync (PA-428 Round 2 Finding 1)
+
+    @MainActor
+    func testSharedServerSnapshotObserverPersistsPostChangeValuesDuringWillSet() throws {
+        let (paths, cleanup) = try makeTempPaths()
+        defer { cleanup() }
+
+        let serverStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let snapshotStore = SharedServerSnapshotStore(paths: paths)
+        var cancellables: Set<AnyCancellable> = []
+
+        MacSharedServerSnapshotSync.observe(serverStore: serverStore) { profiles, activeID in
+            MacSharedServerSnapshotSync.persist(
+                profiles: profiles,
+                activeProfileID: activeID,
+                mtlsProfileIDs: [],
+                store: snapshotStore
+            )
+        }
+        .store(in: &cancellables)
+
+        // Adding first server with select: true must persist both profile and activeProfileID immediately.
+        let p1 = try serverStore.add(name: "Alpha", urlString: "https://alpha.example.com", select: true)
+        let snap1 = try XCTUnwrap(snapshotStore.load())
+        XCTAssertEqual(snap1.profiles.map(\.id), [p1.id])
+        XCTAssertEqual(snap1.activeProfileID, p1.id)
+
+        // Adding second server with select: true (onboarding/preferences path without explicit follow-up sync)
+        // must immediately persist both profiles AND the new activeProfileID (not stale p1.id).
+        let p2 = try serverStore.add(name: "Beta", urlString: "https://beta.example.com", select: true)
+        let snap2 = try XCTUnwrap(snapshotStore.load())
+        XCTAssertEqual(snap2.profiles.map(\.id), [p1.id, p2.id])
+        XCTAssertEqual(snap2.activeProfileID, p2.id)
+
+        // Direct select(id:) (handoff deep-link path) must persist the newly selected activeProfileID.
+        XCTAssertTrue(serverStore.select(id: p1.id))
+        let snap3 = try XCTUnwrap(snapshotStore.load())
+        XCTAssertEqual(snap3.activeProfileID, p1.id)
+
+        // Updating a server name must persist the renamed label immediately.
+        _ = try serverStore.update(id: p1.id, name: "Alpha Renamed", urlString: "https://alpha.example.com")
+        let snap4 = try XCTUnwrap(snapshotStore.load())
+        XCTAssertEqual(snap4.profiles.first(where: { $0.id == p1.id })?.name, "Alpha Renamed")
+
+        // Deleting active server falls back to remaining server; deleting last leaves empty snapshot.
+        serverStore.delete(id: p1.id)
+        let snap5 = try XCTUnwrap(snapshotStore.load())
+        XCTAssertEqual(snap5.profiles.map(\.id), [p2.id])
+        XCTAssertEqual(snap5.activeProfileID, p2.id)
+
+        serverStore.delete(id: p2.id)
+        let snap6 = try XCTUnwrap(snapshotStore.load())
+        XCTAssertTrue(snap6.profiles.isEmpty)
+        XCTAssertNil(snap6.activeProfileID)
+    }
+
+    // MARK: - 6. Termination Lock Persistence & Stale Unlocked Lease Fail-Closed (PA-428 Round 2 Finding 2)
+
+    func testTerminationLockPersistenceAndStaleUnlockedLeaseFailClosed() async throws {
+        let (paths, cleanup) = try makeTempPaths()
+        defer { cleanup() }
+
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        let profile = try ServerProfile(name: "Studio Hub", urlString: "https://studio.example.com", kind: .standalone)
+        try SharedServerSnapshotStore(paths: paths).save(
+            SharedServerSnapshot(profiles: [profile], activeProfileID: profile.id)
+        )
+        let liveSnapshot = WidgetSummarySnapshot(
+            profileID: profile.id,
+            serverName: profile.name,
+            serverKind: .standalone,
+            reachability: .online,
+            pendingApprovals: 4,
+            activeAgents: 2,
+            fetchedAt: t0
+        )
+        let widgetStore = WidgetSummarySnapshotStore(paths: paths)
+        let lockStore = SharedAppLockStateStore(paths: paths)
+        try widgetStore.save(liveSnapshot)
+        try lockStore.save(SharedAppLockState(isEnabled: false, isLocked: false, updatedAt: t0))
+
+        // 1. Termination with App Lock disabled leaves snapshot intact and returns false.
+        XCTAssertFalse(
+            MacSharedAppLockLifecycle.persistLockedOnTermination(
+                isAppLockEnabled: false,
+                paths: paths,
+                now: t0.addingTimeInterval(10)
+            )
+        )
+        XCTAssertEqual(widgetStore.load()?.pendingApprovals, 4)
+
+        // When App Lock is disabled, even an old updatedAt never falsely reports locked.
+        let disabledOldChecker = MacSharedAppLockStateChecker(
+            paths: paths,
+            maxUnlockedAgeSeconds: 180,
+            nowProvider: { t0.addingTimeInterval(3600) }
+        )
+        XCTAssertFalse(disabledOldChecker.isLockedForHeadlessExecution())
+
+        // 2. Termination with App Lock enabled writes isLocked: true AND counts-hidden locked widget snapshot.
+        try lockStore.save(SharedAppLockState(isEnabled: true, isLocked: false, updatedAt: t0))
+        XCTAssertTrue(
+            MacSharedAppLockLifecycle.persistLockedOnTermination(
+                isAppLockEnabled: true,
+                paths: paths,
+                now: t0.addingTimeInterval(20)
+            )
+        )
+        let savedLock = try XCTUnwrap(lockStore.load())
+        XCTAssertTrue(savedLock.isEnabled)
+        XCTAssertTrue(savedLock.isLocked)
+        let lockedWidget = try XCTUnwrap(widgetStore.load())
+        XCTAssertEqual(lockedWidget.reachability, .locked)
+        XCTAssertEqual(lockedWidget.serverName, "PocketAgent")
+        XCTAssertEqual(lockedWidget.pendingApprovals, 0)
+        XCTAssertEqual(lockedWidget.activeAgents, 0)
+
+        // 3. Enabled + unlocked with fresh heartbeat is allowed; stale heartbeat (crash/force-quit) fails closed.
+        try lockStore.save(SharedAppLockState(isEnabled: true, isLocked: false, updatedAt: t0))
+        let freshChecker = MacSharedAppLockStateChecker(
+            paths: paths,
+            maxUnlockedAgeSeconds: 180,
+            nowProvider: { t0.addingTimeInterval(60) }
+        )
+        XCTAssertFalse(freshChecker.isLockedForHeadlessExecution())
+
+        let staleChecker = MacSharedAppLockStateChecker(
+            paths: paths,
+            maxUnlockedAgeSeconds: 180,
+            nowProvider: { t0.addingTimeInterval(181) }
+        )
+        XCTAssertTrue(staleChecker.isLockedForHeadlessExecution())
+
+        // End-to-end: WidgetSummaryRefreshCoordinator refuses network call when unlocked record is stale.
+        let summaryJSON = """
+        {
+          "needYou": 2, "running": 1, "unread": 0, "idle": 0, "queued": 0,
+          "byKind": { "coding": { "needYou": 2, "running": 1, "unread": 0, "idle": 0 }, "pocket": { "needYou": 0, "running": 0, "unread": 0 } },
+          "computedAt": 1750000000000
+        }
+        """
+        let transport = MockTransport { req, _ in
+            (Data(summaryJSON.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+        }
+        let staleCoordinator = WidgetSummaryRefreshCoordinator(
+            paths: paths,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=secret"),
+            transport: transport,
+            lockChecker: staleChecker,
+            minimumRefreshInterval: 0
+        )
+        let staleOutcome = await staleCoordinator.refreshManual(now: t0.addingTimeInterval(181))
+        guard case .refused(.locked, let snap, _) = staleOutcome else {
+            return XCTFail("Expected .refused(.locked) on stale unlocked heartbeat, got \(staleOutcome)")
+        }
+        XCTAssertEqual(snap.reachability, .locked)
+        XCTAssertEqual(snap.pendingApprovals, 0)
+        XCTAssertEqual(transport.recordedCount, 0)
+
+        // 4. Far-future clock-skewed record and corrupt JSON also fail closed.
+        let futureSkewChecker = MacSharedAppLockStateChecker(
+            paths: paths,
+            maxUnlockedAgeSeconds: 180,
+            nowProvider: { t0.addingTimeInterval(-120) }
+        )
+        XCTAssertTrue(futureSkewChecker.isLockedForHeadlessExecution())
+
+        try Data("{corrupt".utf8).write(to: paths.appLockStateURL)
+        XCTAssertTrue(freshChecker.isLockedForHeadlessExecution())
     }
 }

@@ -165,7 +165,12 @@ assert mac_share_info.get("LSMinimumSystemVersion") == "$(MACOSX_DEPLOYMENT_TARG
 assert mac_share_info.get("NSAppTransportSecurity", {}).get("NSAllowsLocalNetworking") is True
 share_ns_ext = mac_share_info.get("NSExtension", {})
 assert share_ns_ext.get("NSExtensionPointIdentifier") == "com.apple.share-services"
-assert share_ns_ext.get("NSExtensionPrincipalClass") == "$(PRODUCT_MODULE_NAME).MacShareViewController"
+assert share_ns_ext.get("NSExtensionPrincipalClass") == "MacShareViewController"
+share_vc_swift = (ios_dir / "Extensions/MacShareExtension/MacShareViewController.swift").read_text(encoding="utf-8")
+assert "@objc(MacShareViewController)" in share_vc_swift, (
+    "MacShareViewController.swift must declare @objc(MacShareViewController) matching Info.plist NSExtensionPrincipalClass"
+)
+assert "MacSharedAppLockStateChecker" in share_vc_swift
 activation_rule = share_ns_ext.get("NSExtensionAttributes", {}).get("NSExtensionActivationRule", {})
 assert activation_rule.get("NSExtensionActivationSupportsWebURLWithMaxCount") == 1
 assert activation_rule.get("NSExtensionActivationSupportsWebPageWithMaxCount") == 1
@@ -309,7 +314,7 @@ for forbidden_pkg in ("MacWidgetExtension", "MacShareExtension", "PocketAgentMac
 widget_swift = (ios_dir / "Extensions/MacWidgetExtension/PocketAgentMacStatusWidget.swift").read_text(encoding="utf-8")
 assert "WidgetSummaryRefreshCoordinator" in widget_swift
 assert "MacSharedSessionKeychain" in widget_swift
-assert "SharedAppLockStateChecker" in widget_swift
+assert "MacSharedAppLockStateChecker" in widget_swift
 for forbidden_widget_token in ("resolveApproval", "approvalAllow", "approvalDeny", "POST /api/permissions"):
     assert forbidden_widget_token not in widget_swift, f"Widget extension must never contain {forbidden_widget_token}"
 

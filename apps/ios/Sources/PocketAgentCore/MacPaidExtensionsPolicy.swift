@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 // MARK: - Canonical macOS PaidRelease Extension Identifiers (PA-428)
@@ -279,6 +280,126 @@ public struct MacWidgetDisplayModel: Equatable, Hashable, Sendable {
 }
 
 // MARK: - Main-App -> Shared Widget Snapshot Sync Planner
+
+/// Synchronizes `ServerStore` state into `SharedServerSnapshotStore` using explicit
+/// post-change values (safe inside Combine `@Published` `willSet` sinks where reading
+/// `serverStore.profiles` / `serverStore.activeProfileID` directly would still observe
+/// the pre-mutation values, PA-428).
+@MainActor
+public enum MacSharedServerSnapshotSync {
+    @discardableResult
+    public static func persist(
+        profiles: [ServerProfile],
+        activeProfileID: UUID?,
+        mtlsProfileIDs: Set<UUID>,
+        store: SharedServerSnapshotStore
+    ) -> SharedServerSnapshot {
+        let snapshot = SharedServerSnapshot(
+            profiles: profiles,
+            activeProfileID: activeProfileID,
+            mtlsProfileIDs: mtlsProfileIDs
+        )
+        try? store.save(snapshot)
+        return snapshot
+    }
+
+    public static func observe(
+        serverStore: ServerStore,
+        onChange: @escaping @MainActor ([ServerProfile], UUID?) -> Void
+    ) -> AnyCancellable {
+        Publishers.CombineLatest(serverStore.$profiles, serverStore.$activeProfileID)
+            .dropFirst()
+            .sink { profiles, activeProfileID in
+                onChange(profiles, activeProfileID)
+            }
+    }
+}
+
+/// Lifecycle & freshness policy for macOS shared App Lock state across `PocketAgentMacPaid`,
+/// `PocketAgentMacWidgetsExtension`, and `PocketAgentMacShareExtension` (PA-428).
+///
+/// - On normal quit (`applicationWillTerminate`), when App Lock is enabled, the main app
+///   writes `isLocked: true` to `app-lock-state.json` and overwrites `widget-summary.json`
+///   with a counts-hidden locked snapshot before reloading widget timelines.
+/// - Because a crash or force-quit (`SIGKILL`) skips `applicationWillTerminate`, `MacAppState`
+///   refreshes `app-lock-state.json`'s `updatedAt` heartbeat every ~20 s while unlocked with
+///   App Lock enabled, and macOS extensions treat any enabled-but-unlocked record older than
+///   `defaultUnlockedLeaseSeconds` as locked (fail closed).
+public enum MacSharedAppLockLifecycle {
+    public static let defaultUnlockedLeaseSeconds: TimeInterval = 180
+    public static let maxFutureClockSkewSeconds: TimeInterval = 60
+
+    /// Writes fail-closed locked state (`isEnabled: true, isLocked: true`) and a
+    /// counts-hidden widget snapshot when the macOS app terminates with App Lock enabled.
+    /// Returns `true` when locked state was written so the caller reloads widget timelines.
+    @discardableResult
+    public static func persistLockedOnTermination(
+        isAppLockEnabled: Bool,
+        paths: AppGroupPaths,
+        now: Date = Date()
+    ) -> Bool {
+        guard isAppLockEnabled else { return false }
+        try? SharedAppLockStateStore(paths: paths).save(
+            SharedAppLockState(isEnabled: true, isLocked: true, updatedAt: now)
+        )
+        try? WidgetSummarySnapshotStore(paths: paths).save(
+            WidgetSummaryMapper.locked(profile: nil, fetchedAt: now)
+        )
+        return true
+    }
+}
+
+/// macOS extension `HeadlessAppLockChecker` reading `SharedAppLockStateStore` and
+/// failing closed on corrupt files, explicit `isLocked == true`, OR a stale `updatedAt`
+/// heartbeat when App Lock is enabled (guarding against crash / force-quit skipping
+/// `applicationWillTerminate`).
+public struct MacSharedAppLockStateChecker: HeadlessAppLockChecker, Sendable {
+    public let store: SharedAppLockStateStore
+    public let maxUnlockedAgeSeconds: TimeInterval
+    private let nowProvider: @Sendable () -> Date
+
+    public init(
+        paths: AppGroupPaths,
+        maxUnlockedAgeSeconds: TimeInterval = MacSharedAppLockLifecycle.defaultUnlockedLeaseSeconds,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.store = SharedAppLockStateStore(paths: paths)
+        self.maxUnlockedAgeSeconds = max(1, maxUnlockedAgeSeconds)
+        self.nowProvider = nowProvider
+    }
+
+    public init(
+        store: SharedAppLockStateStore,
+        maxUnlockedAgeSeconds: TimeInterval = MacSharedAppLockLifecycle.defaultUnlockedLeaseSeconds,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.store = store
+        self.maxUnlockedAgeSeconds = max(1, maxUnlockedAgeSeconds)
+        self.nowProvider = nowProvider
+    }
+
+    public func isLockedForHeadlessExecution() -> Bool {
+        switch store.loadStrict() {
+        case .failure:
+            // Fail closed on unreadable or corrupt app-lock-state.json.
+            return true
+        case .success(nil):
+            return false
+        case .success(let state?):
+            if !AppLockPolicy.allowsHeadlessExecution(state: state.appLockState) {
+                return true
+            }
+            guard state.isEnabled else {
+                return false
+            }
+            let elapsed = nowProvider().timeIntervalSince(state.updatedAt)
+            if elapsed > maxUnlockedAgeSeconds || elapsed < -MacSharedAppLockLifecycle.maxFutureClockSkewSeconds {
+                return true
+            }
+            return false
+        }
+    }
+}
 
 /// Deterministic planner ensuring `MacAppState` always writes fail-closed snapshots
 /// into `WidgetSummarySnapshotStore` across lock, logout, server switch, and refresh transitions.

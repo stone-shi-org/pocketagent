@@ -98,6 +98,7 @@ struct MacRefreshPocketAgentSummaryIntent: AppIntent {
         let coordinator = WidgetSummaryRefreshCoordinator(
             paths: container.paths,
             cookieProvider: MacSharedSessionKeychain.shared,
+            lockChecker: MacSharedAppLockStateChecker(paths: container.paths),
             includeCIStatus: true
         )
         let outcome = await coordinator.refreshManual()
@@ -253,7 +254,7 @@ struct PocketAgentMacSummaryProvider: AppIntentTimelineProvider {
                 configuration: config
             )
         }
-        let lockChecker = SharedAppLockStateChecker(paths: container.paths)
+        let lockChecker = MacSharedAppLockStateChecker(paths: container.paths)
         if lockChecker.isLockedForHeadlessExecution() {
             return PocketAgentMacStatusEntry(
                 date: now,
@@ -274,6 +275,7 @@ struct PocketAgentMacSummaryProvider: AppIntentTimelineProvider {
         let coordinator = WidgetSummaryRefreshCoordinator(
             paths: container.paths,
             cookieProvider: keychain,
+            lockChecker: MacSharedAppLockStateChecker(paths: container.paths),
             includeCIStatus: true
         )
         let snapshot = await coordinator.refreshForTimeline(now: now)

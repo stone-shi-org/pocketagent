@@ -46,7 +46,7 @@ final class MacShareComposeViewModel: ObservableObject {
     private let serverStore: SharedServerSnapshotStore
     private let hintsStore: SharedCaptureHintsStore
     private let queueStore: OfflineCaptureQueueStore
-    private let lockChecker: SharedAppLockStateChecker
+    private let lockChecker: MacSharedAppLockStateChecker
     private let keychain: MacSharedSessionKeychain
     private let session: URLSession
     private var profileUsesMTLS = false
@@ -60,7 +60,7 @@ final class MacShareComposeViewModel: ObservableObject {
         self.serverStore = SharedServerSnapshotStore(paths: container.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: container.paths)
         self.queueStore = OfflineCaptureQueueStore(paths: container.paths)
-        self.lockChecker = SharedAppLockStateChecker(paths: container.paths)
+        self.lockChecker = MacSharedAppLockStateChecker(paths: container.paths)
         self.keychain = keychain
         if let session {
             self.session = session

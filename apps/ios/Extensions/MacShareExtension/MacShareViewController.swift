@@ -62,7 +62,7 @@ final class MacShareViewController: NSViewController {
 
         // Fail closed before extracting shared items from Safari/Finder while App Lock is active.
         let container = AppGroupContainerResolver.resolve()
-        if SharedAppLockStateChecker(paths: container.paths).isLockedForHeadlessExecution() {
+        if MacSharedAppLockStateChecker(paths: container.paths).isLockedForHeadlessExecution() {
             viewModel.loadLocked()
             return
         }

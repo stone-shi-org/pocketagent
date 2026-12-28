@@ -3,6 +3,9 @@ import AppKit
 import Foundation
 import PocketAgentCore
 @preconcurrency import QuickLookUI
+#if PAID_RELEASE && canImport(WidgetKit)
+import WidgetKit
+#endif
 
 /// Bridges `PocketAgentMacApp` (SwiftUI `App`) and `PocketAgentMacAppDelegate` (AppKit
 /// `NSApplicationDelegate`) so Services menu actions, Dock icon menu actions, incoming
@@ -214,6 +217,20 @@ final class PocketAgentMacAppDelegate: NSObject, NSApplicationDelegate {
         MacFloatingMiniMonitorController.shared.teardown()
         HandoffManager.shared.invalidate()
         MacOnDeviceSummaryManager.shared.clearAll()
+        if let appState = MacAppDelegateCoordinator.shared.appState {
+            appState.handleApplicationWillTerminate()
+        } else if UserDefaults.standard.bool(forKey: MacAppLockManager.enabledDefaultsKey) {
+            let paths = AppGroupContainerResolver.resolve().paths
+            if MacSharedAppLockLifecycle.persistLockedOnTermination(
+                isAppLockEnabled: true,
+                paths: paths
+            ) {
+                #if PAID_RELEASE && canImport(WidgetKit)
+                WidgetCenter.shared.reloadTimelines(ofKind: MacPaidExtensionIdentifiers.statusWidgetKind)
+                WidgetCenter.shared.reloadAllTimelines()
+                #endif
+            }
+        }
     }
 
     nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {

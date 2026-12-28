@@ -402,12 +402,14 @@ public final class MacAppState: ObservableObject {
         serverStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
-        Publishers.CombineLatest(serverStore.$profiles, serverStore.$activeProfileID)
-            .dropFirst()
-            .sink { [weak self] _, _ in
-                self?.syncSharedServerSnapshot()
-            }
-            .store(in: &cancellables)
+        MacSharedServerSnapshotSync.observe(serverStore: serverStore) { [weak self] profiles, activeProfileID in
+            self?.syncSharedServerSnapshot(
+                profiles: profiles,
+                activeProfileID: .some(activeProfileID)
+            )
+            self?.reloadWidgets()
+        }
+        .store(in: &cancellables)
         attentionInboxStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -496,6 +498,9 @@ public final class MacAppState: ObservableObject {
                 self.consumePendingWidgetLaunchIfAny()
                 self.refreshCaptureCounts()
                 if !self.isLocked {
+                    if self.appLock.isEnabled {
+                        self.syncSharedAppLockState(isEnabled: true, isLocked: false)
+                    }
                     self.iCloudSyncManager.syncNow(isLocked: false)
                     if self.isAuthenticated {
                         self.remotePushManager.syncRegistration(for: self.serverStore.activeProfile)
@@ -710,6 +715,11 @@ public final class MacAppState: ObservableObject {
             hubHosts = []
             attentionInboxStore.clearAll()
             return
+        }
+        if appLock.isEnabled {
+            // Refresh the unlocked heartbeat every poll cycle (~20 s) so extensions
+            // can detect a crash/force-quit that skipped applicationWillTerminate.
+            syncSharedAppLockState(isEnabled: true, isLocked: false)
         }
         guard let profile = serverStore.activeProfile else {
             let unconfiguredSnap = WidgetSummaryMapper.unconfigured()
@@ -1470,19 +1480,26 @@ public final class MacAppState: ObservableObject {
     /// Mirrors non-secret `ServerProfile` metadata & mTLS profile flags into
     /// `shared-servers.json` for `PocketAgentMacWidgetsExtension` and
     /// `PocketAgentMacShareExtension` (never cookies, tokens, logs, or transcripts).
-    public func syncSharedServerSnapshot() {
-        let profiles = serverStore.profiles
+    ///
+    /// Pass explicit `profiles` and `activeProfileID` when invoked from Combine
+    /// `@Published` `willSet` sinks so post-change values are always persisted.
+    public func syncSharedServerSnapshot(
+        profiles explicitProfiles: [ServerProfile]? = nil,
+        activeProfileID explicitActiveProfileID: UUID?? = nil
+    ) {
+        let profiles = explicitProfiles ?? serverStore.profiles
+        let activeID = explicitActiveProfileID ?? serverStore.activeProfileID
         let mtlsProfileIDs = Set(
             profiles
                 .filter { ClientIdentityStore.shared.metadata(forProfileID: $0.id) != nil }
                 .map(\.id)
         )
-        let snapshot = SharedServerSnapshot(
+        _ = MacSharedServerSnapshotSync.persist(
             profiles: profiles,
-            activeProfileID: serverStore.activeProfileID,
-            mtlsProfileIDs: mtlsProfileIDs
+            activeProfileID: activeID,
+            mtlsProfileIDs: mtlsProfileIDs,
+            store: serverSnapshotStore
         )
-        try? serverSnapshotStore.save(snapshot)
         if profiles.isEmpty {
             keychain.deleteAll()
             widgetThrottleStore.clear()
@@ -1499,6 +1516,17 @@ public final class MacAppState: ObservableObject {
         try? appLockStateStore.save(
             SharedAppLockState(isEnabled: isEnabled, isLocked: isLocked)
         )
+    }
+
+    /// Persists fail-closed locked state & counts-hidden widget snapshot when the app
+    /// quits with App Lock enabled, then reloads PaidRelease widget timelines (PA-428).
+    public func handleApplicationWillTerminate() {
+        if MacSharedAppLockLifecycle.persistLockedOnTermination(
+            isAppLockEnabled: appLock.isEnabled,
+            paths: container.paths
+        ) {
+            reloadWidgets()
+        }
     }
 
     private func persistSharedWidgetSnapshot(
