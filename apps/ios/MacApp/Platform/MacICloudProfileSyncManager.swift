@@ -11,6 +11,11 @@ import PocketAgentCore
 /// server lists, host color tags, and non-secret terminal macros stay in sync
 /// across iPhone, iPad, and Mac.
 ///
+/// Delegates store observation, post-mutation coalesced deferral, re-entrancy
+/// suppression, and merge execution to Foundation-only `MacICloudProfileSyncCoordinator`
+/// while adding `#if PAID_RELEASE`-only `NSUbiquitousKeyValueStore` external-change
+/// observation.
+///
 /// Security & build-tier invariants:
 /// - On `FreeDev` / `FreeRelease` (`PocketAgentMac`), `isSupportedOnCurrentBuild`
 ///   is `false` and `NSUbiquitousKeyValueStore` is never compiled or accessed.
@@ -27,24 +32,23 @@ public final class MacICloudProfileSyncManager: ObservableObject {
         ICloudProfileSyncEngine.isSupportedOnCurrentBuild
     }
 
-    @Published public private(set) var isEnabled: Bool
-    @Published public private(set) var isSyncing = false
-    @Published public private(set) var lastSyncedAt: Date?
-    @Published public private(set) var lastErrorMessage: String?
-    @Published public private(set) var lastWarningMessage: String?
+    public var isEnabled: Bool { coordinator.isEnabled }
+    public var isSyncing: Bool { coordinator.isSyncing }
+    public var lastSyncedAt: Date? { coordinator.lastSyncedAt }
+    public var lastErrorMessage: String? { coordinator.lastErrorMessage }
+    public var lastWarningMessage: String? { coordinator.lastWarningMessage }
 
-    private let engine: ICloudProfileSyncEngine
-    private weak var serverStore: ServerStore?
-    private weak var macroStore: TerminalMacroStore?
-    private weak var cleanupHandler: (any ServerProfileCleanupHandling)?
+    private let coordinator: MacICloudProfileSyncCoordinator
     private var isLockedProvider: () -> Bool = { false }
-    private var isApplyingRemoteMerge = false
-    private var cancellables: Set<AnyCancellable> = []
+    private var forwardCancellable: AnyCancellable?
     private var externalChangeCancellable: AnyCancellable?
 
     public init(engine: ICloudProfileSyncEngine = ICloudProfileSyncEngine()) {
-        self.engine = engine
-        self.isEnabled = engine.isEnabled
+        self.coordinator = MacICloudProfileSyncCoordinator(engine: engine)
+        self.forwardCancellable = coordinator.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
         installExternalObserverIfSupported()
     }
 
@@ -54,51 +58,17 @@ public final class MacICloudProfileSyncManager: ObservableObject {
         cleanupHandler: any ServerProfileCleanupHandling,
         isLockedProvider: @escaping () -> Bool
     ) {
-        self.serverStore = serverStore
-        self.macroStore = macroStore
-        self.cleanupHandler = cleanupHandler
         self.isLockedProvider = isLockedProvider
-        serverStore.cleanupHandler = cleanupHandler
-
-        cancellables.removeAll()
-
-        serverStore.$profiles
-            .dropFirst()
-            .sink { [weak self] _ in
-                self?.pushLocalChangesIfEligible()
-            }
-            .store(in: &cancellables)
-
-        macroStore.$macros
-            .dropFirst()
-            .sink { [weak self] _ in
-                self?.pushLocalChangesIfEligible()
-            }
-            .store(in: &cancellables)
-
-        macroStore.onMacrosDeleted = { [weak self] macroIDs, deletedAtMs in
-            self?.recordMacrosDeleted(ids: macroIDs, atEpochMs: deletedAtMs)
-        }
-
-        if isEnabled && !isLockedProvider() {
-            syncNow(isLocked: false)
-        }
+        coordinator.bind(
+            serverStore: serverStore,
+            macroStore: macroStore,
+            cleanupHandler: cleanupHandler,
+            isLockedProvider: isLockedProvider
+        )
     }
 
     public func setEnabled(_ enabled: Bool, isLocked: Bool) {
-        guard Self.isSupportedOnCurrentBuild else {
-            isEnabled = false
-            return
-        }
-        guard !isLocked else { return }
-        if engine.setEnabled(enabled, isLocked: isLocked) {
-            isEnabled = engine.isEnabled
-            lastErrorMessage = nil
-            lastWarningMessage = nil
-            if isEnabled {
-                syncNow(isLocked: isLocked)
-            }
-        }
+        coordinator.setEnabled(enabled, isLocked: isLocked)
     }
 
     public func recordProfileDeleted(
@@ -106,80 +76,33 @@ public final class MacICloudProfileSyncManager: ObservableObject {
         atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         pushImmediately: Bool = true
     ) {
-        engine.recordProfileDeleted(id: id, atEpochMs: atEpochMs)
-        if pushImmediately {
-            pushLocalChangesIfEligible()
-        }
+        coordinator.recordProfileDeleted(
+            id: id,
+            atEpochMs: atEpochMs,
+            pushImmediately: pushImmediately
+        )
     }
 
     public func recordMacroDeleted(
         id: String,
         atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
-        recordMacrosDeleted(ids: [id], atEpochMs: atEpochMs)
+        coordinator.recordMacroDeleted(id: id, atEpochMs: atEpochMs)
     }
 
     public func recordMacrosDeleted(
         ids: [String],
         atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
-        engine.recordMacrosDeleted(ids: ids, atEpochMs: atEpochMs)
-        pushLocalChangesIfEligible()
+        coordinator.recordMacrosDeleted(ids: ids, atEpochMs: atEpochMs)
     }
 
     public func pushLocalChangesIfEligible() {
-        guard !isApplyingRemoteMerge,
-              Self.isSupportedOnCurrentBuild,
-              isEnabled,
-              !isLockedProvider() else {
-            return
-        }
-        syncNow(isLocked: false)
+        coordinator.pushLocalChangesIfEligible()
     }
 
     public func syncNow(isLocked: Bool) {
-        guard Self.isSupportedOnCurrentBuild, isEnabled, !isLocked else { return }
-        guard let serverStore, let macroStore else { return }
-        guard !isSyncing else { return }
-
-        isSyncing = true
-        lastErrorMessage = nil
-        defer { isSyncing = false }
-
-        do {
-            let result = try engine.sync(
-                localProfiles: serverStore.profiles,
-                localMacros: macroStore.macros,
-                isLocked: isLocked
-            )
-            isApplyingRemoteMerge = true
-            defer { isApplyingRemoteMerge = false }
-
-            if serverStore.profiles.map(\.id) != result.mergedProfiles.map(\.id)
-                || serverStore.profiles.map(\.urlString) != result.mergedProfiles.map(\.urlString)
-                || serverStore.profiles.map(\.name) != result.mergedProfiles.map(\.name)
-                || serverStore.profiles.map(\.kind) != result.mergedProfiles.map(\.kind)
-                || serverStore.profiles.map(\.colorTag) != result.mergedProfiles.map(\.colorTag)
-                || serverStore.profiles.map(\.hostColorTags) != result.mergedProfiles.map(\.hostColorTags) {
-                serverStore.applyMergedProfiles(
-                    result.mergedProfiles,
-                    cleanupHandler: cleanupHandler
-                )
-            }
-            if macroStore.macros != result.mergedMacros {
-                try? macroStore.importSnapshot(
-                    TerminalMacroCatalogSnapshot(
-                        schemaVersion: TerminalMacroLimits.schemaVersion,
-                        updatedAtEpochMs: result.syncedAtEpochMs,
-                        macros: result.mergedMacros
-                    )
-                )
-            }
-            lastWarningMessage = result.warnings.isEmpty ? nil : result.warnings.joined(separator: " ")
-            lastSyncedAt = Date(timeIntervalSince1970: TimeInterval(result.syncedAtEpochMs) / 1000.0)
-        } catch {
-            lastErrorMessage = DiagnosticsSanitizer.sanitizeShortReason(error.localizedDescription)
-        }
+        coordinator.syncNow(isLocked: isLocked)
     }
 
     private func installExternalObserverIfSupported() {

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Canonical identifiers for macOS `PaidRelease` iCloud KVS sync & native APNs push (PA-429).
@@ -239,6 +240,236 @@ public enum MacNotificationActionPolicy {
             return ("Open PocketAgent", "This prompt must be answered inside PocketAgent.")
         case .failed, .resolved, .alreadyResolved:
             return ("Open PocketAgent", "Could not send your decision. Open PocketAgent to respond.")
+        }
+    }
+}
+
+// MARK: - Post-Mutation iCloud KVS Sync Coordinator (PA-429)
+
+/// Coordinates opt-in iCloud KVS sync between `ServerStore`, `TerminalMacroStore`,
+/// and `ICloudProfileSyncEngine` without firing re-entrant syncs inside Combine's
+/// `@Published` `willSet` (PA-429 Round 2 review fix).
+///
+/// Key invariants:
+/// - `@Published` `$profiles` and `$macros` emit inside `willSet` BEFORE storage updates
+///   and BEFORE `TerminalMacroStore.onMacrosDeleted` records macro tombstones. Sinks
+///   therefore check `!isApplyingRemoteMerge` synchronously (dropping emissions caused by
+///   `applyMergedProfiles` / `importSnapshot` immediately so remote merges never trigger an
+///   infinite loop) and coalesce local mutations into a single deferred main-queue sync
+///   that runs strictly AFTER the outer mutation, `persist()`, and tombstone recording finish.
+/// - Re-checks `engine.allowCloudBinding`, `isEnabled`, and `!isLockedProvider()` inside the
+///   deferred callback so App Lock activation or disabling sync before the next turn still
+///   fails closed with zero KVS writes.
+/// - Kept in Foundation-only `PocketAgentCore` (no AppKit/`NSUbiquitousKeyValueStore`) so
+///   add, edit, delete, tombstone propagation, non-reentrancy, and remote cleanup are
+///   unit-tested directly in `PocketAgentCoreTests` and `PocketAgentCoreMacTests`.
+@MainActor
+public final class MacICloudProfileSyncCoordinator: ObservableObject {
+    public typealias DeferredMainScheduler = @Sendable (@escaping @MainActor @Sendable () -> Void) -> Void
+
+    public nonisolated static let defaultDeferredScheduler: DeferredMainScheduler = { work in
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                work()
+            }
+        }
+    }
+
+    @Published public private(set) var isEnabled: Bool
+    @Published public private(set) var isSyncing = false
+    @Published public private(set) var lastSyncedAt: Date?
+    @Published public private(set) var lastErrorMessage: String?
+    @Published public private(set) var lastWarningMessage: String?
+
+    private let engine: ICloudProfileSyncEngine
+    private let scheduleDeferred: DeferredMainScheduler
+    private weak var serverStore: ServerStore?
+    private weak var macroStore: TerminalMacroStore?
+    private weak var cleanupHandler: (any ServerProfileCleanupHandling)?
+    private var isLockedProvider: () -> Bool = { false }
+    private var isApplyingRemoteMerge = false
+    private var hasPendingLocalPush = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    public init(
+        engine: ICloudProfileSyncEngine = ICloudProfileSyncEngine(),
+        scheduleDeferred: @escaping DeferredMainScheduler = MacICloudProfileSyncCoordinator.defaultDeferredScheduler
+    ) {
+        self.engine = engine
+        self.scheduleDeferred = scheduleDeferred
+        self.isEnabled = engine.isEnabled
+    }
+
+    public var allowCloudBinding: Bool {
+        engine.allowCloudBinding
+    }
+
+    public func bind(
+        serverStore: ServerStore,
+        macroStore: TerminalMacroStore = .shared,
+        cleanupHandler: (any ServerProfileCleanupHandling)? = nil,
+        isLockedProvider: @escaping () -> Bool
+    ) {
+        self.serverStore = serverStore
+        self.macroStore = macroStore
+        self.cleanupHandler = cleanupHandler
+        self.isLockedProvider = isLockedProvider
+        if let cleanupHandler {
+            serverStore.cleanupHandler = cleanupHandler
+        }
+
+        cancellables.removeAll()
+        hasPendingLocalPush = false
+
+        serverStore.$profiles
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.scheduleLocalPushAfterMutation()
+            }
+            .store(in: &cancellables)
+
+        macroStore.$macros
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.scheduleLocalPushAfterMutation()
+            }
+            .store(in: &cancellables)
+
+        macroStore.onMacrosDeleted = { [weak self] macroIDs, deletedAtMs in
+            self?.recordMacrosDeleted(ids: macroIDs, atEpochMs: deletedAtMs)
+        }
+
+        if isEnabled && !isLockedProvider() {
+            syncNow(isLocked: false)
+        }
+    }
+
+    public func setEnabled(_ enabled: Bool, isLocked: Bool) {
+        guard engine.allowCloudBinding else {
+            isEnabled = false
+            hasPendingLocalPush = false
+            return
+        }
+        guard !isLocked else { return }
+        if engine.setEnabled(enabled, isLocked: isLocked) {
+            isEnabled = engine.isEnabled
+            lastErrorMessage = nil
+            lastWarningMessage = nil
+            if isEnabled {
+                syncNow(isLocked: isLocked)
+            } else {
+                hasPendingLocalPush = false
+            }
+        }
+    }
+
+    public func recordProfileDeleted(
+        id: UUID,
+        atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        pushImmediately: Bool = true
+    ) {
+        engine.recordProfileDeleted(id: id, atEpochMs: atEpochMs)
+        if pushImmediately {
+            scheduleLocalPushAfterMutation()
+        }
+    }
+
+    public func recordMacroDeleted(
+        id: String,
+        atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        recordMacrosDeleted(ids: [id], atEpochMs: atEpochMs)
+    }
+
+    public func recordMacrosDeleted(
+        ids: [String],
+        atEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        engine.recordMacrosDeleted(ids: ids, atEpochMs: atEpochMs)
+        scheduleLocalPushAfterMutation()
+    }
+
+    public func pushLocalChangesIfEligible() {
+        scheduleLocalPushAfterMutation()
+    }
+
+    /// Schedules a single coalesced sync after the current synchronous store mutation
+    /// (`willSet` -> storage update -> `persist()` -> tombstone hooks) unwinds.
+    ///
+    /// Checking `!isApplyingRemoteMerge` synchronously inside the `@Published` sink ensures
+    /// writes performed by `applyMergedProfiles` / `importSnapshot` are ignored immediately
+    /// and can never schedule a follow-up sync loop.
+    private func scheduleLocalPushAfterMutation() {
+        guard !isApplyingRemoteMerge,
+              engine.allowCloudBinding,
+              isEnabled,
+              !isLockedProvider() else {
+            return
+        }
+        guard !hasPendingLocalPush else { return }
+        hasPendingLocalPush = true
+        scheduleDeferred { [weak self] in
+            self?.flushPendingLocalPush()
+        }
+    }
+
+    private func flushPendingLocalPush() {
+        guard hasPendingLocalPush else { return }
+        hasPendingLocalPush = false
+        guard !isApplyingRemoteMerge,
+              engine.allowCloudBinding,
+              isEnabled,
+              !isLockedProvider() else {
+            return
+        }
+        syncNow(isLocked: false)
+    }
+
+    public func syncNow(isLocked: Bool) {
+        guard engine.allowCloudBinding, isEnabled, !isLocked else { return }
+        guard let serverStore, let macroStore else { return }
+        guard !isSyncing else { return }
+
+        // Consume any pending deferred local push since this sync already reads
+        // the latest settled store state.
+        hasPendingLocalPush = false
+        isSyncing = true
+        lastErrorMessage = nil
+        defer { isSyncing = false }
+
+        do {
+            let result = try engine.sync(
+                localProfiles: serverStore.profiles,
+                localMacros: macroStore.macros,
+                isLocked: isLocked
+            )
+            isApplyingRemoteMerge = true
+            defer { isApplyingRemoteMerge = false }
+
+            if serverStore.profiles.map(\.id) != result.mergedProfiles.map(\.id)
+                || serverStore.profiles.map(\.urlString) != result.mergedProfiles.map(\.urlString)
+                || serverStore.profiles.map(\.name) != result.mergedProfiles.map(\.name)
+                || serverStore.profiles.map(\.kind) != result.mergedProfiles.map(\.kind)
+                || serverStore.profiles.map(\.colorTag) != result.mergedProfiles.map(\.colorTag)
+                || serverStore.profiles.map(\.hostColorTags) != result.mergedProfiles.map(\.hostColorTags) {
+                serverStore.applyMergedProfiles(
+                    result.mergedProfiles,
+                    cleanupHandler: cleanupHandler
+                )
+            }
+            if macroStore.macros != result.mergedMacros {
+                try? macroStore.importSnapshot(
+                    TerminalMacroCatalogSnapshot(
+                        schemaVersion: TerminalMacroLimits.schemaVersion,
+                        updatedAtEpochMs: result.syncedAtEpochMs,
+                        macros: result.mergedMacros
+                    )
+                )
+            }
+            lastWarningMessage = result.warnings.isEmpty ? nil : result.warnings.joined(separator: " ")
+            lastSyncedAt = Date(timeIntervalSince1970: TimeInterval(result.syncedAtEpochMs) / 1000.0)
+        } catch {
+            lastErrorMessage = DiagnosticsSanitizer.sanitizeShortReason(error.localizedDescription)
         }
     }
 }

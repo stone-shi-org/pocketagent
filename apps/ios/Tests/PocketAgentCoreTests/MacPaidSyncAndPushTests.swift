@@ -483,4 +483,347 @@ final class MacPaidSyncAndPushTests: XCTestCase {
             XCTAssertEqual(error as? ICloudSyncError, .forbiddenSecretDetected("apnsToken"))
         }
     }
+
+    // MARK: - Post-Mutation Deferred Sync (PA-429 Round 2 Review Fix)
+
+    @MainActor
+    private final class SpyServerProfileCleanupHandler: ServerProfileCleanupHandling {
+        var deletedProfileIDs: [UUID] = []
+        var originChangedProfileIDs: [UUID] = []
+        var remainingCountsOnDelete: [Int] = []
+
+        func handleServerDeleted(
+            _ profile: ServerProfile,
+            remainingProfiles: [ServerProfile],
+            wasActive: Bool
+        ) {
+            _ = wasActive
+            deletedProfileIDs.append(profile.id)
+            remainingCountsOnDelete.append(remainingProfiles.count)
+        }
+
+        func handleServerOriginChanged(
+            previous: ServerProfile,
+            updated: ServerProfile,
+            remainingProfiles: [ServerProfile],
+            wasActive: Bool
+        ) {
+            _ = previous
+            _ = remainingProfiles
+            _ = wasActive
+            originChangedProfileIDs.append(updated.id)
+        }
+    }
+
+    /// Waits for all work already queued on `DispatchQueue.main` to finish.
+    @MainActor
+    private func drainMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func decodeKVSPayload(from kvs: InMemoryICloudKeyValueStore) throws -> ICloudSyncPayload {
+        let data = try XCTUnwrap(kvs.data(forKey: ICloudSyncConfig.kvsPayloadKey))
+        return try ICloudSyncSchemaGuard.decodeAndValidate(data)
+    }
+
+    @MainActor
+    func testICloudCoordinatorPushesPostChangeValuesForServerAddEditAndColorTags() async throws {
+        let suite = "test.pa429.coord.server.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let kvs = InMemoryICloudKeyValueStore()
+        let engine = ICloudProfileSyncEngine(defaults: defaults, kvs: kvs, allowCloudBinding: true)
+        let serverStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let macroStore = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence(), nowProvider: { 10_000 })
+        let cleanup = SpyServerProfileCleanupHandler()
+
+        let coordinator = MacICloudProfileSyncCoordinator(engine: engine)
+        coordinator.bind(
+            serverStore: serverStore,
+            macroStore: macroStore,
+            cleanupHandler: cleanup,
+            isLockedProvider: { false }
+        )
+        coordinator.setEnabled(true, isLocked: false)
+        let writesAfterEnable = kvs.writeCallCount
+        XCTAssertEqual(writesAfterEnable, 1)
+
+        // 1. Add server -> must NOT push stale pre-add snapshot synchronously inside willSet;
+        //    after main-queue turn, KVS payload reflects the newly added server immediately.
+        let alpha = try serverStore.add(
+            name: "Alpha",
+            urlString: "https://alpha.example.com",
+            kind: .standalone
+        )
+        XCTAssertEqual(kvs.writeCallCount, writesAfterEnable, "Sync must defer past @Published willSet")
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesAfterEnable + 1)
+        let payloadAfterAdd = try decodeKVSPayload(from: kvs)
+        XCTAssertEqual(payloadAfterAdd.profiles.map(\.id), [alpha.id])
+        XCTAssertEqual(payloadAfterAdd.profiles.map(\.name), ["Alpha"])
+        XCTAssertEqual(payloadAfterAdd.profiles.map(\.urlString), ["https://alpha.example.com"])
+
+        // 2. Edit server name & colorTag -> KVS payload immediately reflects post-edit values.
+        let writesBeforeEdit = kvs.writeCallCount
+        _ = try serverStore.update(
+            id: alpha.id,
+            name: "Alpha Renamed",
+            urlString: "https://alpha.example.com",
+            kind: .hub,
+            colorTag: .amber
+        )
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeEdit + 1)
+        let payloadAfterEdit = try decodeKVSPayload(from: kvs)
+        XCTAssertEqual(payloadAfterEdit.profiles.first?.name, "Alpha Renamed")
+        XCTAssertEqual(payloadAfterEdit.profiles.first?.kind, .hub)
+        XCTAssertEqual(payloadAfterEdit.profiles.first?.colorTag, .amber)
+
+        // 3. Set per-host color tag -> KVS payload reflects updated hostColorTags.
+        let writesBeforeHostTag = kvs.writeCallCount
+        serverStore.setHostColorTag(.green, forHostID: "mbp", onServerID: alpha.id)
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeHostTag + 1)
+        let payloadAfterHostTag = try decodeKVSPayload(from: kvs)
+        XCTAssertEqual(payloadAfterHostTag.profiles.first?.hostColorTags, ["mbp": .green])
+
+        // 4. Extra main-queue turns must never trigger a re-entrant sync loop.
+        let stableWriteCount = kvs.writeCallCount
+        await drainMainQueue()
+        await drainMainQueue()
+        XCTAssertEqual(kvs.writeCallCount, stableWriteCount)
+        XCTAssertTrue(cleanup.deletedProfileIDs.isEmpty)
+        XCTAssertTrue(cleanup.originChangedProfileIDs.isEmpty)
+    }
+
+    @MainActor
+    func testICloudCoordinatorPushesPostChangeValuesForMacroAddEditMoveDeleteAndReset() async throws {
+        let suite = "test.pa429.coord.macro.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var clockMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        let kvs = InMemoryICloudKeyValueStore()
+        let engine = ICloudProfileSyncEngine(defaults: defaults, kvs: kvs, allowCloudBinding: true)
+        let serverStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let macroStore = TerminalMacroStore(
+            persistence: InMemoryTerminalMacroPersistence(),
+            nowProvider: {
+                clockMs += 100
+                return clockMs
+            }
+        )
+
+        let coordinator = MacICloudProfileSyncCoordinator(engine: engine)
+        coordinator.bind(
+            serverStore: serverStore,
+            macroStore: macroStore,
+            cleanupHandler: nil,
+            isLockedProvider: { false }
+        )
+        coordinator.setEnabled(true, isLocked: false)
+
+        // 1. Add macro -> KVS reflects post-add macro.
+        let writesBeforeAdd = kvs.writeCallCount
+        let custom = try macroStore.add(label: "cargo test", sequence: "cargo test", sendEnter: true)
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeAdd)
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeAdd + 1)
+        var payload = try decodeKVSPayload(from: kvs)
+        XCTAssertTrue(payload.macros.contains(where: { $0.id == custom.id && $0.label == "cargo test" }))
+
+        // 2. Edit macro -> KVS reflects post-edit label/sequence.
+        let writesBeforeEdit = kvs.writeCallCount
+        _ = try macroStore.update(id: custom.id, label: "cargo check", sequence: "cargo check", sendEnter: false)
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeEdit + 1)
+        payload = try decodeKVSPayload(from: kvs)
+        XCTAssertTrue(
+            payload.macros.contains(where: {
+                $0.id == custom.id && $0.label == "cargo check" && $0.sequence == "cargo check" && !$0.sendEnter
+            })
+        )
+
+        // 3. Reorder macro (mutates @Published macros multiple times in one move()) -> coalesces to ONE post-move write.
+        let writesBeforeMove = kvs.writeCallCount
+        let lastIndex = macroStore.macros.count - 1
+        macroStore.move(fromOffsets: IndexSet(integer: lastIndex), toOffset: 0)
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeMove + 1)
+        payload = try decodeKVSPayload(from: kvs)
+        XCTAssertEqual(payload.macros.first?.id, custom.id)
+        XCTAssertEqual(payload.macros.first?.sortOrder, 0)
+
+        // 4. Delete macro -> $macros fires BEFORE onMacrosDeleted records tombstone, so deferral must
+        //    coalesce both and push post-delete list + tombstone without resurrecting `custom` from KVS.
+        let writesBeforeDelete = kvs.writeCallCount
+        macroStore.delete(id: custom.id)
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeDelete + 1)
+        payload = try decodeKVSPayload(from: kvs)
+        XCTAssertFalse(payload.macros.contains(where: { $0.id == custom.id }))
+        XCTAssertTrue(payload.macroTombstones.contains(where: { $0.id == custom.id }))
+        XCTAssertFalse(macroStore.macros.contains(where: { $0.id == custom.id }))
+
+        // 5. Reset to defaults -> custom macro removed + tombstone pushed in a single coalesced sync.
+        let extra = try macroStore.add(label: "pnpm lint", sequence: "pnpm lint", sendEnter: true)
+        await drainMainQueue()
+        let writesBeforeReset = kvs.writeCallCount
+        macroStore.resetToDefaults()
+        await drainMainQueue()
+
+        XCTAssertEqual(kvs.writeCallCount, writesBeforeReset + 1)
+        payload = try decodeKVSPayload(from: kvs)
+        XCTAssertFalse(payload.macros.contains(where: { $0.id == extra.id }))
+        XCTAssertTrue(payload.macroTombstones.contains(where: { $0.id == extra.id }))
+        XCTAssertEqual(payload.macros.count, TerminalMacroStore.defaultMacros.count)
+    }
+
+    @MainActor
+    func testICloudCoordinatorServerDeleteRecordsTombstoneWithoutNestedMergeOrOverwrite() async throws {
+        let suiteMac = "test.pa429.coord.del.mac.\(UUID().uuidString)"
+        let suiteIOS = "test.pa429.coord.del.ios.\(UUID().uuidString)"
+        let defaultsMac = try XCTUnwrap(UserDefaults(suiteName: suiteMac))
+        let defaultsIOS = try XCTUnwrap(UserDefaults(suiteName: suiteIOS))
+        defer {
+            defaultsMac.removePersistentDomain(forName: suiteMac)
+            defaultsIOS.removePersistentDomain(forName: suiteIOS)
+        }
+
+        let sharedKVS = InMemoryICloudKeyValueStore()
+        let macEngine = ICloudProfileSyncEngine(defaults: defaultsMac, kvs: sharedKVS, allowCloudBinding: true)
+        let iosEngine = ICloudProfileSyncEngine(defaults: defaultsIOS, kvs: sharedKVS, allowCloudBinding: true)
+
+        let macStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let serverA = try macStore.add(name: "Server A", urlString: "https://a.example.com", kind: .standalone)
+        let serverB = try macStore.add(name: "Server B", urlString: "https://b.example.com", kind: .standalone)
+        let macMacros = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence(), nowProvider: { 10_000 })
+        let cleanup = SpyServerProfileCleanupHandler()
+
+        let coordinator = MacICloudProfileSyncCoordinator(engine: macEngine)
+        coordinator.bind(
+            serverStore: macStore,
+            macroStore: macMacros,
+            cleanupHandler: cleanup,
+            isLockedProvider: { false }
+        )
+        coordinator.setEnabled(true, isLocked: false)
+
+        // Concurrently, iOS adds a third server `serverRemote` to the shared KVS so that Mac's next
+        // sync will merge `serverRemote` into `macStore` via `applyMergedProfiles`.
+        XCTAssertTrue(iosEngine.setEnabled(true, isLocked: false))
+        let iosStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let iosInitial = try iosEngine.sync(localProfiles: iosStore.profiles, localMacros: [], isLocked: false)
+        iosStore.applyMergedProfiles(iosInitial.mergedProfiles)
+        let serverRemote = try iosStore.add(
+            name: "Server Remote",
+            urlString: "https://remote.example.com",
+            kind: .hub
+        )
+        _ = try iosEngine.sync(localProfiles: iosStore.profiles, localMacros: [], isLocked: false)
+
+        // Perform local delete on Mac (exact sequence used by `MacAppState.deleteServer(id:)`).
+        let writesBeforeDelete = sharedKVS.writeCallCount
+        coordinator.recordProfileDeleted(id: serverA.id, pushImmediately: false)
+        macStore.delete(id: serverA.id)
+
+        // Immediately after `delete(id:)` unwinds (before main-queue drain):
+        // - NO nested `applyMergedProfiles` or `cleanupHandler` fired inside `willSet`.
+        // - `macStore.profiles` reflects `[serverB]`.
+        XCTAssertEqual(sharedKVS.writeCallCount, writesBeforeDelete)
+        XCTAssertEqual(macStore.profiles.map(\.id), [serverB.id])
+        XCTAssertTrue(cleanup.deletedProfileIDs.isEmpty)
+
+        // After the deferred post-mutation sync runs:
+        // - KVS has `[serverB, serverRemote]` and tombstone for `serverA`.
+        // - `macStore.profiles` retains BOTH `serverB` and `serverRemote` (NOT overwritten by delete!).
+        // - `cleanupHandler.handleServerDeleted` was NOT spuriously fired for locally deleted `serverA`.
+        await drainMainQueue()
+
+        XCTAssertEqual(sharedKVS.writeCallCount, writesBeforeDelete + 1)
+        let payload = try decodeKVSPayload(from: sharedKVS)
+        XCTAssertEqual(Set(payload.profiles.map(\.id)), Set([serverB.id, serverRemote.id]))
+        XCTAssertFalse(payload.profiles.contains(where: { $0.id == serverA.id }))
+        XCTAssertTrue(payload.profileTombstones.contains(where: { $0.id == serverA.id.uuidString.lowercased() }))
+        XCTAssertEqual(Set(macStore.profiles.map(\.id)), Set([serverB.id, serverRemote.id]))
+        XCTAssertTrue(cleanup.deletedProfileIDs.isEmpty)
+
+        // Applying `mergedProfiles` during the deferred sync must NOT schedule another sync loop.
+        let writesAfterMerge = sharedKVS.writeCallCount
+        await drainMainQueue()
+        await drainMainQueue()
+        XCTAssertEqual(sharedKVS.writeCallCount, writesAfterMerge)
+    }
+
+    @MainActor
+    func testICloudCoordinatorRemoteDeleteInvokesCleanupAndAppLockCancelsDeferredPush() async throws {
+        let suiteMac = "test.pa429.coord.remotedel.mac.\(UUID().uuidString)"
+        let suiteIOS = "test.pa429.coord.remotedel.ios.\(UUID().uuidString)"
+        let defaultsMac = try XCTUnwrap(UserDefaults(suiteName: suiteMac))
+        let defaultsIOS = try XCTUnwrap(UserDefaults(suiteName: suiteIOS))
+        defer {
+            defaultsMac.removePersistentDomain(forName: suiteMac)
+            defaultsIOS.removePersistentDomain(forName: suiteIOS)
+        }
+
+        let sharedKVS = InMemoryICloudKeyValueStore()
+        let macEngine = ICloudProfileSyncEngine(defaults: defaultsMac, kvs: sharedKVS, allowCloudBinding: true)
+        let iosEngine = ICloudProfileSyncEngine(defaults: defaultsIOS, kvs: sharedKVS, allowCloudBinding: true)
+
+        let macStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let serverA = try macStore.add(name: "Server A", urlString: "https://a.example.com", kind: .standalone)
+        let serverB = try macStore.add(name: "Server B", urlString: "https://b.example.com", kind: .standalone)
+        let macMacros = TerminalMacroStore(persistence: InMemoryTerminalMacroPersistence(), nowProvider: { 10_000 })
+        let cleanup = SpyServerProfileCleanupHandler()
+        var isLocked = false
+
+        let coordinator = MacICloudProfileSyncCoordinator(engine: macEngine)
+        coordinator.bind(
+            serverStore: macStore,
+            macroStore: macMacros,
+            cleanupHandler: cleanup,
+            isLockedProvider: { isLocked }
+        )
+        coordinator.setEnabled(true, isLocked: false)
+
+        // Remote device deletes `serverB` and syncs tombstone to KVS.
+        XCTAssertTrue(iosEngine.setEnabled(true, isLocked: false))
+        let iosStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let iosInitial = try iosEngine.sync(localProfiles: iosStore.profiles, localMacros: [], isLocked: false)
+        iosStore.applyMergedProfiles(iosInitial.mergedProfiles)
+        iosEngine.recordProfileDeleted(id: serverB.id)
+        iosStore.delete(id: serverB.id)
+        _ = try iosEngine.sync(localProfiles: iosStore.profiles, localMacros: [], isLocked: false)
+
+        // Mac syncs remote deletion -> `serverB` is removed and cleanup handler runs once without re-triggering sync.
+        let writesBeforeRemoteSync = sharedKVS.writeCallCount
+        coordinator.syncNow(isLocked: false)
+        XCTAssertEqual(macStore.profiles.map(\.id), [serverA.id])
+        XCTAssertEqual(cleanup.deletedProfileIDs, [serverB.id])
+        XCTAssertEqual(cleanup.remainingCountsOnDelete, [1])
+        XCTAssertEqual(sharedKVS.writeCallCount, writesBeforeRemoteSync + 1)
+
+        await drainMainQueue()
+        await drainMainQueue()
+        XCTAssertEqual(sharedKVS.writeCallCount, writesBeforeRemoteSync + 1)
+
+        // If App Lock engages AFTER a mutation queues a deferred push, the deferred push fails closed.
+        let writesBeforeLockedMutation = sharedKVS.writeCallCount
+        _ = try macStore.add(name: "Locked Server", urlString: "https://locked.example.com", kind: .standalone)
+        isLocked = true
+        await drainMainQueue()
+        XCTAssertEqual(sharedKVS.writeCallCount, writesBeforeLockedMutation)
+    }
 }
