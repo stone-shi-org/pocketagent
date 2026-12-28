@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -174,6 +175,9 @@ fun NativeTerminalScreen(
     onSummarizeTerminalLog: ((String) -> Unit)? = null,
     onShowToast: (NativeToastPayload) -> Unit,
     onSessionStopped: () -> Unit = {},
+    isEmbeddedInInspector: Boolean = false,
+    isInspectorOpen: Boolean = false,
+    onToggleInspector: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -229,7 +233,8 @@ fun NativeTerminalScreen(
         }
     }
 
-    val isTabletopTerminalActive = layoutProfile.isTabletopPosture &&
+    val isTabletopTerminalActive = !isEmbeddedInInspector &&
+        layoutProfile.isTabletopPosture &&
         !tabletopExpandedFullScreen &&
         !isLocked &&
         tabletopNav != null
@@ -420,15 +425,18 @@ fun NativeTerminalScreen(
                 uiState = uiState,
                 fontSizePt = fontSizePt,
                 colorBadge = colorBadge,
-                showBackButton = showBackButton && onBack != null,
+                showBackButton = !isEmbeddedInInspector && showBackButton && onBack != null,
                 isLocked = isLocked,
                 isTrackpadEnabled = isTrackpadEnabled,
                 isWakeLeaseActive = isWakeLeaseActive,
-                canRestoreTabletop = layoutProfile.isTabletopPosture && tabletopExpandedFullScreen && tabletopNav != null,
-                hasDiff = diffViewerRequest != null,
-                hasFiles = onOpenFileBrowser != null && fileBrowserRequest != null,
-                hasShareQr = onShareRouteQr != null,
-                hasSummarize = showSummarizeAction && onSummarizeTerminalLog != null,
+                canRestoreTabletop = !isEmbeddedInInspector && layoutProfile.isTabletopPosture && tabletopExpandedFullScreen && tabletopNav != null,
+                hasDiff = !isEmbeddedInInspector && diffViewerRequest != null,
+                hasFiles = !isEmbeddedInInspector && onOpenFileBrowser != null && fileBrowserRequest != null,
+                hasShareQr = !isEmbeddedInInspector && onShareRouteQr != null,
+                hasSummarize = !isEmbeddedInInspector && showSummarizeAction && onSummarizeTerminalLog != null,
+                isEmbeddedInInspector = isEmbeddedInInspector,
+                hasInspectorToggle = !isEmbeddedInInspector && onToggleInspector != null,
+                isInspectorOpen = isInspectorOpen,
                 onBack = {
                     onHaptic(NativeHapticStyle.LIGHT)
                     canvasViewRef?.hideSoftKeyboard()
@@ -499,6 +507,12 @@ fun NativeTerminalScreen(
                     }
                 },
                 onSummarize = triggerSummarize,
+                onToggleInspector = {
+                    if (!isLocked) {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        onToggleInspector?.invoke()
+                    }
+                },
             )
 
             if (uiState.skipPermissionsEnabled && !isLocked) {
@@ -958,6 +972,9 @@ private fun NativeTerminalTopToolbar(
     hasFiles: Boolean,
     hasShareQr: Boolean,
     hasSummarize: Boolean,
+    isEmbeddedInInspector: Boolean = false,
+    hasInspectorToggle: Boolean = false,
+    isInspectorOpen: Boolean = false,
     onBack: () -> Unit,
     onToggleSelect: () -> Unit,
     onTogglePad: () -> Unit,
@@ -969,6 +986,7 @@ private fun NativeTerminalTopToolbar(
     onRequestStop: () -> Unit,
     onShareQr: () -> Unit,
     onSummarize: () -> Unit,
+    onToggleInspector: () -> Unit = {},
 ) {
     val statusColor = when {
         !uiState.isSessionAlive -> Color(0xFF808080)
@@ -1104,6 +1122,9 @@ private fun NativeTerminalTopToolbar(
                         hasFiles = hasFiles,
                         hasDiff = hasDiff,
                         hasSummarize = hasSummarize,
+                        showWebFallback = !isEmbeddedInInspector,
+                        hasInspectorToggle = hasInspectorToggle,
+                        isInspectorOpen = isInspectorOpen,
                         onToggleSelect = onToggleSelect,
                         onTogglePad = onTogglePad,
                         onOpenFiles = onOpenFiles,
@@ -1113,6 +1134,7 @@ private fun NativeTerminalTopToolbar(
                         onSummarize = onSummarize,
                         onOpenWebFallback = onOpenWebFallback,
                         onRequestStop = onRequestStop,
+                        onToggleInspector = onToggleInspector,
                     )
                 }
             } else {
@@ -1180,6 +1202,9 @@ private fun NativeTerminalTopToolbar(
                             hasFiles = hasFiles,
                             hasDiff = hasDiff,
                             hasSummarize = hasSummarize,
+                            showWebFallback = !isEmbeddedInInspector,
+                            hasInspectorToggle = hasInspectorToggle,
+                            isInspectorOpen = isInspectorOpen,
                             onToggleSelect = onToggleSelect,
                             onTogglePad = onTogglePad,
                             onOpenFiles = onOpenFiles,
@@ -1189,6 +1214,7 @@ private fun NativeTerminalTopToolbar(
                             onSummarize = onSummarize,
                             onOpenWebFallback = onOpenWebFallback,
                             onRequestStop = onRequestStop,
+                            onToggleInspector = onToggleInspector,
                         )
                         if (hasShareQr && !isLocked) {
                             Surface(
@@ -1231,6 +1257,9 @@ private fun ToolbarActionPills(
     hasFiles: Boolean,
     hasDiff: Boolean,
     hasSummarize: Boolean,
+    showWebFallback: Boolean = true,
+    hasInspectorToggle: Boolean = false,
+    isInspectorOpen: Boolean = false,
     onToggleSelect: () -> Unit,
     onTogglePad: () -> Unit,
     onOpenFiles: () -> Unit,
@@ -1240,6 +1269,7 @@ private fun ToolbarActionPills(
     onSummarize: () -> Unit,
     onOpenWebFallback: () -> Unit,
     onRequestStop: () -> Unit,
+    onToggleInspector: () -> Unit = {},
 ) {
     TerminalToolbarPill(
         label = if (isSelectionActive) "Done" else "Select",
@@ -1308,15 +1338,28 @@ private fun ToolbarActionPills(
             onClick = onSummarize,
         )
     }
-    TerminalToolbarPill(
-        label = "Web",
-        icon = Icons.Rounded.Public,
-        isActive = false,
-        tint = Color.White,
-        enabled = !isLocked,
-        tag = "nativeTerminal.webFallbackButton",
-        onClick = onOpenWebFallback,
-    )
+    if (hasInspectorToggle) {
+        TerminalToolbarPill(
+            label = "Inspector",
+            icon = Icons.AutoMirrored.Rounded.ViewSidebar,
+            isActive = isInspectorOpen,
+            tint = PocketColors.Accent,
+            enabled = !isLocked,
+            tag = "nativeTerminal.inspectorButton",
+            onClick = onToggleInspector,
+        )
+    }
+    if (showWebFallback) {
+        TerminalToolbarPill(
+            label = "Web",
+            icon = Icons.Rounded.Public,
+            isActive = false,
+            tint = Color.White,
+            enabled = !isLocked,
+            tag = "nativeTerminal.webFallbackButton",
+            onClick = onOpenWebFallback,
+        )
+    }
     if (isSessionAlive) {
         Surface(
             shape = CircleShape,

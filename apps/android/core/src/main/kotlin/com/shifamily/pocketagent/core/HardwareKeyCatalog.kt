@@ -52,6 +52,7 @@ sealed class HardwareKeyAction {
     data object OpenServerSwitcher : HardwareKeyAction()
     data object ToggleShortcutHud : HardwareKeyAction()
     data object LockApp : HardwareKeyAction()
+    data object ToggleWorkspaceInspector : HardwareKeyAction()
 }
 
 /** Single closed-catalog shortcut specification shared by Android key handlers and HUD groups. */
@@ -240,6 +241,16 @@ object HardwareKeyCatalog {
             menuGroup = HardwareKeyMenuGroup.WINDOW,
             action = HardwareKeyAction.NewWindow,
             multiWindowOnly = true,
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-i",
+            input = HardwareKeyInput.Character("i"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "Toggle Inspector",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.ToggleWorkspaceInspector,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+I",
         ),
 
         // Session / Terminal
@@ -451,8 +462,18 @@ object HardwareKeyCatalog {
         if (!AppLockPolicy.allows(AppLockGatedEvent.KEY_COMMAND, isLocked = isLocked)) {
             return null
         }
-        if (event.repeatCount > 0 || event.altPressed) {
+        if (event.repeatCount > 0) {
             return null
+        }
+
+        val primaryAlt = (event.ctrlPressed xor event.metaPressed) && event.altPressed && !event.shiftPressed
+        if (event.altPressed) {
+            val ch = (event.input as? HardwareKeyInput.Character)?.value?.lowercase()
+            return if (primaryAlt && ch == "i" && supportsMultiWindow) {
+                specsById["ctrl-alt-i"]
+            } else {
+                null
+            }
         }
 
         val ctrlOnly = event.ctrlPressed && !event.metaPressed && !event.shiftPressed

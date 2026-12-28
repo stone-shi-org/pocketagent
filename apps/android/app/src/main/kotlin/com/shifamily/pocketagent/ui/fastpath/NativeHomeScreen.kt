@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dashboard
@@ -105,8 +106,11 @@ import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AttentionApprovalActionOutcome
 import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
+import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
+import com.shifamily.pocketagent.core.DiffViewerAskAgentPayload
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerSessionTransport
+import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FileBrowserOpenRequest
@@ -121,6 +125,7 @@ import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeChatStore
+import com.shifamily.pocketagent.core.NativeChromeValidator
 import com.shifamily.pocketagent.core.NativeDocWorkspace
 import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
@@ -130,6 +135,7 @@ import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
+import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeTerminalStore
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeUsageStore
@@ -138,6 +144,9 @@ import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerKind
+import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
+import com.shifamily.pocketagent.ui.workspace.NativeWorkspaceSplitScreen
+import com.shifamily.pocketagent.ui.workspace.WorkspaceSplitContext
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
@@ -216,6 +225,12 @@ fun NativeHomeScreen(
     showSummarizeAction: Boolean = false,
     onSummarizeNote: ((text: String, sourceTitle: String) -> Unit)? = null,
     onSetHostColorTag: ((hostId: String, tag: HostColorTag?) -> Unit)? = null,
+    workspaceInspectorHandle: WorkspaceInspectorWindowHandle? = null,
+    inspectorDiffStore: DiffViewerStore? = null,
+    sessionLauncherService: NativeSessionLauncherService? = null,
+    isDesktopOrFreeform: Boolean = false,
+    onAskAgent: ((DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome)? = null,
+    onOpenWorktreeManager: ((hostId: String?, focusedCwd: String?) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -229,16 +244,34 @@ fun NativeHomeScreen(
     val scope = rememberCoroutineScope()
     var confirmingStopSession by remember { mutableStateOf<FleetSessionItem?>(null) }
     var editingHostColor by remember { mutableStateOf<FleetHostItem?>(null) }
+    var inspectorCollapsedSidebar by remember { mutableStateOf(false) }
+
+    val inspectorStateState = workspaceInspectorHandle?.inspectorStore?.state?.collectAsState()
+    val isInspectorOpen = inspectorStateState?.value?.isInspectorOpen == true
 
     val canUseNativeTerminal = isNativeTerminalEnabled &&
         terminalStore != null &&
         macroStore != null &&
         keepAwakeManager != null
 
+    val canHostSplitInspector = workspaceInspectorHandle != null &&
+        inspectorDiffStore != null &&
+        macroStore != null &&
+        keepAwakeManager != null &&
+        quickLookTempStaging != null &&
+        cookieHeaderProvider != null &&
+        sessionLauncherService != null
+
     val isDualPane = layoutProfile.windowWidthDp >= 720 ||
         layoutProfile.layoutKind == DeviceLayoutKind.TABLET ||
         layoutProfile.layoutKind == DeviceLayoutKind.FOLD_OPEN ||
         layoutProfile.layoutKind == DeviceLayoutKind.FOLD_HALF_OPENED_BOOK
+
+    LaunchedEffect(isInspectorOpen, selectedTarget?.id, isLocked, isDualPane) {
+        if (!isInspectorOpen || selectedTarget == null || isLocked || !isDualPane) {
+            inspectorCollapsedSidebar = false
+        }
+    }
 
     val isTerminalFullWidth = selectedTarget is FastPathTargetSelection.TerminalSession &&
         canUseNativeTerminal &&
@@ -303,45 +336,116 @@ fun NativeHomeScreen(
         return
     }
 
-    // Back press on single-pane compact screens (or full-width tabletop terminal) pops back to list.
-    BackHandler(enabled = selectedTarget != null && (!isDualPane || isTerminalFullWidth)) {
-        onSelectTarget(null)
+    val toggleWorkspaceInspector: (() -> Unit)? = if (canHostSplitInspector && !isLocked) {
+        { workspaceInspectorHandle.inspectorStore.toggleInspector() }
+    } else {
+        null
+    }
+    val notifyInspectorTurnCompleted: (() -> Unit)? = if (canHostSplitInspector) {
+        { workspaceInspectorHandle.inspectorStore.notifyAdjacentTurnCompleted() }
+    } else {
+        null
+    }
+
+    @Composable
+    fun wrapWithInspectorIfSupported(
+        target: FastPathTargetSelection,
+        allowCollapseOuterSidebar: Boolean,
+        wrapModifier: Modifier,
+        content: @Composable () -> Unit,
+    ) {
+        val splitContext = remember(target) { buildWorkspaceSplitContext(target) }
+        if (canHostSplitInspector && splitContext != null) {
+            NativeWorkspaceSplitScreen(
+                windowHandle = workspaceInspectorHandle,
+                diffStore = inspectorDiffStore,
+                homeStore = homeStore,
+                macroStore = macroStore,
+                keepAwakeManager = keepAwakeManager,
+                quickLookTempStaging = quickLookTempStaging,
+                cookieHeaderProvider = cookieHeaderProvider,
+                launcherService = sessionLauncherService,
+                profile = profile,
+                context = splitContext,
+                layoutProfile = layoutProfile,
+                isDesktopOrFreeform = isDesktopOrFreeform,
+                isLocked = isLocked,
+                onAskAgent = { payload ->
+                    onAskAgent?.invoke(payload)
+                        ?: DiffViewerAskAgentDeliveryOutcome.Unavailable("Ask Agent is unavailable here.")
+                },
+                onOpenWorktreeManager = { hId, cwd ->
+                    onOpenWorktreeManager?.invoke(hId, cwd)
+                },
+                onOpenWebRoute = onOpenWebViewRoute,
+                onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
+                onShowToast = { toast -> onShowToast?.invoke(toast) },
+                onRequestCollapseOuterSidebar = if (allowCollapseOuterSidebar) {
+                    { inspectorCollapsedSidebar = true }
+                } else {
+                    null
+                },
+                onHaptic = onHaptic,
+                modifier = wrapModifier,
+                primaryContent = content,
+            )
+        } else {
+            Box(modifier = wrapModifier) { content() }
+        }
+    }
+
+    // Back press on single-pane compact screens (or collapsed sidebar / full-width tabletop terminal).
+    BackHandler(enabled = selectedTarget != null && (!isDualPane || isTerminalFullWidth || inspectorCollapsedSidebar)) {
+        if (inspectorCollapsedSidebar) {
+            inspectorCollapsedSidebar = false
+            workspaceInspectorHandle?.inspectorStore?.closeInspector()
+        } else {
+            onSelectTarget(null)
+        }
     }
 
     if (isTerminalFullWidth) {
-        NativeTerminalScreen(
-            terminalStore = terminalStore,
-            macroStore = macroStore,
-            keepAwakeManager = keepAwakeManager,
-            profile = profile,
-            sessionId = selectedTarget.sessionId,
-            hostId = selectedTarget.hostId,
-            initialTitle = selectedTarget.title,
-            agentDisplayName = selectedTarget.agentDisplayName,
-            cwd = selectedTarget.cwd,
-            isLive = selectedTarget.isLive,
-            adopted = selectedTarget.adopted,
-            skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
-            layoutProfile = layoutProfile,
-            isLocked = isLocked,
-            showBackButton = true,
-            showSummarizeAction = showSummarizeAction,
-            tabletopNav = tabletopNav,
-            onBack = { onSelectTarget(null) },
-            onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
-            onOpenDiffViewer = onOpenDiffViewer,
-            onOpenFileBrowser = onOpenFileBrowser,
-            onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
-            onShareRouteQr = onShareHashRouteQr,
-            onSummarizeTerminalLog = onSummarizeTerminalLog,
-            onShowToast = { toast -> onShowToast?.invoke(toast) },
-            onSessionStopped = {
-                onSelectTarget(null)
-                scope.launch { homeStore.refresh(profile = profile) }
-            },
-            onHaptic = onHaptic,
-            modifier = modifier.fillMaxSize(),
-        )
+        wrapWithInspectorIfSupported(
+            target = selectedTarget,
+            allowCollapseOuterSidebar = false,
+            wrapModifier = modifier.fillMaxSize(),
+        ) {
+            NativeTerminalScreen(
+                terminalStore = terminalStore,
+                macroStore = macroStore,
+                keepAwakeManager = keepAwakeManager,
+                profile = profile,
+                sessionId = selectedTarget.sessionId,
+                hostId = selectedTarget.hostId,
+                initialTitle = selectedTarget.title,
+                agentDisplayName = selectedTarget.agentDisplayName,
+                cwd = selectedTarget.cwd,
+                isLive = selectedTarget.isLive,
+                adopted = selectedTarget.adopted,
+                skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
+                layoutProfile = layoutProfile,
+                isLocked = isLocked,
+                showBackButton = true,
+                showSummarizeAction = showSummarizeAction,
+                tabletopNav = tabletopNav,
+                onBack = { onSelectTarget(null) },
+                onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
+                onOpenDiffViewer = onOpenDiffViewer,
+                onOpenFileBrowser = onOpenFileBrowser,
+                onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
+                onShareRouteQr = onShareHashRouteQr,
+                onSummarizeTerminalLog = onSummarizeTerminalLog,
+                onShowToast = { toast -> onShowToast?.invoke(toast) },
+                onSessionStopped = {
+                    onSelectTarget(null)
+                    scope.launch { homeStore.refresh(profile = profile) }
+                },
+                isInspectorOpen = isInspectorOpen,
+                onToggleInspector = toggleWorkspaceInspector,
+                onHaptic = onHaptic,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         return
     }
 
@@ -407,24 +511,33 @@ fun NativeHomeScreen(
                 modifier = modifier.fillMaxSize(),
             )
         } else {
-            NativeChatScreen(
-                activity = activity,
-                chatStore = chatStore,
+            wrapWithInspectorIfSupported(
                 target = selectedTarget,
-                profile = profile,
-                isLocked = isLocked,
-                showBackButton = true,
-                audioFocusManager = audioFocusManager,
-                onBack = { onSelectTarget(null) },
-                onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
-                onOpenDiffViewer = onOpenDiffViewer,
-                onOpenFileBrowser = onOpenFileBrowser,
-                onOpenVoiceMode = onOpenVoiceMode,
-                onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
-                onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
-                onHaptic = onHaptic,
-                modifier = modifier.fillMaxSize(),
-            )
+                allowCollapseOuterSidebar = false,
+                wrapModifier = modifier.fillMaxSize(),
+            ) {
+                NativeChatScreen(
+                    activity = activity,
+                    chatStore = chatStore,
+                    target = selectedTarget,
+                    profile = profile,
+                    isLocked = isLocked,
+                    showBackButton = true,
+                    audioFocusManager = audioFocusManager,
+                    onBack = { onSelectTarget(null) },
+                    onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
+                    onOpenDiffViewer = onOpenDiffViewer,
+                    onOpenFileBrowser = onOpenFileBrowser,
+                    onOpenVoiceMode = onOpenVoiceMode,
+                    onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+                    onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
+                    isInspectorOpen = isInspectorOpen,
+                    onToggleInspector = toggleWorkspaceInspector,
+                    onTurnCompleted = notifyInspectorTurnCompleted,
+                    onHaptic = onHaptic,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         return
     }
@@ -436,7 +549,7 @@ fun NativeHomeScreen(
             .testTag(if (isDualPane) "fastpath.home.dualPane" else "fastpath.home.singlePane"),
     ) {
         // ---- Left / Primary List Pane ----
-        Column(
+        if (!isDualPane || !inspectorCollapsedSidebar) Column(
             modifier = if (isDualPane) {
                 Modifier
                     .width(if (layoutProfile.windowWidthDp >= 1000) 390.dp else 340.dp)
@@ -1225,6 +1338,17 @@ fun NativeHomeScreen(
                                         )
                                     }
                                 },
+                                onManageWorktrees = if (onOpenWorktreeManager != null && project.isGitRepo) {
+                                    {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        onOpenWorktreeManager(
+                                            project.hostId ?: homeState.selectedHostId,
+                                            project.cwd,
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
                             )
                         }
                     }
@@ -1356,7 +1480,9 @@ fun NativeHomeScreen(
 
         // ---- Right Detail Pane (Dual-Pane Tablet / Unfolded Fold) ----
         if (isDualPane) {
-            VerticalDivider(color = PocketColors.Border)
+            if (!inspectorCollapsedSidebar) {
+                VerticalDivider(color = PocketColors.Border)
+            }
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -1369,39 +1495,54 @@ fun NativeHomeScreen(
                         macroStore != null &&
                         keepAwakeManager != null
                     ) {
-                        NativeTerminalScreen(
-                            terminalStore = terminalStore,
-                            macroStore = macroStore,
-                            keepAwakeManager = keepAwakeManager,
-                            profile = profile,
-                            sessionId = selectedTarget.sessionId,
-                            hostId = selectedTarget.hostId,
-                            initialTitle = selectedTarget.title,
-                            agentDisplayName = selectedTarget.agentDisplayName,
-                            cwd = selectedTarget.cwd,
-                            isLive = selectedTarget.isLive,
-                            adopted = selectedTarget.adopted,
-                            skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
-                            layoutProfile = layoutProfile,
-                            isLocked = isLocked,
-                            showBackButton = false,
-                            showSummarizeAction = showSummarizeAction,
-                            tabletopNav = tabletopNav,
-                            onBack = { onSelectTarget(null) },
-                            onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
-                            onOpenDiffViewer = onOpenDiffViewer,
-                            onOpenFileBrowser = onOpenFileBrowser,
-                            onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
-                            onShareRouteQr = onShareHashRouteQr,
-                            onSummarizeTerminalLog = onSummarizeTerminalLog,
-                            onShowToast = { toast -> onShowToast?.invoke(toast) },
-                            onSessionStopped = {
-                                onSelectTarget(null)
-                                scope.launch { homeStore.refresh(profile = profile) }
-                            },
-                            onHaptic = onHaptic,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        wrapWithInspectorIfSupported(
+                            target = selectedTarget,
+                            allowCollapseOuterSidebar = !inspectorCollapsedSidebar,
+                            wrapModifier = Modifier.fillMaxSize(),
+                        ) {
+                            NativeTerminalScreen(
+                                terminalStore = terminalStore,
+                                macroStore = macroStore,
+                                keepAwakeManager = keepAwakeManager,
+                                profile = profile,
+                                sessionId = selectedTarget.sessionId,
+                                hostId = selectedTarget.hostId,
+                                initialTitle = selectedTarget.title,
+                                agentDisplayName = selectedTarget.agentDisplayName,
+                                cwd = selectedTarget.cwd,
+                                isLive = selectedTarget.isLive,
+                                adopted = selectedTarget.adopted,
+                                skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
+                                layoutProfile = layoutProfile,
+                                isLocked = isLocked,
+                                showBackButton = inspectorCollapsedSidebar,
+                                showSummarizeAction = showSummarizeAction,
+                                tabletopNav = tabletopNav,
+                                onBack = {
+                                    if (inspectorCollapsedSidebar) {
+                                        inspectorCollapsedSidebar = false
+                                        workspaceInspectorHandle?.inspectorStore?.closeInspector()
+                                    } else {
+                                        onSelectTarget(null)
+                                    }
+                                },
+                                onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
+                                onOpenDiffViewer = onOpenDiffViewer,
+                                onOpenFileBrowser = onOpenFileBrowser,
+                                onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
+                                onShareRouteQr = onShareHashRouteQr,
+                                onSummarizeTerminalLog = onSummarizeTerminalLog,
+                                onShowToast = { toast -> onShowToast?.invoke(toast) },
+                                onSessionStopped = {
+                                    onSelectTarget(null)
+                                    scope.launch { homeStore.refresh(profile = profile) }
+                                },
+                                isInspectorOpen = isInspectorOpen,
+                                onToggleInspector = toggleWorkspaceInspector,
+                                onHaptic = onHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     } else if (selectedTarget is FastPathTargetSelection.NotesVault &&
                         notesStore != null &&
                         captureQueueCoordinator != null
@@ -1463,24 +1604,40 @@ fun NativeHomeScreen(
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else {
-                        NativeChatScreen(
-                            activity = activity,
-                            chatStore = chatStore,
+                        wrapWithInspectorIfSupported(
                             target = selectedTarget,
-                            profile = profile,
-                            isLocked = isLocked,
-                            showBackButton = false,
-                            audioFocusManager = audioFocusManager,
-                            onBack = { onSelectTarget(null) },
-                            onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
-                            onOpenDiffViewer = onOpenDiffViewer,
-                            onOpenFileBrowser = onOpenFileBrowser,
-                            onOpenVoiceMode = onOpenVoiceMode,
-                            onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
-                            onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
-                            onHaptic = onHaptic,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                            allowCollapseOuterSidebar = !inspectorCollapsedSidebar,
+                            wrapModifier = Modifier.fillMaxSize(),
+                        ) {
+                            NativeChatScreen(
+                                activity = activity,
+                                chatStore = chatStore,
+                                target = selectedTarget,
+                                profile = profile,
+                                isLocked = isLocked,
+                                showBackButton = inspectorCollapsedSidebar,
+                                audioFocusManager = audioFocusManager,
+                                onBack = {
+                                    if (inspectorCollapsedSidebar) {
+                                        inspectorCollapsedSidebar = false
+                                        workspaceInspectorHandle?.inspectorStore?.closeInspector()
+                                    } else {
+                                        onSelectTarget(null)
+                                    }
+                                },
+                                onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
+                                onOpenDiffViewer = onOpenDiffViewer,
+                                onOpenFileBrowser = onOpenFileBrowser,
+                                onOpenVoiceMode = onOpenVoiceMode,
+                                onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+                                onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
+                                isInspectorOpen = isInspectorOpen,
+                                onToggleInspector = toggleWorkspaceInspector,
+                                onTurnCompleted = notifyInspectorTurnCompleted,
+                                onHaptic = onHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
                 } else {
                     Column(
@@ -2511,6 +2668,7 @@ private fun HomeProjectRow(
     onViewDiff: (DiffViewerOpenRequest) -> Unit,
     onBrowseFiles: (() -> Unit)? = null,
     onNewSessionHere: (() -> Unit)? = null,
+    onManageWorktrees: (() -> Unit)? = null,
 ) {
     var expanded by remember(project.id) { mutableStateOf(false) }
     var menuExpanded by remember(project.id) { mutableStateOf(false) }
@@ -2627,6 +2785,17 @@ private fun HomeProjectRow(
                                     menuExpanded = false
                                     onBrowseFiles()
                                 },
+                            )
+                        }
+                        if (onManageWorktrees != null && project.isGitRepo) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.AccountTree, contentDescription = null) },
+                                text = { Text("Manage Worktrees…") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onManageWorktrees()
+                                },
+                                modifier = Modifier.testTag("fastpath.home.project.manageWorktrees.${project.name}"),
                             )
                         }
                         DropdownMenuItem(
@@ -2787,3 +2956,91 @@ private fun projectFileBrowserRequest(project: FleetProjectItem): FileBrowserOpe
         askAgentTransport = transport,
     )
 }
+
+private fun buildWorkspaceSplitContext(target: FastPathTargetSelection): WorkspaceSplitContext? =
+    when (target) {
+        is FastPathTargetSelection.CodingSession -> {
+            val safeHost = target.hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+            val fileReq = if (NativeChromeValidator.isValidOpaqueId(target.sessionId)) {
+                FileBrowserOpenRequest.forSession(
+                    sessionId = target.sessionId,
+                    hostId = safeHost,
+                    title = target.displayTitle,
+                    cwd = target.cwd,
+                    transport = DiffViewerSessionTransport.STRUCTURED,
+                )
+            } else {
+                target.cwd?.takeIf { it.isNotBlank() }?.let {
+                    FileBrowserOpenRequest.forWorkspace(cwd = it, hostId = safeHost, name = target.displayTitle)
+                }
+            }
+            WorkspaceSplitContext(
+                primaryKind = WorkspaceSplitContext.PrimaryKind.CHAT,
+                sessionId = target.sessionId,
+                hostId = target.hostId,
+                title = target.displayTitle,
+                cwd = target.cwd,
+                diffRequest = target.diffViewerRequest,
+                fileBrowserRequest = fileReq,
+                supportsArtifacts = true,
+            )
+        }
+
+        is FastPathTargetSelection.PlannerChat -> WorkspaceSplitContext(
+            primaryKind = WorkspaceSplitContext.PrimaryKind.CHAT,
+            sessionId = target.chatId,
+            hostId = target.hostId,
+            title = target.displayTitle,
+            cwd = null,
+            diffRequest = target.diffViewerRequest,
+            fileBrowserRequest = null,
+            supportsArtifacts = true,
+        )
+
+        is FastPathTargetSelection.Conversation -> {
+            val fileReq = target.cwd?.takeIf { it.isNotBlank() }?.let {
+                FileBrowserOpenRequest.forWorkspace(cwd = it, hostId = target.hostId, name = target.displayTitle)
+            }
+            WorkspaceSplitContext(
+                primaryKind = WorkspaceSplitContext.PrimaryKind.CHAT,
+                sessionId = target.conversationId,
+                hostId = target.hostId,
+                title = target.displayTitle,
+                cwd = target.cwd,
+                diffRequest = null,
+                fileBrowserRequest = fileReq,
+                supportsArtifacts = false,
+            )
+        }
+
+        is FastPathTargetSelection.TerminalSession -> {
+            val safeHost = target.hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+            val fileReq = if (NativeChromeValidator.isValidOpaqueId(target.sessionId)) {
+                FileBrowserOpenRequest.forSession(
+                    sessionId = target.sessionId,
+                    hostId = safeHost,
+                    title = target.displayTitle,
+                    cwd = target.cwd,
+                    transport = DiffViewerSessionTransport.TERMINAL,
+                )
+            } else {
+                target.cwd?.takeIf { it.isNotBlank() }?.let {
+                    FileBrowserOpenRequest.forWorkspace(cwd = it, hostId = safeHost, name = target.displayTitle)
+                }
+            }
+            WorkspaceSplitContext(
+                primaryKind = WorkspaceSplitContext.PrimaryKind.TERMINAL,
+                sessionId = target.sessionId,
+                hostId = target.hostId,
+                title = target.displayTitle,
+                cwd = target.cwd,
+                diffRequest = target.diffViewerRequest,
+                fileBrowserRequest = fileReq,
+                supportsArtifacts = true,
+            )
+        }
+
+        is FastPathTargetSelection.NotesVault,
+        is FastPathTargetSelection.DocWorkspace,
+        -> null
+    }

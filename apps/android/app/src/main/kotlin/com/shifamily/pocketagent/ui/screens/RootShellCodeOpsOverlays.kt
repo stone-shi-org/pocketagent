@@ -73,12 +73,14 @@ import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeSessionLaunchDestination
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
 import com.shifamily.pocketagent.core.NativeSessionLaunchResult
+import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
 import com.shifamily.pocketagent.core.NativeTerminalStore
 import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeUsageStore
+import com.shifamily.pocketagent.core.NativeWorktreeManagerStore
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.OpsConsoleOpenRequest
@@ -96,6 +98,8 @@ import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.WindowLaunchRequest
+import com.shifamily.pocketagent.core.WorkspaceInspectorStoreRegistry
+import com.shifamily.pocketagent.core.WorktreeManagerOpenRequest
 import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.diagnostics.DiagnosticsScreen
 import com.shifamily.pocketagent.display.KeepAwakeManager
@@ -132,6 +136,7 @@ import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
 import com.shifamily.pocketagent.ui.voice.VoiceModeScreen
+import com.shifamily.pocketagent.ui.workspace.NativeWorktreeManagerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.WebShellState
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
@@ -161,6 +166,7 @@ internal class RootShellCodeOpsState {
     var activeFleetAdminRequest by mutableStateOf<FleetAdminOpenRequest?>(null)
     var showingDeviceApproval by mutableStateOf(false)
     var activeImportTriageRequest by mutableStateOf<ImportTriageOpenRequest?>(null)
+    var activeWorktreeManagerRequest by mutableStateOf<WorktreeManagerOpenRequest?>(null)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
@@ -170,7 +176,8 @@ internal class RootShellCodeOpsState {
             showingUsageDetail ||
             activeFleetAdminRequest != null ||
             showingDeviceApproval ||
-            activeImportTriageRequest != null
+            activeImportTriageRequest != null ||
+            activeWorktreeManagerRequest != null
 
     fun clearAll() {
         activeFileBrowserRequest = null
@@ -181,6 +188,7 @@ internal class RootShellCodeOpsState {
         activeFleetAdminRequest = null
         showingDeviceApproval = false
         activeImportTriageRequest = null
+        activeWorktreeManagerRequest = null
     }
 }
 
@@ -213,9 +221,12 @@ internal class RootShellOverlayServices(
     val nativeDeviceApprovalStore: NativeDeviceApprovalStore,
     val nativeFleetAdminStore: NativeFleetAdminStore,
     val appLockManager: AppLockManager,
+    val nativeSessionLauncherService: NativeSessionLauncherService,
     val nativeSessionLauncherStore: NativeSessionLauncherStore,
     val nativeMissionControlStore: NativeMissionControlStore,
     val nativeUsageStore: NativeUsageStore,
+    val workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry,
+    val nativeWorktreeManagerStore: NativeWorktreeManagerStore,
     val terminalMacroStore: TerminalMacroStore,
     val keepAwakeManager: KeepAwakeManager,
     val toastPresenter: ToastPresenter,
@@ -396,6 +407,8 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.nativeSessionLauncherStore.handleServerDeleted()
     services.nativeMissionControlStore.handleServerDeleted()
     services.nativeUsageStore.handleServerDeleted()
+    services.workspaceInspectorRegistry.handleServerDeleted()
+    services.nativeWorktreeManagerStore.handleServerDeleted()
 }
 
 internal fun syncMissionControlStoresAuth(
@@ -492,6 +505,32 @@ internal fun syncNotesDocsStoresLocked(
     annotations.setLocked(locked)
     imports.setLocked(locked)
     docs.setLocked(locked)
+}
+
+internal fun syncWorkspaceStoresAuth(
+    inspectorRegistry: WorkspaceInspectorStoreRegistry,
+    worktrees: NativeWorktreeManagerStore,
+    authenticated: Boolean,
+) {
+    inspectorRegistry.setAuthenticated(authenticated)
+    worktrees.setAuthenticated(authenticated)
+}
+
+internal fun syncWorkspaceStoresSwitched(
+    inspectorRegistry: WorkspaceInspectorStoreRegistry,
+    worktrees: NativeWorktreeManagerStore,
+) {
+    inspectorRegistry.handleServerSwitched()
+    worktrees.handleServerSwitched()
+}
+
+internal fun syncWorkspaceStoresLocked(
+    inspectorRegistry: WorkspaceInspectorStoreRegistry,
+    worktrees: NativeWorktreeManagerStore,
+    locked: Boolean,
+) {
+    inspectorRegistry.setLocked(locked)
+    worktrees.setLocked(locked)
 }
 
 @Composable
@@ -610,10 +649,13 @@ internal fun RootShellTabletopDeckSlot(
 @Composable
 internal fun RootShellNativeHomeSlot(
     activity: FragmentActivity,
+    windowInstanceId: String,
     services: RootShellOverlayServices,
     activeProfile: ServerProfile,
     fastPathState: FastPathRouterState,
     layoutProfile: DeviceLayoutProfile,
+    isDesktopOrFreeform: Boolean,
+    controller: PocketWebViewController,
     offlineNotesState: OfflineNotesUiState,
     onDeviceSummaryState: OnDeviceSummaryUiState,
     isOnline: Boolean,
@@ -635,6 +677,20 @@ internal fun RootShellNativeHomeSlot(
     tabletopNav: NativeTerminalTabletopNav? = null,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
+    val inspectorHandle = remember(services.workspaceInspectorRegistry, windowInstanceId) {
+        services.workspaceInspectorRegistry.acquireHandle(windowInstanceId)
+    }
+    val inspectorDiffOwnerId = remember(windowInstanceId) { "inspector-diff-$windowInstanceId" }
+    val inspectorDiffStore = remember(services.diffViewerStoreRegistry, inspectorDiffOwnerId) {
+        services.diffViewerStoreRegistry.acquireStore(inspectorDiffOwnerId)
+    }
+    DisposableEffect(services.workspaceInspectorRegistry, windowInstanceId, services.diffViewerStoreRegistry, inspectorDiffOwnerId) {
+        onDispose {
+            services.workspaceInspectorRegistry.releaseHandle(windowInstanceId)
+            services.diffViewerStoreRegistry.releaseStore(inspectorDiffOwnerId)
+        }
+    }
+
     NativeHomeScreen(
         activity = activity,
         homeStore = services.nativeHomeStore,
@@ -804,6 +860,33 @@ internal fun RootShellNativeHomeSlot(
         },
         onSetHostColorTag = { hostId: String, tag: HostColorTag? ->
             services.store.setHostColorTag(activeProfile.id, hostId, tag)
+        },
+        workspaceInspectorHandle = inspectorHandle,
+        inspectorDiffStore = inspectorDiffStore,
+        sessionLauncherService = services.nativeSessionLauncherService,
+        isDesktopOrFreeform = isDesktopOrFreeform,
+        onAskAgent = { payload ->
+            deliverAskAgentPayload(
+                isLocked = isLockedLiveProvider(),
+                activeProfile = activeProfile,
+                fastPathRouter = services.fastPathRouter,
+                nativeChatStore = services.nativeChatStore,
+                nativeHomeStore = services.nativeHomeStore,
+                controller = controller,
+                payload = payload,
+                unavailableMessage = "Open the matching coding session or terminal to pre-fill Ask Agent.",
+                nativeTerminalStore = services.nativeTerminalStore,
+            )
+        },
+        onOpenWorktreeManager = { hId, focusedCwd ->
+            if (!isLockedLiveProvider() &&
+                AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = false)
+            ) {
+                services.codeOpsState.activeWorktreeManagerRequest = WorktreeManagerOpenRequest(
+                    hostId = hId,
+                    focusedProjectCwd = focusedCwd,
+                )
+            }
         },
         onHaptic = onHaptic,
         modifier = Modifier.fillMaxSize(),
@@ -1288,6 +1371,18 @@ private fun RootShellMissionControlOverlays(
                 services.fastPathRouter.handoffToWebView(WebViewHandoffReason.COMPOSE)
                 onOpenWebRoute(route, activeProfile)
             },
+            onOpenWorktreeManager = { hId, focusedCwd ->
+                if (!isLockedLiveProvider() &&
+                    AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = false)
+                ) {
+                    services.codeOpsState.activeNewSessionRequest = null
+                    services.nativeSessionLauncherStore.clearAll()
+                    services.codeOpsState.activeWorktreeManagerRequest = WorktreeManagerOpenRequest(
+                        hostId = hId,
+                        focusedProjectCwd = focusedCwd,
+                    )
+                }
+            },
             onHaptic = onHaptic,
             onDismiss = {
                 services.codeOpsState.activeNewSessionRequest = null
@@ -1306,6 +1401,68 @@ private fun RootShellMissionControlOverlays(
             onHaptic = onHaptic,
             onDismiss = {
                 services.codeOpsState.showingUsageDetail = false
+            },
+        )
+    }
+
+    val worktreeReq = services.codeOpsState.activeWorktreeManagerRequest
+    if (worktreeReq != null && AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = isLocked)) {
+        NativeWorktreeManagerScreen(
+            store = services.nativeWorktreeManagerStore,
+            profile = activeProfile,
+            hostId = worktreeReq.hostId,
+            focusedProjectCwd = worktreeReq.focusedProjectCwd,
+            knownHosts = homeSnapshot.hosts,
+            isLocked = isLocked,
+            onOpenSession = { target ->
+                services.codeOpsState.activeWorktreeManagerRequest = null
+                if (!isLockedLiveProvider()) {
+                    if (target.isTerminalSession) {
+                        services.nativeChatStore.closeActiveTarget()
+                    } else {
+                        services.nativeTerminalStore.disconnectAndWipe()
+                    }
+                    services.fastPathRouter.selectNativeTarget(target)
+                }
+            },
+            onCreatedAndLaunched = { result ->
+                services.codeOpsState.activeWorktreeManagerRequest = null
+                if (isLockedLiveProvider()) return@NativeWorktreeManagerScreen
+                when (val dest = result.destination(useNativeTerminal = fastPathState.shouldUseNativeTerminal)) {
+                    is NativeSessionLaunchDestination.NativeChat -> {
+                        services.nativeTerminalStore.disconnectAndWipe()
+                        services.fastPathRouter.selectNativeTarget(dest.target)
+                    }
+
+                    is NativeSessionLaunchDestination.NativeTerminal -> {
+                        services.nativeChatStore.closeActiveTarget()
+                        services.fastPathRouter.selectNativeTarget(dest.target)
+                    }
+
+                    is NativeSessionLaunchDestination.WebView -> {
+                        services.fastPathRouter.handoffToWebView(dest.reason)
+                        onOpenWebRoute(dest.hashRoute, activeProfile)
+                    }
+                }
+                coroutineScope.launch {
+                    services.nativeHomeStore.refresh(profile = activeProfile)
+                }
+            },
+            onLaunchNewSessionInWorktree = { cwd, hId ->
+                services.codeOpsState.activeWorktreeManagerRequest = null
+                if (!isLockedLiveProvider() &&
+                    AppLockPolicy.allowsSessionLauncherPresentation(isLocked = false)
+                ) {
+                    services.codeOpsState.activeNewSessionRequest = NewSessionSheetRequest(
+                        kind = NativeSessionLaunchKind.CODING_SESSION,
+                        hostId = hId,
+                        prefillCwd = cwd,
+                    )
+                }
+            },
+            onHaptic = onHaptic,
+            onDismiss = {
+                services.codeOpsState.activeWorktreeManagerRequest = null
             },
         )
     }

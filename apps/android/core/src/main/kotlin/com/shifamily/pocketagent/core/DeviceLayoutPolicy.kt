@@ -19,11 +19,18 @@ data class FoldingFeatureSnapshot(
     val isSeparating: Boolean = state == FoldingFeatureState.HALF_OPENED,
     val hingeTopDp: Int = 0,
     val hingeBottomDp: Int = 0,
+    val hingeLeftDp: Int = 0,
+    val hingeRightDp: Int = 0,
 ) {
     val hasValidHorizontalHingeBounds: Boolean
         get() = orientation == FoldingFeatureOrientation.HORIZONTAL &&
             hingeTopDp > 0 &&
             hingeBottomDp >= hingeTopDp
+
+    val hasValidVerticalHingeBounds: Boolean
+        get() = orientation == FoldingFeatureOrientation.VERTICAL &&
+            hingeLeftDp > 0 &&
+            hingeRightDp >= hingeLeftDp
 }
 
 /**

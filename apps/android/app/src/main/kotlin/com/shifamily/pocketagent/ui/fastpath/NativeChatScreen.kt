@@ -42,6 +42,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -187,6 +188,9 @@ fun NativeChatScreen(
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcr: () -> Unit,
     onShareRouteQr: (() -> Unit)? = null,
+    isInspectorOpen: Boolean = false,
+    onToggleInspector: (() -> Unit)? = null,
+    onTurnCompleted: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -202,6 +206,14 @@ fun NativeChatScreen(
     var pendingCameraAfterPermission by remember { mutableStateOf(false) }
     var pendingDictationAfterPermission by remember { mutableStateOf(false) }
     var dictationBaseDraft by remember { mutableStateOf("") }
+    var wasStreaming by remember(target.id) { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.isStreaming, isLocked, target.id) {
+        if (!isLocked && wasStreaming && !uiState.isStreaming) {
+            onTurnCompleted?.invoke()
+        }
+        wasStreaming = !isLocked && uiState.isStreaming
+    }
 
     val colorBadge = remember(profile, target.hostId) {
         HostColorTagResolver.resolveBadge(profile = profile, hostId = target.hostId)
@@ -572,6 +584,30 @@ fun NativeChatScreen(
                             imageVector = Icons.Rounded.Difference,
                             contentDescription = if (target.isPlannerChat) "Artifacts" else "Diff",
                             tint = PocketColors.Text,
+                        )
+                    }
+                }
+
+                if (onToggleInspector != null && !isLocked) {
+                    IconButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            onToggleInspector()
+                        },
+                        modifier = Modifier
+                            .testTag("fastpath.chat.inspectorButton")
+                            .semantics {
+                                contentDescription = if (isInspectorOpen) {
+                                    "Close Workspace Inspector"
+                                } else {
+                                    "Open Workspace Inspector"
+                                }
+                            },
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
+                            contentDescription = "Inspector",
+                            tint = if (isInspectorOpen) PocketColors.Accent else PocketColors.Text,
                         )
                     }
                 }

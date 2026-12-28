@@ -21,6 +21,10 @@ import com.shifamily.pocketagent.core.NativeTerminalWebSocketFactory
 import com.shifamily.pocketagent.core.NativeTerminalWsFrame
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.TerminalPinchQuantizer
+import com.shifamily.pocketagent.core.WorkspaceDeviceClass
+import com.shifamily.pocketagent.core.WorkspaceInspectorTab
+import com.shifamily.pocketagent.core.WorkspaceSplitLayoutCalculator
+import com.shifamily.pocketagent.core.WorkspaceSplitPreferenceStore
 import com.shifamily.pocketagent.network.MTLSClientRegistry
 import okhttp3.CookieJar
 import okhttp3.OkHttpClient
@@ -57,6 +61,54 @@ class SharedPreferencesFastPathPreferenceStore(
 
     override fun saveNativeTerminalEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(FastPathRouter.PREF_KEY_NATIVE_TERMINAL_ENABLED, enabled).apply()
+    }
+}
+
+/**
+ * Backup-excluded SharedPreferences store persisting **strictly non-secret UI layout
+ * preferences** (last chosen [WorkspaceInspectorTab] and clamped primary split ratio per
+ * [WorkspaceDeviceClass]) for `NativeWorkspaceSplitScreen` (`PA-413`).
+ *
+ * Zero session IDs, host IDs, file paths, diffs, prompts, or secrets are ever persisted.
+ */
+class SharedPreferencesWorkspaceSplitPreferenceStore(
+    context: Context,
+) : WorkspaceSplitPreferenceStore {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        FastPathRouter.PREFS_FILE_NAME,
+        Context.MODE_PRIVATE,
+    )
+
+    override fun loadTab(deviceClass: WorkspaceDeviceClass): WorkspaceInspectorTab =
+        WorkspaceInspectorTab.fromWire(prefs.getString(WorkspaceSplitPreferenceStore.tabKey(deviceClass), null))
+            ?: WorkspaceInspectorTab.DIFF
+
+    override fun saveTab(tab: WorkspaceInspectorTab, deviceClass: WorkspaceDeviceClass) {
+        prefs.edit()
+            .putString(WorkspaceSplitPreferenceStore.tabKey(deviceClass), tab.wireValue)
+            .apply()
+    }
+
+    override fun loadPrimaryRatio(deviceClass: WorkspaceDeviceClass): Double {
+        val key = WorkspaceSplitPreferenceStore.ratioKey(deviceClass)
+        if (!prefs.contains(key)) return WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO
+        return WorkspaceSplitLayoutCalculator.clampRatio(prefs.getFloat(key, WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO.toFloat()).toDouble())
+    }
+
+    override fun savePrimaryRatio(ratio: Double, deviceClass: WorkspaceDeviceClass) {
+        val clamped = WorkspaceSplitLayoutCalculator.clampRatio(ratio)
+        prefs.edit()
+            .putFloat(WorkspaceSplitPreferenceStore.ratioKey(deviceClass), clamped.toFloat())
+            .apply()
+    }
+
+    override fun resetAllPreferences() {
+        val editor = prefs.edit()
+        for (dc in WorkspaceDeviceClass.entries) {
+            editor.remove(WorkspaceSplitPreferenceStore.tabKey(dc))
+            editor.remove(WorkspaceSplitPreferenceStore.ratioKey(dc))
+        }
+        editor.apply()
     }
 }
 

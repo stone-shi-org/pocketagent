@@ -148,12 +148,16 @@ import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
+import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
 import com.shifamily.pocketagent.core.NativeStudyDeckClient
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
 import com.shifamily.pocketagent.core.NativeUsageClient
 import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
+import com.shifamily.pocketagent.core.NativeWorktreeClient
+import com.shifamily.pocketagent.core.NativeWorktreeManagerStore
+import com.shifamily.pocketagent.core.WorkspaceInspectorStoreRegistry
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
@@ -560,14 +564,57 @@ fun RootShellScreen(
             initialLocked = appLockManager.isLocked,
         )
     },
-    nativeSessionLauncherStore: NativeSessionLauncherStore = remember(sessionCookieMirror) {
+    nativeSessionLauncherService: NativeSessionLauncherService = remember(sessionCookieMirror) {
+        NativeSessionLauncherClient(
+            transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+            cookieHeaderProvider = { origin ->
+                sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+            },
+        )
+    },
+    nativeSessionLauncherStore: NativeSessionLauncherStore = remember(nativeSessionLauncherService) {
         NativeSessionLauncherStore(
-            service = NativeSessionLauncherClient(
+            service = nativeSessionLauncherService,
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry = remember(sessionCookieMirror) {
+        WorkspaceInspectorStoreRegistry(
+            fileBrowserStoreFactory = { initialLocked ->
+                NativeFileBrowserStore(
+                    service = NativeFileBrowserClient(
+                        transport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024),
+                        cookieHeaderProvider = { origin ->
+                            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                    ),
+                    initialLocked = initialLocked,
+                )
+            },
+            pairedTerminalStoreFactory = { initialLocked ->
+                NativeTerminalStore(
+                    service = NativeTerminalClient(
+                        transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                        webSocketFactory = FastPathNetworkFactory.createTerminalWebSocketFactory(),
+                        cookieHeaderProvider = { origin ->
+                            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                    ),
+                    initialLocked = initialLocked,
+                )
+            },
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeWorktreeManagerStore: NativeWorktreeManagerStore = remember(sessionCookieMirror, nativeSessionLauncherService) {
+        NativeWorktreeManagerStore(
+            service = NativeWorktreeClient(
                 transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                 cookieHeaderProvider = { origin ->
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
             ),
+            launcherService = nativeSessionLauncherService,
             initialLocked = appLockManager.isLocked,
         )
     },
@@ -1531,6 +1578,21 @@ fun RootShellScreen(
                     false
                 }
             }
+
+            HardwareKeyAction.ToggleWorkspaceInspector -> {
+                val fp = fastPathRouter.currentState
+                val target = fp.selectedTarget
+                val supportsInspector = fp.shouldShowNativeSurface &&
+                    target != null &&
+                    !target.isNotesVault &&
+                    !target.isDocWorkspace
+                if (supportsInspector && AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = false)) {
+                    workspaceInspectorRegistry.getHandle(windowInstanceId)?.inspectorStore?.toggleInspector()
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -1770,6 +1832,8 @@ fun RootShellScreen(
                                 nativeSessionLauncherStore = nativeSessionLauncherStore,
                                 nativeMissionControlStore = nativeMissionControlStore,
                                 nativeUsageStore = nativeUsageStore,
+                                workspaceInspectorRegistry = workspaceInspectorRegistry,
+                                nativeWorktreeManagerStore = nativeWorktreeManagerStore,
                                 onDeviceSummaryManager = onDeviceSummaryManager,
                             )
                             activeDiffViewerRequest = null
@@ -1809,6 +1873,7 @@ fun RootShellScreen(
                                 nativeDocWorkspacesStore,
                                 true,
                             )
+                            syncWorkspaceStoresAuth(workspaceInspectorRegistry, nativeWorktreeManagerStore, true)
                             fastPathRouter.handleAuthenticatedChanged(true)
                         }
                     }
@@ -2467,6 +2532,7 @@ fun RootShellScreen(
                 nativeImportTriageStore,
                 nativeDocWorkspacesStore,
             )
+            syncWorkspaceStoresSwitched(workspaceInspectorRegistry, nativeWorktreeManagerStore)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -2611,6 +2677,7 @@ fun RootShellScreen(
                 nativeDocWorkspacesStore,
                 true,
             )
+            syncWorkspaceStoresLocked(workspaceInspectorRegistry, nativeWorktreeManagerStore, true)
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -2807,9 +2874,12 @@ fun RootShellScreen(
         nativeDeviceApprovalStore,
         nativeFleetAdminStore,
         appLockManager,
+        nativeSessionLauncherService,
         nativeSessionLauncherStore,
         nativeMissionControlStore,
         nativeUsageStore,
+        workspaceInspectorRegistry,
+        nativeWorktreeManagerStore,
         terminalMacroStore,
         keepAwakeManager,
         toastPresenter,
@@ -2854,9 +2924,12 @@ fun RootShellScreen(
             nativeDeviceApprovalStore = nativeDeviceApprovalStore,
             nativeFleetAdminStore = nativeFleetAdminStore,
             appLockManager = appLockManager,
+            nativeSessionLauncherService = nativeSessionLauncherService,
             nativeSessionLauncherStore = nativeSessionLauncherStore,
             nativeMissionControlStore = nativeMissionControlStore,
             nativeUsageStore = nativeUsageStore,
+            workspaceInspectorRegistry = workspaceInspectorRegistry,
+            nativeWorktreeManagerStore = nativeWorktreeManagerStore,
             terminalMacroStore = terminalMacroStore,
             keepAwakeManager = keepAwakeManager,
             toastPresenter = toastPresenter,
@@ -3535,10 +3608,14 @@ fun RootShellScreen(
                         if (fastPathState.shouldShowNativeSurface) {
                             RootShellNativeHomeSlot(
                                 activity = activity,
+                                windowInstanceId = windowInstanceId,
                                 services = overlayServices,
                                 activeProfile = activeProfile,
                                 fastPathState = fastPathState,
                                 layoutProfile = layoutProfile,
+                                isDesktopOrFreeform = externalDisplayMetrics.environment ==
+                                    com.shifamily.pocketagent.core.DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY,
+                                controller = controller,
                                 offlineNotesState = offlineNotesState,
                                 onDeviceSummaryState = onDeviceSummaryState,
                                 isOnline = connectivityState.isOnline,

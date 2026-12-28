@@ -152,6 +152,9 @@ fun NativeDiffViewerScreen(
     onSummarizeDiff: ((GitDiffDocument) -> Unit)? = null,
     onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
     onHaptic: (NativeHapticStyle) -> Unit = {},
+    isEmbeddedInInspector: Boolean = false,
+    lockedTab: DiffViewerTab? = null,
+    externalRefreshToken: Int = 0,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -160,7 +163,7 @@ fun NativeDiffViewerScreen(
     val uiState by diffStore.state.collectAsState()
     val listState = rememberLazyListState()
 
-    var activeTab by remember(request.id) { mutableStateOf(request.initialTab) }
+    var activeTab by remember(request.id, lockedTab) { mutableStateOf(lockedTab ?: request.initialTab) }
     var useSideBySide by remember(request.id, supportsSplitDiff) { mutableStateOf(false) }
     var selectedLineId by remember(request.id) { mutableStateOf<String?>(null) }
     var currentHunkIndex by remember(request.id) { mutableIntStateOf(0) }
@@ -213,7 +216,7 @@ fun NativeDiffViewerScreen(
         onDismiss()
     }
 
-    BackHandler(enabled = true) {
+    BackHandler(enabled = !isEmbeddedInInspector || activeArtifactPreview != null) {
         if (activeArtifactPreview != null) {
             activeArtifactPreview = null
         } else {
@@ -221,17 +224,44 @@ fun NativeDiffViewerScreen(
         }
     }
 
+    LaunchedEffect(lockedTab) {
+        if (lockedTab != null) {
+            activeTab = lockedTab
+        }
+    }
+
     LaunchedEffect(isLocked) {
         if (isLocked) {
             diffStore.setLocked(true)
-            cleanupAndDismiss()
+            activeArtifactPreview = null
+            if (!isEmbeddedInInspector) {
+                cleanupAndDismiss()
+            } else {
+                diffStore.clearAll()
+            }
         }
     }
 
     LaunchedEffect(uiState.wipedBySecurityBoundary) {
         if (uiState.wipedBySecurityBoundary) {
             activeArtifactPreview = null
-            onDismiss()
+            if (!isEmbeddedInInspector) {
+                onDismiss()
+            }
+        }
+    }
+
+    LaunchedEffect(externalRefreshToken, request.id, profile?.id) {
+        if (externalRefreshToken > 0 &&
+            !isLocked &&
+            AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLocked)
+        ) {
+            diffStore.load(
+                profile = profile,
+                request = request,
+                isLockedOverride = isLocked,
+                forceRefresh = true,
+            )
         }
     }
 
@@ -296,7 +326,12 @@ fun NativeDiffViewerScreen(
             DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView,
             -> {
                 onHaptic(NativeHapticStyle.SUCCESS)
-                cleanupAndDismiss()
+                if (isEmbeddedInInspector) {
+                    selectedLineId = null
+                    askFeedback = DiffAskFeedback.Info("Pre-filled prompt composer (not sent).")
+                } else {
+                    cleanupAndDismiss()
+                }
             }
 
             is DiffViewerAskAgentDeliveryOutcome.Unavailable -> {
@@ -348,9 +383,16 @@ fun NativeDiffViewerScreen(
             color = PocketColors.Elevated,
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .testTag("diffViewer.sheet"),
+                .then(
+                    if (isEmbeddedInInspector) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                    },
+                )
+                .testTag(if (isEmbeddedInInspector) "diffViewer.embedded" else "diffViewer.sheet"),
         ) {
             if (isLocked) {
                 Box(
@@ -519,21 +561,23 @@ fun NativeDiffViewerScreen(
                                             )
                                         }
                                     }
-                                    TextButton(
-                                        onClick = { cleanupAndDismiss() },
-                                        modifier = Modifier.testTag("diffViewer.doneButton"),
-                                    ) {
-                                        Text(
-                                            text = "Done",
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = PocketColors.Accent,
-                                        )
+                                    if (!isEmbeddedInInspector) {
+                                        TextButton(
+                                            onClick = { cleanupAndDismiss() },
+                                            modifier = Modifier.testTag("diffViewer.doneButton"),
+                                        ) {
+                                            Text(
+                                                text = "Done",
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = PocketColors.Accent,
+                                            )
+                                        }
                                     }
                                 }
                             }
 
                             // Segmented tab switcher (for coding sessions)
-                            if (request.kind == DiffViewerTargetKind.SESSION) {
+                            if (request.kind == DiffViewerTargetKind.SESSION && lockedTab == null) {
                                 SingleChoiceSegmentedButtonRow(
                                     modifier = Modifier
                                         .fillMaxWidth()

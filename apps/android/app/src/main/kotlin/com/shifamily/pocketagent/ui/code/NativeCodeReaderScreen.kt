@@ -222,6 +222,7 @@ fun NativeCodeReaderScreen(
     onAskAgentDelivered: () -> Unit = {},
     onRequestSignIn: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
+    isEmbeddedInInspector: Boolean = false,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -243,7 +244,12 @@ fun NativeCodeReaderScreen(
         onDismiss()
     }
 
-    BackHandler(enabled = true) {
+    BackHandler(
+        enabled = !isEmbeddedInInspector ||
+            isShowingCodePaneOnCompact ||
+            uiState.searchQuery.isNotBlank() ||
+            uiState.currentDirPath.isNotEmpty(),
+    ) {
         when {
             isShowingCodePaneOnCompact -> {
                 fileBrowserStore.clearActiveFile()
@@ -268,7 +274,11 @@ fun NativeCodeReaderScreen(
     LaunchedEffect(isLocked) {
         if (isLocked) {
             fileBrowserStore.setLocked(true)
-            cleanupAndDismiss()
+            if (isEmbeddedInInspector) {
+                fileBrowserStore.clearAll()
+            } else {
+                cleanupAndDismiss()
+            }
         }
     }
 
@@ -361,9 +371,14 @@ fun NativeCodeReaderScreen(
             DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView,
             -> {
                 onHaptic(NativeHapticStyle.SUCCESS)
-                fileBrowserStore.clearAll()
                 onAskAgentDelivered()
-                onDismiss()
+                if (isEmbeddedInInspector) {
+                    selectedLine = null
+                    feedback = CodeReaderFeedback.Info("Pre-filled prompt composer (not sent).")
+                } else {
+                    fileBrowserStore.clearAll()
+                    onDismiss()
+                }
             }
 
             is DiffViewerAskAgentDeliveryOutcome.Unavailable -> {
@@ -393,9 +408,16 @@ fun NativeCodeReaderScreen(
         color = PocketColors.Elevated,
         modifier = modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .testTag("codeReader.sheet"),
+            .then(
+                if (isEmbeddedInInspector) {
+                    Modifier
+                } else {
+                    Modifier
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                },
+            )
+            .testTag(if (isEmbeddedInInspector) "codeReader.embedded" else "codeReader.sheet"),
     ) {
         if (isLocked) {
             LockedPlaceholder("Unlock PocketAgent to browse workspace files.")
@@ -553,15 +575,17 @@ fun NativeCodeReaderScreen(
                                     )
                                 }
                             }
-                            TextButton(
-                                onClick = { cleanupAndDismiss() },
-                                modifier = Modifier.testTag("codeReader.doneButton"),
-                            ) {
-                                Text(
-                                    text = "Done",
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Accent,
-                                )
+                            if (!isEmbeddedInInspector) {
+                                TextButton(
+                                    onClick = { cleanupAndDismiss() },
+                                    modifier = Modifier.testTag("codeReader.doneButton"),
+                                ) {
+                                    Text(
+                                        text = "Done",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = PocketColors.Accent,
+                                    )
+                                }
                             }
                         }
                     }

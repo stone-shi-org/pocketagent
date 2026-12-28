@@ -88,6 +88,11 @@ import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeUsageWindow
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
 import com.shifamily.pocketagent.core.NativeVaultTreeSnapshot
+import com.shifamily.pocketagent.core.NativeWorktreeClient
+import com.shifamily.pocketagent.core.NativeWorktreeManagerStore
+import com.shifamily.pocketagent.core.WorkspaceInspectorStoreRegistry
+import com.shifamily.pocketagent.core.WorkspaceInspectorTab
+import com.shifamily.pocketagent.core.WorkspacePairedTerminalBinding
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.QueuedMasteryUpdate
 import com.shifamily.pocketagent.core.ServerKind
@@ -415,6 +420,50 @@ class PocketAgentLogoutWipeTest {
         docWorkspacesStore.updateSearchQuery("confidential")
         importTriageStore.setSearchQuery("secret clip")
 
+        val workspaceInspectorRegistry = WorkspaceInspectorStoreRegistry(
+            fileBrowserStoreFactory = { locked ->
+                NativeFileBrowserStore(
+                    service = NativeFileBrowserClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                    initialLocked = locked,
+                )
+            },
+            pairedTerminalStoreFactory = { locked ->
+                NativeTerminalStore(
+                    service = NativeTerminalClient(
+                        transport = noopHeadless,
+                        webSocketFactory = noopTerminalWs,
+                        cookieHeaderProvider = noCookies,
+                    ),
+                    initialLocked = locked,
+                )
+            },
+            initialLocked = false,
+        )
+        val inspectorHandle = workspaceInspectorRegistry.acquireHandle("win-logout-1")
+        inspectorHandle.inspectorStore.openInspector(WorkspaceInspectorTab.TERMINAL)
+        inspectorHandle.inspectorStore.bindPairedTerminal(
+            WorkspacePairedTerminalBinding(
+                sessionId = "sh-secret",
+                hostId = null,
+                cwd = "/srv/secret-repo",
+                title = "Secret Shell",
+            ),
+        )
+        val worktreeStore = NativeWorktreeManagerStore(
+            service = NativeWorktreeClient(transport = noopHeadless, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        worktreeStore.requestDeleteConfirmation(
+            com.shifamily.pocketagent.core.WorktreeEntryItem(
+                cwd = "/srv/repo/.worktrees/feat",
+                name = "feat",
+                workspaceLabel = "repo/.worktrees/feat",
+                mainRepoCwd = "/srv/repo",
+                isMainCheckout = false,
+                gitBranch = "feature/secret",
+            ),
+        )
+
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -465,6 +514,8 @@ class PocketAgentLogoutWipeTest {
             nativeSessionLauncherStore = launcherStore,
             nativeMissionControlStore = missionControlStore,
             nativeUsageStore = usageStore,
+            workspaceInspectorRegistry = workspaceInspectorRegistry,
+            nativeWorktreeManagerStore = worktreeStore,
             onDeviceSummaryManager = null,
         )
 
@@ -519,5 +570,14 @@ class PocketAgentLogoutWipeTest {
         assertFalse(importTriageStore.currentState.isAuthenticated)
         assertEquals("", docWorkspacesStore.currentState.searchQuery)
         assertFalse(docWorkspacesStore.currentState.isAuthenticated)
+
+        assertFalse(inspectorHandle.inspectorStore.currentState.isAuthenticated)
+        assertFalse(inspectorHandle.inspectorStore.currentState.isInspectorOpen)
+        assertNull(inspectorHandle.inspectorStore.currentState.pairedTerminal)
+        assertTrue(inspectorHandle.inspectorStore.currentState.wipedBySecurityBoundary)
+        assertFalse(worktreeStore.currentState.isAuthenticated)
+        assertNull(worktreeStore.currentState.entryPendingDeleteConfirmation)
+        assertNull(worktreeStore.currentState.pendingRemoteBranchOffer)
+        assertTrue(worktreeStore.currentState.repositories.isEmpty())
     }
 }

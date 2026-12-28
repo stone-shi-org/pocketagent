@@ -676,6 +676,8 @@ private fun BreakoutShellScreen(
                     false
                 }
             }
+
+            HardwareKeyAction.ToggleWorkspaceInspector -> false
         }
     }
 
@@ -1350,6 +1352,8 @@ private fun BreakoutShellScreen(
             app.nativeImportTriageStore.setLocked(true)
             app.nativeDocWorkspacesStore.setLocked(true)
             app.nativeTerminalStore.setLocked(true)
+            app.workspaceInspectorRegistry.setLocked(true)
+            app.nativeWorktreeManagerStore.setLocked(true)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null

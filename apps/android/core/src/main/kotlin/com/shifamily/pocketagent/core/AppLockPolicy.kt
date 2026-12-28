@@ -1085,4 +1085,31 @@ object AppLockPolicy {
      * refused while App Lock is active (`PA-414`).
      */
     fun allowsDocWorkspacesNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Docked / modal Side-by-Side Workspace Inspector Split Pane (`PA-413`, mirroring iOS PA-401)
+     * must stay hidden and wipe all session-scoped state (paired terminal, diffs, file previews)
+     * while App Lock is active.
+     */
+    fun allowsWorkspaceInspectorPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Git Worktree Manager (`PA-413`, mirroring iOS PA-401) must stay hidden and wipe
+     * repository lists, pending confirmations, and remote-branch offers while App Lock is active.
+     */
+    fun allowsWorktreeManagerPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Git Worktree Manager inventory fetches (`GET /api/workspaces`, `/api/projects`)
+     * are strictly refused while App Lock is active (`PA-413`).
+     */
+    fun allowsWorktreeNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Git Worktree create, local delete, and remote-branch delete mutations are strictly
+     * refused while App Lock is active (`PA-413`).
+     */
+    fun allowsWorktreeMutation(isLocked: Boolean): Boolean = !isLocked
 }
