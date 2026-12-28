@@ -1425,9 +1425,8 @@ class NativeTerminalStore(
                         lastSeq = nextLastSeq,
                         truncationNotice = truncNotice,
                     )
-                    if (feedEvents != null) {
-                        oscWrites = collectOsc52IfAllowedLocked(feedEvents)
-                    }
+                    // OSC 52 clipboard writes in replayed history are intentionally suppressed
+                    // so reconnecting/reattaching never overwrites the user's current clipboard.
                     syncEngineMetricsLocked()
                 }
 

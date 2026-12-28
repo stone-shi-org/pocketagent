@@ -77,6 +77,7 @@ import com.shifamily.pocketagent.core.TerminalArrowDirection
 import com.shifamily.pocketagent.core.TerminalCellAttributes
 import com.shifamily.pocketagent.core.TerminalGridCalculator
 import com.shifamily.pocketagent.core.TerminalGridSize
+import com.shifamily.pocketagent.core.TerminalImeComposer
 import com.shifamily.pocketagent.core.TerminalKeyEncoder
 import com.shifamily.pocketagent.core.TerminalKeyModifiers
 import com.shifamily.pocketagent.core.TerminalLine
@@ -132,6 +133,7 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
                 lastObservedRevision = -1L
                 lastObservedTotalLines = 0
                 scrollFromBottomPx = 0f
+                imeComposer.cancel()
                 notifyScrolledUpIfChanged(false)
                 postInvalidateOnAnimation()
             }
@@ -144,6 +146,7 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
                 if (value) {
                     scroller.forceFinished(true)
                     scrollFromBottomPx = 0f
+                    imeComposer.cancel()
                     hideSoftKeyboard()
                     clearFocus()
                 }
@@ -191,6 +194,15 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeWidth = dpToPx(1.5f)
     }
+    private val composingBgPaint = Paint().apply {
+        color = 0xE621262D.toInt()
+        style = Paint.Style.FILL
+    }
+    private val composingTextPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        typeface = regularTypeface
+        color = NativeTerminalTheme.FOREGROUND_ARGB
+        isUnderlineText = true
+    }
 
     private val horizontalInsetPx: Float = dpToPx(8f)
     private val verticalInsetPx: Float = dpToPx(6f)
@@ -205,6 +217,7 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
 
     private val scroller = OverScroller(context)
     private val pinchQuantizer = TerminalPinchQuantizer()
+    private val imeComposer = TerminalImeComposer()
     private val runBuilder = StringBuilder(256)
 
     private var cursorBlinkOn: Boolean = true
@@ -451,6 +464,7 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         removeCallbacks(cursorBlinkRunnable)
         scroller.forceFinished(true)
+        imeComposer.cancel()
         super.onDetachedFromWindow()
     }
 
@@ -460,6 +474,8 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
         cursorBlinkOn = true
         if (gainFocus && !isLocked) {
             restartCursorBlink()
+        } else {
+            imeComposer.cancel()
         }
         postInvalidateOnAnimation()
     }
@@ -490,31 +506,79 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
             InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
+        cancelComposingIfNeeded()
         return object : BaseInputConnection(this, false) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (isLocked || text.isNullOrEmpty()) return false
-                dispatchCommittedText(text.toString())
-                return true
+                if (isLocked) {
+                    cancelComposingIfNeeded()
+                    return false
+                }
+                val wasComposing = imeComposer.isComposing
+                val committed = imeComposer.commitText(text)
+                if (wasComposing) {
+                    postInvalidateOnAnimation()
+                }
+                if (committed != null) {
+                    dispatchCommittedText(committed)
+                }
+                return committed != null || wasComposing
             }
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (isLocked) return false
-                if (!text.isNullOrEmpty()) {
-                    dispatchCommittedText(text.toString())
+                if (isLocked) {
+                    cancelComposingIfNeeded()
+                    return false
+                }
+                val previous = imeComposer.composingText
+                imeComposer.setComposingText(text)
+                if (imeComposer.composingText != previous) {
+                    postInvalidateOnAnimation()
                 }
                 return true
             }
 
-            override fun finishComposingText(): Boolean = true
+            override fun finishComposingText(): Boolean {
+                if (isLocked) {
+                    cancelComposingIfNeeded()
+                    return false
+                }
+                val pending = imeComposer.finishComposingText()
+                if (pending != null) {
+                    postInvalidateOnAnimation()
+                    dispatchCommittedText(pending)
+                }
+                return true
+            }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (isLocked) return false
-                if (beforeLength > 0) {
-                    val count = beforeLength.coerceAtMost(64)
-                    emitInput("\u007F".repeat(count))
-                    return true
+                val previous = imeComposer.composingText
+                val ptyDeletes = imeComposer.deleteSurroundingText(beforeLength, afterLength)
+                if (imeComposer.composingText != previous) {
+                    postInvalidateOnAnimation()
+                }
+                if (ptyDeletes > 0) {
+                    emitInput("\u007F".repeat(ptyDeletes))
                 }
                 return true
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (isLocked) return false
+                val previous = imeComposer.composingText
+                val ptyDeletes = imeComposer.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                if (imeComposer.composingText != previous) {
+                    postInvalidateOnAnimation()
+                }
+                if (ptyDeletes > 0) {
+                    emitInput("\u007F".repeat(ptyDeletes))
+                }
+                return true
+            }
+
+            override fun closeConnection() {
+                cancelComposingIfNeeded()
+                super.closeConnection()
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
@@ -526,12 +590,20 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun cancelComposingIfNeeded() {
+        if (imeComposer.isComposing) {
+            imeComposer.cancel()
+            postInvalidateOnAnimation()
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (isLocked || !AppLockPolicy.allowsNativeTerminalInput(isLocked = false)) return false
         if (isModifierOnlyKey(keyCode)) return false
 
         // Mode-preserving clear scrollback & visible screen (`Ctrl+K` / `Meta+K`).
         if (keyCode == KeyEvent.KEYCODE_K && (event.isCtrlPressed || event.isMetaPressed || isCtrlLatched)) {
+            cancelComposingIfNeeded()
             clearLatchedModifiersIfNeeded()
             onClearScrollbackAndScreen?.invoke()
             return true
@@ -541,14 +613,37 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
         if (keyCode == KeyEvent.KEYCODE_V &&
             (event.isMetaPressed || (event.isCtrlPressed && event.isShiftPressed))
         ) {
+            cancelComposingIfNeeded()
             clearLatchedModifiersIfNeeded()
             onPasteRequested?.invoke()
             return true
         }
 
+        // While an IME composing span is active, consume plain backspace locally, flush on Enter,
+        // and cancel on Escape/control shortcuts before forwarding the key to the PTY.
+        if (imeComposer.isComposing) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DEL -> {
+                    val ptyDeletes = imeComposer.deleteSurroundingTextInCodePoints(1)
+                    postInvalidateOnAnimation()
+                    if (ptyDeletes == 0) return true
+                }
+
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    val pending = imeComposer.finishComposingText()
+                    postInvalidateOnAnimation()
+                    if (pending != null) dispatchCommittedText(pending)
+                }
+
+                else -> cancelComposingIfNeeded()
+            }
+        }
+
         val ctrl = event.isCtrlPressed || isCtrlLatched
         val alt = event.isAltPressed || isAltLatched
         val shift = event.isShiftPressed
+        val isAltRight = (event.metaState and KeyEvent.META_ALT_RIGHT_ON) != 0
+        val isAltLeft = (event.metaState and KeyEvent.META_ALT_LEFT_ON) != 0
         val modifiers = TerminalKeyModifiers(shift = shift, alt = alt, ctrl = ctrl)
         val appCursor = terminalStore?.currentState?.applicationCursorMode == true
 
@@ -565,7 +660,24 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
         }
 
         if (ctrl || alt) {
+            val composedUnicode = event.unicodeChar
             val baseUnicode = event.getUnicodeChar(if (shift && !ctrl) KeyEvent.META_SHIFT_ON else 0)
+            // Respect AltGr-composed characters (e.g. `@`, `€`, `{`, `}` on international keyboards)
+            // instead of hijacking them as Meta (`ESC`) sequences.
+            if (composedUnicode != 0 &&
+                (composedUnicode and KeyCharacterMap.COMBINING_ACCENT) == 0 &&
+                TerminalKeyEncoder.isAltGrComposedCharacter(
+                    isAltRightPressed = isAltRight,
+                    isAltLeftPressed = isAltLeft,
+                    isAltLatched = isAltLatched,
+                    isCtrlLatched = isCtrlLatched,
+                    composedUnicode = composedUnicode,
+                    baseUnicode = baseUnicode,
+                )
+            ) {
+                emitInput(String(Character.toChars(composedUnicode)))
+                return true
+            }
             if (baseUnicode != 0 && (baseUnicode and KeyCharacterMap.COMBINING_ACCENT) == 0) {
                 val charStr = String(Character.toChars(baseUnicode))
                 val encoded = TerminalKeyEncoder.hardwareCharacterSequence(charStr, modifiers)
@@ -702,6 +814,24 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
                     cursorOutlinePaint.alpha = 0x66
                     canvas.drawRect(cx + 1f, cy + 2f, cx + cellWidthPx - 1f, cy + lineHeightPx - 2f, cursorOutlinePaint)
                 }
+            }
+        }
+
+        val preview = imeComposer.composingText
+        if (preview.isNotEmpty() && scrollFromBottomPx <= 0.5f) {
+            val cursorAbsRow = frame.activeScrollbackCount + frame.cursorRow
+            val cy = topContentY + cursorAbsRow * lineHeightPx
+            if (cy + lineHeightPx >= 0f && cy <= height) {
+                composingTextPaint.textSize = textPaint.textSize
+                val clippedPreview = if (preview.length <= 120) preview else preview.takeLast(120)
+                val padX = dpToPx(2f)
+                val textWidth = composingTextPaint.measureText(clippedPreview)
+                val maxRight = (width - horizontalInsetPx).coerceAtLeast(horizontalInsetPx)
+                val rawLeft = horizontalInsetPx + frame.cursorCol * cellWidthPx
+                val drawLeft = rawLeft.coerceAtMost((maxRight - textWidth - padX * 2f).coerceAtLeast(horizontalInsetPx))
+                val drawRight = (drawLeft + textWidth + padX * 2f).coerceAtMost(maxRight)
+                canvas.drawRect(drawLeft, cy, drawRight, cy + lineHeightPx, composingBgPaint)
+                canvas.drawText(clippedPreview, drawLeft + padX, cy + baselineOffsetPx, composingTextPaint)
             }
         }
 

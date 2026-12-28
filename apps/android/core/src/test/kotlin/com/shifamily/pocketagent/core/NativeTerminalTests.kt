@@ -849,4 +849,239 @@ class NativeTerminalTests {
         assertFalse(engine.lineAtAbsoluteRow(2)?.isWrapped == true)
         assertEquals("echo PIXEL\nplain", engine.extractPlainText(fromAbsoluteRow = 0, toAbsoluteRow = 2))
     }
+
+    @Test
+    fun testImeComposerBuffersComposingTextUntilCommitOrFinish() {
+        val composer = TerminalImeComposer()
+        val sent = mutableListOf<String>()
+
+        // Composing 'l' -> 'ls' -> commit 'ls' must send exactly 'ls' (never 'llsls').
+        composer.setComposingText("l")
+        assertTrue(composer.isComposing)
+        assertEquals("l", composer.composingText)
+        composer.setComposingText("ls")
+        assertEquals("ls", composer.composingText)
+        assertTrue(sent.isEmpty())
+
+        composer.commitText("ls")?.let(sent::add)
+        assertFalse(composer.isComposing)
+        assertEquals("", composer.composingText)
+        assertEquals(listOf("ls"), sent)
+
+        // Subsequent finishComposingText after commit does not double-send.
+        assertNull(composer.finishComposingText())
+        assertEquals(listOf("ls"), sent)
+
+        // Cancel via empty setComposingText / cancel() / empty commitText emits nothing.
+        composer.setComposingText("你")
+        composer.setComposingText("你好")
+        composer.setComposingText("")
+        assertFalse(composer.isComposing)
+        assertNull(composer.finishComposingText())
+
+        composer.setComposingText("hello")
+        composer.cancel()
+        assertFalse(composer.isComposing)
+        assertNull(composer.finishComposingText())
+
+        composer.setComposingText("swipe")
+        assertNull(composer.commitText(""))
+        assertFalse(composer.isComposing)
+        assertEquals(listOf("ls"), sent)
+
+        // finishComposingText emits the pending composing text exactly once.
+        composer.setComposingText("g")
+        composer.setComposingText("git")
+        composer.finishComposingText()?.let(sent::add)
+        assertFalse(composer.isComposing)
+        assertNull(composer.finishComposingText())
+        assertEquals(listOf("ls", "git"), sent)
+
+        // deleteSurroundingText consumes local composing text before forwarding DEL to PTY,
+        // without splitting surrogate pairs, and clamps forwarded DEL count.
+        composer.setComposingText("ls")
+        assertEquals(0, composer.deleteSurroundingText(beforeLength = 1))
+        assertEquals("l", composer.composingText)
+        assertEquals(2, composer.deleteSurroundingText(beforeLength = 3))
+        assertFalse(composer.isComposing)
+        assertEquals(64, composer.deleteSurroundingText(beforeLength = 200))
+        assertEquals(0, composer.deleteSurroundingText(beforeLength = 0))
+
+        // Surrogate pair U+20000 (CJK Extension B) is dropped whole rather than leaving a lone surrogate.
+        composer.setComposingText("a\uD840\uDC00")
+        assertEquals(0, composer.deleteSurroundingText(beforeLength = 1))
+        assertEquals("a", composer.composingText)
+        composer.setComposingText("a\uD840\uDC00")
+        assertEquals(0, composer.deleteSurroundingTextInCodePoints(beforeLength = 1))
+        assertEquals("a", composer.composingText)
+        assertEquals(1, composer.deleteSurroundingTextInCodePoints(beforeLength = 2))
+        assertFalse(composer.isComposing)
+    }
+
+    @Test
+    fun testBracketedPasteStripsEscAndControlsAgainstNestedMarkerRebuild() {
+        // Nested marker payload: single-pass removal of ESC[201~ would rebuild ESC[201~!
+        val nested = "\u001B[20\u001B[201~1~rm -rf x\r"
+        val pasted = TerminalKeyEncoder.formatPasteText(nested, bracketedPasteEnabled = true)
+        assertTrue(pasted.startsWith("\u001B[200~"))
+        assertTrue(pasted.endsWith("\u001B[201~"))
+        val body = pasted.removePrefix("\u001B[200~").removeSuffix("\u001B[201~")
+        assertFalse("ESC must never survive inside bracketed paste body", body.contains('\u001B'))
+        assertFalse("Rebuilt end marker must never exist inside body", body.contains("\u001B[201~"))
+        assertEquals(pasted.length - 6, pasted.indexOf("\u001B[201~"))
+        assertTrue(body.contains("rm -rf x\r"))
+
+        // 8-bit C1 CSI (0x9B), DEL (0x7F), and C0 controls (except \t, \r, \n->\r) are stripped; CRLF -> single CR.
+        val hostile = "a\u0000b\u0003c\u0007d\t\r\ne\u001B[31mf\u007Fg\u009B201~h\ni"
+        val cleaned = TerminalKeyEncoder.formatPasteText(hostile, bracketedPasteEnabled = true)
+            .removePrefix("\u001B[200~")
+            .removeSuffix("\u001B[201~")
+        assertEquals("abcd\t\re[31mfg201~h\ri", cleaned)
+        assertFalse(cleaned.contains('\u001B'))
+        assertFalse(cleaned.contains('\u009B'))
+
+        // Ask Agent prompt reference also strips C1 controls (0x9B).
+        val ref = TerminalKeyEncoder.formatNonExecutingPromptReference("hi\u009B201~bye", bracketedPasteEnabled = true)
+        assertEquals("\u001B[200~hi201~bye\u001B[201~", ref)
+    }
+
+    @Test
+    fun testReplaySuppressesOsc52ClipboardWritesWhileKeepingWindowTitle() = runTest {
+        val engine = TerminalBufferEngine()
+        val replaySecret = "stale-replay-clipboard-value"
+        val replayEvents = engine.feed(
+            "\u001B]2;Restored Title\u0007\u001B]52;c;${b64(replaySecret)}\u0007",
+            isReplay = true,
+        )
+        assertEquals("Restored Title", engine.windowTitle)
+        assertTrue(replayEvents.osc52ClipboardWrites.isEmpty())
+
+        // Also verified end-to-end through NativeTerminalStore Attached replay vs live Output.
+        val service = FakeTerminalService()
+        val store = NativeTerminalStore(service = service, scope = this)
+        val osc52Received = mutableListOf<String>()
+        store.onOsc52ClipboardWrite = { osc52Received.add(it) }
+        store.attach(profile = testProfile(), sessionId = "s1", hostId = null, title = "shell")
+        runCurrent()
+
+        val rec = service.connects.single()
+        rec.onFrame(
+            NativeTerminalWsFrame.Attached(
+                session = NativeTerminalSessionInfo(id = "s1", cols = 80, rows = 24, epoch = "e1"),
+                replayData = "\u001B]52;c;${b64(replaySecret)}\u0007",
+                fromSeq = 1,
+                toSeq = 2,
+                truncated = false,
+            ),
+        )
+        runCurrent()
+        assertTrue("Replay OSC 52 must not write clipboard", osc52Received.isEmpty())
+
+        val liveSecret = "fresh-live-clipboard-value"
+        rec.onFrame(NativeTerminalWsFrame.Output("s1", seq = 3, data = "\u001B]52;c;${b64(liveSecret)}\u0007"))
+        runCurrent()
+        assertEquals(listOf(liveSecret), osc52Received)
+
+        store.disconnectAndWipe()
+    }
+
+    @Test
+    fun testAltGrComposedCharacterDetection() {
+        // German AltGr+Q -> '@' must be emitted verbatim, not as Meta+q.
+        assertTrue(
+            TerminalKeyEncoder.isAltGrComposedCharacter(
+                isAltRightPressed = true,
+                isAltLeftPressed = false,
+                isAltLatched = false,
+                isCtrlLatched = false,
+                composedUnicode = '@'.code,
+                baseUnicode = 'q'.code,
+            ),
+        )
+        // Left Alt+Q -> always Meta.
+        assertFalse(
+            TerminalKeyEncoder.isAltGrComposedCharacter(
+                isAltRightPressed = false,
+                isAltLeftPressed = true,
+                isAltLatched = false,
+                isCtrlLatched = false,
+                composedUnicode = '@'.code,
+                baseUnicode = 'q'.code,
+            ),
+        )
+        // US Right Alt+B yielding no distinct composed char -> still Meta.
+        assertFalse(
+            TerminalKeyEncoder.isAltGrComposedCharacter(
+                isAltRightPressed = true,
+                isAltLeftPressed = false,
+                isAltLatched = false,
+                isCtrlLatched = false,
+                composedUnicode = 'b'.code,
+                baseUnicode = 'b'.code,
+            ),
+        )
+        assertFalse(
+            TerminalKeyEncoder.isAltGrComposedCharacter(
+                isAltRightPressed = true,
+                isAltLeftPressed = false,
+                isAltLatched = false,
+                isCtrlLatched = false,
+                composedUnicode = 0,
+                baseUnicode = 'b'.code,
+            ),
+        )
+        // Control characters / latched on-screen Alt or Ctrl never treated as AltGr.
+        assertFalse(
+            TerminalKeyEncoder.isAltGrComposedCharacter(
+                isAltRightPressed = true,
+                isAltLeftPressed = false,
+                isAltLatched = true,
+                isCtrlLatched = false,
+                composedUnicode = '@'.code,
+                baseUnicode = 'q'.code,
+            ),
+        )
+        assertFalse(
+            TerminalKeyEncoder.isAltGrComposedCharacter(
+                isAltRightPressed = true,
+                isAltLeftPressed = false,
+                isAltLatched = false,
+                isCtrlLatched = false,
+                composedUnicode = 0x1B,
+                baseUnicode = '['.code,
+            ),
+        )
+    }
+
+    @Test
+    fun testShrinkingTerminalWhileInAlternateScreenPreservesRecentPrimaryLines() {
+        val engine = TerminalBufferEngine(cols = 30, rows = 20, maxScrollbackLines = 100)
+        for (i in 0..18) {
+            if (i > 0) engine.feed("\r\n")
+            engine.feed("line-$i")
+        }
+        assertEquals(18, engine.cursorRow)
+
+        // Enter alternate screen (?1049h) which saves primary cursor (row 18) and moves alt cursor to (0, 0).
+        engine.feed("\u001B[?1049hvim top")
+        assertTrue(engine.isAlternateScreenActive)
+        assertEquals(0, engine.cursorRow)
+
+        // Shrink twice while still inside alternate screen (20 -> 10 -> 6).
+        engine.resize(cols = 30, rows = 10)
+        engine.resize(cols = 30, rows = 6)
+
+        // Exit alternate screen (?1049l) and verify recent primary lines & cursor survived intact.
+        engine.feed("\u001B[?1049l")
+        assertFalse(engine.isAlternateScreenActive)
+        assertEquals(5, engine.cursorRow)
+        val visible = engine.visiblePlainText
+        assertTrue("Expected most recent prompt line-18, got:\n$visible", visible.contains("line-18"))
+        assertTrue(visible.contains("line-13"))
+        assertEquals("line-18", engine.primaryGrid[engine.cursorRow].plainText)
+        // Older top lines (line-0..line-12) were preserved in scrollback, not dropped.
+        assertEquals(13, engine.scrollback.count)
+        assertEquals("line-0", engine.scrollback.lineAt(0)?.plainText)
+        assertEquals("line-12", engine.scrollback.lineAt(12)?.plainText)
+    }
 }

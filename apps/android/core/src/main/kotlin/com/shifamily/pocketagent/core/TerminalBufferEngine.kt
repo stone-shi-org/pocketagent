@@ -620,15 +620,48 @@ object TerminalKeyEncoder {
     }
 
     /**
-     * Formats pasted text for a PTY, normalizing newlines to `\r` and applying
-     * bracketed paste (`\x1b[200~ ... \x1b[201~`) with embedded end-marker stripping
-     * whenever `?2004h` is active.
+     * Formats pasted text for a PTY, normalizing newlines to `\r`. When bracketed paste
+     * (`?2004h`) is active, strips every ESC (`0x1B`), all other C0 control characters
+     * except `\t`, `\n`, and `\r`, `DEL` (`0x7F`), and C1 control characters (`0x80..0x9F`,
+     * including 8-bit CSI `0x9B`) so no nested or split end marker (e.g. `ESC[20` +
+     * `ESC[201~` + `1~`) or other escape sequence can survive inside the bracketed body.
      */
     fun formatPasteText(raw: String, bracketedPasteEnabled: Boolean): String {
         val normalized = raw.replace("\r\n", "\r").replace('\n', '\r')
         if (!bracketedPasteEnabled) return normalized
-        val safeBody = normalized.replace(BRACKETED_PASTE_END, "")
+        val safeBody = StringBuilder(normalized.length)
+        var i = 0
+        while (i < normalized.length) {
+            val cp = normalized.codePointAt(i)
+            i += Character.charCount(cp)
+            val isAllowedWhitespaceControl = cp == '\t'.code || cp == '\r'.code || cp == '\n'.code
+            val isBlockedControl = (cp < 0x20 && !isAllowedWhitespaceControl) ||
+                cp == 0x7F ||
+                cp in 0x80..0x9F
+            if (!isBlockedControl) {
+                safeBody.appendCodePoint(cp)
+            }
+        }
         return "$BRACKETED_PASTE_START$safeBody$BRACKETED_PASTE_END"
+    }
+
+    /**
+     * Returns `true` when a hardware key event's Right Alt (`AltGr`) produced a printable
+     * composed character distinct from the un-Alted base character (e.g. `AltGr+Q` → `@` on
+     * German layouts or `AltGr+E` → `€`), so the terminal emits that character verbatim
+     * instead of prefixing it as a Meta (`ESC`) sequence.
+     */
+    fun isAltGrComposedCharacter(
+        isAltRightPressed: Boolean,
+        isAltLeftPressed: Boolean,
+        isAltLatched: Boolean,
+        isCtrlLatched: Boolean,
+        composedUnicode: Int,
+        baseUnicode: Int,
+    ): Boolean {
+        if (!isAltRightPressed || isAltLeftPressed || isAltLatched || isCtrlLatched) return false
+        if (composedUnicode < 0x20 || composedUnicode == 0x7F || composedUnicode in 0x80..0x9F) return false
+        return composedUnicode != baseUnicode
     }
 
     /**
@@ -653,17 +686,114 @@ object TerminalKeyEncoder {
                 }
                 continue
             }
-            if (cp < 0x20 || cp == 0x7F) continue
+            if (cp < 0x20 || cp == 0x7F || cp in 0x80..0x9F) continue
             sb.appendCodePoint(cp)
             lastWasSpace = (cp == ' '.code)
         }
         val cleaned = sb.toString().trim()
         if (cleaned.isEmpty()) return null
         if (bracketedPasteEnabled) {
-            val safe = cleaned.replace(BRACKETED_PASTE_END, "")
-            return "$BRACKETED_PASTE_START$safe$BRACKETED_PASTE_END"
+            return "$BRACKETED_PASTE_START$cleaned$BRACKETED_PASTE_END"
         }
         return cleaned
+    }
+}
+
+/**
+ * Pure state machine buffering Android IME composing text (swipe, voice, CJK, dead-key
+ * candidates) strictly in memory until committed or finished, preventing duplicate PTY
+ * writes on every [setComposingText] update.
+ */
+class TerminalImeComposer {
+    /** Current uncommitted composing preview text (empty when not composing). */
+    var composingText: String = ""
+        private set
+
+    val isComposing: Boolean
+        get() = composingText.isNotEmpty()
+
+    /** Replaces the local composing text without emitting anything to the PTY. `null`/empty cancels. */
+    fun setComposingText(text: CharSequence?) {
+        composingText = text?.toString().orEmpty()
+    }
+
+    /**
+     * Replaces the current composing text with [text] and ends composition.
+     * Returns the non-empty text to transmit to the PTY, or `null` if cancelled/empty.
+     */
+    fun commitText(text: CharSequence?): String? {
+        composingText = ""
+        return text?.toString()?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Commits any pending composing text once and clears the local composing buffer.
+     * Returns `null` when no composing text is active.
+     */
+    fun finishComposingText(): String? {
+        val pending = composingText
+        composingText = ""
+        return pending.takeIf { it.isNotEmpty() }
+    }
+
+    /** Discards any uncommitted composing text without emitting anything to the PTY. */
+    fun cancel() {
+        composingText = ""
+    }
+
+    /**
+     * Handles a backspace / `deleteSurroundingText` request. When composing, trims up to
+     * [beforeLength] trailing UTF-16 code units (never splitting a surrogate pair) from the
+     * local composing buffer first, and returns the remaining number of `DEL` (`0x7F`) bytes
+     * (clamped to [maxPtyBackspaces]) to forward to the PTY.
+     */
+    fun deleteSurroundingText(
+        beforeLength: Int,
+        afterLength: Int = 0,
+        maxPtyBackspaces: Int = 64,
+    ): Int {
+        if (beforeLength <= 0) return 0
+        var remaining = beforeLength
+        if (composingText.isNotEmpty()) {
+            var end = composingText.length
+            while (remaining > 0 && end > 0) {
+                val step = if (end >= 2 &&
+                    Character.isLowSurrogate(composingText[end - 1]) &&
+                    Character.isHighSurrogate(composingText[end - 2])
+                ) {
+                    2
+                } else {
+                    1
+                }
+                end -= step
+                remaining = maxOf(0, remaining - step)
+            }
+            composingText = if (end == 0) "" else composingText.substring(0, end)
+        }
+        return remaining.coerceAtMost(maxOf(0, maxPtyBackspaces))
+    }
+
+    /**
+     * Handles `deleteSurroundingTextInCodePoints`, trimming up to [beforeLength] trailing
+     * Unicode code points from the local composing buffer before returning remaining PTY `DEL` count.
+     */
+    fun deleteSurroundingTextInCodePoints(
+        beforeLength: Int,
+        afterLength: Int = 0,
+        maxPtyBackspaces: Int = 64,
+    ): Int {
+        if (beforeLength <= 0) return 0
+        var remaining = beforeLength
+        if (composingText.isNotEmpty()) {
+            var end = composingText.length
+            while (remaining > 0 && end > 0) {
+                val cp = Character.codePointBefore(composingText, end)
+                end -= Character.charCount(cp)
+                remaining -= 1
+            }
+            composingText = if (end == 0) "" else composingText.substring(0, end)
+        }
+        return remaining.coerceAtMost(maxOf(0, maxPtyBackspaces))
     }
 }
 
@@ -827,6 +957,7 @@ class TerminalBufferEngine(
     private var primarySavedCursor = TerminalSavedCursor()
     private var alternateSavedCursor = TerminalSavedCursor()
     private var primaryReturnCursor = TerminalSavedCursor()
+    private var primaryCursorRowBeforeAlt: Int = 0
 
     private val tabStops = HashSet<Int>()
     private var useDecSpecialG0: Boolean = false
@@ -950,7 +1081,6 @@ class TerminalBufferEngine(
         if (clampedCols == this.cols && clampedRows == this.rows) return
 
         val oldRows = this.rows
-        val oldCursorRow = cursorRow
 
         val resizedPrimary = ArrayList<TerminalLine>(clampedRows)
         for (line in primaryGrid) {
@@ -958,7 +1088,22 @@ class TerminalBufferEngine(
         }
         if (clampedRows < oldRows) {
             val linesToTrim = oldRows - clampedRows
-            val pushFromTop = minOf(linesToTrim, maxOf(0, oldCursorRow - clampedRows + 1))
+            // While the alternate screen is active (e.g. vim/htop with cursorRow at 0),
+            // anchor primary-screen trimming against the primary screen's pre-alt cursor
+            // and lowest non-blank row so recent output and the shell prompt are preserved
+            // (and older top rows scroll into scrollback) instead of being dropped.
+            val primaryAnchorRow = if (isAlternateScreenActive) {
+                val lastNonBlank = resizedPrimary.indexOfLast { line ->
+                    line.cells.any {
+                        it.width != 0.toByte() &&
+                            (!it.isBlankSpace || it.attributes.resolvedColors().hasNonDefaultBackground)
+                    }
+                }
+                maxOf(primaryCursorRowBeforeAlt.coerceIn(0, oldRows - 1), lastNonBlank.coerceAtLeast(0))
+            } else {
+                cursorRow.coerceIn(0, oldRows - 1)
+            }
+            val pushFromTop = minOf(linesToTrim, maxOf(0, primaryAnchorRow - clampedRows + 1))
             if (pushFromTop > 0) {
                 for (i in 0 until pushFromTop) {
                     scrollback.append(resizedPrimary[i])
@@ -966,7 +1111,17 @@ class TerminalBufferEngine(
                 resizedPrimary.subList(0, pushFromTop).clear()
                 if (!isAlternateScreenActive) {
                     cursorRow = maxOf(0, cursorRow - pushFromTop)
+                } else {
+                    primaryCursorRowBeforeAlt = maxOf(0, primaryCursorRowBeforeAlt - pushFromTop)
+                    primaryReturnCursor = primaryReturnCursor.copy(
+                        row = maxOf(0, primaryReturnCursor.row - pushFromTop),
+                        col = primaryReturnCursor.col.coerceIn(0, clampedCols - 1),
+                    )
                 }
+                primarySavedCursor = primarySavedCursor.copy(
+                    row = maxOf(0, primarySavedCursor.row - pushFromTop),
+                    col = primarySavedCursor.col.coerceIn(0, clampedCols - 1),
+                )
             }
             while (resizedPrimary.size > clampedRows) {
                 resizedPrimary.removeAt(resizedPrimary.size - 1)
@@ -1047,6 +1202,7 @@ class TerminalBufferEngine(
         primarySavedCursor = TerminalSavedCursor()
         alternateSavedCursor = TerminalSavedCursor()
         primaryReturnCursor = TerminalSavedCursor()
+        primaryCursorRowBeforeAlt = 0
         parserState = ParserState.GROUND
         clearCsiBuffer(trim = true)
         clearOscBuffer(trim = true)
@@ -1083,6 +1239,7 @@ class TerminalBufferEngine(
         primarySavedCursor = TerminalSavedCursor()
         alternateSavedCursor = TerminalSavedCursor()
         primaryReturnCursor = TerminalSavedCursor()
+        primaryCursorRowBeforeAlt = 0
         parserState = ParserState.GROUND
         clearCsiBuffer(trim = true)
         clearOscBuffer(trim = true)
@@ -1258,7 +1415,7 @@ class TerminalBufferEngine(
                     val raw = oscBuffer.toString()
                     clearOscBuffer(trim = false)
                     parserState = ParserState.GROUND
-                    executeOsc(raw, events)
+                    executeOsc(raw, isReplay = isReplay, events = events)
                 }
 
                 0x1B -> parserState = ParserState.OSC_ESCAPE
@@ -1275,7 +1432,7 @@ class TerminalBufferEngine(
                     val raw = oscBuffer.toString()
                     clearOscBuffer(trim = false)
                     parserState = ParserState.GROUND
-                    executeOsc(raw, events)
+                    executeOsc(raw, isReplay = isReplay, events = events)
                 } else {
                     clearOscBuffer(trim = false)
                     parserState = ParserState.ESCAPE
@@ -1633,6 +1790,9 @@ class TerminalBufferEngine(
     }
 
     private fun enterAlternateScreen(saveCursorFirst: Boolean, clearAlternate: Boolean) {
+        if (!isAlternateScreenActive) {
+            primaryCursorRowBeforeAlt = cursorRow
+        }
         if (saveCursorFirst) {
             primaryReturnCursor = currentCursorSnapshot()
         }
@@ -1992,7 +2152,7 @@ class TerminalBufferEngine(
 
     // ---- OSC Execution (Window Title & OSC 52 Clipboard) ----
 
-    private fun executeOsc(raw: String, events: TerminalFeedEvents) {
+    private fun executeOsc(raw: String, isReplay: Boolean, events: TerminalFeedEvents) {
         val semi = raw.indexOf(';')
         if (semi < 0) return
         val codeStr = raw.substring(0, semi)
@@ -2007,7 +2167,7 @@ class TerminalBufferEngine(
                 }
             }
 
-            "52" -> {
+            "52" -> if (!isReplay) {
                 val decoded = TerminalOsc52Parser.decodePayload(payload)
                 if (decoded != null) {
                     events.osc52ClipboardWrites.add(decoded)
