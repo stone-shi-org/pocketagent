@@ -2538,6 +2538,58 @@ class NativeNotesBrowserStore(
         _state.value = cur.copy(quickAppendDraft = draft)
     }
 
+    /**
+     * Synchronizes an in-memory quick-editor save (`PA-414`, mirroring iOS PA-402) back into
+     * the currently open [NativeNotesUiState.activeDocument] strictly when
+     * `(vaultId, hostId, path)` all match, and updates the opt-in offline cache if enabled.
+     */
+    fun applyQuickEditorSave(
+        vaultId: String,
+        hostId: String?,
+        path: String,
+        content: String,
+        version: String,
+        size: Int,
+        mtimeMs: Double,
+        profile: ServerProfile,
+    ) {
+        val updatedDoc = synchronized(lock) {
+            val cur = _state.value
+            val current = cur.activeDocument ?: return
+            if (cur.isLocked ||
+                current.vaultId != vaultId ||
+                current.hostId != hostId ||
+                current.path != path
+            ) {
+                return
+            }
+            val parsedFm = NativeNoteMarkdownParser.parseFrontmatter(content).first
+            val next = current.copy(
+                content = content,
+                version = version,
+                size = maxOf(0, size),
+                mtimeMs = mtimeMs,
+                frontmatter = parsedFm,
+                title = parsedFm.title?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: NativeNotesPathPolicy.displayTitle(path),
+                mastery = parsedFm.mastery ?: current.mastery,
+                lastReviewed = parsedFm.lastReviewed ?: current.lastReviewed,
+                nextReview = parsedFm.nextReview ?: current.nextReview,
+                track = parsedFm.track ?: current.track,
+                trackTitle = parsedFm.trackTitle ?: current.trackTitle,
+                isOfflineFallback = false,
+            )
+            _state.value = cur.copy(
+                activeDocument = next,
+                conflictBannerMessage = null,
+                errorMessage = null,
+                statusBannerMessage = "Saved ${next.name}.",
+            )
+            next
+        }
+        persistToOptInCacheIfEnabled(updatedDoc, profile)
+    }
+
     suspend fun openVault(
         profile: ServerProfile?,
         vaultId: String,

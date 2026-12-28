@@ -409,6 +409,7 @@ data class NativeChatUiState(
                 is FastPathTargetSelection.CodingSession -> sessionIsLive && isConnectedStream
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.DocWorkspace,
                 is FastPathTargetSelection.TerminalSession,
                 -> false
             }
@@ -576,6 +577,40 @@ class NativeChatStore(
         val next = if (cur.draftText.trim().isEmpty()) trimmed else "${cur.draftText}\n$trimmed"
         _state.value = cur.copy(draftText = next)
         persistActiveDraftInMemoryLocked()
+    }
+
+    /**
+     * Pre-fills the strictly memory-only draft for `(profileId, targetId)` without EVER
+     * auto-sending (used by PA-414 1-tap "Ask Vault AI" on personal note annotations).
+     * Updates the live composer immediately if that exact target is already active;
+     * otherwise stores it in `promptQueueStore` (wiped on App Lock, logout, switch, or delete)
+     * so opening that target hydrates it into the composer.
+     */
+    fun prefillDraftInMemory(
+        text: String,
+        profileId: String,
+        targetId: String,
+    ): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)) {
+            return@synchronized false
+        }
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || profileId.isBlank() || targetId.isBlank()) {
+            return@synchronized false
+        }
+        val key = NativePromptSessionKey(profileId = profileId, targetId = targetId)
+        val existing = if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            cur.draftText
+        } else {
+            promptQueueStore.draft(key)
+        }
+        val combined = if (existing.trim().isEmpty()) trimmed else "$existing\n$trimmed"
+        promptQueueStore.saveDraft(combined, key)
+        if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            _state.value = cur.copy(draftText = combined)
+        }
+        true
     }
 
     /**
@@ -855,6 +890,7 @@ class NativeChatStore(
                 is FastPathTargetSelection.CodingSession -> target.isLive
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.DocWorkspace,
                 is FastPathTargetSelection.TerminalSession,
                 -> false
             }
@@ -1011,6 +1047,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> restoreUnconsumedLaunchPromptToDraftIfMatching(
                 profile = resolvedProfile,
@@ -1474,6 +1511,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> synchronized(lock) {
                 val cur = _state.value
@@ -1632,6 +1670,7 @@ class NativeChatStore(
 
                     is FastPathTargetSelection.Conversation,
                     is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.DocWorkspace,
                     is FastPathTargetSelection.TerminalSession,
                     -> Unit
                 }
@@ -1720,6 +1759,7 @@ class NativeChatStore(
 
                     is FastPathTargetSelection.Conversation,
                     is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.DocWorkspace,
                     is FastPathTargetSelection.TerminalSession,
                     -> Unit
                 }
@@ -1804,6 +1844,7 @@ class NativeChatStore(
 
                     is FastPathTargetSelection.Conversation,
                     is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.DocWorkspace,
                     is FastPathTargetSelection.TerminalSession,
                     -> Unit
                 }
@@ -2144,6 +2185,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> {
                 synchronized(lock) {
@@ -2953,6 +2995,7 @@ class NativeChatStore(
             if (cur.target is FastPathTargetSelection.CodingSession && !cur.sessionIsLive) return
             if (cur.target is FastPathTargetSelection.Conversation ||
                 cur.target is FastPathTargetSelection.NotesVault ||
+                cur.target is FastPathTargetSelection.DocWorkspace ||
                 cur.target is FastPathTargetSelection.TerminalSession
             ) return
             reconnectJob?.cancel()

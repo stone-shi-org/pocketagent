@@ -1249,6 +1249,7 @@ class NativeChatClient(
             )
 
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> null
         } ?: throw NativeChatError.NotConfigured
@@ -1518,6 +1519,7 @@ class NativeChatClient(
             is FastPathTargetSelection.CodingSession -> "session" to target.sessionId
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> return
         }

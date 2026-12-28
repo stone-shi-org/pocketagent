@@ -127,16 +127,24 @@ import com.shifamily.pocketagent.core.FleetAdminOpenRequest
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatClient
+import com.shifamily.pocketagent.core.NativeAnnotationsClient
+import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalClient
 import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
+import com.shifamily.pocketagent.core.NativeDocWorkspacesClient
+import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeFleetAdminClient
 import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeFleetAdminTab
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeImportTriageClient
+import com.shifamily.pocketagent.core.NativeImportTriageStore
 import com.shifamily.pocketagent.core.NativeMissionControlClient
 import com.shifamily.pocketagent.core.NativeMissionControlStore
+import com.shifamily.pocketagent.core.NativeNoteEditorClient
+import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
@@ -450,6 +458,50 @@ fun RootShellScreen(
             ),
             offlineCache = offlineNotesCoordinator.cache,
             studyQueue = offlineNotesCoordinator.studyQueue,
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeNoteEditorStore: NativeNoteEditorStore = remember(sessionCookieMirror) {
+        NativeNoteEditorStore(
+            service = NativeNoteEditorClient(
+                transport = OkHttpSameOriginTransport(maxResponseBytes = 5 * 1024 * 1024),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeAnnotationsStore: NativeAnnotationsStore = remember(sessionCookieMirror) {
+        NativeAnnotationsStore(
+            service = NativeAnnotationsClient(
+                transport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeImportTriageStore: NativeImportTriageStore = remember(sessionCookieMirror) {
+        NativeImportTriageStore(
+            service = NativeImportTriageClient(
+                transport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeDocWorkspacesStore: NativeDocWorkspacesStore = remember(sessionCookieMirror) {
+        NativeDocWorkspacesStore(
+            service = NativeDocWorkspacesClient(
+                transport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
             initialLocked = appLockManager.isLocked,
         )
     },
@@ -1706,6 +1758,10 @@ fun RootShellScreen(
                                 nativeTerminalStore = nativeTerminalStore,
                                 nativeNotesStore = nativeNotesStore,
                                 nativeStudyDeckStore = nativeStudyDeckStore,
+                                nativeNoteEditorStore = nativeNoteEditorStore,
+                                nativeAnnotationsStore = nativeAnnotationsStore,
+                                nativeImportTriageStore = nativeImportTriageStore,
+                                nativeDocWorkspacesStore = nativeDocWorkspacesStore,
                                 nativeFileBrowserStore = nativeFileBrowserStore,
                                 nativeCiLogStore = nativeCiLogStore,
                                 nativeOpsConsoleStore = nativeOpsConsoleStore,
@@ -1746,6 +1802,13 @@ fun RootShellScreen(
                             nativeOpsConsoleStore.setAuthenticated(true)
                             syncMissionControlStoresAuth(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, true)
                             syncFleetAdminStoresAuth(nativeDeviceApprovalStore, nativeFleetAdminStore, true)
+                            syncNotesDocsStoresAuth(
+                                nativeNoteEditorStore,
+                                nativeAnnotationsStore,
+                                nativeImportTriageStore,
+                                nativeDocWorkspacesStore,
+                                true,
+                            )
                             fastPathRouter.handleAuthenticatedChanged(true)
                         }
                     }
@@ -2398,6 +2461,12 @@ fun RootShellScreen(
             nativeOpsConsoleStore.handleServerSwitched()
             syncMissionControlStoresSwitched(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore)
             syncFleetAdminStoresSwitched(nativeDeviceApprovalStore, nativeFleetAdminStore)
+            syncNotesDocsStoresSwitched(
+                nativeNoteEditorStore,
+                nativeAnnotationsStore,
+                nativeImportTriageStore,
+                nativeDocWorkspacesStore,
+            )
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -2535,6 +2604,13 @@ fun RootShellScreen(
             nativeOpsConsoleStore.setLocked(true)
             syncMissionControlStoresLocked(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, true)
             syncFleetAdminStoresLocked(nativeDeviceApprovalStore, nativeFleetAdminStore, true)
+            syncNotesDocsStoresLocked(
+                nativeNoteEditorStore,
+                nativeAnnotationsStore,
+                nativeImportTriageStore,
+                nativeDocWorkspacesStore,
+                true,
+            )
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -2721,6 +2797,10 @@ fun RootShellScreen(
         nativeTerminalStore,
         nativeNotesStore,
         nativeStudyDeckStore,
+        nativeNoteEditorStore,
+        nativeAnnotationsStore,
+        nativeImportTriageStore,
+        nativeDocWorkspacesStore,
         nativeFileBrowserStore,
         nativeCiLogStore,
         nativeOpsConsoleStore,
@@ -2764,6 +2844,10 @@ fun RootShellScreen(
             nativeTerminalStore = nativeTerminalStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
+            nativeNoteEditorStore = nativeNoteEditorStore,
+            nativeAnnotationsStore = nativeAnnotationsStore,
+            nativeImportTriageStore = nativeImportTriageStore,
+            nativeDocWorkspacesStore = nativeDocWorkspacesStore,
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,

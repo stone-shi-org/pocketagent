@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FrontHand
+import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NorthEast
@@ -148,6 +149,7 @@ fun AttentionInboxScreen(
     onOpenCiLogViewer: ((CiLogViewerRequest) -> Unit)? = null,
     onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Unit)? = null,
     onOpenDeviceApproval: (() -> Unit)? = null,
+    onOpenImportTriage: (() -> Unit)? = null,
     onStartFlashcardStudy: ((vaultId: String, vaultName: String, hostId: String?, focusPath: String?) -> Unit)? = null,
     onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
     onHaptic: (NativeHapticStyle) -> Unit = {},
@@ -439,6 +441,27 @@ fun AttentionInboxScreen(
                             color = PocketColors.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (onOpenImportTriage != null) {
+                    IconButton(
+                        onClick = {
+                            if (com.shifamily.pocketagent.core.AppLockPolicy.allowsImportTriagePresentation(isLocked = isLocked) && profile != null) {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onOpenImportTriage()
+                            }
+                        },
+                        enabled = com.shifamily.pocketagent.core.AppLockPolicy.allowsImportTriagePresentation(isLocked = isLocked) && profile != null,
+                        modifier = Modifier
+                            .testTag("inbox.importTriageButton")
+                            .semantics { contentDescription = "Open Import Triage Queue" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Inbox,
+                            contentDescription = "Import Triage",
+                            tint = PocketColors.Text,
                         )
                     }
                 }

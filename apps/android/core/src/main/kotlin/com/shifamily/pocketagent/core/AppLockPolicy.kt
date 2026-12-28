@@ -1033,4 +1033,56 @@ object AppLockPolicy {
      */
     fun allowsProvidersHealthPresentation(isLocked: Boolean): Boolean =
         allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Markdown Quick-Editor (`PA-414`, mirroring iOS PA-402) must stay hidden and
+     * strictly clear unsaved drafts & conflict buffers from memory while App Lock is active.
+     */
+    fun allowsNoteEditorPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Markdown Quick-Editor saves (`PUT .../note`) are strictly refused while
+     * App Lock is active (`PA-414`).
+     */
+    fun allowsNoteEditorMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Personal Note Annotations (`PA-414`, mirroring iOS PA-402) must stay hidden and
+     * strictly wiped from memory while App Lock is active.
+     */
+    fun allowsAnnotationsPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Personal Note Annotation mutations (`POST`/`PATCH`/`DELETE .../annotations`) are
+     * strictly refused while App Lock is active (`PA-414`).
+     */
+    fun allowsAnnotationsMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Knowledge Studio Import Triage Queue (`PA-414`, mirroring iOS PA-402) must stay
+     * hidden and wiped from memory while App Lock is active.
+     */
+    fun allowsImportTriagePresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Import Triage sync, batch updates, AI classify, and materialization calls are
+     * strictly refused while App Lock is active (`PA-414`).
+     */
+    fun allowsImportTriageMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Document Workspaces Browser & Artifact Viewer preview (`PA-414`, mirroring
+     * iOS PA-402) must stay hidden, dismiss any active preview temp dir, and wipe memory on lock.
+     */
+    fun allowsDocWorkspacesPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Document Workspaces listing, search, preview, and download requests are strictly
+     * refused while App Lock is active (`PA-414`).
+     */
+    fun allowsDocWorkspacesNetworkActivity(isLocked: Boolean): Boolean = !isLocked
 }

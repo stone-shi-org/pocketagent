@@ -200,6 +200,21 @@ sealed class FastPathTargetSelection {
         override val diffViewerRequest: DiffViewerOpenRequest? = null
     }
 
+    data class DocWorkspace(
+        val workspaceId: String,
+        override val hostId: String?,
+        val name: String,
+    ) : FastPathTargetSelection() {
+        override val id: String = "docws:${hostId ?: "local"}:$workspaceId"
+        override val displayTitle: String
+            get() = name.trim().ifEmpty { "Document Workspace" }
+        override val subtitle: String
+            get() = hostId?.let { "$it · Document Workspace" } ?: "Document Workspace"
+        override val fullWebHashRoute: String
+            get() = FastPathRouteBuilder.homeHash(hostId = hostId)
+        override val diffViewerRequest: DiffViewerOpenRequest? = null
+    }
+
     val isCodingSession: Boolean
         get() = this is CodingSession
 
@@ -208,6 +223,9 @@ sealed class FastPathTargetSelection {
 
     val isNotesVault: Boolean
         get() = this is NotesVault
+
+    val isDocWorkspace: Boolean
+        get() = this is DocWorkspace
 
     val isTerminalSession: Boolean
         get() = this is TerminalSession

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BorderColor
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckBox
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -65,6 +67,8 @@ import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -113,15 +117,22 @@ import androidx.compose.ui.unit.sp
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
+import com.shifamily.pocketagent.core.NativeAnnotationDraft
+import com.shifamily.pocketagent.core.NativeAnnotationsAskAIFormatter
+import com.shifamily.pocketagent.core.NativeAnnotationsUiState
 import com.shifamily.pocketagent.core.NativeCodeHighlighter
 import com.shifamily.pocketagent.core.NativeCodeTokenKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeMarkdownInlineSegment
 import com.shifamily.pocketagent.core.NativeMarkdownTableAlignment
+import com.shifamily.pocketagent.core.NativeNoteAnnotation
 import com.shifamily.pocketagent.core.NativeNoteDocument
+import com.shifamily.pocketagent.core.NativeNoteEditorUiState
 import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
 import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
+import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeNotesUiState
+import com.shifamily.pocketagent.core.NativeVaultTreeEntry
 import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
@@ -158,12 +169,66 @@ fun NativeNoteReaderScreen(
     onQuickAppendDraftChange: (String) -> Unit,
     onSubmitQuickAppend: () -> Unit,
     onDismissBanners: () -> Unit,
+    editorState: NativeNoteEditorUiState? = null,
+    annotationsState: NativeAnnotationsUiState? = null,
+    vaultEntries: List<NativeVaultTreeEntry> = emptyList(),
+    aliasesByPath: Map<String, List<String>> = emptyMap(),
+    onStartQuickEdit: (() -> Unit)? = null,
+    onEditorDraftChange: ((String) -> Unit)? = null,
+    onEditorSave: (() -> Unit)? = null,
+    onEditorReloadConflict: (() -> Unit)? = null,
+    onEditorKeepMineConflict: (() -> Unit)? = null,
+    onEditorExit: (() -> Unit)? = null,
+    onEditorDismissMessages: (() -> Unit)? = null,
+    onResumeUnsavedDraft: (() -> Unit)? = null,
+    onDiscardUnsavedDraft: (() -> Unit)? = null,
+    onCreateAnnotation: ((NativeAnnotationDraft) -> Unit)? = null,
+    onUpdateAnnotation: ((String, NativeAnnotationDraft) -> Unit)? = null,
+    onDeleteAnnotation: ((String) -> Unit)? = null,
+    onRefreshAnnotations: (() -> Unit)? = null,
+    onAskVaultAI: ((promptText: String) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (isLocked) return
 
+    if (editorState != null &&
+        editorState.matches(document) &&
+        onEditorDraftChange != null &&
+        onEditorSave != null &&
+        onEditorExit != null
+    ) {
+        NativeNoteEditorScreen(
+            document = document,
+            editorState = editorState,
+            vaultEntries = vaultEntries,
+            aliasesByPath = aliasesByPath,
+            isLocked = isLocked,
+            audioFocusManager = audioFocusManager,
+            onDraftChange = onEditorDraftChange,
+            onSave = onEditorSave,
+            onReloadConflict = onEditorReloadConflict ?: {},
+            onKeepMineConflict = onEditorKeepMineConflict ?: {},
+            onExitWithoutSaving = onEditorExit,
+            onOpenFullEditor = onOpenFullEditor,
+            onDismissMessages = onEditorDismissMessages ?: {},
+            onHaptic = onHaptic,
+            modifier = modifier,
+        )
+        return
+    }
+
     val context = LocalContext.current
+    var showAnnotationsSheet by remember(document.id) { mutableStateOf(false) }
+    val activeAnnotations = remember(annotationsState, document.id) {
+        if (annotationsState != null &&
+            annotationsState.matches(document.vaultId, document.hostId, document.path)
+        ) {
+            annotationsState.annotations
+        } else {
+            emptyList()
+        }
+    }
     val parsed = remember(document.id, document.content) {
         NativeNoteMarkdownParser.parse(document.content)
     }
@@ -269,6 +334,71 @@ fun NativeNoteReaderScreen(
                 }
             }
 
+            if (annotationsState != null && !document.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(document.path)) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        showAnnotationsSheet = true
+                    },
+                    modifier = Modifier.testTag("notesReader.annotationsButton"),
+                ) {
+                    if (activeAnnotations.isNotEmpty()) {
+                        BadgedBox(
+                            badge = {
+                                Badge(containerColor = PocketColors.Accent, contentColor = Color.White) {
+                                    Text(activeAnnotations.size.coerceAtMost(99).toString())
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BorderColor,
+                                contentDescription = "Personal Annotations",
+                                tint = PocketColors.Accent,
+                            )
+                        }
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.BorderColor,
+                            contentDescription = "Personal Annotations",
+                            tint = PocketColors.TextDim,
+                        )
+                    }
+                }
+            }
+
+            if (onStartQuickEdit != null &&
+                !document.isOfflineFallback &&
+                !NativeNotesPathPolicy.prefersFullWebEditor(document.path)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onStartQuickEdit()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .testTag("notesReader.quickEditButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Quick Edit",
+                        tint = PocketColors.Accent,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        text = "Edit",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Accent,
+                        maxLines = 1,
+                    )
+                }
+            }
+
             Button(
                 onClick = {
                     onHaptic(NativeHapticStyle.LIGHT)
@@ -279,19 +409,19 @@ fun NativeNoteReaderScreen(
                     containerColor = PocketColors.Accent,
                     contentColor = Color.White,
                 ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier
                     .height(34.dp)
                     .testTag("notesReader.openFullEditorButton"),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.EditNote,
-                    contentDescription = null,
+                    contentDescription = "Full Editor / Ink",
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "Full Editor / Ink",
+                    text = "Ink",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -299,6 +429,32 @@ fun NativeNoteReaderScreen(
             }
         }
         HorizontalDivider(color = PocketColors.Border)
+
+        if (editorState != null &&
+            editorState.hasUnsavedDraftOutside(document) &&
+            onResumeUnsavedDraft != null &&
+            onDiscardUnsavedDraft != null
+        ) {
+            NativeUnsavedDraftBanner(
+                editorState = editorState,
+                onResume = onResumeUnsavedDraft,
+                onDiscardConfirmed = onDiscardUnsavedDraft,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
+
+        if (annotationsState != null &&
+            annotationsState.matches(document.vaultId, document.hostId, document.path) &&
+            annotationsState.isSidecarReadOnly
+        ) {
+            NotesStatusBanner(
+                icon = Icons.Rounded.WarningAmber,
+                tint = PocketColors.Warn,
+                background = PocketColors.Warn.copy(alpha = 0.10f),
+                text = annotationsState.sidecarError ?: "Annotations sidecar is read-only (invalid format).",
+                tag = "notesReader.annotationsReadOnlyBanner",
+            )
+        }
 
         // ---- Status / Conflict / Offline Banners ----
         val conflictBanner = uiState.conflictBannerMessage
@@ -485,6 +641,7 @@ fun NativeNoteReaderScreen(
                     NativeMarkdownBlockView(
                         block = block,
                         inFlightCheckboxLines = uiState.inFlightCheckboxLines,
+                        annotations = activeAnnotations,
                         onToggleCheckbox = { line ->
                             onHaptic(NativeHapticStyle.SELECTION)
                             onToggleCheckbox(line)
@@ -496,6 +653,55 @@ fun NativeNoteReaderScreen(
                         onCopyCode = { code ->
                             copyTextToClipboard(context, code)
                             onHaptic(NativeHapticStyle.SUCCESS)
+                        },
+                    )
+                }
+            }
+
+            if (activeAnnotations.isNotEmpty() && annotationsState != null) {
+                item(key = "annotations-header:${document.id}") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HorizontalDivider(color = PocketColors.Border, modifier = Modifier.padding(top = 8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.BorderColor, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "Highlights & Remarks (${activeAnnotations.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Text,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { showAnnotationsSheet = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text("Manage", style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                            }
+                        }
+                    }
+                }
+                itemsIndexed(
+                    items = activeAnnotations,
+                    key = { _, ann -> "ann:${document.id}:${ann.id}" },
+                ) { _, ann ->
+                    AnnotationItemCard(
+                        annotation = ann,
+                        canMutate = annotationsState.canMutateAnnotations,
+                        onEdit = { showAnnotationsSheet = true },
+                        onDelete = { onDeleteAnnotation?.invoke(ann.id) },
+                        onAskVaultAI = onAskVaultAI?.let { cb ->
+                            {
+                                cb(
+                                    NativeAnnotationsAskAIFormatter.formatQuotedPrompt(
+                                        noteTitle = document.title,
+                                        notePath = document.path,
+                                        annotation = ann,
+                                    ),
+                                )
+                            }
                         },
                     )
                 }
@@ -517,6 +723,19 @@ fun NativeNoteReaderScreen(
             onDraftChange = onQuickAppendDraftChange,
             onSubmit = onSubmitQuickAppend,
             onHaptic = onHaptic,
+        )
+    }
+
+    if (showAnnotationsSheet && annotationsState != null) {
+        NativeAnnotationsBottomSheet(
+            document = document,
+            annotationsState = annotationsState,
+            onCreate = { draft -> onCreateAnnotation?.invoke(draft) },
+            onUpdate = { id, draft -> onUpdateAnnotation?.invoke(id, draft) },
+            onDelete = { id -> onDeleteAnnotation?.invoke(id) },
+            onAskVaultAI = onAskVaultAI,
+            onRefresh = { onRefreshAnnotations?.invoke() },
+            onDismiss = { showAnnotationsSheet = false },
         )
     }
 }
@@ -559,6 +778,7 @@ internal fun NativeMarkdownBlockView(
     onWikilinkTap: (String) -> Unit,
     onCopyCode: (String) -> Unit,
     interactiveCheckboxes: Boolean = true,
+    annotations: List<NativeNoteAnnotation> = emptyList(),
 ) {
     when (block) {
         is NativeNoteMarkdownBlock.Heading -> {
@@ -584,6 +804,7 @@ internal fun NativeMarkdownBlockView(
                     segments = block.segments,
                     style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
                     color = PocketColors.Text,
+                    annotations = annotations,
                     onWikilinkTap = onWikilinkTap,
                 )
             }
@@ -634,6 +855,7 @@ internal fun NativeMarkdownBlockView(
                             lineHeight = 21.sp,
                         ),
                         color = PocketColors.TextDim,
+                        annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
                         modifier = Modifier.padding(vertical = 2.dp),
                     )
@@ -681,6 +903,7 @@ internal fun NativeMarkdownBlockView(
                         textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
                     ),
                     color = if (block.checked) PocketColors.TextDim else PocketColors.Text,
+                    annotations = annotations,
                     onWikilinkTap = onWikilinkTap,
                     modifier = Modifier.weight(1f),
                 )
@@ -707,6 +930,7 @@ internal fun NativeMarkdownBlockView(
                         segments = block.segments,
                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
                         color = PocketColors.Text,
+                        annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
                         modifier = Modifier.weight(1f),
                     )
@@ -733,6 +957,7 @@ internal fun NativeMarkdownBlockView(
                         segments = block.segments,
                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
                         color = PocketColors.Text,
+                        annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
                         modifier = Modifier.weight(1f),
                     )
@@ -1009,8 +1234,9 @@ internal fun RichInlineSegmentsText(
     color: Color,
     onWikilinkTap: (String) -> Unit,
     modifier: Modifier = Modifier,
+    annotations: List<NativeNoteAnnotation> = emptyList(),
 ) {
-    val annotated = remember(segments, color) {
+    val annotated = remember(segments, color, annotations) {
         buildAnnotatedString {
             for (seg in segments) {
                 when (seg) {
@@ -1044,6 +1270,25 @@ internal fun RichInlineSegmentsText(
                         ) {
                             append(" #${seg.value} ")
                         }
+                    }
+                }
+            }
+            if (annotations.isNotEmpty()) {
+                val plain = toAnnotatedString().text
+                for (ann in annotations) {
+                    val needle = ann.quote.exact.trim()
+                    if (needle.length < 2) continue
+                    var searchFrom = 0
+                    while (searchFrom < plain.length) {
+                        val idx = plain.indexOf(needle, startIndex = searchFrom)
+                        if (idx < 0) break
+                        addStyle(
+                            style = SpanStyle(background = annotationHighlightBackground(ann.color)),
+                            start = idx,
+                            end = idx + needle.length,
+                        )
+                        if (!ann.matchAll) break
+                        searchFrom = idx + needle.length
                     }
                 }
             }

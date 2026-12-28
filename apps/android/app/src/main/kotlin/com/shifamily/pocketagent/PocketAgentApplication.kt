@@ -21,20 +21,28 @@ import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
 import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
+import com.shifamily.pocketagent.core.NativeAnnotationsClient
+import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalClient
 import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
+import com.shifamily.pocketagent.core.NativeDocWorkspacesClient
+import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeFileBrowserClient
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
 import com.shifamily.pocketagent.core.NativeFleetAdminClient
 import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeImportTriageClient
+import com.shifamily.pocketagent.core.NativeImportTriageStore
 import com.shifamily.pocketagent.core.NativeMissionControlClient
 import com.shifamily.pocketagent.core.NativeMissionControlStore
+import com.shifamily.pocketagent.core.NativeNoteEditorClient
+import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeOpsClient
@@ -205,6 +213,18 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var nativeStudyDeckStore: NativeStudyDeckStore
+        private set
+
+    lateinit var nativeNoteEditorStore: NativeNoteEditorStore
+        private set
+
+    lateinit var nativeAnnotationsStore: NativeAnnotationsStore
+        private set
+
+    lateinit var nativeImportTriageStore: NativeImportTriageStore
+        private set
+
+    lateinit var nativeDocWorkspacesStore: NativeDocWorkspacesStore
         private set
 
     lateinit var nativeFileBrowserStore: NativeFileBrowserStore
@@ -523,6 +543,48 @@ class PocketAgentApplication : Application() {
                 offlineNotesCoordinator.scheduleBackgroundStudySync(replaceExisting = true)
             }
         }
+        val notesBatch8DTransport = OkHttpSameOriginTransport(
+            client = OkHttpSameOriginTransport.defaultClient(readTimeoutSeconds = 60),
+            maxResponseBytes = 5 * 1024 * 1024,
+        )
+        nativeNoteEditorStore = NativeNoteEditorStore(
+            service = NativeNoteEditorClient(
+                transport = notesBatch8DTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
+        nativeAnnotationsStore = NativeAnnotationsStore(
+            service = NativeAnnotationsClient(
+                transport = notesBatch8DTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
+        nativeImportTriageStore = NativeImportTriageStore(
+            service = NativeImportTriageClient(
+                transport = notesBatch8DTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
+        nativeDocWorkspacesStore = NativeDocWorkspacesStore(
+            service = NativeDocWorkspacesClient(
+                transport = notesBatch8DTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
         val codeOpsHttpTransport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024)
         nativeFileBrowserStore = NativeFileBrowserStore(
             service = NativeFileBrowserClient(
@@ -697,6 +759,10 @@ class PocketAgentApplication : Application() {
             nativeTerminalStore = nativeTerminalStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
+            nativeNoteEditorStore = nativeNoteEditorStore,
+            nativeAnnotationsStore = nativeAnnotationsStore,
+            nativeImportTriageStore = nativeImportTriageStore,
+            nativeDocWorkspacesStore = nativeDocWorkspacesStore,
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,
@@ -745,6 +811,11 @@ class PocketAgentApplication : Application() {
                         nativeTerminalStore.handleServerSwitched()
                         nativeNotesStore.handleServerSwitched()
                         nativeStudyDeckStore.handleServerSwitched()
+                        nativeNoteEditorStore.handleServerSwitched()
+                        nativeAnnotationsStore.handleServerSwitched()
+                        nativeImportTriageStore.handleServerSwitched()
+                        nativeDocWorkspacesStore.handleServerSwitched()
+                        appScope.launch(Dispatchers.IO) { quickLookTempStaging.cleanupAll() }
                         nativeFileBrowserStore.handleServerSwitched()
                         nativeCiLogStore.handleServerSwitched()
                         nativeOpsConsoleStore.handleServerSwitched()
@@ -763,6 +834,11 @@ class PocketAgentApplication : Application() {
                         nativeTerminalStore.handleServerDeleted()
                         nativeNotesStore.handleServerDeleted()
                         nativeStudyDeckStore.handleServerDeleted()
+                        nativeNoteEditorStore.handleServerDeleted()
+                        nativeAnnotationsStore.handleServerDeleted()
+                        nativeImportTriageStore.handleServerDeleted()
+                        nativeDocWorkspacesStore.handleServerDeleted()
+                        appScope.launch(Dispatchers.IO) { quickLookTempStaging.cleanupAll() }
                         nativeFileBrowserStore.handleServerDeleted()
                         nativeCiLogStore.handleServerDeleted()
                         nativeOpsConsoleStore.handleServerDeleted()
@@ -819,6 +895,10 @@ class PocketAgentApplication : Application() {
             nativeTerminalStore = nativeTerminalStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
+            nativeNoteEditorStore = nativeNoteEditorStore,
+            nativeAnnotationsStore = nativeAnnotationsStore,
+            nativeImportTriageStore = nativeImportTriageStore,
+            nativeDocWorkspacesStore = nativeDocWorkspacesStore,
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,
@@ -829,6 +909,7 @@ class PocketAgentApplication : Application() {
             nativeUsageStore = nativeUsageStore,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
+        appScope.launch(Dispatchers.IO) { quickLookTempStaging.cleanupAll() }
     }
 
     companion object {
@@ -848,6 +929,10 @@ class PocketAgentApplication : Application() {
             nativeTerminalStore: NativeTerminalStore,
             nativeNotesStore: NativeNotesBrowserStore,
             nativeStudyDeckStore: NativeStudyDeckStore,
+            nativeNoteEditorStore: NativeNoteEditorStore,
+            nativeAnnotationsStore: NativeAnnotationsStore,
+            nativeImportTriageStore: NativeImportTriageStore,
+            nativeDocWorkspacesStore: NativeDocWorkspacesStore,
             nativeFileBrowserStore: NativeFileBrowserStore,
             nativeCiLogStore: NativeCiLogStore,
             nativeOpsConsoleStore: NativeOpsConsoleStore,
@@ -866,6 +951,10 @@ class PocketAgentApplication : Application() {
             nativeTerminalStore.setAuthenticated(false)
             nativeNotesStore.setAuthenticated(false)
             nativeStudyDeckStore.setAuthenticated(false)
+            nativeNoteEditorStore.setAuthenticated(false)
+            nativeAnnotationsStore.setAuthenticated(false)
+            nativeImportTriageStore.setAuthenticated(false)
+            nativeDocWorkspacesStore.setAuthenticated(false)
             nativeFileBrowserStore.setAuthenticated(false)
             nativeCiLogStore.setAuthenticated(false)
             nativeOpsConsoleStore.setAuthenticated(false)
@@ -901,6 +990,10 @@ class PocketAgentApplication : Application() {
             nativeTerminalStore: NativeTerminalStore? = null,
             nativeNotesStore: NativeNotesBrowserStore? = null,
             nativeStudyDeckStore: NativeStudyDeckStore? = null,
+            nativeNoteEditorStore: NativeNoteEditorStore? = null,
+            nativeAnnotationsStore: NativeAnnotationsStore? = null,
+            nativeImportTriageStore: NativeImportTriageStore? = null,
+            nativeDocWorkspacesStore: NativeDocWorkspacesStore? = null,
             nativeFileBrowserStore: NativeFileBrowserStore? = null,
             nativeCiLogStore: NativeCiLogStore? = null,
             nativeOpsConsoleStore: NativeOpsConsoleStore? = null,
@@ -921,6 +1014,10 @@ class PocketAgentApplication : Application() {
                     nativeTerminalStore?.setLocked(true)
                     nativeNotesStore?.setLocked(true)
                     nativeStudyDeckStore?.setLocked(true)
+                    nativeNoteEditorStore?.setLocked(true)
+                    nativeAnnotationsStore?.setLocked(true)
+                    nativeImportTriageStore?.setLocked(true)
+                    nativeDocWorkspacesStore?.setLocked(true)
                     nativeFileBrowserStore?.setLocked(true)
                     nativeCiLogStore?.setLocked(true)
                     nativeOpsConsoleStore?.setLocked(true)
@@ -938,6 +1035,10 @@ class PocketAgentApplication : Application() {
                     nativeTerminalStore?.setLocked(false)
                     nativeNotesStore?.setLocked(false)
                     nativeStudyDeckStore?.setLocked(false)
+                    nativeNoteEditorStore?.setLocked(false)
+                    nativeAnnotationsStore?.setLocked(false)
+                    nativeImportTriageStore?.setLocked(false)
+                    nativeDocWorkspacesStore?.setLocked(false)
                     nativeFileBrowserStore?.setLocked(false)
                     nativeCiLogStore?.setLocked(false)
                     nativeOpsConsoleStore?.setLocked(false)

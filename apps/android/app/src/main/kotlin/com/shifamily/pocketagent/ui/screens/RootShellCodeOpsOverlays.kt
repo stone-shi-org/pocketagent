@@ -49,19 +49,24 @@ import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.HostColorTagResolver
+import com.shifamily.pocketagent.core.ImportTriageOpenRequest
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.LiveTextScanRequest
+import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeChromeActionSource
 import com.shifamily.pocketagent.core.NativeCiLogStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
+import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
 import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeImportTriageStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
+import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
@@ -71,6 +76,7 @@ import com.shifamily.pocketagent.core.NativeSessionLaunchResult
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
 import com.shifamily.pocketagent.core.NativeTerminalStore
+import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
@@ -119,6 +125,7 @@ import com.shifamily.pocketagent.ui.fastpath.NativeUsageDetailSheet
 import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.notes.NativeFlashcardStudyScreen
+import com.shifamily.pocketagent.ui.notes.NativeImportTriageScreen
 import com.shifamily.pocketagent.ui.ops.NativeCiLogScreen
 import com.shifamily.pocketagent.ui.ops.NativeCronWebhooksScreen
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
@@ -153,6 +160,7 @@ internal class RootShellCodeOpsState {
     var showingUsageDetail by mutableStateOf(false)
     var activeFleetAdminRequest by mutableStateOf<FleetAdminOpenRequest?>(null)
     var showingDeviceApproval by mutableStateOf(false)
+    var activeImportTriageRequest by mutableStateOf<ImportTriageOpenRequest?>(null)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
@@ -161,7 +169,8 @@ internal class RootShellCodeOpsState {
             activeNewSessionRequest != null ||
             showingUsageDetail ||
             activeFleetAdminRequest != null ||
-            showingDeviceApproval
+            showingDeviceApproval ||
+            activeImportTriageRequest != null
 
     fun clearAll() {
         activeFileBrowserRequest = null
@@ -171,6 +180,7 @@ internal class RootShellCodeOpsState {
         showingUsageDetail = false
         activeFleetAdminRequest = null
         showingDeviceApproval = false
+        activeImportTriageRequest = null
     }
 }
 
@@ -193,6 +203,10 @@ internal class RootShellOverlayServices(
     val nativeTerminalStore: NativeTerminalStore,
     val nativeNotesStore: NativeNotesBrowserStore,
     val nativeStudyDeckStore: NativeStudyDeckStore,
+    val nativeNoteEditorStore: NativeNoteEditorStore,
+    val nativeAnnotationsStore: NativeAnnotationsStore,
+    val nativeImportTriageStore: NativeImportTriageStore,
+    val nativeDocWorkspacesStore: NativeDocWorkspacesStore,
     val nativeFileBrowserStore: NativeFileBrowserStore,
     val nativeCiLogStore: NativeCiLogStore,
     val nativeOpsConsoleStore: NativeOpsConsoleStore,
@@ -370,6 +384,10 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.nativeTerminalStore.handleServerDeleted()
     services.nativeNotesStore.handleServerDeleted()
     services.nativeStudyDeckStore.handleServerDeleted()
+    services.nativeNoteEditorStore.handleServerDeleted()
+    services.nativeAnnotationsStore.handleServerDeleted()
+    services.nativeImportTriageStore.handleServerDeleted()
+    services.nativeDocWorkspacesStore.handleServerDeleted()
     services.nativeFileBrowserStore.handleServerDeleted()
     services.nativeCiLogStore.handleServerDeleted()
     services.nativeOpsConsoleStore.handleServerDeleted()
@@ -436,6 +454,44 @@ internal fun syncFleetAdminStoresLocked(
 ) {
     deviceApproval.setLocked(locked)
     fleetAdmin.setLocked(locked)
+}
+
+internal fun syncNotesDocsStoresAuth(
+    editor: NativeNoteEditorStore,
+    annotations: NativeAnnotationsStore,
+    imports: NativeImportTriageStore,
+    docs: NativeDocWorkspacesStore,
+    authenticated: Boolean,
+) {
+    editor.setAuthenticated(authenticated)
+    annotations.setAuthenticated(authenticated)
+    imports.setAuthenticated(authenticated)
+    docs.setAuthenticated(authenticated)
+}
+
+internal fun syncNotesDocsStoresSwitched(
+    editor: NativeNoteEditorStore,
+    annotations: NativeAnnotationsStore,
+    imports: NativeImportTriageStore,
+    docs: NativeDocWorkspacesStore,
+) {
+    editor.handleServerSwitched()
+    annotations.handleServerSwitched()
+    imports.handleServerSwitched()
+    docs.handleServerSwitched()
+}
+
+internal fun syncNotesDocsStoresLocked(
+    editor: NativeNoteEditorStore,
+    annotations: NativeAnnotationsStore,
+    imports: NativeImportTriageStore,
+    docs: NativeDocWorkspacesStore,
+    locked: Boolean,
+) {
+    editor.setLocked(locked)
+    annotations.setLocked(locked)
+    imports.setLocked(locked)
+    docs.setLocked(locked)
 }
 
 @Composable
@@ -589,7 +645,7 @@ internal fun RootShellNativeHomeSlot(
         isLocked = isLocked,
         audioFocusManager = services.audioFocusManager,
         onSelectTarget = { target: FastPathTargetSelection? ->
-            if (target == null || target.isNotesVault || target.isTerminalSession) {
+            if (target == null || target.isNotesVault || target.isDocWorkspace || target.isTerminalSession) {
                 services.nativeChatStore.closeActiveTarget()
             }
             if (target == null || !target.isTerminalSession) {
@@ -639,6 +695,33 @@ internal fun RootShellNativeHomeSlot(
             }
         },
         notesStore = services.nativeNotesStore,
+        noteEditorStore = services.nativeNoteEditorStore,
+        annotationsStore = services.nativeAnnotationsStore,
+        docWorkspacesStore = services.nativeDocWorkspacesStore,
+        quickLookTempStaging = services.quickLookTempStaging,
+        cookieHeaderProvider = { origin ->
+            services.sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+        },
+        onOpenImportTriage = { vId, vName, hId ->
+            if (AppLockPolicy.allowsImportTriagePresentation(isLocked = isLockedLiveProvider())) {
+                services.codeOpsState.activeImportTriageRequest = ImportTriageOpenRequest(
+                    vaultId = vId,
+                    vaultName = vName,
+                    hostId = hId,
+                )
+            }
+        },
+        onAskVaultAI = { vId, promptText, hId ->
+            handleAskVaultAIFromNotes(
+                activity = activity,
+                services = services,
+                activeProfile = activeProfile,
+                vaultId = vId,
+                promptText = promptText,
+                hostId = hId,
+                isLockedLiveProvider = isLockedLiveProvider,
+            )
+        },
         terminalStore = services.nativeTerminalStore,
         missionControlStore = services.nativeMissionControlStore,
         usageStore = services.nativeUsageStore,
@@ -826,6 +909,31 @@ internal fun RootShellSecondaryOverlays(
                     services.codeOpsState.showingDeviceApproval = true
                 }
             },
+            onOpenImportTriage = {
+                if (AppLockPolicy.allowsImportTriagePresentation(isLocked = isLockedLiveProvider())) {
+                    val activeVault = services.nativeNotesStore.currentState.activeVault
+                    val firstHomeVault = services.nativeHomeStore.currentState.vaults.firstOrNull()
+                    val vId = activeVault?.vaultId ?: firstHomeVault?.vaultId
+                    val vName = activeVault?.name ?: firstHomeVault?.name
+                    val hId = activeVault?.hostId ?: firstHomeVault?.hostId
+                    if (vId != null && vName != null) {
+                        onDismissAttentionInbox()
+                        services.codeOpsState.activeImportTriageRequest = ImportTriageOpenRequest(
+                            vaultId = vId,
+                            vaultName = vName,
+                            hostId = hId,
+                        )
+                    } else {
+                        services.toastPresenter.show(
+                            NativeToastPayload(
+                                kind = NativeToastKind.INFO,
+                                message = "No Notes vault available for import triage.",
+                            ),
+                            isLocked = isLockedLiveProvider(),
+                        )
+                    }
+                }
+            },
             onStartFlashcardStudy = { vId, vName, hId, fPath ->
                 onStartFlashcardStudy(vId, vName, hId, fPath)
             },
@@ -973,6 +1081,18 @@ internal fun RootShellSecondaryOverlays(
             isLockedLiveProvider = isLockedLiveProvider,
             onHaptic = onHaptic,
         )
+
+        val triageReq = services.codeOpsState.activeImportTriageRequest
+        if (triageReq != null && AppLockPolicy.allowsImportTriagePresentation(isLocked = isLocked)) {
+            NativeImportTriageScreen(
+                store = services.nativeImportTriageStore,
+                request = triageReq,
+                profile = activeProfile,
+                isLocked = isLocked,
+                onHaptic = onHaptic,
+                onDismiss = { services.codeOpsState.activeImportTriageRequest = null },
+            )
+        }
     }
 
     if (showingMacroEditor && !isLocked) {
@@ -1446,6 +1566,66 @@ internal fun RootShellFleetAdminOverlays(
             onDismiss = {
                 services.codeOpsState.showingDeviceApproval = false
             },
+        )
+    }
+}
+
+private fun handleAskVaultAIFromNotes(
+    activity: FragmentActivity,
+    services: RootShellOverlayServices,
+    activeProfile: ServerProfile,
+    vaultId: String,
+    promptText: String,
+    hostId: String?,
+    isLockedLiveProvider: () -> Boolean,
+) {
+    val lockedNow = isLockedLiveProvider()
+    if (!AppLockPolicy.allowsAnnotationsPresentation(isLocked = lockedNow) ||
+        !AppLockPolicy.allowsFastPathPresentation(isLocked = lockedNow)
+    ) {
+        return
+    }
+    val chats = services.nativeHomeStore.currentState.plannerChats
+    val matching = chats.firstOrNull { it.hostId == hostId && it.workspaceId == vaultId }
+        ?: chats.firstOrNull { it.hostId == hostId }
+        ?: chats.firstOrNull()
+    if (matching != null) {
+        val target = FastPathTargetSelection.PlannerChat(
+            chatId = matching.chatId,
+            hostId = matching.hostId,
+            title = matching.title.orEmpty(),
+            workspaceName = matching.workspaceName,
+            skipToolApprovalsEnabled = matching.skipToolApprovalsEnabled,
+        )
+        services.nativeChatStore.prefillDraftInMemory(
+            text = promptText,
+            profileId = activeProfile.id,
+            targetId = target.id,
+        )
+        services.fastPathRouter.selectNativeTarget(target)
+        services.toastPresenter.show(
+            NativeToastPayload(
+                kind = NativeToastKind.SUCCESS,
+                message = "Pre-filled Vault AI composer (not sent)",
+            ),
+            isLocked = lockedNow,
+        )
+    } else {
+        try {
+            val cm = activity.getSystemService(android.content.ClipboardManager::class.java)
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("Vault AI prompt", promptText))
+        } catch (_: Exception) {
+        }
+        services.codeOpsState.activeNewSessionRequest = NewSessionSheetRequest(
+            kind = NativeSessionLaunchKind.POCKET_AGENT,
+            hostId = hostId,
+        )
+        services.toastPresenter.show(
+            NativeToastPayload(
+                kind = NativeToastKind.INFO,
+                message = "Copied quoted anchor — start a Pocket Agent chat",
+            ),
+            isLocked = lockedNow,
         )
     }
 }

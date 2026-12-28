@@ -14,13 +14,21 @@ import com.shifamily.pocketagent.core.InMemoryFastPathPreferenceStore
 import com.shifamily.pocketagent.core.MissionControlCard
 import com.shifamily.pocketagent.core.MissionControlCardKind
 import com.shifamily.pocketagent.core.MissionControlSnapshot
+import com.shifamily.pocketagent.core.NativeAnnotationsClient
+import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalService
 import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
+import com.shifamily.pocketagent.core.NativeDocWorkspacesClient
+import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeFleetAdminService
 import com.shifamily.pocketagent.core.NativeFleetAdminStore
+import com.shifamily.pocketagent.core.NativeImportTriageClient
+import com.shifamily.pocketagent.core.NativeImportTriageStore
+import com.shifamily.pocketagent.core.NativeNoteEditorClient
+import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.DeviceAuthPendingRequestDto
 import com.shifamily.pocketagent.core.DeviceApprovalConfirmationToken
 import com.shifamily.pocketagent.core.DeviceAuthApproveResponseDto
@@ -380,6 +388,33 @@ class PocketAgentLogoutWipeTest {
         assertFalse(fleetAdminStore.currentState.cliStatuses.isEmpty())
         assertNotNull(fleetAdminStore.currentState.providersHealth)
 
+        val noteEditorStore = NativeNoteEditorStore(
+            service = NativeNoteEditorClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        val sampleNote = com.shifamily.pocketagent.core.NativeNoteDocument.fromRaw(
+            vaultId = "v1",
+            path = "notes/secret.md",
+            content = "initial",
+            version = "12345678abcd",
+        )
+        noteEditorStore.beginEditing(sampleNote)
+        noteEditorStore.updateDraftText("dirty logout draft")
+        val annotationsStore = NativeAnnotationsStore(
+            service = NativeAnnotationsClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        val importTriageStore = NativeImportTriageStore(
+            service = NativeImportTriageClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        val docWorkspacesStore = NativeDocWorkspacesStore(
+            service = NativeDocWorkspacesClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        docWorkspacesStore.updateSearchQuery("confidential")
+        importTriageStore.setSearchQuery("secret clip")
+
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -415,6 +450,10 @@ class PocketAgentLogoutWipeTest {
             ),
             nativeNotesStore = notesStore,
             nativeStudyDeckStore = studyStore,
+            nativeNoteEditorStore = noteEditorStore,
+            nativeAnnotationsStore = annotationsStore,
+            nativeImportTriageStore = importTriageStore,
+            nativeDocWorkspacesStore = docWorkspacesStore,
             nativeFileBrowserStore = NativeFileBrowserStore(
                 service = NativeFileBrowserClient(transport = noopHttp, cookieHeaderProvider = noCookies),
                 initialLocked = false,
@@ -470,5 +509,15 @@ class PocketAgentLogoutWipeTest {
         assertTrue(fleetAdminStore.currentState.installJobsByHostKey.isEmpty())
         assertNull(fleetAdminStore.currentState.providersHealth)
         assertEquals(FleetHostRestartPhase.Idle, fleetAdminStore.currentState.restartPhase)
+
+        assertFalse(noteEditorStore.currentState.isEditing)
+        assertEquals("", noteEditorStore.currentState.draftText)
+        assertFalse(noteEditorStore.currentState.isAuthenticated)
+        assertTrue(annotationsStore.currentState.annotations.isEmpty())
+        assertFalse(annotationsStore.currentState.isAuthenticated)
+        assertEquals("", importTriageStore.currentState.searchQuery)
+        assertFalse(importTriageStore.currentState.isAuthenticated)
+        assertEquals("", docWorkspacesStore.currentState.searchQuery)
+        assertFalse(docWorkspacesStore.currentState.isAuthenticated)
     }
 }

@@ -119,10 +119,14 @@ import com.shifamily.pocketagent.core.FleetVaultItem
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.HostColorTagResolver
+import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeChatStore
+import com.shifamily.pocketagent.core.NativeDocWorkspace
+import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
+import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
@@ -131,6 +135,8 @@ import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
 import com.shifamily.pocketagent.core.OfflineCachedNote
+import com.shifamily.pocketagent.core.Origin
+import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.TerminalMacroStore
@@ -138,7 +144,9 @@ import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
+import com.shifamily.pocketagent.ui.docs.NativeDocWorkspacesScreen
 import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
+import com.shifamily.pocketagent.ui.notes.NativeUnsavedDraftBanner
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalScreen
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
@@ -177,6 +185,13 @@ fun NativeHomeScreen(
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcrForComposer: () -> Unit,
     notesStore: NativeNotesBrowserStore? = null,
+    noteEditorStore: NativeNoteEditorStore? = null,
+    annotationsStore: NativeAnnotationsStore? = null,
+    docWorkspacesStore: NativeDocWorkspacesStore? = null,
+    quickLookTempStaging: QuickLookTempStaging? = null,
+    cookieHeaderProvider: ((Origin) -> String?)? = null,
+    onOpenImportTriage: ((vaultId: String, vaultName: String, hostId: String?) -> Unit)? = null,
+    onAskVaultAI: ((vaultId: String, promptText: String, hostId: String?) -> Unit)? = null,
     terminalStore: NativeTerminalStore? = null,
     missionControlStore: NativeMissionControlStore? = null,
     usageStore: NativeUsageStore? = null,
@@ -207,6 +222,10 @@ fun NativeHomeScreen(
     val homeState by homeStore.state.collectAsState()
     val usageStateState = usageStore?.state?.collectAsState()
     val usageState = usageStateState?.value
+    val editorStateState = noteEditorStore?.state?.collectAsState()
+    val editorState = editorStateState?.value
+    val docsStateState = docWorkspacesStore?.state?.collectAsState()
+    val docsState = docsStateState?.value
     val scope = rememberCoroutineScope()
     var confirmingStopSession by remember { mutableStateOf<FleetSessionItem?>(null) }
     var editingHostColor by remember { mutableStateOf<FleetHostItem?>(null) }
@@ -236,6 +255,19 @@ fun NativeHomeScreen(
             )
         } else {
             usageStore?.clearAll()
+        }
+    }
+
+    // Refresh document workspaces & notify note editor on Hub host changes (dirty drafts survive).
+    LaunchedEffect(profile.id, homeState.selectedHostId, isLocked) {
+        if (!isLocked) {
+            val hostId = if (profile.kind == ServerKind.HUB) homeState.selectedHostId else null
+            noteEditorStore?.handleHostChanged(hostId)
+            docWorkspacesStore?.refreshWorkspaces(
+                profile = profile,
+                hostId = hostId,
+                hostLabel = homeState.selectedHostLabel,
+            )
         }
     }
 
@@ -338,6 +370,39 @@ fun NativeHomeScreen(
                 onShareRouteQr = onShareHashRouteQr,
                 showSummarizeAction = showSummarizeAction,
                 onSummarizeNote = onSummarizeNote,
+                editorStore = noteEditorStore,
+                annotationsStore = annotationsStore,
+                onOpenImportTriage = onOpenImportTriage,
+                onAskVaultAI = onAskVaultAI,
+                onResumeDraftTarget = { vId, vName, hId, nPath ->
+                    onSelectTarget(
+                        FastPathTargetSelection.NotesVault(
+                            vaultId = vId,
+                            hostId = hId,
+                            name = vName,
+                            initialNotePath = nPath,
+                        ),
+                    )
+                },
+                onHaptic = onHaptic,
+                modifier = modifier.fillMaxSize(),
+            )
+        } else if (selectedTarget is FastPathTargetSelection.DocWorkspace &&
+            docWorkspacesStore != null &&
+            quickLookTempStaging != null &&
+            cookieHeaderProvider != null
+        ) {
+            NativeDocWorkspacesScreen(
+                store = docWorkspacesStore,
+                profile = profile,
+                workspaceId = selectedTarget.workspaceId,
+                workspaceName = selectedTarget.name,
+                hostId = selectedTarget.hostId,
+                showBackButton = true,
+                isLocked = isLocked,
+                quickLookTempStaging = quickLookTempStaging,
+                cookieHeaderProvider = cookieHeaderProvider,
+                onBack = { onSelectTarget(null) },
                 onHaptic = onHaptic,
                 modifier = modifier.fillMaxSize(),
             )
@@ -680,6 +745,12 @@ fun NativeHomeScreen(
                     scope.launch {
                         homeStore.refresh(profile = profile)
                         usageStore?.refresh(profile = profile, knownHosts = homeStore.currentState.hosts, silent = true)
+                        val hostId = if (profile.kind == ServerKind.HUB) homeState.selectedHostId else null
+                        docWorkspacesStore?.refreshWorkspaces(
+                            profile = profile,
+                            hostId = hostId,
+                            hostLabel = homeState.selectedHostLabel,
+                        )
                     }
                 },
                 modifier = Modifier
@@ -692,6 +763,7 @@ fun NativeHomeScreen(
                 val shells = homeState.filteredShells
                 val plannerChats = homeState.filteredPlannerChats
                 val projects = homeState.filteredProjects
+                val docWorkspaces = docsState?.filteredWorkspaces(homeState.searchQuery).orEmpty()
 
                 LazyColumn(
                     modifier = Modifier
@@ -700,6 +772,32 @@ fun NativeHomeScreen(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (editorState != null &&
+                        editorState.hasUnsavedChanges &&
+                        (selectedTarget !is FastPathTargetSelection.NotesVault ||
+                            selectedTarget.vaultId != editorState.vaultId ||
+                            selectedTarget.hostId != editorState.hostId)
+                    ) {
+                        item(key = "home.unsavedDraft") {
+                            NativeUnsavedDraftBanner(
+                                editorState = editorState,
+                                onResume = {
+                                    val vId = editorState.vaultId ?: return@NativeUnsavedDraftBanner
+                                    val nPath = editorState.notePath ?: return@NativeUnsavedDraftBanner
+                                    val vName = editorState.vaultName?.ifBlank { vId } ?: vId
+                                    onSelectTarget(
+                                        FastPathTargetSelection.NotesVault(
+                                            vaultId = vId,
+                                            hostId = editorState.hostId,
+                                            name = vName,
+                                            initialNotePath = nPath,
+                                        ),
+                                    )
+                                },
+                                onDiscardConfirmed = { noteEditorStore.clearAll() },
+                            )
+                        }
+                    }
                     if (!homeState.errorMessage.isNullOrBlank()) {
                         item(key = "home.error") {
                             Surface(
@@ -1074,6 +1172,28 @@ fun NativeHomeScreen(
                         }
                     }
 
+                    // 6b. Document Workspaces (PA-414)
+                    if (docWorkspaces.isNotEmpty() && docWorkspacesStore != null) {
+                        item(key = "header.docWorkspaces") {
+                            HomeSectionHeader(title = "Document Workspaces", count = docWorkspaces.size)
+                        }
+                        items(docWorkspaces, key = { "docws:${it.id}" }) { ws ->
+                            val wsTarget = FastPathTargetSelection.DocWorkspace(
+                                workspaceId = ws.workspaceId,
+                                hostId = ws.hostId,
+                                name = ws.name,
+                            )
+                            HomeDocWorkspaceRow(
+                                workspace = ws,
+                                isSelected = selectedTarget?.id == wsTarget.id,
+                                onTap = {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    onSelectTarget(wsTarget)
+                                },
+                            )
+                        }
+                    }
+
                     // 7. Projects
                     if (projects.isNotEmpty()) {
                         item(key = "header.projects") {
@@ -1109,7 +1229,7 @@ fun NativeHomeScreen(
                         }
                     }
 
-                    if (homeState.isEffectivelyEmpty && vaults.isEmpty() && !homeState.isLoading) {
+                    if (homeState.isEffectivelyEmpty && vaults.isEmpty() && docWorkspaces.isEmpty() && !homeState.isLoading) {
                         item(key = "home.empty") {
                             Column(
                                 modifier = Modifier
@@ -1179,11 +1299,15 @@ fun NativeHomeScreen(
                         NativeHomeDockTab(
                             icon = Icons.Rounded.Home,
                             label = "Home",
-                            selected = selectedTarget == null || selectedTarget !is FastPathTargetSelection.NotesVault,
+                            selected = selectedTarget == null ||
+                                (selectedTarget !is FastPathTargetSelection.NotesVault &&
+                                    selectedTarget !is FastPathTargetSelection.DocWorkspace),
                             badgeCount = 0,
                             onClick = {
                                 onHaptic(NativeHapticStyle.SELECTION)
-                                if (selectedTarget is FastPathTargetSelection.NotesVault) {
+                                if (selectedTarget is FastPathTargetSelection.NotesVault ||
+                                    selectedTarget is FastPathTargetSelection.DocWorkspace
+                                ) {
                                     onSelectTarget(null)
                                 }
                             },
@@ -1302,6 +1426,39 @@ fun NativeHomeScreen(
                             onShareRouteQr = onShareHashRouteQr,
                             showSummarizeAction = showSummarizeAction,
                             onSummarizeNote = onSummarizeNote,
+                            editorStore = noteEditorStore,
+                            annotationsStore = annotationsStore,
+                            onOpenImportTriage = onOpenImportTriage,
+                            onAskVaultAI = onAskVaultAI,
+                            onResumeDraftTarget = { vId, vName, hId, nPath ->
+                                onSelectTarget(
+                                    FastPathTargetSelection.NotesVault(
+                                        vaultId = vId,
+                                        hostId = hId,
+                                        name = vName,
+                                        initialNotePath = nPath,
+                                    ),
+                                )
+                            },
+                            onHaptic = onHaptic,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else if (selectedTarget is FastPathTargetSelection.DocWorkspace &&
+                        docWorkspacesStore != null &&
+                        quickLookTempStaging != null &&
+                        cookieHeaderProvider != null
+                    ) {
+                        NativeDocWorkspacesScreen(
+                            store = docWorkspacesStore,
+                            profile = profile,
+                            workspaceId = selectedTarget.workspaceId,
+                            workspaceName = selectedTarget.name,
+                            hostId = selectedTarget.hostId,
+                            showBackButton = false,
+                            isLocked = isLocked,
+                            quickLookTempStaging = quickLookTempStaging,
+                            cookieHeaderProvider = cookieHeaderProvider,
+                            onBack = { onSelectTarget(null) },
                             onHaptic = onHaptic,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -2275,6 +2432,69 @@ private fun HomeVaultRow(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun HomeDocWorkspaceRow(
+    workspace: NativeDocWorkspace,
+    isSelected: Boolean,
+    onTap: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (isSelected) PocketColors.Accent.copy(alpha = 0.10f) else PocketColors.Background,
+        border = BorderStroke(
+            1.dp,
+            if (isSelected) PocketColors.Accent.copy(alpha = 0.55f) else PocketColors.Border,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .combinedClickable(onClick = onTap)
+            .testTag("fastpath.home.docWorkspace.${workspace.workspaceId}"),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.FolderOpen,
+                contentDescription = null,
+                tint = PocketColors.Warn,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = workspace.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (isSelected) PocketColors.Accent else PocketColors.Text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                workspace.hostLabel?.takeIf { it.isNotBlank() }?.let { hl ->
+                    Text(
+                        text = hl,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PocketColors.TextDim,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Text(
+                text = "Files",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isSelected) PocketColors.Accent else PocketColors.TextDim,
+            )
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = PocketColors.TextDim,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }
