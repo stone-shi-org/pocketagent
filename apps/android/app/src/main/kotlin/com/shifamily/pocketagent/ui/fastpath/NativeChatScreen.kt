@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -414,6 +415,16 @@ fun NativeChatScreen(
         }
     }
 
+    // Clear jump-to-turn highlight as soon as the user manually scrolls the timeline so
+    // near-bottom auto-scroll resumes naturally.
+    LaunchedEffect(listState.interactionSource) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                chatStore.clearJumpHighlight()
+            }
+        }
+    }
+
     // Auto-scroll smoothly to latest streaming message when near bottom (unless a search jump is active).
     LaunchedEffect(uiState.streamTick, uiState.timeline.size, uiState.highlightedTimelineItemId) {
         if (uiState.highlightedTimelineItemId != null) return@LaunchedEffect
@@ -436,10 +447,14 @@ fun NativeChatScreen(
         }
     }
 
-    val skipApprovalsDisclosed = when (target) {
-        is FastPathTargetSelection.CodingSession -> target.skipPermissionsEnabled
-        is FastPathTargetSelection.PlannerChat -> target.skipToolApprovalsEnabled
-        else -> false
+    val skipApprovalsDisclosed = if (uiState.target?.id == target.id) {
+        uiState.skipApprovalsEnabled
+    } else {
+        when (target) {
+            is FastPathTargetSelection.CodingSession -> target.skipPermissionsEnabled
+            is FastPathTargetSelection.PlannerChat -> target.skipToolApprovalsEnabled
+            else -> false
+        }
     }
 
     Column(

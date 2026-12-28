@@ -185,6 +185,7 @@ import com.shifamily.pocketagent.ui.screens.ToastPresenter
 import com.shifamily.pocketagent.ui.screens.WebViewPredictiveBackEffect
 import com.shifamily.pocketagent.ui.screens.parseHexColorOrDefault
 import com.shifamily.pocketagent.ui.screens.rememberReducedMotionEnabled
+import com.shifamily.pocketagent.ui.search.NativeGlobalSearchScreen
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
 import com.shifamily.pocketagent.ui.terminal.TerminalTouchTrackpadOverlay
@@ -439,6 +440,7 @@ private fun BreakoutShellScreen(
     var trackpadMode by remember { mutableStateOf(TerminalTrackpadScrollMode.ARROWS) }
     var showingShortcutHud by remember { mutableStateOf(false) }
     var showingCommandPalette by remember { mutableStateOf(false) }
+    var showingGlobalSearch by remember { mutableStateOf(false) }
     var showingOfflineReader by remember { mutableStateOf(false) }
     var showingAttentionInbox by remember { mutableStateOf(false) }
     var attentionInboxSection by remember { mutableStateOf<AttentionInboxSection?>(null) }
@@ -542,6 +544,7 @@ private fun BreakoutShellScreen(
             activeLiveTextRequest != null ||
             showingShortcutHud ||
             showingCommandPalette ||
+            showingGlobalSearch ||
             showingOfflineReader ||
             showingAttentionInbox ||
             chromeStore.isVoiceModePresented,
@@ -637,11 +640,26 @@ private fun BreakoutShellScreen(
 
             HardwareKeyAction.OpenCommandPalette -> {
                 showingShortcutHud = false
+                showingGlobalSearch = false
+                app.nativeGlobalSearchStore.clearAll()
                 showingCommandPalette = !showingCommandPalette
                 true
             }
 
-            HardwareKeyAction.OpenGlobalSearch -> false
+            HardwareKeyAction.OpenGlobalSearch -> {
+                if (AppLockPolicy.allowsGlobalSearchPresentation(isLocked = app.appLockManager.isLocked)) {
+                    showingShortcutHud = false
+                    showingCommandPalette = false
+                    val next = !showingGlobalSearch
+                    showingGlobalSearch = next
+                    if (!next) {
+                        app.nativeGlobalSearchStore.clearAll()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
 
             HardwareKeyAction.Reload -> {
                 reloadToken += 1
@@ -723,7 +741,14 @@ private fun BreakoutShellScreen(
                 return
             }
 
-            CommandPaletteBuiltInAction.GLOBAL_SEARCH,
+            CommandPaletteBuiltInAction.GLOBAL_SEARCH -> {
+                if (AppLockPolicy.allowsGlobalSearchPresentation(isLocked = app.appLockManager.isLocked)) {
+                    showingShortcutHud = false
+                    showingGlobalSearch = true
+                }
+                return
+            }
+
             CommandPaletteBuiltInAction.QUICK_CAPTURE,
             CommandPaletteBuiltInAction.SWITCH_SERVER,
             -> return
@@ -861,6 +886,7 @@ private fun BreakoutShellScreen(
                             showingMacroEditor = false
                             isTrackpadEnabled = false
                             showingCommandPalette = false
+                            showingGlobalSearch = false
                             showingOfflineReader = false
                             showingAttentionInbox = false
                         }
@@ -915,6 +941,7 @@ private fun BreakoutShellScreen(
                                 activeLiveTextRequest != null ||
                                 showingShortcutHud ||
                                 showingCommandPalette ||
+                                showingGlobalSearch ||
                                 showingOfflineReader ||
                                 documentScannerLauncher.isActive -> {
                                 webControllerRef?.dispatchNativeScanResult(
@@ -938,6 +965,7 @@ private fun BreakoutShellScreen(
                             activeLiveTextRequest != null ||
                             showingShortcutHud ||
                             showingCommandPalette ||
+                            showingGlobalSearch ||
                             showingOfflineReader ||
                             showingAttentionInbox ||
                             chromeStore.isVoiceModePresented ||
@@ -990,6 +1018,7 @@ private fun BreakoutShellScreen(
                                 activeLiveTextRequest != null ||
                                 showingShortcutHud ||
                                 showingCommandPalette ||
+                                showingGlobalSearch ||
                                 showingOfflineReader ||
                                 documentScannerLauncher.isActive -> {
                                 webControllerRef?.dispatchNativeQuickLookResult(
@@ -1045,6 +1074,8 @@ private fun BreakoutShellScreen(
                         if (!app.appLockManager.isLocked) {
                             showingShortcutHud = false
                             showingCommandPalette = false
+                            showingGlobalSearch = false
+                            app.nativeGlobalSearchStore.clearAll()
                             showingOfflineReader = false
                             chromeStore.openVoiceMode(
                                 mode = message.request.mode,
@@ -1062,6 +1093,8 @@ private fun BreakoutShellScreen(
                         if (AppLockPolicy.allowsAttentionInboxPresentation(isLocked = app.appLockManager.isLocked)) {
                             showingShortcutHud = false
                             showingCommandPalette = false
+                            showingGlobalSearch = false
+                            app.nativeGlobalSearchStore.clearAll()
                             showingOfflineReader = false
                             attentionInboxSection = message.request.section
                             showingAttentionInbox = true
@@ -1072,6 +1105,8 @@ private fun BreakoutShellScreen(
                         if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = app.appLockManager.isLocked)) {
                             showingShortcutHud = false
                             showingCommandPalette = false
+                            showingGlobalSearch = false
+                            app.nativeGlobalSearchStore.clearAll()
                             showingOfflineReader = false
                             showingAttentionInbox = false
                             showingMacroEditor = false
@@ -1123,6 +1158,7 @@ private fun BreakoutShellScreen(
 
                             activeInkRequest != null ||
                                 showingCommandPalette ||
+                                showingGlobalSearch ||
                                 showingOfflineReader -> {
                                 webControllerRef?.dispatchNativeInkResult(
                                     NativeInkResultPayload.cancelled(req.requestId, NativeInkCancelReason.BUSY),
@@ -1234,6 +1270,7 @@ private fun BreakoutShellScreen(
                         activeLiveTextRequest != null ||
                         showingShortcutHud ||
                         showingCommandPalette ||
+                        showingGlobalSearch ||
                         showingOfflineReader ||
                         showingAttentionInbox ||
                         chromeStore.isVoiceModePresented
@@ -1338,6 +1375,7 @@ private fun BreakoutShellScreen(
             }
             showingShortcutHud = false
             showingCommandPalette = false
+            showingGlobalSearch = false
             showingOfflineReader = false
             showingAttentionInbox = false
             attentionInboxSection = null
@@ -1381,6 +1419,7 @@ private fun BreakoutShellScreen(
         activeQuickLookRequest,
         showingShortcutHud,
         showingCommandPalette,
+        showingGlobalSearch,
         showingOfflineReader,
         showingAttentionInbox,
         chromeStore.isVoiceModePresented,
@@ -1396,6 +1435,7 @@ private fun BreakoutShellScreen(
                 activeQuickLookRequest != null ||
                 showingShortcutHud ||
                 showingCommandPalette ||
+                showingGlobalSearch ||
                 showingOfflineReader ||
                 showingAttentionInbox ||
                 chromeStore.isVoiceModePresented,
@@ -1411,6 +1451,7 @@ private fun BreakoutShellScreen(
         activeQuickLookRequest,
         showingShortcutHud,
         showingCommandPalette,
+        showingGlobalSearch,
         showingOfflineReader,
         showingAttentionInbox,
         chromeStore.isVoiceModePresented,
@@ -1426,6 +1467,7 @@ private fun BreakoutShellScreen(
                 activeQuickLookRequest != null ||
                 showingShortcutHud ||
                 showingCommandPalette ||
+                showingGlobalSearch ||
                 showingOfflineReader ||
                 showingAttentionInbox ||
                 chromeStore.isVoiceModePresented,
@@ -1498,6 +1540,7 @@ private fun BreakoutShellScreen(
                     activeLiveTextRequest != null ||
                     showingShortcutHud ||
                     showingCommandPalette ||
+                    showingGlobalSearch ||
                     showingOfflineReader ||
                     chromeStore.isVoiceModePresented
                 ) {
@@ -2042,6 +2085,7 @@ private fun BreakoutShellScreen(
                     showingMacroEditor ||
                     showingShortcutHud ||
                     showingCommandPalette ||
+                    showingGlobalSearch ||
                     showingOfflineReader ||
                     showingAttentionInbox ||
                     chromeStore.isVoiceModePresented,
@@ -2451,6 +2495,69 @@ private fun BreakoutShellScreen(
                     showingOnDeviceSummary = false
                     app.onDeviceSummaryManager.clearAll()
                 },
+            )
+        }
+
+        if (showingGlobalSearch &&
+            AppLockPolicy.allowsGlobalSearchPresentation(isLocked = appLockState.isLocked)
+        ) {
+            val breakoutHomeSnapshot by app.nativeHomeStore.state.collectAsState()
+            val breakoutVaultNames = remember(breakoutHomeSnapshot.vaults) {
+                breakoutHomeSnapshot.vaults.map { it.name }
+            }
+            fun navigateBreakoutToHash(hashRoute: String) {
+                showingGlobalSearch = false
+                app.nativeGlobalSearchStore.clearAll()
+                val dispatched = webControllerRef?.dispatchNavigateEvent(route = hashRoute) == true
+                if (!dispatched) {
+                    DeepLinkRouter.buildUrl(liveProfile.urlString, hashRoute)?.let {
+                        webControllerRef?.loadSameOriginUrl(it)
+                    }
+                }
+                app.desktopWindowRegistry.updateRoute(windowInstanceId, hashRoute)
+            }
+            NativeGlobalSearchScreen(
+                searchStore = app.nativeGlobalSearchStore,
+                profile = liveProfile,
+                isLocked = appLockState.isLocked,
+                knownHosts = breakoutHomeSnapshot.hosts,
+                knownVaultNames = breakoutVaultNames,
+                onSelectTranscriptHit = { hit ->
+                    if (!app.appLockManager.isLocked) {
+                        navigateBreakoutToHash(hit.fullWebHashRoute())
+                    } else {
+                        showingGlobalSearch = false
+                        app.nativeGlobalSearchStore.clearAll()
+                    }
+                },
+                onSelectNoteHit = { hit ->
+                    if (!app.appLockManager.isLocked) {
+                        navigateBreakoutToHash(hit.fullWebHashRoute())
+                    } else {
+                        showingGlobalSearch = false
+                        app.nativeGlobalSearchStore.clearAll()
+                    }
+                },
+                onOpenFullWebView = { hashRoute, _ ->
+                    if (!app.appLockManager.isLocked) {
+                        navigateBreakoutToHash(hashRoute)
+                    } else {
+                        showingGlobalSearch = false
+                        app.nativeGlobalSearchStore.clearAll()
+                    }
+                },
+                onDismiss = {
+                    showingGlobalSearch = false
+                    app.nativeGlobalSearchStore.clearAll()
+                },
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                modifier = Modifier.fillMaxSize(),
             )
         }
 

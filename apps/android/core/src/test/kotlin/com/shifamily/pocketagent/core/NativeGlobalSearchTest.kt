@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -1307,5 +1308,557 @@ class NativeGlobalSearchTest {
         assertEquals(0L, notesStore.currentState.openNoteRequestNonce)
         notesStore.bumpOpenNoteRequestNonce()
         assertEquals(0L, notesStore.currentState.openNoteRequestNonce)
+    }
+
+    // ---- 11. Rework: History Windowing, TurnFooter Reset, Highlight Auto-Clear, Skip-Approvals ----
+
+    @Test
+    fun chatHistoryWindowRequestEncodesAroundEventIdAndTurnIndex() {
+        val window = NativeChatHistoryWindow(aroundEventId = "ev/old 1+2", aroundTurnIndex = 12)
+
+        val standaloneSession = NativeChatRequestBuilder.sessionHistoryRequest(
+            baseUrlString = standaloneProfile.urlString,
+            hostId = null,
+            sessionId = "sess-1",
+            cookieHeader = "pa_session=tok",
+            historyWindow = window,
+        )
+        assertNotNull(standaloneSession)
+        assertEquals(
+            "https://dev.example.com/api/sessions/sess-1/history?aroundEventId=ev%2Fold%201%2B2&aroundTurnIndex=12",
+            standaloneSession!!.url,
+        )
+
+        val hubConversation = NativeChatRequestBuilder.conversationHistoryRequest(
+            baseUrlString = hubProfile.urlString,
+            hostId = "dev01",
+            conversationId = "conv-9",
+            cookieHeader = "pa_session=tok",
+            historyWindow = window,
+        )
+        assertNotNull(hubConversation)
+        assertEquals(
+            "https://hub.example.com/h/dev01/api/conversations/conv-9/history?aroundEventId=ev%2Fold%201%2B2&aroundTurnIndex=12",
+            hubConversation!!.url,
+        )
+
+        // Control chars and negative turn index are safely dropped.
+        val invalidWindow = NativeChatHistoryWindow(aroundEventId = "bad\nid", aroundTurnIndex = -3)
+        assertFalse(invalidWindow.hasParams)
+        val plain = NativeChatRequestBuilder.sessionHistoryRequest(
+            baseUrlString = standaloneProfile.urlString,
+            hostId = null,
+            sessionId = "sess-1",
+            cookieHeader = "pa_session=tok",
+            historyWindow = invalidWindow,
+        )
+        assertEquals("https://dev.example.com/api/sessions/sess-1/history", plain!!.url)
+    }
+
+    @Test
+    fun chatTargetMetadataRequestsAndClientDecodeSkipApprovalsFlags() = runTest {
+        val seenUrls = mutableListOf<String>()
+        val transport = MockHeadlessTransport { request, _ ->
+            seenUrls.add(request.url)
+            when {
+                request.url.endsWith("/api/sessions/sess-skip") -> HttpResponse(
+                    200,
+                    """{"id":"sess-skip","skipPermissionsEnabled":true}""".toByteArray(),
+                )
+                request.url.endsWith("/h/dev01/api/planner/chats/chat-skip") -> HttpResponse(
+                    200,
+                    """{"id":"chat-skip","skipToolApprovalsEnabled":true}""".toByteArray(),
+                )
+                request.url.endsWith("/api/sessions/sess-missing") -> HttpResponse(
+                    404,
+                    """{"error":{"message":"missing"}}""".toByteArray(),
+                )
+                else -> HttpResponse(401, ByteArray(0))
+            }
+        }
+        val client = NativeChatClient(
+            transport = transport,
+            webSocketFactory = { _, _, _, _, _, _, _, _ ->
+                throw NativeChatError.NetworkError("Unused")
+            },
+            cookieHeaderProvider = { "pa_session=tok" },
+        )
+
+        val sessionMeta = client.fetchTargetMetadata(
+            profile = standaloneProfile,
+            target = FastPathTargetSelection.CodingSession(
+                sessionId = "sess-skip",
+                hostId = null,
+                title = "Skip Session",
+                agentDisplayName = "Claude",
+                cwd = "/srv/repo",
+                isLive = true,
+            ),
+        )
+        assertEquals(NativeChatTargetMetadata(skipApprovalsEnabled = true), sessionMeta)
+
+        val plannerMeta = client.fetchTargetMetadata(
+            profile = hubProfile,
+            target = FastPathTargetSelection.PlannerChat(
+                chatId = "chat-skip",
+                hostId = "dev01",
+                title = "Skip Planner",
+                workspaceName = "Ops",
+            ),
+        )
+        assertEquals(NativeChatTargetMetadata(skipApprovalsEnabled = true), plannerMeta)
+
+        val missingMeta = client.fetchTargetMetadata(
+            profile = standaloneProfile,
+            target = FastPathTargetSelection.CodingSession(
+                sessionId = "sess-missing",
+                hostId = null,
+                title = "Missing",
+                agentDisplayName = "Claude",
+                cwd = null,
+                isLive = false,
+            ),
+        )
+        assertNull(missingMeta)
+
+        assertTrue(seenUrls.contains("https://dev.example.com/api/sessions/sess-skip"))
+        assertTrue(seenUrls.contains("https://hub.example.com/h/dev01/api/planner/chats/chat-skip"))
+
+        // WS Attached frame parses session.skipPermissionsEnabled.
+        val attached = NativeStructuredWSFrame.parse(
+            """{"type":"attached","session":{"status":"running","busy":false,"epoch":"ep1","skipPermissionsEnabled":true}}""",
+        ) as NativeStructuredWSFrame.Attached
+        assertEquals(true, attached.skipPermissionsEnabled)
+    }
+
+    @Test
+    fun chatOpenSendsWindowParamsAndHighlightsOldHitOutsideDefaultWindow() = runTest {
+        val capturedWindows = mutableListOf<NativeChatHistoryWindow?>()
+        val tailWindow = (101..300).flatMap { i ->
+            listOf(
+                NativeChatEvent.UserPrompt(id = "u_$i", text = "Prompt $i"),
+                NativeChatEvent.Text(id = "t_$i", text = "Reply $i"),
+            )
+        }
+        assertEquals(NativeChatStore.SERVER_DEFAULT_HISTORY_WINDOW_EVENTS, tailWindow.size)
+
+        val centeredOldWindow = (1..200).flatMap { i ->
+            listOf(
+                NativeChatEvent.UserPrompt(id = "u_$i", text = "Old prompt $i"),
+                NativeChatEvent.Text(id = "t_$i", text = "Old reply $i"),
+            )
+        }
+        assertEquals(NativeChatStore.SERVER_DEFAULT_HISTORY_WINDOW_EVENTS, centeredOldWindow.size)
+
+        val service = object : StubChatService(emptyList()) {
+            override suspend fun fetchHistory(
+                profile: ServerProfile,
+                target: FastPathTargetSelection,
+                historyWindow: NativeChatHistoryWindow?,
+            ): List<NativeChatEvent> {
+                capturedWindows.add(historyWindow)
+                return if (historyWindow?.normalizedEventId == "u_5") centeredOldWindow else tailWindow
+            }
+        }
+        val target = FastPathTargetSelection.Conversation(
+            conversationId = "conv-long-1",
+            hostId = null,
+            title = "Long Conversation",
+            agentDisplayName = "Claude",
+            cwd = "/srv/repo",
+        )
+        val chatStore = NativeChatStore(service = service, scope = backgroundScope)
+
+        chatStore.requestJumpToTurn(
+            profileId = standaloneProfile.id,
+            targetId = target.id,
+            turnIndex = 4,
+            eventId = "u_5",
+        )
+        chatStore.open(target = target, profile = standaloneProfile)
+
+        assertEquals(1, capturedWindows.size)
+        assertEquals(NativeChatHistoryWindow(aroundEventId = "u_5", aroundTurnIndex = 4), capturedWindows.single())
+        assertEquals("msg:u_5", chatStore.currentState.highlightedTimelineItemId)
+    }
+
+    @Test
+    fun windowedTimelineDoesNotFallBackToAbsoluteTurnIndex() = runTest {
+        val shortSlice = listOf(
+            NativeChatTimelineItem.Message("u_200", NativeChatEntryRole.USER, "Late turn 200"),
+            NativeChatTimelineItem.Message("t_200", NativeChatEntryRole.ASSISTANT, "Late reply 200"),
+            NativeChatTimelineItem.Message("u_201", NativeChatEntryRole.USER, "Late turn 201"),
+            NativeChatTimelineItem.Message("t_201", NativeChatEntryRole.ASSISTANT, "Late reply 201"),
+        )
+        // Missing eventId on a windowed slice MUST return null rather than highlighting turn 0/1.
+        assertNull(
+            NativeChatStore.resolveJumpTargetTimelineItemId(
+                timeline = shortSlice,
+                target = NativeChatJumpTarget(standaloneProfile.id, "s1", turnIndex = 1, eventId = "u_old_2"),
+                isTimelineWindowed = true,
+            ),
+        )
+        assertNull(
+            NativeChatStore.resolveJumpTargetTimelineItemId(
+                timeline = shortSlice,
+                target = NativeChatJumpTarget(standaloneProfile.id, "s1", turnIndex = 0, eventId = null),
+                isTimelineWindowed = true,
+            ),
+        )
+        // Exact eventId match still succeeds on a windowed slice.
+        assertEquals(
+            "msg:u_201",
+            NativeChatStore.resolveJumpTargetTimelineItemId(
+                timeline = shortSlice,
+                target = NativeChatJumpTarget(standaloneProfile.id, "s1", turnIndex = 50, eventId = "u_201"),
+                isTimelineWindowed = true,
+            ),
+        )
+
+        // End-to-end: 400-event server tail without the target eventId does NOT highlight a wrong turn.
+        val tailWindow = (101..300).flatMap { i ->
+            listOf(
+                NativeChatEvent.UserPrompt(id = "u_$i", text = "Prompt $i"),
+                NativeChatEvent.Text(id = "t_$i", text = "Reply $i"),
+            )
+        }
+        val target = FastPathTargetSelection.Conversation(
+            conversationId = "conv-window-miss",
+            hostId = null,
+            title = "Window Miss",
+            agentDisplayName = "Claude",
+            cwd = "/srv/repo",
+        )
+        val chatStore = NativeChatStore(
+            service = StubChatService(tailWindow),
+            scope = backgroundScope,
+        )
+        chatStore.requestJumpToTurn(
+            profileId = standaloneProfile.id,
+            targetId = target.id,
+            turnIndex = 2,
+            eventId = "u_deleted",
+        )
+        chatStore.open(target = target, profile = standaloneProfile)
+        assertNull(chatStore.currentState.highlightedTimelineItemId)
+
+        // Truncated WS Attached replay also suppresses index fallback.
+        var emittedOnFrame: ((NativeStructuredWSFrame) -> Unit)? = null
+        val liveService = object : StubChatService(emptyList()) {
+            override suspend fun connectStructuredSession(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                afterSeq: Int?,
+                epoch: String?,
+                onFrame: (NativeStructuredWSFrame) -> Unit,
+                onClosed: (NativeChatError?) -> Unit,
+            ): NativeStructuredSessionSocket {
+                emittedOnFrame = onFrame
+                return object : NativeStructuredSessionSocket {
+                    override suspend fun sendPrompt(text: String, attachmentIds: List<String>) {}
+                    override suspend fun sendInterrupt() {}
+                    override fun close() {}
+                }
+            }
+        }
+        val liveTarget = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-trunc-1",
+            hostId = null,
+            title = "Truncated Replay Session",
+            agentDisplayName = "Claude",
+            cwd = "/srv/repo",
+            isLive = true,
+        )
+        val liveStore = NativeChatStore(service = liveService, scope = backgroundScope)
+        liveStore.requestJumpToTurn(
+            profileId = standaloneProfile.id,
+            targetId = liveTarget.id,
+            turnIndex = 0,
+            eventId = "u_old_dropped",
+        )
+        liveStore.open(target = liveTarget, profile = standaloneProfile)
+        requireNotNull(emittedOnFrame).invoke(
+            NativeStructuredWSFrame.Attached(
+                status = "running",
+                busy = false,
+                epoch = "ep-1",
+                replayEvents = listOf(
+                    SequencedNativeChatEvent(100, NativeChatEvent.UserPrompt(id = "u_100", text = "Recent turn")),
+                    SequencedNativeChatEvent(101, NativeChatEvent.Text(id = "t_100", text = "Recent reply")),
+                ),
+                pendingPermissions = emptyList(),
+                replayTruncated = true,
+            ),
+        )
+        assertNull(liveStore.currentState.highlightedTimelineItemId)
+    }
+
+    @Test
+    fun attachedChatRefetchesWindowedHistoryWhenJumpEventMissingFromCurrentTimeline() = runTest {
+        val capturedWindows = mutableListOf<NativeChatHistoryWindow?>()
+        val recentHistory = listOf(
+            NativeChatEvent.UserPrompt(id = "u_200", text = "Recent question"),
+            NativeChatEvent.Text(id = "t_200", text = "Recent answer"),
+        )
+        val oldWindowHistory = listOf(
+            NativeChatEvent.UserPrompt(id = "u_5", text = "Old question 5"),
+            NativeChatEvent.Text(id = "t_5", text = "Old answer 5"),
+            NativeChatEvent.UserPrompt(id = "u_6", text = "Old question 6"),
+            NativeChatEvent.Text(id = "t_6", text = "Old answer 6"),
+        )
+        val service = object : StubChatService(emptyList()) {
+            override suspend fun fetchHistory(
+                profile: ServerProfile,
+                target: FastPathTargetSelection,
+                historyWindow: NativeChatHistoryWindow?,
+            ): List<NativeChatEvent> {
+                capturedWindows.add(historyWindow)
+                return if (historyWindow?.normalizedEventId == "t_5") oldWindowHistory else recentHistory
+            }
+        }
+        val target = FastPathTargetSelection.Conversation(
+            conversationId = "conv-attached-refetch",
+            hostId = null,
+            title = "Already Attached Chat",
+            agentDisplayName = "Claude",
+            cwd = "/srv/repo",
+        )
+        val chatStore = NativeChatStore(service = service, scope = backgroundScope)
+
+        // Open normally first (no jump target) — loads recent window.
+        chatStore.open(target = target, profile = standaloneProfile)
+        assertEquals(1, capturedWindows.size)
+        assertNull(capturedWindows[0])
+        assertEquals(2, chatStore.currentState.timeline.size)
+
+        // Jump to an older event absent from the loaded timeline while chat is still attached.
+        chatStore.requestJumpToTurn(
+            profileId = standaloneProfile.id,
+            targetId = target.id,
+            turnIndex = 0,
+            eventId = "t_5",
+        )
+        runCurrent()
+
+        assertEquals(2, capturedWindows.size)
+        assertEquals(NativeChatHistoryWindow(aroundEventId = "t_5", aroundTurnIndex = 0), capturedWindows[1])
+        assertEquals("msg:t_5", chatStore.currentState.highlightedTimelineItemId)
+        assertTrue(chatStore.currentState.timeline.any { it.stableId == "msg:t_5" })
+    }
+
+    @Test
+    fun jumpTargetResolverResetsInTurnOnTurnFooter() {
+        val timeline = listOf(
+            NativeChatTimelineItem.Message("u_1", NativeChatEntryRole.USER, "Initial prompt"),
+            NativeChatTimelineItem.Message("t_1", NativeChatEntryRole.ASSISTANT, "First reply"),
+            NativeChatTimelineItem.TurnFooter("f_1", NativeChatTurnStats(durationMs = 1200)),
+            NativeChatTimelineItem.Message("t_auto_2", NativeChatEntryRole.ASSISTANT, "Autonomous turn 2"),
+            NativeChatTimelineItem.TurnFooter("f_2", NativeChatTurnStats(durationMs = 800)),
+            NativeChatTimelineItem.ToolCall(NativeChatToolCallItem("tool_auto_3", "Bash", "Run check")),
+        )
+
+        assertEquals(
+            "msg:u_1",
+            NativeChatStore.resolveJumpTargetTimelineItemId(
+                timeline,
+                NativeChatJumpTarget(standaloneProfile.id, "s1", turnIndex = 0, eventId = null),
+            ),
+        )
+        assertEquals(
+            "msg:t_auto_2",
+            NativeChatStore.resolveJumpTargetTimelineItemId(
+                timeline,
+                NativeChatJumpTarget(standaloneProfile.id, "s1", turnIndex = 1, eventId = null),
+            ),
+        )
+        assertEquals(
+            "tool:tool_auto_3",
+            NativeChatStore.resolveJumpTargetTimelineItemId(
+                timeline,
+                NativeChatJumpTarget(standaloneProfile.id, "s1", turnIndex = 2, eventId = null),
+            ),
+        )
+        assertNull(
+            NativeChatStore.resolveJumpTargetTimelineItemId(
+                timeline,
+                NativeChatJumpTarget(standaloneProfile.id, "s1", turnIndex = 5, eventId = null),
+            ),
+        )
+    }
+
+    @Test
+    fun jumpHighlightClearsAfterDelayOnSendAndExplicitly() = runTest {
+        val history = listOf(
+            NativeChatEvent.UserPrompt(id = "u_1", text = "First prompt"),
+            NativeChatEvent.Text(id = "t_1", text = "First answer"),
+        )
+        val plannerTarget = FastPathTargetSelection.PlannerChat(
+            chatId = "chat-highlight-1",
+            hostId = null,
+            title = "Highlight Clear Chat",
+            workspaceName = "Ops",
+        )
+        val chatStore = NativeChatStore(
+            service = StubChatService(history),
+            scope = backgroundScope,
+            jumpHighlightDurationMs = 3_000L,
+        )
+
+        // 1. Auto-clears after jumpHighlightDurationMs delay so auto-scroll resumes.
+        chatStore.requestJumpToTurn(
+            profileId = standaloneProfile.id,
+            targetId = plannerTarget.id,
+            turnIndex = 0,
+            eventId = "t_1",
+        )
+        chatStore.open(target = plannerTarget, profile = standaloneProfile)
+        assertEquals("msg:t_1", chatStore.currentState.highlightedTimelineItemId)
+
+        advanceTimeBy(2_999L)
+        runCurrent()
+        assertEquals("msg:t_1", chatStore.currentState.highlightedTimelineItemId)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertNull(chatStore.currentState.highlightedTimelineItemId)
+
+        // 2. Clears immediately when the user sends a message.
+        chatStore.requestJumpToTurn(
+            profileId = standaloneProfile.id,
+            targetId = plannerTarget.id,
+            turnIndex = 0,
+            eventId = "u_1",
+        )
+        assertEquals("msg:u_1", chatStore.currentState.highlightedTimelineItemId)
+        chatStore.updateDraftText("Follow-up question")
+        chatStore.sendDraft(standaloneProfile)
+        assertNull(chatStore.currentState.highlightedTimelineItemId)
+
+        // 3. Clears immediately on explicit clearJumpHighlight() (e.g. user scroll gesture).
+        chatStore.requestJumpToTurn(
+            profileId = standaloneProfile.id,
+            targetId = plannerTarget.id,
+            turnIndex = 0,
+            eventId = "t_1",
+        )
+        assertEquals("msg:t_1", chatStore.currentState.highlightedTimelineItemId)
+        chatStore.clearJumpHighlight()
+        assertNull(chatStore.currentState.highlightedTimelineItemId)
+    }
+
+    @Test
+    fun skipApprovalsMetadataPropagatesToChatStateForSearchOpenedSessionsAndPlannerChats() = runTest {
+        // Search hit defaults to skip=false, but can also accept known flag on frame 0.
+        val codingHit = NativeGlobalSearchTranscriptHit(
+            sourceKey = "session:sess-skip-1",
+            kind = "coding",
+            agent = "claude",
+            agentDisplayName = "Claude Code",
+            title = "Dangerous Session",
+            sessionId = "sess-skip-1",
+            isLive = true,
+            snippet = "running tests",
+        )
+        val frame0SkipTarget = codingHit.resolveNativeTarget(skipApprovalsEnabled = true)
+            as FastPathTargetSelection.CodingSession
+        assertTrue(frame0SkipTarget.skipPermissionsEnabled)
+
+        val defaultTarget = codingHit.resolveNativeTarget() as FastPathTargetSelection.CodingSession
+        assertFalse(defaultTarget.skipPermissionsEnabled)
+
+        var emittedOnFrame: ((NativeStructuredWSFrame) -> Unit)? = null
+        val metadataByTargetId = mutableMapOf<String, NativeChatTargetMetadata?>(
+            defaultTarget.id to NativeChatTargetMetadata(skipApprovalsEnabled = true),
+        )
+        val service = object : StubChatService(
+            listOf(NativeChatEvent.UserPrompt(id = "u_1", text = "Hello")),
+        ) {
+            override suspend fun fetchTargetMetadata(
+                profile: ServerProfile,
+                target: FastPathTargetSelection,
+            ): NativeChatTargetMetadata? = metadataByTargetId[target.id]
+
+            override suspend fun connectStructuredSession(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                afterSeq: Int?,
+                epoch: String?,
+                onFrame: (NativeStructuredWSFrame) -> Unit,
+                onClosed: (NativeChatError?) -> Unit,
+            ): NativeStructuredSessionSocket {
+                emittedOnFrame = onFrame
+                return object : NativeStructuredSessionSocket {
+                    override suspend fun sendPrompt(text: String, attachmentIds: List<String>) {}
+                    override suspend fun sendInterrupt() {}
+                    override fun close() {}
+                }
+            }
+        }
+        val chatStore = NativeChatStore(service = service, scope = backgroundScope)
+
+        // 1. CodingSession opened from search with flag=false populates skipApprovalsEnabled=true from metadata.
+        chatStore.open(target = defaultTarget, profile = standaloneProfile)
+        assertTrue(chatStore.currentState.skipApprovalsEnabled)
+        assertTrue((chatStore.currentState.target as FastPathTargetSelection.CodingSession).skipPermissionsEnabled)
+
+        // 2. PlannerChat opened from search with flag=false populates skipApprovalsEnabled=true from metadata.
+        val plannerHit = NativeGlobalSearchTranscriptHit(
+            sourceKey = "planner:chat-skip-2",
+            kind = "planner",
+            agent = "pocket",
+            agentDisplayName = "Pocket Agent",
+            title = "Auto Planner",
+            plannerChatId = "chat-skip-2",
+            snippet = "deploying",
+        )
+        val plannerTarget = plannerHit.resolveNativeTarget() as FastPathTargetSelection.PlannerChat
+        assertFalse(plannerTarget.skipToolApprovalsEnabled)
+        metadataByTargetId[plannerTarget.id] = NativeChatTargetMetadata(skipApprovalsEnabled = true)
+
+        chatStore.open(target = plannerTarget, profile = standaloneProfile)
+        assertTrue(chatStore.currentState.skipApprovalsEnabled)
+        assertTrue((chatStore.currentState.target as FastPathTargetSelection.PlannerChat).skipToolApprovalsEnabled)
+
+        // 3. Even if HTTP metadata returns null, WS Attached frame populates skipApprovalsEnabled=true.
+        val wsOnlyTarget = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-ws-skip",
+            hostId = null,
+            title = "WS Skip Session",
+            agentDisplayName = "Claude",
+            cwd = "/srv/repo",
+            isLive = true,
+            skipPermissionsEnabled = false,
+        )
+        metadataByTargetId[wsOnlyTarget.id] = null
+        chatStore.open(target = wsOnlyTarget, profile = standaloneProfile)
+        assertFalse(chatStore.currentState.skipApprovalsEnabled)
+        requireNotNull(emittedOnFrame).invoke(
+            NativeStructuredWSFrame.Attached(
+                status = "running",
+                busy = false,
+                epoch = "ep-ws",
+                replayEvents = emptyList(),
+                pendingPermissions = emptyList(),
+                skipPermissionsEnabled = true,
+            ),
+        )
+        assertTrue(chatStore.currentState.skipApprovalsEnabled)
+        assertTrue((chatStore.currentState.target as FastPathTargetSelection.CodingSession).skipPermissionsEnabled)
+
+        // 4. Switching to a normal non-skip session resets skipApprovalsEnabled to false.
+        val safeTarget = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-safe",
+            hostId = null,
+            title = "Safe Session",
+            agentDisplayName = "Claude",
+            cwd = "/srv/repo",
+            isLive = false,
+            skipPermissionsEnabled = false,
+        )
+        metadataByTargetId[safeTarget.id] = NativeChatTargetMetadata(skipApprovalsEnabled = false)
+        chatStore.open(target = safeTarget, profile = standaloneProfile)
+        assertFalse(chatStore.currentState.skipApprovalsEnabled)
     }
 }

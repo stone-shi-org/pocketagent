@@ -1058,6 +1058,49 @@ internal fun RootShellSecondaryOverlays(
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
     val supportsSplitLayout = layoutProfile.supportsMultiWindow || layoutProfile.windowWidthDp >= 720
+    val hasOverlayAboveGlobalSearchTarget = showingAttentionInbox ||
+        showingCommandPalette ||
+        showingOfflineReader ||
+        activeFlashcardStudyRequest != null ||
+        activeDiffViewerRequest != null ||
+        services.codeOpsState.activeFileBrowserRequest != null ||
+        services.codeOpsState.activeCiLogRequest != null ||
+        services.codeOpsState.activeOpsConsoleRequest != null ||
+        services.codeOpsState.activeNewSessionRequest != null ||
+        services.codeOpsState.showingUsageDetail ||
+        services.codeOpsState.activeFleetAdminRequest != null ||
+        services.codeOpsState.showingDeviceApproval ||
+        services.codeOpsState.activeImportTriageRequest != null ||
+        services.codeOpsState.activeWorktreeManagerRequest != null ||
+        showingMacroEditor ||
+        services.chromeStore.isVoiceModePresented ||
+        showingShortcutHud ||
+        showingDiagnostics ||
+        activeRouteHandoffPayload != null ||
+        showingOnDeviceSummary ||
+        services.codeOpsState.activeBrowserRequest != null ||
+        services.codeOpsState.showingGlobalSearch
+
+    // Compose search-opened chat/note targets BEFORE DiffViewer, FileBrowser, Import Triage,
+    // Flashcards, and Shared Browser so actions launched from a search result render on top
+    // and receive Back presses first when Fast-Path is disabled.
+    if (activeProfile != null &&
+        AppLockPolicy.allowsGlobalSearchPresentation(isLocked = isLocked)
+    ) {
+        RootShellGlobalSearchTargetOverlay(
+            services = services,
+            activeProfile = activeProfile,
+            isOnline = isOnline,
+            isLocked = isLocked,
+            isLockedLiveProvider = isLockedLiveProvider,
+            hasOverlayAboveTarget = hasOverlayAboveGlobalSearchTarget,
+            onSetDiffViewerRequest = onSetDiffViewerRequest,
+            onOpenFileBrowser = onOpenFileBrowser,
+            onStartFlashcardStudy = onStartFlashcardStudy,
+            onDispatchResolvedRoute = onDispatchResolvedRoute,
+            onHaptic = onHaptic,
+        )
+    }
 
     if (showingAttentionInbox && activeProfile != null && !isLocked) {
         AttentionInboxScreen(
@@ -1456,16 +1499,12 @@ internal fun RootShellSecondaryOverlays(
     if (activeProfile != null &&
         AppLockPolicy.allowsGlobalSearchPresentation(isLocked = isLocked)
     ) {
-        RootShellGlobalSearchOverlays(
+        RootShellGlobalSearchScreenOverlay(
             services = services,
             activeProfile = activeProfile,
             fastPathState = fastPathState,
-            isOnline = isOnline,
             isLocked = isLocked,
             isLockedLiveProvider = isLockedLiveProvider,
-            onSetDiffViewerRequest = onSetDiffViewerRequest,
-            onOpenFileBrowser = onOpenFileBrowser,
-            onStartFlashcardStudy = onStartFlashcardStudy,
             onDispatchResolvedRoute = onDispatchResolvedRoute,
             onHaptic = onHaptic,
         )
@@ -1473,13 +1512,13 @@ internal fun RootShellSecondaryOverlays(
 }
 
 @Composable
-private fun RootShellGlobalSearchOverlays(
+private fun RootShellGlobalSearchTargetOverlay(
     services: RootShellOverlayServices,
     activeProfile: ServerProfile,
-    fastPathState: FastPathRouterState,
     isOnline: Boolean,
     isLocked: Boolean,
     isLockedLiveProvider: () -> Boolean,
+    hasOverlayAboveTarget: Boolean,
     onSetDiffViewerRequest: (DiffViewerOpenRequest?) -> Unit,
     onOpenFileBrowser: (FileBrowserOpenRequest) -> Unit,
     onStartFlashcardStudy: (String?, String, String?, String?) -> Unit,
@@ -1487,11 +1526,6 @@ private fun RootShellGlobalSearchOverlays(
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
     val hostActivity = LocalContext.current as? FragmentActivity
-    val homeSnapshot by services.nativeHomeStore.state.collectAsState()
-    val knownVaultNames = remember(homeSnapshot.vaults) {
-        homeSnapshot.vaults.map { it.name }
-    }
-
     val searchTarget = services.codeOpsState.activeGlobalSearchTarget
     if (searchTarget != null && !isLocked) {
         Surface(
@@ -1504,7 +1538,7 @@ private fun RootShellGlobalSearchOverlays(
                 .testTag("globalSearch.targetOverlay"),
         ) {
             if (searchTarget is FastPathTargetSelection.NotesVault) {
-                BackHandler(enabled = !services.codeOpsState.showingGlobalSearch) {
+                BackHandler(enabled = !hasOverlayAboveTarget) {
                     services.codeOpsState.activeGlobalSearchTarget = null
                     services.nativeNotesStore.closeActiveDocument()
                 }
@@ -1557,7 +1591,7 @@ private fun RootShellGlobalSearchOverlays(
                     modifier = Modifier.fillMaxSize(),
                 )
             } else if (hostActivity != null) {
-                BackHandler(enabled = !services.codeOpsState.showingGlobalSearch) {
+                BackHandler(enabled = !hasOverlayAboveTarget) {
                     services.codeOpsState.activeGlobalSearchTarget = null
                     services.nativeChatStore.closeActiveTarget()
                 }
@@ -1613,6 +1647,23 @@ private fun RootShellGlobalSearchOverlays(
             }
         }
     }
+}
+
+@Composable
+private fun RootShellGlobalSearchScreenOverlay(
+    services: RootShellOverlayServices,
+    activeProfile: ServerProfile,
+    fastPathState: FastPathRouterState,
+    isLocked: Boolean,
+    isLockedLiveProvider: () -> Boolean,
+    onDispatchResolvedRoute: (String, DeepLinkAction?, Boolean, ServerProfile?) -> Unit,
+    onHaptic: (NativeHapticStyle) -> Unit,
+) {
+    val hostActivity = LocalContext.current as? FragmentActivity
+    val homeSnapshot by services.nativeHomeStore.state.collectAsState()
+    val knownVaultNames = remember(homeSnapshot.vaults) {
+        homeSnapshot.vaults.map { it.name }
+    }
 
     if (services.codeOpsState.showingGlobalSearch && !isLocked) {
         NativeGlobalSearchScreen(
@@ -1629,7 +1680,16 @@ private fun RootShellGlobalSearchOverlays(
                     services.nativeGlobalSearchStore.clearAll()
                     return@NativeGlobalSearchScreen
                 }
-                val target = hit.resolveNativeTarget()
+                val knownSkipApprovals = if (hit.isPlannerChat) {
+                    homeSnapshot.plannerChats.firstOrNull { chat ->
+                        chat.chatId == hit.plannerChatId && chat.hostId == hit.hostId
+                    }?.skipToolApprovalsEnabled == true
+                } else {
+                    homeSnapshot.sessions.firstOrNull { session ->
+                        session.sessionId == hit.sessionId && session.hostId == hit.hostId
+                    }?.skipPermissionsEnabled == true
+                }
+                val target = hit.resolveNativeTarget(skipApprovalsEnabled = knownSkipApprovals)
                 if (target == null) {
                     services.codeOpsState.showingGlobalSearch = false
                     services.nativeGlobalSearchStore.clearAll()

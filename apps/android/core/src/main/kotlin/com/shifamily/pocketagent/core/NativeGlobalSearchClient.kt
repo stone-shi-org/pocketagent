@@ -524,9 +524,11 @@ data class NativeGlobalSearchTranscriptHit(
 
     /**
      * Resolves the 1-tap `NativeChatScreen` destination matching `TranscriptSearch.tsx`'s
-     * `resolveSearchHitRoute` precedence.
+     * `resolveSearchHitRoute` precedence. Callers that already know the session/chat's
+     * skip-approvals setting from `NativeHomeStore` can pass [skipApprovalsEnabled] for
+     * frame-0 disclosure; `NativeChatStore.open` also verifies it from the server.
      */
-    fun resolveNativeTarget(): FastPathTargetSelection? {
+    fun resolveNativeTarget(skipApprovalsEnabled: Boolean = false): FastPathTargetSelection? {
         if (kind == "planner") {
             val chatId = plannerChatId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             return FastPathTargetSelection.PlannerChat(
@@ -534,7 +536,7 @@ data class NativeGlobalSearchTranscriptHit(
                 hostId = hostId,
                 title = displayTitle,
                 workspaceName = plannerWorkspaceName,
-                skipToolApprovalsEnabled = false,
+                skipToolApprovalsEnabled = skipApprovalsEnabled,
             )
         }
 
@@ -552,7 +554,7 @@ data class NativeGlobalSearchTranscriptHit(
                 agentDisplayName = resolvedAgentName,
                 cwd = cwd,
                 isLive = isLive,
-                skipPermissionsEnabled = false,
+                skipPermissionsEnabled = skipApprovalsEnabled,
             )
         }
 
@@ -574,7 +576,7 @@ data class NativeGlobalSearchTranscriptHit(
                 agentDisplayName = resolvedAgentName,
                 cwd = cwd,
                 isLive = isLive,
-                skipPermissionsEnabled = false,
+                skipPermissionsEnabled = skipApprovalsEnabled,
             )
         }
 
