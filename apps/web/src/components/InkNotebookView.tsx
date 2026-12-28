@@ -304,6 +304,8 @@ export default function InkNotebookView({
 
   // Save queue & status
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved');
+  const saveStateRef = useRef<'saved' | 'saving' | 'error'>('saved');
+  const saveErrorCountRef = useRef(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const saveQueueRef = useRef<InkPageSaveQueue | null>(null);
 
@@ -542,6 +544,7 @@ export default function InkNotebookView({
       notebookPath: path,
       callbacks: {
         onSaveStart: () => {
+          saveStateRef.current = 'saving';
           setSaveState('saving');
           setSaveError(null);
         },
@@ -578,10 +581,13 @@ export default function InkNotebookView({
             });
           }
           if (!queue.hasPendingWork()) {
+            saveStateRef.current = 'saved';
             setSaveState('saved');
           }
         },
         onSaveError: (pageNum, err, pageKey) => {
+          saveErrorCountRef.current += 1;
+          saveStateRef.current = 'error';
           setSaveState('error');
           const label = pageKey ?? `Page ${pageNum}`;
           setSaveError(
@@ -2529,6 +2535,79 @@ export default function InkNotebookView({
     writtenPages,
   ]);
 
+  const handleOpenNativePdfAnnotator = useCallback(() => {
+    if (!isPdf || !backgroundPath || !nativeBridge.capabilities.pdfAnnotator || nativeInkBusy) return;
+    setFabOpen(false);
+    setActiveSlotPopover(null);
+    setStickerTrayOpen(false);
+    setCalendarOpen(false);
+    setSearchOpen(false);
+    setNativeInkBusy(true);
+    void (async () => {
+      try {
+        // Flush any pending web ink edits before opening the native annotator so the
+        // native layer reads fresh server state and post-close reload never clobbers edits.
+        // Abort the handoff with a visible message if the web flush fails or prior saves errored.
+        const queue = saveQueueRef.current;
+        if (saveStateRef.current === 'error' && !queue?.hasPendingWork()) {
+          setSaveError(
+            'Could not open Native PDF Ink because recent web edits failed to save. Retry saving or reload first.',
+          );
+          nativeBridge.showToast({
+            kind: 'info',
+            message: 'Save web edits before opening Native PDF Ink.',
+          });
+          return;
+        }
+        const errorsBefore = saveErrorCountRef.current;
+        queue?.flushAll();
+        await queue?.waitForIdle();
+        if (
+          saveErrorCountRef.current !== errorsBefore ||
+          saveStateRef.current === 'error' ||
+          queue?.hasPendingWork()
+        ) {
+          setSaveError(
+            'Could not open Native PDF Ink because pending web edits failed to save. Retry saving or reload first.',
+          );
+          nativeBridge.showToast({
+            kind: 'info',
+            message: 'Pending web edits failed to save; stayed in web view.',
+          });
+          return;
+        }
+        const result = await nativeBridge.openPdfAnnotator({
+          vaultId,
+          pdfPath: backgroundPath,
+          notebookPath: path,
+          ...(hubHostId ? { hostId: hubHostId } : {}),
+          initialPage: currentPage,
+          title: notebookTitle,
+          drawingPolicy: touchDraw ? 'anyInput' : 'pencilOnly',
+        });
+        if (result.status !== 'done') return;
+        const pagesToReload =
+          result.savedPages && result.savedPages.length > 0 ? result.savedPages : [currentPage];
+        for (const p of pagesToReload) {
+          void loadPageFromServer(p, true, String(p));
+        }
+      } finally {
+        setNativeInkBusy(false);
+      }
+    })();
+  }, [
+    backgroundPath,
+    currentPage,
+    hubHostId,
+    isPdf,
+    loadPageFromServer,
+    nativeInkBusy,
+    notebookTitle,
+    path,
+    touchDraw,
+    vaultId,
+  ]);
+
   const nativeInkExtraActions = useMemo<readonly InkFloatingExtraAction[] | undefined>(() => {
     const actions: InkFloatingExtraAction[] = [];
     if (nativePdfInkAvailable) {
@@ -2539,6 +2618,16 @@ export default function InkNotebookView({
         icon: 'pen-tool',
         disabled: nativeInkBusy,
         onClick: handleOpenNativePdfInk,
+      });
+    }
+    if (isPdf && backgroundPath && nativeBridge.capabilities.pdfAnnotator) {
+      actions.push({
+        id: 'native-pdf-ink',
+        label: 'Native PDF Ink',
+        title: `Annotate PDF directly with native ${isAndroidNativeHost ? 'PdfRenderer + Jetpack Ink' : 'PDFKit + PencilKit'}`,
+        icon: 'pen-tool',
+        disabled: nativeInkBusy,
+        onClick: handleOpenNativePdfAnnotator,
       });
     }
     if (nativeInkAvailable) {
@@ -2553,9 +2642,12 @@ export default function InkNotebookView({
     }
     return actions.length > 0 ? actions : undefined;
   }, [
+    backgroundPath,
     handleOpenNativeInk,
+    handleOpenNativePdfAnnotator,
     handleOpenNativePdfInk,
     isAndroidNativeHost,
+    isPdf,
     nativeInkAvailable,
     nativeInkBusy,
     nativePdfInkAvailable,

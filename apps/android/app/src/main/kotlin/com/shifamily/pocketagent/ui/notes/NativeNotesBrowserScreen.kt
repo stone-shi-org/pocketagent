@@ -77,8 +77,10 @@ import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
+import com.shifamily.pocketagent.core.InkNotebookManifestParser
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeInkDrawingPolicy
 import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNoteEditorUiState
@@ -88,10 +90,13 @@ import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeNotesUiState
 import com.shifamily.pocketagent.core.NativeVaultTreeNode
+import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
+import com.shifamily.pocketagent.core.PdfAnnotatorRequestValidator
 import com.shifamily.pocketagent.core.ResolvedNativeWikilink
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 private data class FlattenedTreeRow(
     val node: NativeVaultTreeNode,
@@ -132,6 +137,7 @@ fun NativeNotesBrowserScreen(
     editorStore: NativeNoteEditorStore? = null,
     annotationsStore: NativeAnnotationsStore? = null,
     onOpenImportTriage: ((vaultId: String, vaultName: String, hostId: String?) -> Unit)? = null,
+    onOpenPdfAnnotator: ((PdfAnnotatorOpenRequest) -> Unit)? = null,
     onAskVaultAI: ((vaultId: String, promptText: String, hostId: String?) -> Unit)? = null,
     onResumeDraftTarget: ((vaultId: String, vaultName: String, hostId: String?, notePath: String) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
@@ -292,6 +298,53 @@ fun NativeNotesBrowserScreen(
 
     fun openEntry(path: String) {
         onHaptic(NativeHapticStyle.LIGHT)
+        if (onOpenPdfAnnotator != null && isOnline && PdfAnnotatorRequestValidator.isValidPdfPath(path)) {
+            onOpenPdfAnnotator(
+                PdfAnnotatorOpenRequest(
+                    requestId = "notes_pdf_${UUID.randomUUID()}",
+                    vaultId = vaultId,
+                    pdfPath = path,
+                    hostId = hostId,
+                    title = NativeNotesPathPolicy.baseName(path),
+                    drawingPolicy = NativeInkDrawingPolicy.PENCIL_ONLY,
+                ),
+            )
+            return
+        }
+        if (onOpenPdfAnnotator != null && isOnline && PdfAnnotatorRequestValidator.isValidInkNotebookPath(path)) {
+            guardUnsavedDraft(targetPath = path) {
+                scope.launch {
+                    notesStore.openNote(profile = profile, path = path, pushHistory = false, isOnline = true)
+                    val doc = notesStore.currentState.activeDocument
+                    val manifest = if (doc != null && doc.path == path) {
+                        InkNotebookManifestParser.parsePdfManifest(doc.content, path)
+                    } else {
+                        null
+                    }
+                    if (doc?.path == path) {
+                        notesStore.closeActiveDocument()
+                    }
+                    if (manifest != null) {
+                        onOpenPdfAnnotator(
+                            PdfAnnotatorOpenRequest(
+                                requestId = "notes_ink_${UUID.randomUUID()}",
+                                vaultId = vaultId,
+                                pdfPath = manifest.pdfRelPath,
+                                notebookPath = path,
+                                hostId = hostId,
+                                title = NativeNotesPathPolicy.displayTitle(path),
+                                drawingPolicy = NativeInkDrawingPolicy.PENCIL_ONLY,
+                            ),
+                        )
+                    } else {
+                        onOpenFullWebView(
+                            FastPathRouteBuilder.notesDocumentHash(vaultId = vaultId, notePath = path, hostId = hostId),
+                        )
+                    }
+                }
+            }
+            return
+        }
         if (NativeNotesPathPolicy.prefersFullWebEditor(path)) {
             onOpenFullWebView(
                 FastPathRouteBuilder.notesDocumentHash(vaultId = vaultId, notePath = path, hostId = hostId),

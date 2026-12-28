@@ -98,6 +98,9 @@ import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.OpsConsoleOpenRequest
 import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.PdfAnnotationService
+import com.shifamily.pocketagent.core.PdfAnnotationStoreRegistry
+import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
 import com.shifamily.pocketagent.core.RouteHandoffQRPayload
@@ -129,6 +132,7 @@ import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.offline.OfflineReaderScreen
 import com.shifamily.pocketagent.palette.CommandPaletteDialog
 import com.shifamily.pocketagent.palette.CommandPaletteStore
+import com.shifamily.pocketagent.pdf.NativePdfAnnotatorScreen
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
@@ -193,6 +197,9 @@ internal class RootShellCodeOpsState {
     var showingGlobalSearch by mutableStateOf(false)
     var activeGlobalSearchTarget by mutableStateOf<FastPathTargetSelection?>(null)
     var primaryNativeTerminalFocused by mutableStateOf(false)
+    var activePdfAnnotatorRequest by mutableStateOf<PdfAnnotatorOpenRequest?>(null)
+    var activePdfAnnotatorFromBridge by mutableStateOf(false)
+    var pendingPdfReplacementRequest by mutableStateOf<PdfAnnotatorOpenRequest?>(null)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
@@ -206,7 +213,8 @@ internal class RootShellCodeOpsState {
             activeWorktreeManagerRequest != null ||
             activeBrowserRequest != null ||
             showingGlobalSearch ||
-            activeGlobalSearchTarget != null
+            activeGlobalSearchTarget != null ||
+            activePdfAnnotatorRequest != null
 
     fun clearAll() {
         activeFileBrowserRequest = null
@@ -222,6 +230,9 @@ internal class RootShellCodeOpsState {
         showingGlobalSearch = false
         activeGlobalSearchTarget = null
         primaryNativeTerminalFocused = false
+        activePdfAnnotatorRequest = null
+        activePdfAnnotatorFromBridge = false
+        pendingPdfReplacementRequest = null
     }
 }
 
@@ -248,6 +259,8 @@ internal class RootShellOverlayServices(
     val nativeStudyDeckStore: NativeStudyDeckStore,
     val nativeNoteEditorStore: NativeNoteEditorStore,
     val nativeAnnotationsStore: NativeAnnotationsStore,
+    val pdfAnnotationService: PdfAnnotationService,
+    val pdfAnnotationStoreRegistry: PdfAnnotationStoreRegistry,
     val nativeImportTriageStore: NativeImportTriageStore,
     val nativeDocWorkspacesStore: NativeDocWorkspacesStore,
     val nativeFileBrowserStore: NativeFileBrowserStore,
@@ -483,6 +496,7 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.nativeStudyDeckStore.handleServerDeleted()
     services.nativeNoteEditorStore.handleServerDeleted()
     services.nativeAnnotationsStore.handleServerDeleted()
+    services.pdfAnnotationStoreRegistry.handleServerDeleted()
     services.nativeImportTriageStore.handleServerDeleted()
     services.nativeDocWorkspacesStore.handleServerDeleted()
     services.nativeFileBrowserStore.handleServerDeleted()
@@ -853,6 +867,16 @@ internal fun RootShellNativeHomeSlot(
                     hostId = hId,
                 )
             }
+        },
+        onOpenPdfAnnotator = if (services.supportsNativeInk) {
+            { req ->
+                if (AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLockedLiveProvider())) {
+                    services.codeOpsState.activePdfAnnotatorFromBridge = false
+                    services.codeOpsState.activePdfAnnotatorRequest = req
+                }
+            }
+        } else {
+            null
         },
         onAskVaultAI = { vId, promptText, hId ->
             handleAskVaultAIFromNotes(
@@ -1333,6 +1357,44 @@ internal fun RootShellSecondaryOverlays(
                 onDismiss = { services.codeOpsState.activeImportTriageRequest = null },
             )
         }
+
+        val pdfReq = services.codeOpsState.activePdfAnnotatorRequest
+        if (pdfReq != null && AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLocked)) {
+            androidx.compose.runtime.key(pdfReq.requestId) {
+                NativePdfAnnotatorScreen(
+                    request = pdfReq,
+                    profile = activeProfile,
+                    service = services.pdfAnnotationService,
+                    storeRegistry = services.pdfAnnotationStoreRegistry,
+                    isLocked = isLocked,
+                    onClose = { payload ->
+                        val fromBridge = services.codeOpsState.activePdfAnnotatorFromBridge
+                        if (services.codeOpsState.activePdfAnnotatorRequest?.requestId == pdfReq.requestId) {
+                            services.codeOpsState.activePdfAnnotatorRequest = null
+                            services.codeOpsState.activePdfAnnotatorFromBridge = false
+                            services.codeOpsState.pendingPdfReplacementRequest = null
+                        }
+                        if (fromBridge) {
+                            controller.dispatchNativePdfAnnotatorResult(payload)
+                        }
+                    },
+                    onOpenFullWeb = { hashRoute ->
+                        services.fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
+                        onDispatchResolvedRoute(hashRoute, null, false, activeProfile)
+                    },
+                    onUnauthorized = { services.fastPathRouter.handleUnauthorizedHandoff() },
+                    pendingReplacementRequest = services.codeOpsState.pendingPdfReplacementRequest,
+                    onReplacementHandled = { accepted, replacement ->
+                        services.codeOpsState.pendingPdfReplacementRequest = null
+                        if (accepted) {
+                            services.codeOpsState.activePdfAnnotatorFromBridge = false
+                            services.codeOpsState.activePdfAnnotatorRequest = replacement
+                        }
+                    },
+                    onHaptic = onHaptic,
+                )
+            }
+        }
     }
 
     if (showingMacroEditor && !isLocked) {
@@ -1577,6 +1639,16 @@ private fun RootShellGlobalSearchTargetOverlay(
                                 hostId = hId,
                             )
                         }
+                    },
+                    onOpenPdfAnnotator = if (services.supportsNativeInk) {
+                        { req ->
+                            if (AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLockedLiveProvider())) {
+                                services.codeOpsState.activePdfAnnotatorFromBridge = false
+                                services.codeOpsState.activePdfAnnotatorRequest = req
+                            }
+                        }
+                    } else {
+                        null
                     },
                     onResumeDraftTarget = { vId, vName, hId, nPath ->
                         services.nativeNotesStore.bumpOpenNoteRequestNonce()

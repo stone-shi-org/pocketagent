@@ -48,6 +48,7 @@ sealed class PocketAgentDeepLink {
     data class OpenRoute(val rawRoute: String, val hostId: String?) : PocketAgentDeepLink()
     data class OpenSpotlightTarget(val target: AppSearchLaunchTarget) : PocketAgentDeepLink()
     data class OpenDiffViewer(val request: DiffViewerOpenRequest) : PocketAgentDeepLink()
+    data class OpenPdfAnnotator(val request: PdfAnnotatorOpenRequest) : PocketAgentDeepLink()
     data class RunQuickAction(
         val action: QuickAction,
         val hostId: String?,
@@ -109,6 +110,10 @@ sealed class PocketAgentDeepLink {
                 "diff", "diff-viewer" -> {
                     val req = DiffViewerRequestValidator.fromDeepLinkParams(queryParams) ?: return null
                     OpenDiffViewer(req)
+                }
+                "pdf-annotate", "pdf-ink", "pdf" -> {
+                    val req = PdfAnnotatorRequestValidator.fromDeepLinkParams(queryParams) ?: return null
+                    OpenPdfAnnotator(req)
                 }
                 AppSearchConstants.DEEP_LINK_HOST -> {
                     val target = AppSearchDomain.parseDeepLinkUri(rawUri) ?: return null

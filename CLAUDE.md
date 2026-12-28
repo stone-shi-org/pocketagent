@@ -266,7 +266,7 @@ PocketAgent runs normally-installed agent CLIs on this machine and drives them f
 - `packages/node-kit`: Node-only security primitives shared by server and Hub.
 - `apps/server`: the Fastify backend. `apps/web`: the React frontend. `apps/hub`: one origin fronting many backends.
 - `apps/extension`: Page Watch Chrome extension. `apps/ios`: pure Swift native iOS/iPadOS/macOS shell (no `package.json`).
-  `apps/android`: Kotlin + Jetpack Compose + Material 3 universal Android Phone/Foldable/Tablet shell (no `package.json`; Gradle `:core` + `:app`, built via homesrv `android-gradle` / `android` / `adb` / `android-emu`).
+  `apps/android`: Kotlin + Jetpack Compose + Material 3 universal Android Phone/Foldable/Tablet shell (no `package.json`; Gradle `:core` + `:app`, built via homesrv `android-gradle` / `android` / `adb` / `android-emu`). Includes Phase 4F native multi-page `PdfRenderer` + front-buffered Jetpack Ink (`androidx.ink`) PDF annotation layer (`PA-382`, stylus hover/barrel-button gestures, zero-unencrypted-temp-file proxy FD, `baseVersion` Notes sidecar persistence, strict App Lock redaction & RAM wipe; see [apps/android/README.md](apps/android/README.md) & [android-app.md](docs/architecture/android-app.md)).
   `holder/`: Rust daemon that keeps agent processes alive across restarts. `helpers/`: Windows and macOS desktop helpers.
 
 Two independent dimensions shape sessions. **Transport**: `terminal` (node-pty to xterm.js, works with any CLI)

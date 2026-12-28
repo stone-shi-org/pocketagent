@@ -231,6 +231,7 @@ object DeepLinkRouter {
         is PocketAgentDeepLink.PairServer,
         is PocketAgentDeepLink.HandoffRoute,
         is PocketAgentDeepLink.OpenDiffViewer,
+        is PocketAgentDeepLink.OpenPdfAnnotator,
         -> null
     }
 

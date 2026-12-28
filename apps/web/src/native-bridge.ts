@@ -147,6 +147,8 @@ export interface NativeCapabilities {
   readonly pipStatusMonitor: boolean;
   readonly diffViewer: boolean;
   readonly terminalControls: boolean;
+  /** PA-382 / PA-355: Native multi-page PDF + Jetpack Ink / PencilKit annotation layer. */
+  readonly pdfAnnotator?: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -1494,6 +1496,46 @@ export function sanitizeQuickLookFilename(raw: string): string | null {
   return cleaned;
 }
 
+export interface NativePdfAnnotatorOptions {
+  readonly requestId?: string;
+  readonly vaultId: string;
+  readonly pdfPath: string;
+  readonly notebookPath?: string;
+  readonly notePath?: string;
+  readonly hostId?: string;
+  readonly initialPage?: number;
+  readonly title?: string;
+  readonly drawingPolicy?: 'anyInput' | 'pencilOnly';
+}
+
+export interface NativePdfAnnotatorDoneResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly savedPages?: readonly number[];
+  readonly totalStrokes?: number;
+  readonly notebookPath?: string;
+  readonly notePath?: string;
+}
+
+export interface NativePdfAnnotatorCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly reason:
+    | 'user'
+    | 'locked'
+    | 'unavailable'
+    | 'busy'
+    | 'dismissed'
+    | 'unauthorized'
+    | 'fetch_failed'
+    | 'too_large'
+    | 'failed';
+}
+
+export type NativePdfAnnotatorResult =
+  | NativePdfAnnotatorDoneResult
+  | NativePdfAnnotatorCancelledResult;
+
 export interface PocketAgentNativeBridge {
   readonly platform: NativePlatform;
   readonly appVersion: string;
@@ -1510,6 +1552,8 @@ export interface PocketAgentNativeBridge {
   openNativeInkSheet?(options?: NativeInkSheetOptions): Promise<NativeInkSheetResult>;
   /** PA-355: Native iPad PDFView + per-page PencilKit 120 Hz annotator & Apple Pencil Pro gestures. */
   openNativePdfInk?(options: NativePdfInkOptions): Promise<NativePdfInkResult>;
+  /** PA-382: Native Android multi-page PDF + Jetpack Ink annotation layer. */
+  openPdfAnnotator?(options: NativePdfAnnotatorOptions): Promise<NativePdfAnnotatorResult>;
   /** PA-338: Start or update an on-device Live Activity (PaidRelease only). */
   syncLiveActivity?(payload: NativeLiveActivitySyncPayload): void;
   /** PA-338: End an active on-device Live Activity (PaidRelease only). */
@@ -1573,6 +1617,7 @@ export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
 export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const NATIVE_PDF_INK_RESULT_EVENT = 'pocketagent:native-pdf-ink-result';
+export const NATIVE_PDF_ANNOTATOR_RESULT_EVENT = 'pocketagent:native-pdf-annotator-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
 export const NATIVE_LIVE_TEXT_RESULT_EVENT = 'pocketagent:native-live-text-result';
 export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resync';
@@ -1613,6 +1658,7 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   pipStatusMonitor: false,
   diffViewer: false,
   terminalControls: false,
+  pdfAnnotator: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -1810,6 +1856,29 @@ export const nativeBridge = {
         reason: 'unavailable',
         pages: [],
       });
+    }
+  },
+
+  openPdfAnnotator(options: NativePdfAnnotatorOptions): Promise<NativePdfAnnotatorResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.pdfAnnotator ||
+      typeof bridge.openPdfAnnotator !== 'function'
+    ) {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+    if (!options || typeof options.vaultId !== 'string' || typeof options.pdfPath !== 'string') {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+    try {
+      return Promise.resolve(bridge.openPdfAnnotator(options)).catch(() => ({
+        requestId: '',
+        status: 'cancelled' as const,
+        reason: 'failed' as const,
+      }));
+    } catch {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
     }
   },
 
