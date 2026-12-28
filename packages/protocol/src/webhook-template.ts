@@ -1147,10 +1147,10 @@ This is an unattended, pre-authorized Jira webhook workflow: execute every requi
      3. else the epic's \`defaultWorkerAgent\` / \`defaultWorkerModel\`.
    - Transition the child to **In Progress** (\`jira_get_transitions\` + \`jira_transition_issue\`) and post a brief comment on the child that work started under {{issue.key}}.
    - Start the worker with \`start_subagent_session\` (\`kind: "coding_agent"\`, \`role: "worker"\`, \`childKey: "<CHILD-KEY>"\`, \`path: <worktreeCwd>\`, \`agent\`, and optional \`model\`). Give the worker the child's description and execution instructions: implement, run tests, commit with \`[<CHILD-KEY>]\` in the commit message on the current epic branch (do NOT push or switch branches), and post a Summary of Changes comment (commit hash, files modified, verification results) on the child. Tell the worker NOT to transition the child to In Review — you handle Jira status transitions.
-   - End your turn immediately after starting the worker; its completion wakes you automatically via the mailbox.
+   - End your turn immediately after starting the worker; the server automatically updates the child to \`awaiting_worker\` in the ledger (do NOT call \`update_epic_ledger\` to set \`in_progress\` or \`awaiting_worker\`) and wakes you automatically via the mailbox when it finishes.
 4. Wait & Advance (on each worker completion):
    - Call \`get_epic_ledger\` to inspect the child's updated state and commits.
-   - **If the worker succeeded:** update the child to \`state: "in_review"\` via \`update_epic_ledger\`, transition the child to **In Review** in Jira, and dispatch the next ready child.
+   - **If the worker succeeded:** the server automatically moves the child to \`in_review\` and records its commits in the ledger (do NOT call \`update_epic_ledger\` to set \`in_review\`). Transition the child to **In Review** in Jira, and dispatch the next ready child.
    - **If a worker failed or stopped on an unanswered approval:** update the child to \`state: "failed"\` (or \`"blocked"\`) with \`error\`, report the failure/block on BOTH the child and the epic {{issue.key}}. Children that depend on it must wait (mark them \`state: "blocked"\`), while independent children continue.
 5. Once All Dispatchable Children Are Done:
    - **If \`reviewEnabled\` is false (no \`ai-review\` on the epic):**

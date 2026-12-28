@@ -4946,14 +4946,18 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
   {
     name: UPDATE_EPIC_LEDGER_TOOL_NAME,
     description:
-      'Record the dependency-ordered child list (`setPlan`) and/or update per-child states, verdicts, commits, labels, or errors (`childUpdates`) ' +
-      'in the server-side epic orchestration ledger. Always call `setPlan` before dispatching any child or commenting on children so the action budget scales and PA-197 echo suppression covers every child.',
+      'Record the dependency-ordered child list (`setPlan`, ONLY in unverified mode when `jiraVerified` is false — do NOT call when `jiraVerified` is true) ' +
+      'and/or update per-child model-owned states, verdicts, commits, labels, or errors (`childUpdates`) in the server-side epic orchestration ledger. ' +
+      'Do NOT call this to set `pending`, `skipped_done`, `in_progress`, `awaiting_worker`, or `in_review` — the server tracks those lifecycle states automatically ' +
+      '(e.g. `awaiting_worker` on `start_subagent_session`, `in_review` when a worker succeeds).',
     parameters: {
       type: 'object',
       properties: {
         setPlan: {
           type: 'array',
-          description: 'Ordered list of child tickets for this epic (dependency order first, then plan order).',
+          description:
+            'Ordered list of child tickets for this epic (dependency order first, then plan order). ' +
+            'Only used in unverified fallback mode when `jiraVerified` is false; omitted when the server already prefetched children from Jira.',
           items: {
             type: 'object',
             properties: {
@@ -4971,18 +4975,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
               },
               state: {
                 type: 'string',
-                enum: [
-                  'pending',
-                  'skipped_done',
-                  'skipped_agent_ready',
-                  'in_progress',
-                  'awaiting_worker',
-                  'in_review',
-                  'needs_changes',
-                  'complete',
-                  'blocked',
-                  'failed',
-                ],
+                description: 'Initial child state (defaults to "pending"; only "pending" and "skipped_agent_ready" are accepted).',
+                enum: ['pending', 'skipped_agent_ready'],
               },
             },
             required: ['childKey'],
@@ -4991,25 +4985,19 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         },
         childUpdates: {
           type: 'array',
-          description: 'Per-child updates to state, lastVerdict, commits, labels, or error.',
+          description:
+            'Per-child updates to model-owned state, lastVerdict, commits, labels, or error. ' +
+            'Server-owned lifecycle states (`pending`, `skipped_done`, `in_progress`, `awaiting_worker`, `in_review`) are updated automatically by the server and must not be passed here.',
           items: {
             type: 'object',
             properties: {
               childKey: { type: 'string', description: 'Jira child key, e.g. "PA-201".' },
               state: {
                 type: 'string',
-                enum: [
-                  'pending',
-                  'skipped_done',
-                  'skipped_agent_ready',
-                  'in_progress',
-                  'awaiting_worker',
-                  'in_review',
-                  'needs_changes',
-                  'complete',
-                  'blocked',
-                  'failed',
-                ],
+                description:
+                  'Model-owned child state only (`complete` and `needs_changes` require a completed worker). ' +
+                  'Omit `state` when only updating `commits`, `labels`, or `error`; never pass `in_progress`, `awaiting_worker`, or `in_review` (server-owned).',
+                enum: ['skipped_agent_ready', 'needs_changes', 'complete', 'blocked', 'failed'],
               },
               lastVerdict: {
                 type: ['string', 'null'],

@@ -2195,7 +2195,9 @@ export class EpicOrchestrationService {
             return {
               ok: false,
               error:
-                `Refusing: child state "${upd.state}" is server-owned and cannot be set by update_epic_ledger.`,
+                `Refusing: child state "${upd.state}" is server-owned and cannot be set by update_epic_ledger ` +
+                '(no action needed — the server tracks pending, skipped_done, in_progress, awaiting_worker, and in_review automatically; ' +
+                'model-settable states are skipped_agent_ready, needs_changes, complete, blocked, and failed).',
             };
           }
           if (existing.state === 'failed' && upd.state !== 'failed') {

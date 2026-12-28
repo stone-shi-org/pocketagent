@@ -545,6 +545,7 @@ describe('PA-200 epic orchestration prompt templates', () => {
     expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('send_instruction');
     expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('In Review');
     expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('ai-review');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('do NOT call `update_epic_ledger` to set `in_review`');
     expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toMatch(/do not pause.*draft|ask.*confirmation/i);
   });
 });

@@ -2659,7 +2659,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
             initialMaxActions = (JSON.parse(lastTool!) as { maxActions: number }).maxActions;
             // 1. Try clearing agent-ready via childUpdates -> MUST fail!
             return toolCallReply('update_epic_ledger', {
-              childUpdates: [{ childKey: 'PA-821', labels: [], state: 'pending' }],
+              childUpdates: [{ childKey: 'PA-821', labels: [] }],
             });
           }
           case 3:
@@ -2757,12 +2757,22 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(replies.pa821AfterReplan).toBe('skipped_agent_ready');
     expect(replies.clearAgentReady).toContain('skipped_agent_ready is terminal');
     expect(replies.crossProject).toContain('does not belong to epic project "PA"');
-    expect(replies.forgeInReview).toContain('server-owned');
+    expect(replies.forgeInReview).toContain('must be one of');
     expect(replies.forgeComplete).toContain('worker has not completed');
-    expect(replies.forgeSkippedDone).toContain('server-owned');
+    expect(replies.forgeSkippedDone).toContain('must be one of');
     expect(replies.missingDep).toContain('missing from the epic ledger');
 
     const epicRow = readEpicOrchestration(h.app.db, h.hookId, 'PA-820')!;
+    // Defense-in-depth: direct runtime calls bypassing schema validation still reject server-owned states clearly.
+    const runtimeInProgress = h.app.context.epicOrchestrations.updateLedgerFromTool(
+      epicRow.orchestrator_chat_id,
+      { childUpdates: [{ childKey: 'PA-823', state: 'in_progress' }] },
+    );
+    expect(runtimeInProgress.ok).toBe(false);
+    if (!runtimeInProgress.ok) {
+      expect(runtimeInProgress.error).toContain('server-owned');
+      expect(runtimeInProgress.error).toContain('no action needed');
+    }
     const remainingKeys = readEpicOrchestrationChildren(h.app.db, epicRow.id).map((c) => c.child_key);
     expect(remainingKeys).toEqual(['PA-821', 'PA-822', 'PA-823']);
   });
@@ -4770,7 +4780,21 @@ describe('PA-200 epic orchestration end-to-end', () => {
     releaseWorker?.();
     await waitForEpicWaiting(h.app, h.hookId, 'PA-990');
 
-    expect(readdSkippedDoneReply).toContain('cannot be initialized in state "skipped_done"');
+    expect(readdSkippedDoneReply).toContain('must be one of "pending", "skipped_agent_ready"');
+    const runtimeSkippedDone = h.app.context.epicOrchestrations.updateLedgerFromTool(
+      syncedEpic.orchestrator_chat_id,
+      {
+        setPlan: [
+          { childKey: 'PA-991', summary: 'Blocker', dependsOn: [], labels: [] },
+          { childKey: 'PA-992', summary: 'Dependent', dependsOn: ['PA-991'], labels: [] },
+          { childKey: 'PA-993', summary: 'New forged done', dependsOn: [], labels: [], state: 'skipped_done' },
+        ],
+      },
+    );
+    expect(runtimeSkippedDone.ok).toBe(false);
+    if (!runtimeSkippedDone.ok) {
+      expect(runtimeSkippedDone.error).toContain('cannot be initialized in state "skipped_done"');
+    }
     expect(unverifiedChildWriteReply).toContain(
       'in unverified epic orchestration mode may only target epic "PA-990"',
     );
