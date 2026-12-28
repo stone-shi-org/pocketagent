@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.core.ApprovalBannerPayload
 import com.shifamily.pocketagent.core.ExternalDisplayLayout
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
@@ -62,6 +63,7 @@ fun ApprovalBanner(
     onHideLocally: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
     windowWidthDp: Int = 412,
+    colorBadge: HostColorBadgeInfo? = null,
     modifier: Modifier = Modifier,
 ) {
     val containerColor = if (isDarkSurface) Color(0xF2171B22) else Color(0xF7FFFFFF)
@@ -108,17 +110,31 @@ fun ApprovalBanner(
 
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = banner.agentKind.bannerTitle,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = primaryText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("approvalBanner.title"),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = banner.agentKind.bannerTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = primaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .testTag("approvalBanner.title"),
+                        )
+                        if (colorBadge != null) {
+                            HostColorBadgePill(
+                                badge = colorBadge,
+                                isDarkSurface = isDarkSurface,
+                                compact = true,
+                            )
+                        }
+                    }
                     if (additionalQueuedCount > 0) {
                         Text(
                             text = "+$additionalQueuedCount more waiting",

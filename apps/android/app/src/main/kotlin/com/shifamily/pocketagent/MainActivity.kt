@@ -11,7 +11,12 @@ import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -109,8 +114,13 @@ class MainActivity : AppCompatActivity() {
 
         setContent {
             PocketAgentTheme {
-                RootShellScreen(
-                    activity = this,
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .semantics { testTagsAsResourceId = true },
+                ) {
+                    RootShellScreen(
+                        activity = this@MainActivity,
                     store = app.serverStore,
                     appLockManager = app.appLockManager,
                     audioFocusManager = app.audioFocusManager,
@@ -145,6 +155,16 @@ class MainActivity : AppCompatActivity() {
                     fastPathRouter = app.fastPathRouter,
                     nativeHomeStore = app.nativeHomeStore,
                     nativeChatStore = app.nativeChatStore,
+                    nativeTerminalStore = app.nativeTerminalStore,
+                    nativeNotesStore = app.nativeNotesStore,
+                    nativeStudyDeckStore = app.nativeStudyDeckStore,
+                    nativeFileBrowserStore = app.nativeFileBrowserStore,
+                    nativeCiLogStore = app.nativeCiLogStore,
+                    nativeOpsConsoleStore = app.nativeOpsConsoleStore,
+                    nativeSessionLauncherStore = app.nativeSessionLauncherStore,
+                    nativeMissionControlStore = app.nativeMissionControlStore,
+                    nativeUsageStore = app.nativeUsageStore,
+                    onDeviceSummaryManager = app.onDeviceSummaryManager,
                     isInPictureInPictureMode = isInPiPModeState.value,
                     lastRouteStore = app.lastRouteStore,
                     hardwareKeyRouter = hardwareKeyRouter,
@@ -152,7 +172,8 @@ class MainActivity : AppCompatActivity() {
                     onIncomingEventConsumed = { pendingIncomingEvent.value = null },
                     onControllerReady = { controller -> webViewController = controller },
                     onActivityHooksReady = { hooks -> shellHooks = hooks },
-                )
+                    )
+                }
             }
         }
     }

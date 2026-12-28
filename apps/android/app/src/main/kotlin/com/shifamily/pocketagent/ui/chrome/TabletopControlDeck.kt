@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Code
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.HorizontalDivider
@@ -58,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.NativeDockStateMachine
 import com.shifamily.pocketagent.core.NativeDockTab
 import com.shifamily.pocketagent.core.NativeHapticStyle
@@ -93,6 +96,13 @@ fun TabletopControlDeck(
     isLocked: Boolean = false,
     isTerminalActive: Boolean = false,
     canOpenDiff: Boolean = false,
+    colorBadge: HostColorBadgeInfo? = null,
+    canReturnToNativeHome: Boolean = false,
+    onReturnToNativeHome: (() -> Unit)? = null,
+    onOpenFileBrowser: (() -> Unit)? = null,
+    onShareRouteQr: (() -> Unit)? = null,
+    showSummarizeTerminalLog: Boolean = false,
+    onSummarizeTerminalLog: (() -> Unit)? = null,
     macroStore: TerminalMacroStore? = null,
     trackpadMode: TerminalTrackpadScrollMode = TerminalTrackpadScrollMode.ARROWS,
     onToggleTrackpadMode: () -> Unit = {},
@@ -163,13 +173,44 @@ fun TabletopControlDeck(
                     color = fg,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                if (colorBadge != null) {
+                    HostColorBadgePill(
+                        badge = colorBadge,
+                        isDarkSurface = effectiveDark,
+                        compact = true,
+                    )
+                }
             }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (canReturnToNativeHome && onReturnToNativeHome != null) {
+                    OutlinedButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onReturnToNativeHome()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, borderColor),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .testTag("shell.nativeHomeReturnPill")
+                            .semantics { contentDescription = "Return to Native Home" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = null,
+                            tint = fg,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Native Home", style = MaterialTheme.typography.labelSmall, color = fg)
+                    }
+                }
                 if (canShowTerminalDeck) {
                     OutlinedButton(
                         onClick = {
@@ -258,6 +299,11 @@ fun TabletopControlDeck(
                     trackpadMode = trackpadMode,
                     isLocked = isLocked,
                     showTrackpadToggle = false,
+                    colorBadge = colorBadge,
+                    onOpenFileBrowser = onOpenFileBrowser,
+                    onShareRouteQr = onShareRouteQr,
+                    showSummarizeAction = showSummarizeTerminalLog,
+                    onSummarizeTerminalLog = onSummarizeTerminalLog,
                     onToggleTrackpad = {},
                     onToggleTrackpadMode = onToggleTrackpadMode,
                     onTriggerMacro = onTriggerMacro,
@@ -400,6 +446,22 @@ fun TabletopControlDeck(
                             onOpenAdjacentWindow()
                         },
                     )
+                    if (onShareRouteQr != null && !isLocked) {
+                        TabletopChip(
+                            icon = Icons.Rounded.QrCode2,
+                            label = "Share QR",
+                            selected = false,
+                            accentTint = subFg,
+                            cardBg = cardBg,
+                            borderColor = borderColor,
+                            fg = fg,
+                            testTag = "tabletop.shareQrButton",
+                            onClick = {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onShareRouteQr()
+                            },
+                        )
+                    }
                     TabletopChip(
                         icon = Icons.Rounded.MoreHoriz,
                         label = "Servers",

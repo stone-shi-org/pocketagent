@@ -165,6 +165,7 @@ object AppLockPolicy {
             is PocketAgentDeepLink.RunQuickAction,
             is PocketAgentDeepLink.PrefillServer,
             is PocketAgentDeepLink.PairServer,
+            is PocketAgentDeepLink.HandoffRoute,
             is PocketAgentDeepLink.OpenDiffViewer,
             -> AppLockAction.DEFER_UNTIL_UNLOCKED
 
@@ -850,4 +851,147 @@ object AppLockPolicy {
      * strictly refused whenever App Lock is active (never auto-approved, zero timers).
      */
     fun allowsFastPathApprovalDecision(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native prompt queue edits, reorders, cancellations, and strictly in-memory draft saves
+     * (`PA-410`) are strictly denied while App Lock is active.
+     */
+    fun allowsPromptQueueMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Cross-device zero-secret route QR handoff presentation (`PA-410`) requires modal
+     * presentation and is strictly denied while App Lock is active.
+     */
+    fun allowsRouteHandoffQR(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Opt-in on-device AI summarization via Android AICore / ML Kit GenAI (`PA-410`)
+     * is strictly denied while App Lock is active.
+     */
+    fun allowsOnDeviceSummary(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native online + offline Notes Browser & Reader (`PA-409`, mirroring iOS PA-396)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsNativeNotesPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Notes API calls (tree, read, task toggle, quick capture, search) are
+     * strictly refused while App Lock is active (`PA-409`).
+     */
+    fun allowsNativeNotesNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * 120 Hz Knowledge Studio Flashcard Study Mode (`PA-409`, mirroring iOS PA-396)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsFlashcardStudyPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Workspace File Browser & syntax-highlighted Code Reader (`PA-408`, mirroring iOS PA-395)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsFileBrowserPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Workspace File Browser directory/preview fetches are strictly refused
+     * while App Lock is active (`PA-408`).
+     */
+    fun allowsFileBrowserNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native CI Build Log Viewer (`PA-408`, mirroring iOS PA-395) must stay hidden
+     * and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsCiLogViewerPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Cron & Webhook Ops Console (`PA-408`, mirroring iOS PA-395) must stay hidden
+     * and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsOpsConsolePresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Ops Console mutations (cron pause/resume, manual run trigger, send CI failure)
+     * are strictly refused while App Lock is active (`PA-408`).
+     */
+    fun allowsOpsMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native 120 Hz Compose/Canvas PTY Terminal (`PA-407`, mirroring iOS PA-394) must stay
+     * hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsNativeTerminalPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native PTY WebSocket connections, reconnects, and stop calls are strictly
+     * refused while App Lock is active (`PA-407`).
+     */
+    fun allowsNativeTerminalNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native PTY keyboard, macro, trackpad, paste, and signal dispatch are strictly
+     * refused while App Lock is active (`PA-407`).
+     */
+    fun allowsNativeTerminalInput(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.BRIDGE_ACTION, isLocked = isLocked)
+
+    /**
+     * OSC 52 clipboard writes from a remote PTY are strictly refused while App Lock
+     * is active (`PA-407`).
+     */
+    fun allowsNativeTerminalClipboardWrite(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native New Session / New Chat launcher (`PA-406`, mirroring iOS PA-393) must stay
+     * hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsSessionLauncherPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Session Launcher metadata fetches and creation POSTs are strictly refused
+     * while App Lock is active (`PA-406`).
+     */
+    fun allowsSessionLauncherNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native 120 Hz Agents Mission Control / Kanban (`PA-406`, mirroring iOS PA-393) must
+     * stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsMissionControlPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Mission Control polling, stop/interrupt, and approval fetches are strictly
+     * refused while App Lock is active (`PA-406`).
+     */
+    fun allowsMissionControlNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Mission Control inline Allow / Deny decisions require explicit human action
+     * and are strictly refused while App Lock is active (`PA-406`).
+     */
+    fun allowsMissionControlApprovalDecision(isLocked: Boolean): Boolean =
+        allows(NativeChromeActionKind.APPROVAL_ALLOW, isLocked = isLocked)
+
+    /**
+     * Native 120 Hz Usage & Quota rings and detail sheet (`PA-406`, mirroring iOS PA-393)
+     * must stay hidden and wiped from memory while App Lock is active.
+     */
+    fun allowsUsagePresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Usage & Quota API fetches are strictly refused while App Lock is active (`PA-406`).
+     */
+    fun allowsUsageNetworkActivity(isLocked: Boolean): Boolean = !isLocked
 }

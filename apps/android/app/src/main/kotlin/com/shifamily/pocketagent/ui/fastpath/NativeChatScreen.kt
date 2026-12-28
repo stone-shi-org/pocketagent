@@ -43,6 +43,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -53,6 +55,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -60,6 +63,8 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -114,10 +119,14 @@ import com.shifamily.pocketagent.BuildConfig
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.OnDeviceSpeechRecognizer
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerSessionTransport
 import com.shifamily.pocketagent.core.DocumentScanOutputFormat
 import com.shifamily.pocketagent.core.DocumentScanRequest
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.FastPathTargetSelection
+import com.shifamily.pocketagent.core.FileBrowserOpenRequest
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
+import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatApprovalChoice
 import com.shifamily.pocketagent.core.NativeChatApprovalRequest
 import com.shifamily.pocketagent.core.NativeChatComposerAttachment
@@ -131,11 +140,16 @@ import com.shifamily.pocketagent.core.NativeCodeTokenKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeMarkdownBlockParser
 import com.shifamily.pocketagent.core.NativeMarkdownSegment
+import com.shifamily.pocketagent.core.NativePromptQueueMoveDirection
+import com.shifamily.pocketagent.core.NativeQueuedPromptItem
+import com.shifamily.pocketagent.core.NativeQueuedPromptOrigin
 import com.shifamily.pocketagent.core.OnDeviceSpeechPolicy
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.SharePayloadExtractor
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -169,8 +183,10 @@ fun NativeChatScreen(
     onBack: () -> Unit,
     onOpenFullWebView: (hashRoute: String) -> Unit,
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
+    onOpenFileBrowser: ((FileBrowserOpenRequest) -> Unit)? = null,
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcr: () -> Unit,
+    onShareRouteQr: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -180,10 +196,16 @@ fun NativeChatScreen(
     val listState = rememberLazyListState()
 
     var showAttachMenu by remember { mutableStateOf(false) }
+    var editingQueuedPrompt by remember { mutableStateOf<NativeQueuedPromptItem?>(null) }
+    var editingQueuedPromptText by remember { mutableStateOf("") }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
     var pendingCameraAfterPermission by remember { mutableStateOf(false) }
     var pendingDictationAfterPermission by remember { mutableStateOf(false) }
     var dictationBaseDraft by remember { mutableStateOf("") }
+
+    val colorBadge = remember(profile, target.hostId) {
+        HostColorTagResolver.resolveBadge(profile = profile, hostId = target.hostId)
+    }
 
     val speechRecognizer = remember(context, audioFocusManager) {
         OnDeviceSpeechRecognizer(context = context, audioFocusManager = audioFocusManager)
@@ -201,6 +223,8 @@ fun NativeChatScreen(
 
     LaunchedEffect(isLocked) {
         if (isLocked) {
+            editingQueuedPrompt = null
+            editingQueuedPromptText = ""
             speechRecognizer.handleAppLock()
         }
     }
@@ -431,15 +455,29 @@ fun NativeChatScreen(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
-                    Text(
-                        text = target.displayTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("fastpath.chat.title"),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = target.displayTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .testTag("fastpath.chat.title"),
+                        )
+                        if (colorBadge != null) {
+                            HostColorBadgePill(
+                                badge = colorBadge,
+                                isDarkSurface = false,
+                                compact = true,
+                            )
+                        }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -470,6 +508,54 @@ fun NativeChatScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+
+                if (onShareRouteQr != null && !isLocked) {
+                    IconButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onShareRouteQr()
+                        },
+                        modifier = Modifier
+                            .testTag("fastpath.chat.shareQrButton")
+                            .semantics { contentDescription = "Share chat view as QR" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCode2,
+                            contentDescription = "Share View as QR",
+                            tint = PocketColors.Text,
+                        )
+                    }
+                }
+
+                val fileBrowserReq = when (target) {
+                    is FastPathTargetSelection.CodingSession -> FileBrowserOpenRequest.forSession(
+                        sessionId = target.sessionId,
+                        hostId = target.hostId,
+                        title = target.displayTitle,
+                        cwd = target.cwd,
+                        transport = DiffViewerSessionTransport.STRUCTURED,
+                    )
+
+                    is FastPathTargetSelection.Conversation -> target.cwd?.takeIf { it.isNotBlank() }?.let { cwd ->
+                        FileBrowserOpenRequest.forWorkspace(
+                            cwd = cwd,
+                            hostId = target.hostId,
+                            name = target.displayTitle,
+                        )
+                    }
+
+                    else -> null
+                }
+                if (onOpenFileBrowser != null && fileBrowserReq != null && !isLocked) {
+                    FileBrowserToolbarButton(
+                        isLocked = isLocked,
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenFileBrowser(fileBrowserReq)
+                        },
+                        modifier = Modifier.testTag("fastpath.chat.filesButton"),
+                    )
                 }
 
                 val diffReq = target.diffViewerRequest
@@ -646,6 +732,7 @@ fun NativeChatScreen(
                 uiState.pendingApprovals.forEach { approval ->
                     InlineApprovalCard(
                         approval = approval,
+                        colorBadge = colorBadge,
                         isPlannerChat = target.isPlannerChat,
                         isBusy = approval.id in uiState.inFlightApprovalIds,
                         onDecide = { choice ->
@@ -684,7 +771,86 @@ fun NativeChatScreen(
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (uiState.queuedPromptCount > 0) {
+                    if (uiState.draftRecoveredBanner && !isLocked) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = PocketColors.Accent.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.30f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("fastpath.chat.draftRecoveredBanner"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Restore,
+                                    contentDescription = null,
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "Recovered unsent draft",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = PocketColors.Text,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { chatStore.dismissRecoveredDraftBanner() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.testTag("fastpath.chat.draftKeepButton"),
+                                ) {
+                                    Text("Keep", style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        chatStore.discardCurrentDraft()
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.testTag("fastpath.chat.draftDiscardButton"),
+                                ) {
+                                    Text("Discard", style = MaterialTheme.typography.labelSmall, color = PocketColors.Danger)
+                                }
+                            }
+                        }
+                    }
+
+                    if (uiState.queuedPrompts.isNotEmpty() && !isLocked) {
+                        PromptQueueTray(
+                            items = uiState.queuedPrompts,
+                            isMutating = uiState.isMutatingQueue,
+                            canMoveUp = { item ->
+                                chatStore.canMoveQueuedPrompt(item.id, NativePromptQueueMoveDirection.UP)
+                            },
+                            canMoveDown = { item ->
+                                chatStore.canMoveQueuedPrompt(item.id, NativePromptQueueMoveDirection.DOWN)
+                            },
+                            onMoveUp = { item ->
+                                chatStore.launchMoveQueuedPrompt(item.id, NativePromptQueueMoveDirection.UP, profile)
+                                onHaptic(NativeHapticStyle.SELECTION)
+                            },
+                            onMoveDown = { item ->
+                                chatStore.launchMoveQueuedPrompt(item.id, NativePromptQueueMoveDirection.DOWN, profile)
+                                onHaptic(NativeHapticStyle.SELECTION)
+                            },
+                            onEdit = { item ->
+                                editingQueuedPrompt = item
+                                editingQueuedPromptText = item.text
+                            },
+                            onForceSend = { item ->
+                                chatStore.launchForceQueuedPrompt(item.id)
+                                onHaptic(NativeHapticStyle.LIGHT)
+                            },
+                            onCancel = { item ->
+                                chatStore.launchCancelQueuedPrompt(item.id, profile)
+                                onHaptic(NativeHapticStyle.LIGHT)
+                            },
+                        )
+                    } else if (uiState.queuedPromptCount > 0) {
                         Text(
                             text = "${uiState.queuedPromptCount} prompt${if (uiState.queuedPromptCount == 1) "" else "s"} queued",
                             style = MaterialTheme.typography.labelSmall,
@@ -859,7 +1025,7 @@ fun NativeChatScreen(
                             onValueChange = { chatStore.updateDraftText(it) },
                             placeholder = {
                                 Text(
-                                    text = if (uiState.isStreaming && target.isPlannerChat) {
+                                    text = if (uiState.isStreaming) {
                                         "Queue follow-up prompt…"
                                     } else {
                                         "Message ${target.displayTitle}…"
@@ -969,6 +1135,53 @@ fun NativeChatScreen(
                 }
             }
         }
+    }
+
+    val editTarget = editingQueuedPrompt
+    if (editTarget != null && !isLocked) {
+        AlertDialog(
+            onDismissRequest = {
+                editingQueuedPrompt = null
+                editingQueuedPromptText = ""
+            },
+            title = { Text("Edit Queued Prompt") },
+            text = {
+                OutlinedTextField(
+                    value = editingQueuedPromptText,
+                    onValueChange = { editingQueuedPromptText = it },
+                    minLines = 2,
+                    maxLines = 6,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("fastpath.chat.editQueueField"),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editingQueuedPromptText.trim().isNotEmpty(),
+                    onClick = {
+                        val updated = editingQueuedPromptText
+                        editingQueuedPrompt = null
+                        editingQueuedPromptText = ""
+                        chatStore.launchEditQueuedPrompt(editTarget.id, updated, profile)
+                        onHaptic(NativeHapticStyle.LIGHT)
+                    },
+                    modifier = Modifier.testTag("fastpath.chat.editQueueSaveButton"),
+                ) {
+                    Text("Save", fontWeight = FontWeight.SemiBold, color = PocketColors.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        editingQueuedPrompt = null
+                        editingQueuedPromptText = ""
+                    },
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     val cloudDisclosure = speechRecognizer.cloudDisclosureMessage
@@ -1398,8 +1611,193 @@ private fun TurnFooterRow(item: NativeChatTimelineItem.TurnFooter) {
  * whenever tool input is truncated or interactive questions are present.
  */
 @Composable
+private fun PromptQueueTray(
+    items: List<NativeQueuedPromptItem>,
+    isMutating: Boolean,
+    canMoveUp: (NativeQueuedPromptItem) -> Boolean,
+    canMoveDown: (NativeQueuedPromptItem) -> Boolean,
+    onMoveUp: (NativeQueuedPromptItem) -> Unit,
+    onMoveDown: (NativeQueuedPromptItem) -> Unit,
+    onEdit: (NativeQueuedPromptItem) -> Unit,
+    onForceSend: (NativeQueuedPromptItem) -> Unit,
+    onCancel: (NativeQueuedPromptItem) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = PocketColors.Elevated,
+        border = BorderStroke(1.dp, PocketColors.Border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("fastpath.chat.promptQueueTray"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Queued Prompts (${items.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PocketColors.Accent,
+                )
+                if (isMutating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = PocketColors.Accent,
+                    )
+                }
+            }
+            items.forEach { item ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = PocketColors.Background,
+                    border = BorderStroke(0.75.dp, PocketColors.Border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("fastpath.chat.queuedItem.${item.id}"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "#${item.position}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = PocketColors.Accent,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                        ) {
+                            val displayText = item.text.ifBlank {
+                                val origin = item.origin
+                                if (origin is NativeQueuedPromptOrigin.SessionServer && origin.waitingForResume) {
+                                    "Waiting for session resume"
+                                } else {
+                                    "Queued prompt"
+                                }
+                            }
+                            Text(
+                                text = displayText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (item.text.isBlank()) PocketColors.TextDim else PocketColors.Text,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val badgeLabel = when (item.origin) {
+                                NativeQueuedPromptOrigin.PlannerServer -> "Queued on server"
+                                is NativeQueuedPromptOrigin.SessionServer -> "Queued in session"
+                                NativeQueuedPromptOrigin.SessionLocalFollowUp -> "Queued follow-up"
+                            }
+                            Text(
+                                text = badgeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 10.sp,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        if (canMoveUp(item)) {
+                            IconButton(
+                                onClick = { onMoveUp(item) },
+                                enabled = !isMutating,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("fastpath.chat.queueUp.${item.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    contentDescription = "Move queued prompt up",
+                                    tint = PocketColors.TextDim,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                        if (canMoveDown(item)) {
+                            IconButton(
+                                onClick = { onMoveDown(item) },
+                                enabled = !isMutating,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("fastpath.chat.queueDown.${item.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDownward,
+                                    contentDescription = "Move queued prompt down",
+                                    tint = PocketColors.TextDim,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                        if (item.canEdit) {
+                            IconButton(
+                                onClick = { onEdit(item) },
+                                enabled = !isMutating,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("fastpath.chat.queueEdit.${item.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Edit queued prompt",
+                                    tint = PocketColors.TextDim,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                        if (item.canForceSend) {
+                            IconButton(
+                                onClick = { onForceSend(item) },
+                                enabled = !isMutating,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("fastpath.chat.queueForce.${item.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = "Send queued prompt now",
+                                    tint = PocketColors.Accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { onCancel(item) },
+                            enabled = !isMutating,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("fastpath.chat.queueCancel.${item.id}"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancel queued prompt",
+                                tint = PocketColors.Danger,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun InlineApprovalCard(
     approval: NativeChatApprovalRequest,
+    colorBadge: HostColorBadgeInfo? = null,
     isPlannerChat: Boolean,
     isBusy: Boolean,
     onDecide: (NativeChatApprovalChoice) -> Unit,
@@ -1431,12 +1829,27 @@ private fun InlineApprovalCard(
                     modifier = Modifier.size(18.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = approval.displayName ?: approval.toolName,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = approval.displayName ?: approval.toolName,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (colorBadge != null) {
+                            HostColorBadgePill(
+                                badge = colorBadge,
+                                isDarkSurface = false,
+                                compact = true,
+                            )
+                        }
+                    }
                     Text(
                         text = approval.title,
                         style = MaterialTheme.typography.bodySmall,

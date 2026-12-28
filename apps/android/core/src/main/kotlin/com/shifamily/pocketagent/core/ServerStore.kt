@@ -187,6 +187,8 @@ class ServerStore(
         kind: ServerKind = ServerKind.UNKNOWN,
         lastVersion: String? = null,
         select: Boolean = true,
+        colorTag: HostColorTag? = null,
+        hostColorTags: Map<String, HostColorTag> = emptyMap(),
     ): ServerProfile = synchronized(lock) {
         val now = clockMs()
         val profile = try {
@@ -198,6 +200,8 @@ class ServerStore(
                 lastVersion = lastVersion,
                 createdAtEpochMs = now,
                 updatedAtEpochMs = now,
+                colorTag = colorTag,
+                hostColorTags = hostColorTags,
             )
         } catch (e: ServerURLValidationError) {
             throw ServerStoreError.InvalidUrl(e)
@@ -221,6 +225,9 @@ class ServerStore(
         urlString: String,
         kind: ServerKind? = null,
         lastVersion: String? = null,
+        updateColorTag: Boolean = false,
+        colorTag: HostColorTag? = null,
+        hostColorTags: Map<String, HostColorTag>? = null,
     ): ServerProfile = synchronized(lock) {
         val current = _state.value
         val index = current.profiles.indexOfFirst { it.id == id }
@@ -244,8 +251,50 @@ class ServerStore(
             urlString = normalized,
             kind = kind ?: existing.kind,
             lastVersion = lastVersion ?: existing.lastVersion,
+            colorTag = if (updateColorTag) colorTag else existing.colorTag,
+            hostColorTags = hostColorTags?.let { HostColorTagValidator.sanitizeHostColorTags(it) }
+                ?: existing.hostColorTags,
             updatedAtEpochMs = clockMs(),
         )
+        val nextProfiles = current.profiles.toMutableList().apply { this[index] = updated }
+        commitLocked(current.copy(profiles = nextProfiles))
+        updated
+    }
+
+    /** Sets or clears a server-level optional safety [HostColorTag] without altering origin/auth. */
+    fun setServerColorTag(id: String, colorTag: HostColorTag?): ServerProfile? = synchronized(lock) {
+        val current = _state.value
+        val index = current.profiles.indexOfFirst { it.id == id }
+        if (index < 0) return@synchronized null
+        val existing = current.profiles[index]
+        if (existing.colorTag == colorTag) return@synchronized existing
+        val updated = existing.copy(colorTag = colorTag, updatedAtEpochMs = clockMs())
+        val nextProfiles = current.profiles.toMutableList().apply { this[index] = updated }
+        commitLocked(current.copy(profiles = nextProfiles))
+        updated
+    }
+
+    /** Sets or clears an optional per-Hub-host safety [HostColorTag] on a saved server profile. */
+    fun setHostColorTag(
+        profileId: String,
+        hostId: String,
+        colorTag: HostColorTag?,
+    ): ServerProfile? = synchronized(lock) {
+        val trimmedHostId = hostId.trim()
+        if (!HostColorTagValidator.isValidHostId(trimmedHostId)) return@synchronized null
+        val current = _state.value
+        val index = current.profiles.indexOfFirst { it.id == profileId }
+        if (index < 0) return@synchronized null
+        val existing = current.profiles[index]
+        val nextTags = existing.hostColorTags.toMutableMap()
+        if (colorTag == null) {
+            nextTags.remove(trimmedHostId)
+        } else {
+            nextTags[trimmedHostId] = colorTag
+        }
+        val sanitized = HostColorTagValidator.sanitizeHostColorTags(nextTags)
+        if (sanitized == existing.hostColorTags) return@synchronized existing
+        val updated = existing.copy(hostColorTags = sanitized, updatedAtEpochMs = clockMs())
         val nextProfiles = current.profiles.toMutableList().apply { this[index] = updated }
         commitLocked(current.copy(profiles = nextProfiles))
         updated

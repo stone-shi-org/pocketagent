@@ -107,6 +107,7 @@ import com.shifamily.pocketagent.core.DocumentScanRequest
 import com.shifamily.pocketagent.core.DocumentScanResultPayload
 import com.shifamily.pocketagent.core.FilenameSanitizer
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ShareAttachmentInput
@@ -165,6 +166,8 @@ fun NativeQuickCaptureSheet(
     isOfflineHintInitial: Boolean = false,
     captureQueueCoordinator: CaptureQueueCoordinator,
     audioFocusManager: AudioFocusManager,
+    showSummarizeAction: Boolean = false,
+    onSummarizeVoiceNote: ((text: String, sourceTitle: String) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
     onCompleted: (toastMessage: String) -> Unit,
@@ -1140,6 +1143,40 @@ fun NativeQuickCaptureSheet(
                             .fillMaxWidth()
                             .testTag("quickCapture.bodyField"),
                     )
+
+                    if (showSummarizeAction &&
+                        onSummarizeVoiceNote != null &&
+                        noteText.trim().length >= OnDeviceSummaryConfig.MIN_INPUT_CHARS &&
+                        !isLocked &&
+                        !isSubmitting
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onSummarizeVoiceNote(
+                                    noteText,
+                                    titleText.trim().ifEmpty { "Captured Note" },
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("quickCapture.summarizeButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Summarize on Device",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PocketColors.Accent,
+                            )
+                        }
+                    }
 
                     // Live on-device offline dictation banner or explicit cloud fallback disclosure
                     if (speechRecognizer.isListening) {

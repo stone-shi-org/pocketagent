@@ -90,6 +90,7 @@ import com.shifamily.pocketagent.core.DesktopContextMenuActionKind
 import com.shifamily.pocketagent.core.DesktopContextMenuItem
 import com.shifamily.pocketagent.core.DesktopHeaderAction
 import com.shifamily.pocketagent.core.DesktopWindowLaunchTarget
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.NativeDockStateMachine
 import com.shifamily.pocketagent.core.NativeDockTab
 import com.shifamily.pocketagent.core.NativeHapticStyle
@@ -218,6 +219,7 @@ fun DesktopWindowHeaderBar(
     serverName: String,
     serverKindLabel: String,
     windowSubtitle: String? = null,
+    colorBadge: HostColorBadgeInfo? = null,
     hasLoadError: Boolean,
     isAppLockEnabled: Boolean,
     isLocked: Boolean,
@@ -388,6 +390,13 @@ fun DesktopWindowHeaderBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (colorBadge != null) {
+                            HostColorBadgePill(
+                                badge = colorBadge,
+                                isDarkSurface = isDarkSurface,
+                                compact = true,
+                            )
+                        }
                         if (isAppLockEnabled) {
                             Icon(
                                 imageVector = Icons.Rounded.Lock,
@@ -1069,7 +1078,9 @@ private fun SidebarItemRow(
                 color = fgColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("$testTag.label"),
             )
             if (!shortcutHint.isNullOrBlank()) {
                 Text(

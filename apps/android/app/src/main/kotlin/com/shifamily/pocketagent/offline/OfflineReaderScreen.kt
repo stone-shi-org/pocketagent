@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
@@ -39,6 +42,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -80,6 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.AttentionInboxRequestBuilder
 import com.shifamily.pocketagent.core.CaptureDestination
 import com.shifamily.pocketagent.core.CaptureDraft
 import com.shifamily.pocketagent.core.EnqueueCaptureResult
@@ -88,6 +93,7 @@ import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.OfflineMarkdownBlock
 import com.shifamily.pocketagent.core.OfflineMarkdownParser
 import com.shifamily.pocketagent.core.OfflineStudySyncStatus
+import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
 import com.shifamily.pocketagent.core.QueuedMasteryUpdate
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -118,6 +124,10 @@ fun OfflineReaderScreen(
     captureQueueCoordinator: CaptureQueueCoordinator,
     profile: ServerProfile?,
     isLocked: Boolean,
+    showSummarizeAction: Boolean = false,
+    onSummarizeNote: ((text: String, sourceTitle: String) -> Unit)? = null,
+    onOpenInWebView: ((hashRoute: String) -> Unit)? = null,
+    onStartFlashcardStudy: ((vaultId: String?, vaultName: String, hostId: String?, focusPath: String?) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
@@ -244,11 +254,34 @@ fun OfflineReaderScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    TextButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.testTag("offlineReader.doneButton"),
-                    ) {
-                        Text("Done", fontWeight = FontWeight.SemiBold, color = PocketColors.Accent)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (onStartFlashcardStudy != null && offlineState.cachedNotes.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    val active = selectedNote
+                                    onStartFlashcardStudy(
+                                        active?.vaultId,
+                                        active?.vaultName ?: "Offline Study",
+                                        active?.hostId,
+                                        active?.path,
+                                    )
+                                },
+                                modifier = Modifier.testTag("offlineReader.studyFlashcardsButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Style,
+                                    contentDescription = "Flashcard Study Mode",
+                                    tint = PocketColors.Accent,
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("offlineReader.doneButton"),
+                        ) {
+                            Text("Done", fontWeight = FontWeight.SemiBold, color = PocketColors.Accent)
+                        }
                     }
                 }
                 HorizontalDivider(color = PocketColors.Border)
@@ -290,6 +323,37 @@ fun OfflineReaderScreen(
                                     checkedLines = checklistToggles[selectedNote.id].orEmpty(),
                                     quickNoteDraft = quickNoteDraft,
                                     quickNoteStatus = quickNoteStatus,
+                                    showSummarizeAction = showSummarizeAction && !isLocked,
+                                    onSummarizeNote = onSummarizeNote?.let { cb ->
+                                        {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            cb(selectedNote.markdown, selectedNote.title)
+                                        }
+                                    },
+                                    onOpenInWebView = onOpenInWebView?.let { cb ->
+                                        {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            cb(
+                                                AttentionInboxRequestBuilder.buildNoteHashRoute(
+                                                    vaultId = selectedNote.vaultId,
+                                                    notePath = selectedNote.path,
+                                                    hostId = selectedNote.hostId,
+                                                ),
+                                            )
+                                            onDismiss()
+                                        }
+                                    },
+                                    onStartFlashcardStudy = onStartFlashcardStudy?.let { cb ->
+                                        {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            cb(
+                                                selectedNote.vaultId,
+                                                selectedNote.vaultName ?: "Knowledge Studio",
+                                                selectedNote.hostId,
+                                                selectedNote.path,
+                                            )
+                                        }
+                                    },
                                     onToggleChecklistLine = { blockIdx ->
                                         onHaptic(NativeHapticStyle.SELECTION)
                                         val current = checklistToggles[selectedNote.id].orEmpty()
@@ -364,6 +428,37 @@ fun OfflineReaderScreen(
                             checkedLines = checklistToggles[selectedNote.id].orEmpty(),
                             quickNoteDraft = quickNoteDraft,
                             quickNoteStatus = quickNoteStatus,
+                            showSummarizeAction = showSummarizeAction && !isLocked,
+                            onSummarizeNote = onSummarizeNote?.let { cb ->
+                                {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    cb(selectedNote.markdown, selectedNote.title)
+                                }
+                            },
+                            onOpenInWebView = onOpenInWebView?.let { cb ->
+                                {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    cb(
+                                        AttentionInboxRequestBuilder.buildNoteHashRoute(
+                                            vaultId = selectedNote.vaultId,
+                                            notePath = selectedNote.path,
+                                            hostId = selectedNote.hostId,
+                                        ),
+                                    )
+                                    onDismiss()
+                                }
+                            },
+                            onStartFlashcardStudy = onStartFlashcardStudy?.let { cb ->
+                                {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    cb(
+                                        selectedNote.vaultId,
+                                        selectedNote.vaultName ?: "Knowledge Studio",
+                                        selectedNote.hostId,
+                                        selectedNote.path,
+                                    )
+                                }
+                            },
                             onToggleChecklistLine = { blockIdx ->
                                 onHaptic(NativeHapticStyle.SELECTION)
                                 val current = checklistToggles[selectedNote.id].orEmpty()
@@ -693,6 +788,7 @@ private fun SidebarListPane(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NoteDetailPane(
     note: OfflineCachedNote,
@@ -701,6 +797,10 @@ private fun NoteDetailPane(
     checkedLines: Set<Int>,
     quickNoteDraft: String,
     quickNoteStatus: String?,
+    showSummarizeAction: Boolean = false,
+    onSummarizeNote: (() -> Unit)? = null,
+    onOpenInWebView: (() -> Unit)? = null,
+    onStartFlashcardStudy: (() -> Unit)? = null,
     onToggleChecklistLine: (Int) -> Unit,
     onSelectMastery: (level: Int, nextReview: String) -> Unit,
     onApplyMineConflict: (String) -> Unit,
@@ -760,6 +860,84 @@ private fun NoteDetailPane(
                 ) {
                     Icon(Icons.Rounded.Map, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(14.dp))
                     Text(text = trackLabel, style = MaterialTheme.typography.labelSmall, color = PocketColors.TextDim)
+                }
+            }
+            val canSummarize = showSummarizeAction &&
+                onSummarizeNote != null &&
+                note.markdown.trim().length >= OnDeviceSummaryConfig.MIN_INPUT_CHARS
+            if (onOpenInWebView != null || onStartFlashcardStudy != null || canSummarize) {
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (onOpenInWebView != null) {
+                        Button(
+                            onClick = onOpenInWebView,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("offlineReader.openFullEditorButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.EditNote,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Full Editor / Ink",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    if (onStartFlashcardStudy != null) {
+                        OutlinedButton(
+                            onClick = onStartFlashcardStudy,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("offlineReader.detailStudyButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Style,
+                                contentDescription = null,
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Study Flashcards",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PocketColors.Accent,
+                            )
+                        }
+                    }
+                    if (canSummarize) {
+                        OutlinedButton(
+                            onClick = onSummarizeNote,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("offlineReader.summarizeButton"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Summarize on Device",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PocketColors.Accent,
+                            )
+                        }
+                    }
                 }
             }
         }

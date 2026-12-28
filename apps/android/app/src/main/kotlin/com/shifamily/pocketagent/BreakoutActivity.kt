@@ -71,6 +71,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.shifamily.pocketagent.ai.OnDeviceSummarySheet
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AppSearchDomain
 import com.shifamily.pocketagent.core.AppSearchIndexItem
@@ -96,6 +97,7 @@ import com.shifamily.pocketagent.core.DropEligibilityPolicy
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
 import com.shifamily.pocketagent.core.LiveTextScanCancelReason
 import com.shifamily.pocketagent.core.LiveTextScanRequest
@@ -115,11 +117,16 @@ import com.shifamily.pocketagent.core.NativeThemeSurfaceKind
 import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NewWindowRoutingDecision
+import com.shifamily.pocketagent.core.OnDeviceSummaryKind
+import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.QuickLookCancelReason
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookResultPayload
+import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
+import com.shifamily.pocketagent.core.RouteHandoffQRPayload
+import com.shifamily.pocketagent.core.RouteHandoffQRResult
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.SessionRouteExtractor
@@ -155,10 +162,12 @@ import com.shifamily.pocketagent.security.rememberWebViewFileChooserLauncher
 import com.shifamily.pocketagent.security.rememberWebViewMediaPermissionLauncher
 import com.shifamily.pocketagent.ui.chrome.ApprovalBanner
 import com.shifamily.pocketagent.ui.chrome.DesktopWindowHeaderBar
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.LiveStatusPill
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
+import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
@@ -423,6 +432,8 @@ private fun BreakoutShellScreen(
     var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
     var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
     var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
+    var activeRouteHandoffPayload by remember { mutableStateOf<RouteHandoffQRPayload?>(null) }
+    var showingOnDeviceSummary by remember { mutableStateOf(false) }
     var showingMacroEditor by remember { mutableStateOf(false) }
     var isTrackpadEnabled by remember { mutableStateOf(false) }
     var trackpadMode by remember { mutableStateOf(TerminalTrackpadScrollMode.ARROWS) }
@@ -442,6 +453,24 @@ private fun BreakoutShellScreen(
     val offlineNotesState by app.offlineNotesCoordinator.uiState.collectAsState()
     val storeSnapshot by app.serverStore.state.collectAsState()
     val bubbleState by app.bubbleNotificationManager.state.collectAsState()
+    val onDeviceSummaryState by app.onDeviceSummaryManager.uiState.collectAsState()
+    val liveProfile = storeSnapshot.profiles.firstOrNull { it.id == profile.id } ?: profile
+    val breakoutHostId = remember(shellState.currentUrl, targetUrl, liveProfile.origin) {
+        val hash = (shellState.currentUrl ?: targetUrl).let {
+            DeepLinkRouter.extractHashRoute(it, allowedOrigin = liveProfile.origin)
+        }
+        hash?.let { DeepLinkRouter.extractHostId(it) }
+            ?: app.lastRouteStore.snapshot(liveProfile.id).lastHostId
+    }
+    val breakoutColorBadge = remember(liveProfile, breakoutHostId) {
+        HostColorTagResolver.resolveBadge(profile = liveProfile, hostId = breakoutHostId)
+    }
+    LaunchedEffect(appLockState.isLocked) {
+        if (appLockState.isLocked) {
+            activeRouteHandoffPayload = null
+            showingOnDeviceSummary = false
+        }
+    }
     val desktopChromeMode = remember(layoutProfile, externalDisplayMetrics) {
         DesktopChromePolicy.resolveChromeMode(layoutProfile, externalDisplayMetrics)
     }
@@ -805,6 +834,8 @@ private fun BreakoutShellScreen(
                             app.commandPaletteStore.handleLogin(profile)
                             app.offlineNotesCoordinator.handleLogin(profile, isLocked = app.appLockManager.isLocked)
                         } else {
+                            activeRouteHandoffPayload = null
+                            showingOnDeviceSummary = false
                             app.desktopWindowRegistry.detachWindowsOnLogout(profile.id)
                             app.appLockManager.clearExpectedExternalActivityLease()
                             toastPresenter.dismiss()
@@ -815,14 +846,15 @@ private fun BreakoutShellScreen(
                                 ownerId = windowInstanceId,
                                 profileId = profile.id,
                             )
+                            app.liveUpdateNotificationManager.clearAll()
                             app.appSearchIndexManager.handleLogout(profile)
                             app.commandPaletteStore.handleLogout(profile)
-                            app.attentionInboxStore.setAuthenticated(false)
-                            app.diffViewerStoreRegistry.handleLogout()
+                            app.offlineNotesCoordinator.handleLogout(profile)
+                            app.externalAutomationManager.handleLogout()
+                            app.wipeAllNativeStoresOnLogout()
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
-                            app.offlineNotesCoordinator.handleLogout(profile)
                             showingCommandPalette = false
                             showingOfflineReader = false
                             showingAttentionInbox = false
@@ -1308,6 +1340,10 @@ private fun BreakoutShellScreen(
             showingMacroEditor = false
             isTrackpadEnabled = false
             app.diffViewerStoreRegistry.setLocked(true)
+            app.nativeFileBrowserStore.setLocked(true)
+            app.nativeCiLogStore.setLocked(true)
+            app.nativeOpsConsoleStore.setLocked(true)
+            app.nativeTerminalStore.setLocked(true)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)
             pendingSafSource = null
@@ -1501,9 +1537,10 @@ private fun BreakoutShellScreen(
                 }
                 DesktopWindowHeaderBar(
                     chromeMode = desktopChromeMode,
-                    serverName = profile.name,
-                    serverKindLabel = profile.kind.displayName,
+                    serverName = liveProfile.name,
+                    serverKindLabel = liveProfile.kind.displayName,
                     windowSubtitle = windowSubtitle,
+                    colorBadge = breakoutColorBadge,
                     hasLoadError = shellState.loadError != null,
                     isAppLockEnabled = appLockState.isEnabled,
                     isLocked = appLockState.isLocked,
@@ -1617,8 +1654,17 @@ private fun BreakoutShellScreen(
                             color = barFg,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("breakout.windowTitle"),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .testTag("breakout.windowTitle"),
                         )
+                        if (breakoutColorBadge != null && !appLockState.isLocked) {
+                            HostColorBadgePill(
+                                badge = breakoutColorBadge,
+                                isDarkSurface = isDarkChrome,
+                                compact = true,
+                            )
+                        }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
@@ -1849,6 +1895,10 @@ private fun BreakoutShellScreen(
                                     additionalQueuedCount = chromeStore.additionalApprovalCount,
                                     isLocked = appLockState.isLocked,
                                     isDarkSurface = isDarkChrome,
+                                    colorBadge = HostColorTagResolver.resolveBadge(
+                                        profile = liveProfile,
+                                        hostId = banner.hostId,
+                                    ),
                                     onOpen = {
                                         chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.OPEN)
                                             ?.let { controller.dispatchNativeChromeAction(it) }
@@ -1991,6 +2041,33 @@ private fun BreakoutShellScreen(
                     isTrackpadEnabled = isTrackpadEnabled,
                     trackpadMode = trackpadMode,
                     isLocked = appLockState.isLocked,
+                    colorBadge = breakoutColorBadge,
+                    onShareRouteQr = {
+                        if (AppLockPolicy.allowsRouteHandoffQR(isLocked = app.appLockManager.isLocked)) {
+                            val liveUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl ?: targetUrl
+                            when (val res = RouteHandoffQRBuilder.buildFromCurrentUrl(currentUrl = liveUrl, profile = liveProfile)) {
+                                is RouteHandoffQRResult.Success -> activeRouteHandoffPayload = res.payload
+                                is RouteHandoffQRResult.Failure -> toastPresenter.show(
+                                    NativeToastPayload(NativeToastKind.INFO, res.error.userMessage),
+                                    isLocked = app.appLockManager.isLocked,
+                                )
+                            }
+                        }
+                    },
+                    showSummarizeAction = onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
+                    onSummarizeTerminalLog = {
+                        if (onDeviceSummaryState.shouldShowAction(app.appLockManager.isLocked)) {
+                            controller.extractVisibleTerminalTextForSummary { text ->
+                                showingOnDeviceSummary = true
+                                app.onDeviceSummaryManager.summarize(
+                                    rawText = text,
+                                    kind = OnDeviceSummaryKind.TERMINAL_ERROR_LOG,
+                                    sourceTitle = "Terminal Output",
+                                    isLocked = app.appLockManager.isLocked,
+                                )
+                            }
+                        }
+                    },
                     onToggleTrackpad = { isTrackpadEnabled = !isTrackpadEnabled },
                     onToggleTrackpadMode = {
                         trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
@@ -2256,6 +2333,33 @@ private fun BreakoutShellScreen(
                 cookieHeaderProvider = { origin ->
                     app.sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
+                colorBadge = HostColorTagResolver.resolveBadge(
+                    profile = liveProfile,
+                    hostId = breakoutDiffReq.hostId,
+                ),
+                onShareRouteQr = {
+                    if (AppLockPolicy.allowsRouteHandoffQR(isLocked = app.appLockManager.isLocked)) {
+                        when (val res = RouteHandoffQRBuilder.buildForDiff(liveProfile, breakoutDiffReq)) {
+                            is RouteHandoffQRResult.Success -> activeRouteHandoffPayload = res.payload
+                            is RouteHandoffQRResult.Failure -> toastPresenter.show(
+                                NativeToastPayload(NativeToastKind.INFO, res.error.userMessage),
+                                isLocked = app.appLockManager.isLocked,
+                            )
+                        }
+                    }
+                },
+                showSummarizeAction = onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
+                onSummarizeDiff = { doc ->
+                    if (onDeviceSummaryState.shouldShowAction(app.appLockManager.isLocked)) {
+                        showingOnDeviceSummary = true
+                        app.onDeviceSummaryManager.summarize(
+                            rawText = OnDeviceSummaryPolicy.formatGitDiffForSummary(doc),
+                            kind = OnDeviceSummaryKind.GIT_DIFF,
+                            sourceTitle = "Git Diff (${doc.files.size} file${if (doc.files.size == 1) "" else "s"})",
+                            isLocked = app.appLockManager.isLocked,
+                        )
+                    }
+                },
                 onAskAgent = { payload ->
                     val dispatched = controller.dispatchDiffAskAgent(payload)
                     if (dispatched) {
@@ -2292,6 +2396,46 @@ private fun BreakoutShellScreen(
                     )
                 },
                 onDismiss = { showingMacroEditor = false },
+            )
+        }
+
+        val breakoutHandoff = activeRouteHandoffPayload
+        if (breakoutHandoff != null && !appLockState.isLocked) {
+            RouteHandoffQRDialog(
+                payload = breakoutHandoff,
+                serverName = liveProfile.name,
+                colorBadge = HostColorTagResolver.resolveBadge(
+                    profile = liveProfile,
+                    hostId = DeepLinkRouter.extractHostId(breakoutHandoff.hashRoute),
+                ),
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = { activeRouteHandoffPayload = null },
+            )
+        }
+
+        if (showingOnDeviceSummary && !appLockState.isLocked) {
+            OnDeviceSummarySheet(
+                manager = app.onDeviceSummaryManager,
+                colorBadge = breakoutColorBadge,
+                isLocked = appLockState.isLocked,
+                onHaptic = { style ->
+                    app.hapticsManager.trigger(
+                        style = style,
+                        isLocked = app.appLockManager.isLocked,
+                        view = webControllerRef?.webView,
+                    )
+                },
+                onDismiss = {
+                    showingOnDeviceSummary = false
+                    app.onDeviceSummaryManager.clearAll()
+                },
             )
         }
 

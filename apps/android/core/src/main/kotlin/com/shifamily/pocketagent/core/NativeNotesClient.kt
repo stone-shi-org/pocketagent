@@ -1,0 +1,3399 @@
+package com.shifamily.pocketagent.core
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.TimeZone
+import java.util.UUID
+
+// ---- Native Notes Error & Path Safety Policy (PA-409, mirrors iOS PA-396) ----
+
+sealed class NativeNotesError(val userMessage: String) : IOException(userMessage) {
+    data object AppLocked : NativeNotesError("Unlock PocketAgent to browse or read notes.")
+    data object NotConfigured : NativeNotesError("No PocketAgent server is configured.")
+    data object Unauthorized : NativeNotesError("Sign in required to load notes.")
+    data class ForbiddenPath(val path: String) :
+        NativeNotesError("Refused access to protected path \"$path\".")
+
+    data object CrossOriginRedirectRefused :
+        NativeNotesError("Refused an unexpected cross-origin redirect from the server.")
+
+    data class VersionConflict(
+        val currentVersion: String?,
+        val actorLabel: String?,
+        val detail: String,
+    ) : NativeNotesError(
+        when {
+            detail.isNotBlank() -> detail
+            !actorLabel.isNullOrBlank() -> "This note was modified by $actorLabel."
+            else -> "This note changed on the server."
+        },
+    )
+
+    data class Offline(val detail: String = "") :
+        NativeNotesError(detail.ifBlank { "Server is offline." })
+
+    data class ServerError(val statusCode: Int, val detail: String = "") :
+        NativeNotesError(detail.ifBlank { "Server returned HTTP $statusCode." })
+
+    data class DecodingError(val detail: String = "") :
+        NativeNotesError(detail.ifBlank { "Unexpected server response format." })
+}
+
+/**
+ * Strictly enforces the PocketAgent Notes `.obsidian/` no-write and hidden-system-directory
+ * containment invariants on the native Android client (`PA-409`).
+ */
+object NativeNotesPathPolicy {
+    private val FORBIDDEN_PATH_SEGMENTS: Set<String> = setOf(
+        ".obsidian",
+        ".git",
+        ".worktrees",
+        ".annotations",
+        ".pocketagent-notes",
+    )
+
+    private val MARKDOWN_EXTENSIONS: Set<String> = setOf("md", "markdown")
+    private val IMAGE_EXTENSIONS: Set<String> = setOf(
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif",
+    )
+
+    /**
+     * Normalizes a vault-relative POSIX path and returns `null` for empty, absolute,
+     * traversal (`..`), control-character, unpaired-surrogate, or protected system paths
+     * (`.obsidian/`, `.git/`, `.worktrees/`, `.annotations/`, `.pocketagent-notes/`).
+     */
+    fun normalizeSafeVaultPath(raw: String): String? {
+        if (AppSearchRequestValidator.hasUnpairedSurrogate(raw)) return null
+        val outerTrimmed = raw.trim()
+        if (outerTrimmed.isEmpty() || outerTrimmed.startsWith("/") || outerTrimmed.startsWith("\\")) {
+            return null
+        }
+        val trimmed = outerTrimmed.replace('\\', '/').trim('/')
+        if (trimmed.isEmpty() ||
+            AppSearchRequestValidator.utf8ByteLength(trimmed) > 1024 ||
+            trimmed.any { it == '\n' || it == '\r' || Character.isISOControl(it) }
+        ) {
+            return null
+        }
+        val segments = trimmed.split('/')
+        if (segments.isEmpty()) return null
+        for (seg in segments) {
+            if (seg.isEmpty() || seg == "." || seg == "..") return null
+            if (seg.lowercase() in FORBIDDEN_PATH_SEGMENTS) return null
+        }
+        return segments.joinToString("/")
+    }
+
+    fun isForbiddenSystemPath(raw: String): Boolean = normalizeSafeVaultPath(raw) == null
+
+    fun fileExtension(path: String): String {
+        val base = baseName(path)
+        val dot = base.lastIndexOf('.')
+        if (dot <= 0 || dot == base.lastIndex) return ""
+        return base.substring(dot + 1).lowercase()
+    }
+
+    fun isMarkdownPath(path: String): Boolean = fileExtension(path) in MARKDOWN_EXTENSIONS
+
+    fun isImagePath(path: String): Boolean = fileExtension(path) in IMAGE_EXTENSIONS
+
+    /** Files that require the pre-warmed WebView full editor / canvas / ink experience. */
+    fun prefersFullWebEditor(path: String): Boolean {
+        val lower = path.lowercase()
+        if (lower.endsWith(".excalidraw.md") || lower.endsWith(".excalidraw")) return true
+        if (lower.endsWith(".ink") || lower.endsWith(".canvas") || lower.endsWith(".pdf")) return true
+        return !isMarkdownPath(path)
+    }
+
+    fun stripMarkdownExtension(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".markdown") -> path.dropLast(9)
+            lower.endsWith(".md") -> path.dropLast(3)
+            else -> path
+        }
+    }
+
+    fun baseName(path: String): String {
+        val slash = path.lastIndexOf('/')
+        return if (slash < 0) path else path.substring(slash + 1)
+    }
+
+    fun parentDir(path: String): String {
+        val slash = path.lastIndexOf('/')
+        return if (slash < 0) "" else path.substring(0, slash)
+    }
+
+    fun displayTitle(path: String): String {
+        val base = baseName(path)
+        return if (isMarkdownPath(base)) stripMarkdownExtension(base) else base
+    }
+}
+
+/** Surrogate-safe UTF-8 trimming and sanitization shared with `NativeStudyDeckStore`. */
+object NativeNotesTextUtils {
+    /**
+     * Strips NUL characters and unpaired UTF-16 surrogates, then truncates to at most
+     * [maxBytes] UTF-8 bytes without splitting a surrogate pair.
+     */
+    fun sanitizeAndTruncateUtf8(raw: String, maxBytes: Int): Pair<String, Boolean> {
+        if (maxBytes <= 0) return "" to raw.isNotEmpty()
+        val sb = StringBuilder(minOf(raw.length, maxBytes))
+        var bytes = 0
+        var truncated = false
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '\u0000') {
+                truncated = true
+                i += 1
+                continue
+            }
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                    if (bytes + 4 > maxBytes) {
+                        truncated = true
+                        break
+                    }
+                    sb.append(ch).append(raw[i + 1])
+                    bytes += 4
+                    i += 2
+                } else {
+                    truncated = true
+                    i += 1
+                }
+                continue
+            }
+            if (Character.isLowSurrogate(ch)) {
+                truncated = true
+                i += 1
+                continue
+            }
+            val charBytes = when {
+                ch.code <= 0x7F -> 1
+                ch.code <= 0x7FF -> 2
+                else -> 3
+            }
+            if (bytes + charBytes > maxBytes) {
+                truncated = true
+                break
+            }
+            sb.append(ch)
+            bytes += charBytes
+            i += 1
+        }
+        return sb.toString() to truncated
+    }
+
+    fun sanitizeSingleLine(raw: String, maxCodePoints: Int, fallback: String = "Untitled"): String {
+        val cleaned = buildString {
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                if (Character.isHighSurrogate(ch)) {
+                    if (i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                        append(ch).append(raw[i + 1])
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                } else if (Character.isLowSurrogate(ch)) {
+                    i += 1
+                } else if (ch == '\n' || ch == '\r' || Character.isISOControl(ch)) {
+                    append(' ')
+                    i += 1
+                } else {
+                    append(ch)
+                    i += 1
+                }
+            }
+        }.trim()
+        if (cleaned.isEmpty()) return fallback
+        if (cleaned.codePointCount(0, cleaned.length) <= maxCodePoints) return cleaned
+        val endOffset = cleaned.offsetByCodePoints(0, maxCodePoints)
+        return cleaned.substring(0, endOffset).trimEnd().ifEmpty { fallback }
+    }
+
+    fun sanitizeVersion(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.length !in OfflineNotesLimits.MIN_VERSION_LENGTH..OfflineNotesLimits.MAX_VERSION_LENGTH) {
+            return null
+        }
+        val valid = trimmed.all {
+            it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-'
+        }
+        return if (valid) trimmed else null
+    }
+}
+
+// ---- Domain Models (Strictly In-Memory) ----
+
+data class NativeNoteVault(
+    val vaultId: String,
+    val name: String,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val inboxDir: String = "inbox",
+    val pinned: Boolean = false,
+    val isGitRepo: Boolean = false,
+    val gitBranch: String? = null,
+    val isOfflineFallback: Boolean = false,
+) {
+    val id: String = "${hostId ?: "local"}:$vaultId"
+
+    val hashRoute: String
+        get() = FastPathRouteBuilder.notesVaultHash(vaultId = vaultId, hostId = hostId)
+}
+
+data class NativeVaultTreeEntry(
+    val path: String,
+    val name: String = NativeNotesPathPolicy.baseName(path),
+    val isDir: Boolean,
+    val size: Int = 0,
+    val mtimeMs: Double = 0.0,
+    val kind: String = "markdown",
+    val sha256: String? = null,
+    val pinned: Boolean = false,
+    val starred: Boolean = false,
+) {
+    val id: String get() = path
+    val safeSize: Int get() = maxOf(0, size)
+    val isMarkdown: Boolean get() = !isDir && NativeNotesPathPolicy.isMarkdownPath(path)
+    val displayTitle: String get() = if (isDir) name else NativeNotesPathPolicy.displayTitle(path)
+}
+
+/** Hierarchical folder/file tree node built from flat `GET .../tree` entries. */
+data class NativeVaultTreeNode(
+    val path: String,
+    val name: String,
+    val isDir: Boolean,
+    val entry: NativeVaultTreeEntry? = null,
+    val children: List<NativeVaultTreeNode> = emptyList(),
+) {
+    val id: String = if (isDir) "dir:$path" else "file:$path"
+}
+
+object NativeVaultTreeBuilder {
+    private class MutableNode(
+        val path: String,
+        var name: String,
+        var isDir: Boolean,
+        var entry: NativeVaultTreeEntry? = null,
+    ) {
+        val childrenBySegment: LinkedHashMap<String, MutableNode> = LinkedHashMap()
+
+        fun freeze(): NativeVaultTreeNode = NativeVaultTreeNode(
+            path = path,
+            name = name,
+            isDir = isDir,
+            entry = entry,
+            children = childrenBySegment.values.map { it.freeze() }.sortedWith(NODE_COMPARATOR),
+        )
+    }
+
+    private val NODE_COMPARATOR = Comparator<NativeVaultTreeNode> { lhs, rhs ->
+        if (lhs.isDir != rhs.isDir) return@Comparator if (lhs.isDir) -1 else 1
+        val lhsPinned = lhs.entry?.pinned == true
+        val rhsPinned = rhs.entry?.pinned == true
+        if (lhsPinned != rhsPinned) return@Comparator if (lhsPinned) -1 else 1
+        val cmp = lhs.name.compareTo(rhs.name, ignoreCase = true)
+        if (cmp != 0) cmp else lhs.path.compareTo(rhs.path)
+    }
+
+    /**
+     * Builds a sorted hierarchical tree from flat vault entries, strictly filtering
+     * out `.obsidian/`, `.git/`, traversal segments, and hidden system folders.
+     */
+    fun buildTree(entries: List<NativeVaultTreeEntry>): List<NativeVaultTreeNode> {
+        val root = MutableNode(path = "", name = "", isDir = true)
+        for (entry in entries) {
+            val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(entry.path) ?: continue
+            val segments = cleanPath.split('/')
+            if (segments.isEmpty()) continue
+
+            var current = root
+            var builtPath = ""
+            for (index in segments.indices) {
+                val segment = segments[index]
+                builtPath = if (builtPath.isEmpty()) segment else "$builtPath/$segment"
+                val isLast = index == segments.lastIndex
+                val nodeIsDir = if (isLast) entry.isDir else true
+                val resolvedName = if (isLast) entry.name.ifEmpty { segment } else segment
+                val cleanEntry = if (isLast) {
+                    NativeVaultTreeEntry(
+                        path = cleanPath,
+                        name = resolvedName,
+                        isDir = entry.isDir,
+                        size = maxOf(0, entry.size),
+                        mtimeMs = entry.mtimeMs,
+                        kind = entry.kind,
+                        sha256 = entry.sha256,
+                        pinned = entry.pinned,
+                        starred = entry.starred,
+                    )
+                } else {
+                    null
+                }
+
+                val existing = current.childrenBySegment[segment]
+                if (existing != null) {
+                    if (isLast) {
+                        existing.isDir = entry.isDir
+                        existing.name = resolvedName
+                        existing.entry = cleanEntry
+                    }
+                    current = existing
+                } else {
+                    val child = MutableNode(
+                        path = builtPath,
+                        name = resolvedName,
+                        isDir = nodeIsDir,
+                        entry = cleanEntry,
+                    )
+                    current.childrenBySegment[segment] = child
+                    current = child
+                }
+            }
+        }
+        return root.childrenBySegment.values.map { it.freeze() }.sortedWith(NODE_COMPARATOR)
+    }
+
+    /** Synthesizes vault tree entries from `OfflineNotesCache` when offline. */
+    fun syntheticEntries(
+        cachedNotes: List<OfflineCachedNote>,
+        vaultId: String,
+        hostId: String?,
+    ): List<NativeVaultTreeEntry> {
+        val dirPaths = LinkedHashSet<String>()
+        val entries = ArrayList<NativeVaultTreeEntry>()
+        for (note in cachedNotes) {
+            if (note.vaultId != vaultId || note.hostId != hostId) continue
+            val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(note.path) ?: continue
+            val segments = cleanPath.split('/')
+            if (segments.size > 1) {
+                var prefix = ""
+                for (i in 0 until segments.lastIndex) {
+                    prefix = if (prefix.isEmpty()) segments[i] else "$prefix/${segments[i]}"
+                    dirPaths.add(prefix)
+                }
+            }
+            entries.add(
+                NativeVaultTreeEntry(
+                    path = cleanPath,
+                    name = NativeNotesPathPolicy.baseName(cleanPath),
+                    isDir = false,
+                    size = note.approximateBytes,
+                    mtimeMs = note.updatedAtMs.toDouble(),
+                    kind = "markdown",
+                    sha256 = note.version,
+                ),
+            )
+        }
+        for (dir in dirPaths.sorted()) {
+            entries.add(
+                NativeVaultTreeEntry(
+                    path = dir,
+                    name = NativeNotesPathPolicy.baseName(dir),
+                    isDir = true,
+                    kind = "other",
+                ),
+            )
+        }
+        return entries
+    }
+
+    /** Synthesizes `FleetVaultItem` entries from opt-in cached notes for offline Home access. */
+    fun syntheticFleetVaults(cachedNotes: List<OfflineCachedNote>): List<FleetVaultItem> {
+        val seen = LinkedHashMap<String, FleetVaultItem>()
+        for (note in cachedNotes) {
+            val key = "${note.hostId ?: "local"}:${note.vaultId}"
+            if (key !in seen) {
+                seen[key] = FleetVaultItem(
+                    vaultId = note.vaultId,
+                    name = note.vaultName?.takeIf { it.isNotBlank() } ?: note.vaultId,
+                    hostId = note.hostId,
+                    pinned = false,
+                )
+            }
+        }
+        return seen.values.sortedBy { it.name.lowercase() }
+    }
+}
+
+data class NativeNoteFrontmatterProperty(
+    val key: String,
+    val value: String,
+) {
+    val id: String get() = key
+}
+
+data class NativeNoteFrontmatter(
+    val title: String? = null,
+    val tags: List<String> = emptyList(),
+    val aliases: List<String> = emptyList(),
+    val mastery: Int? = null,
+    val lastReviewed: String? = null,
+    val nextReview: String? = null,
+    val track: String? = null,
+    val trackTitle: String? = null,
+    val properties: List<NativeNoteFrontmatterProperty> = emptyList(),
+)
+
+data class NativeNoteDocument(
+    val vaultId: String,
+    val vaultName: String? = null,
+    val hostId: String? = null,
+    val path: String,
+    val name: String = NativeNotesPathPolicy.baseName(path),
+    val title: String = NativeNotesPathPolicy.displayTitle(path),
+    val content: String,
+    val version: String,
+    val size: Int = content.toByteArray(Charsets.UTF_8).size,
+    val mtimeMs: Double = 0.0,
+    val lastActor: String? = null,
+    val lastUpdatedAt: Long? = null,
+    val isOfflineFallback: Boolean = false,
+    val truncated: Boolean = false,
+    val mastery: Int? = null,
+    val lastReviewed: String? = null,
+    val nextReview: String? = null,
+    val track: String? = null,
+    val trackTitle: String? = null,
+    val frontmatter: NativeNoteFrontmatter = NativeNoteFrontmatter(),
+) {
+    val id: String = "${hostId ?: "local"}:$vaultId:$path"
+
+    val isStudyLesson: Boolean
+        get() = mastery != null || track != null || nextReview != null || lastReviewed != null
+
+    val fullWebHashRoute: String
+        get() = FastPathRouteBuilder.notesDocumentHash(
+            vaultId = vaultId,
+            notePath = path,
+            hostId = hostId,
+        )
+
+    companion object {
+        fun fromRaw(
+            vaultId: String,
+            vaultName: String? = null,
+            hostId: String? = null,
+            path: String,
+            name: String = NativeNotesPathPolicy.baseName(path),
+            titleOverride: String? = null,
+            content: String,
+            version: String,
+            size: Int = content.toByteArray(Charsets.UTF_8).size,
+            mtimeMs: Double = 0.0,
+            lastActor: String? = null,
+            lastUpdatedAt: Long? = null,
+            isOfflineFallback: Boolean = false,
+            truncated: Boolean = false,
+            mastery: Int? = null,
+            lastReviewed: String? = null,
+            nextReview: String? = null,
+            track: String? = null,
+            trackTitle: String? = null,
+        ): NativeNoteDocument {
+            val fm = NativeNoteMarkdownParser.parseFrontmatter(content).first
+            val resolvedTitle = titleOverride?.trim()?.takeIf { it.isNotEmpty() }
+                ?: fm.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: NativeNotesPathPolicy.displayTitle(path)
+            return NativeNoteDocument(
+                vaultId = vaultId,
+                vaultName = vaultName,
+                hostId = hostId,
+                path = path,
+                name = name,
+                title = resolvedTitle,
+                content = content,
+                version = version,
+                size = maxOf(0, size),
+                mtimeMs = mtimeMs,
+                lastActor = lastActor,
+                lastUpdatedAt = lastUpdatedAt,
+                isOfflineFallback = isOfflineFallback,
+                truncated = truncated,
+                mastery = mastery ?: fm.mastery,
+                lastReviewed = lastReviewed ?: fm.lastReviewed,
+                nextReview = nextReview ?: fm.nextReview,
+                track = track ?: fm.track,
+                trackTitle = trackTitle ?: fm.trackTitle,
+                frontmatter = fm,
+            )
+        }
+    }
+}
+
+data class NativeNoteSearchResult(
+    val vaultId: String,
+    val vaultName: String? = null,
+    val hostId: String? = null,
+    val path: String,
+    val title: String,
+    val snippet: String = "",
+    val location: String? = null,
+    val score: Double = 0.5,
+    val isOffline: Boolean = false,
+) {
+    val id: String = "${hostId ?: "local"}:$vaultId:$path:${location.orEmpty()}"
+}
+
+data class NativeVaultTreeSnapshot(
+    val vault: NativeNoteVault,
+    val entries: List<NativeVaultTreeEntry>,
+    val aliasesByPath: Map<String, List<String>> = emptyMap(),
+    val truncated: Boolean = false,
+    val isOfflineFallback: Boolean = false,
+)
+
+sealed class NativeTaskToggleOutcome {
+    data class Toggled(
+        val line: Int,
+        val checked: Boolean,
+        val statusChar: String,
+        val newVersion: String,
+        val recurrenceCreated: Boolean,
+    ) : NativeTaskToggleOutcome()
+
+    data class VersionConflict(
+        val currentVersion: String?,
+        val actorLabel: String?,
+        val message: String,
+    ) : NativeTaskToggleOutcome()
+
+    data object Unauthorized : NativeTaskToggleOutcome()
+    data class Offline(val message: String) : NativeTaskToggleOutcome()
+    data class Failed(val message: String) : NativeTaskToggleOutcome()
+}
+
+sealed class NativeQuickAppendOutcome {
+    data class SavedOnline(
+        val path: String,
+        val version: String,
+        val created: Boolean,
+        val deduplicated: Boolean = false,
+    ) : NativeQuickAppendOutcome()
+
+    data class QueuedOffline(val message: String) : NativeQuickAppendOutcome()
+    data object Unauthorized : NativeQuickAppendOutcome()
+    data class RetryableFailure(val message: String) : NativeQuickAppendOutcome()
+    data class Failed(val message: String) : NativeQuickAppendOutcome()
+}
+
+// ---- Wikilink Parsing & Obsidian Shortest-Unique-Path Resolver ----
+
+data class ParsedNativeWikilink(
+    val rawTarget: String,
+    val targetPath: String,
+    val heading: String?,
+    val blockRef: String?,
+    val alias: String?,
+) {
+    val displayText: String
+        get() {
+            if (!alias.isNullOrBlank()) return alias
+            if (targetPath.isEmpty()) {
+                return when {
+                    !heading.isNullOrEmpty() -> heading
+                    !blockRef.isNullOrEmpty() -> "^$blockRef"
+                    else -> rawTarget
+                }
+            }
+            val base = NativeNotesPathPolicy.displayTitle(targetPath)
+            return when {
+                !heading.isNullOrEmpty() -> "$base › $heading"
+                !blockRef.isNullOrEmpty() -> "$base › ^$blockRef"
+                else -> base
+            }
+        }
+}
+
+sealed class ResolvedNativeWikilink {
+    data class Resolved(
+        val path: String,
+        val isMarkdown: Boolean,
+        val isImage: Boolean,
+        val heading: String?,
+        val blockRef: String?,
+        val displayText: String,
+    ) : ResolvedNativeWikilink()
+
+    data class Unresolved(
+        val target: String,
+        val heading: String?,
+        val blockRef: String?,
+        val displayText: String,
+    ) : ResolvedNativeWikilink()
+}
+
+/**
+ * Pure-JVM port of `apps/web/src/notes/wikilink-resolver.ts` matching Obsidian's
+ * shortest-unique-path resolution, alias fallback, and `.obsidian/` exclusion.
+ */
+object NativeWikilinkResolver {
+    fun headingSlug(text: String): String {
+        val lower = text.trim().lowercase()
+        val out = StringBuilder()
+        var prevDash = false
+        for (ch in lower) {
+            if (ch.isLetterOrDigit() || ch == '_') {
+                out.append(ch)
+                prevDash = false
+            } else if (ch.isWhitespace() || ch == '-') {
+                if (out.isNotEmpty() && !prevDash) {
+                    out.append('-')
+                    prevDash = true
+                }
+            }
+        }
+        while (out.isNotEmpty() && out[out.lastIndex] == '-') {
+            out.deleteCharAt(out.lastIndex)
+        }
+        return if (out.isEmpty()) "section" else out.toString()
+    }
+
+    fun parseInner(inner: String): ParsedNativeWikilink {
+        val pipeIdx = inner.indexOf('|')
+        val rawBeforePipe: String
+        val alias: String?
+        if (pipeIdx >= 0) {
+            var before = inner.substring(0, pipeIdx)
+            if (before.endsWith("\\")) {
+                before = before.dropLast(1)
+            }
+            rawBeforePipe = before.trim()
+            alias = inner.substring(pipeIdx + 1).trim().takeIf { it.isNotEmpty() }
+        } else {
+            rawBeforePipe = inner.trim()
+            alias = null
+        }
+
+        val hashIdx = rawBeforePipe.indexOf('#')
+        val targetPath: String
+        val fragment: String
+        if (hashIdx >= 0) {
+            targetPath = rawBeforePipe.substring(0, hashIdx).trim()
+            fragment = rawBeforePipe.substring(hashIdx + 1).trim()
+        } else {
+            targetPath = rawBeforePipe
+            fragment = ""
+        }
+
+        var heading: String? = null
+        var blockRef: String? = null
+        if (fragment.isNotEmpty()) {
+            if (fragment.startsWith("^")) {
+                blockRef = fragment.drop(1).trim().takeIf { it.isNotEmpty() }
+            } else {
+                heading = fragment
+            }
+        }
+
+        return ParsedNativeWikilink(
+            rawTarget = rawBeforePipe,
+            targetPath = targetPath,
+            heading = heading,
+            blockRef = blockRef,
+            alias = alias,
+        )
+    }
+
+    private data class Candidate(
+        val entry: NativeVaultTreeEntry,
+        val rank: Int,
+        val exactCase: Boolean,
+        val sameFolder: Boolean,
+        val sharedAncestor: Int,
+        val depth: Int,
+    )
+
+    fun resolve(
+        inner: String,
+        entries: List<NativeVaultTreeEntry>,
+        sourcePath: String? = null,
+        aliasesByPath: Map<String, List<String>> = emptyMap(),
+    ): ResolvedNativeWikilink {
+        val parsed = parseInner(inner)
+        val display = parsed.displayText
+
+        // Same-note heading/block link: `[[#Heading]]`.
+        if (parsed.targetPath.isEmpty() &&
+            (parsed.heading != null || parsed.blockRef != null) &&
+            sourcePath != null
+        ) {
+            val safeSource = NativeNotesPathPolicy.normalizeSafeVaultPath(sourcePath)
+            if (safeSource != null) {
+                return ResolvedNativeWikilink.Resolved(
+                    path = safeSource,
+                    isMarkdown = NativeNotesPathPolicy.isMarkdownPath(safeSource),
+                    isImage = NativeNotesPathPolicy.isImagePath(safeSource),
+                    heading = parsed.heading,
+                    blockRef = parsed.blockRef,
+                    displayText = display,
+                )
+            }
+        }
+
+        val normalizedTarget = normalizeCandidateTarget(parsed.targetPath, sourcePath)
+        if (normalizedTarget.isEmpty() || NativeNotesPathPolicy.isForbiddenSystemPath(normalizedTarget)) {
+            return ResolvedNativeWikilink.Unresolved(
+                target = parsed.targetPath,
+                heading = parsed.heading,
+                blockRef = parsed.blockRef,
+                displayText = display,
+            )
+        }
+
+        val targetLower = normalizedTarget.lowercase()
+        val targetNoExt = NativeNotesPathPolicy.stripMarkdownExtension(normalizedTarget)
+        val targetNoExtLower = targetNoExt.lowercase()
+        val targetHasSlash = normalizedTarget.contains('/')
+        val ext = NativeNotesPathPolicy.fileExtension(normalizedTarget)
+        val targetHasExplicitNonMdExt = ext.isNotEmpty() &&
+            !NativeNotesPathPolicy.isMarkdownPath(normalizedTarget) &&
+            !targetLower.endsWith(".excalidraw")
+        val sourceDir = sourcePath?.let { NativeNotesPathPolicy.parentDir(it) }.orEmpty()
+
+        val safeFiles = entries.filter { !it.isDir && !NativeNotesPathPolicy.isForbiddenSystemPath(it.path) }
+        val candidates = ArrayList<Candidate>()
+
+        for (entry in safeFiles) {
+            val entryPath = entry.path
+            val entryLower = entryPath.lowercase()
+            val entryMd = NativeNotesPathPolicy.isMarkdownPath(entryPath)
+            val entryNoExt = if (entryMd) NativeNotesPathPolicy.stripMarkdownExtension(entryPath) else entryPath
+            val entryNoExtLower = entryNoExt.lowercase()
+            val entryDir = NativeNotesPathPolicy.parentDir(entryPath)
+            val sameFolder = entryDir.equals(sourceDir, ignoreCase = true)
+            val shared = commonPrefixDepth(entryDir, sourceDir)
+            val depth = entryPath.count { it == '/' } + 1
+
+            if (targetHasExplicitNonMdExt) {
+                when {
+                    entryLower == targetLower -> candidates.add(
+                        Candidate(entry, 0, entryPath == normalizedTarget, sameFolder, shared, depth),
+                    )
+                    targetHasSlash && entryLower.endsWith("/$targetLower") -> candidates.add(
+                        Candidate(entry, 1, entryPath.endsWith("/$normalizedTarget"), sameFolder, shared, depth),
+                    )
+                    !targetHasSlash && NativeNotesPathPolicy.baseName(entryLower) == targetLower -> candidates.add(
+                        Candidate(
+                            entry,
+                            2,
+                            NativeNotesPathPolicy.baseName(entryPath) == normalizedTarget,
+                            sameFolder,
+                            shared,
+                            depth,
+                        ),
+                    )
+                }
+                continue
+            }
+
+            if (entryLower == targetLower || (entryMd && entryNoExtLower == targetNoExtLower)) {
+                candidates.add(
+                    Candidate(
+                        entry = entry,
+                        rank = 0,
+                        exactCase = entryPath == normalizedTarget || (entryMd && entryNoExt == targetNoExt),
+                        sameFolder = sameFolder,
+                        sharedAncestor = shared,
+                        depth = depth,
+                    ),
+                )
+            } else if (targetHasSlash &&
+                (entryLower.endsWith("/$targetLower") || (entryMd && entryNoExtLower.endsWith("/$targetNoExtLower")))
+            ) {
+                candidates.add(
+                    Candidate(
+                        entry = entry,
+                        rank = 1,
+                        exactCase = entryPath.endsWith("/$normalizedTarget") ||
+                            (entryMd && entryNoExt.endsWith("/$targetNoExt")),
+                        sameFolder = sameFolder,
+                        sharedAncestor = shared,
+                        depth = depth,
+                    ),
+                )
+            } else if (!targetHasSlash) {
+                val base = NativeNotesPathPolicy.baseName(entryPath)
+                val baseLower = base.lowercase()
+                val baseNoExt = if (entryMd) NativeNotesPathPolicy.stripMarkdownExtension(base) else base
+                if (baseLower == targetLower || (entryMd && baseNoExt.lowercase() == targetNoExtLower)) {
+                    candidates.add(
+                        Candidate(
+                            entry = entry,
+                            rank = 2,
+                            exactCase = base == normalizedTarget || (entryMd && baseNoExt == targetNoExt),
+                            sameFolder = sameFolder,
+                            sharedAncestor = shared,
+                            depth = depth,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Frontmatter alias fallback (Obsidian rules) when no file path/basename matches.
+        if (candidates.isEmpty() && !targetHasSlash && !targetHasExplicitNonMdExt && aliasesByPath.isNotEmpty()) {
+            for (entry in safeFiles) {
+                val aliases = aliasesByPath[entry.path] ?: continue
+                for (alias in aliases) {
+                    val aliasLower = alias.lowercase()
+                    if (aliasLower == targetLower || aliasLower == targetNoExtLower) {
+                        val entryDir = NativeNotesPathPolicy.parentDir(entry.path)
+                        candidates.add(
+                            Candidate(
+                                entry = entry,
+                                rank = 3,
+                                exactCase = alias == normalizedTarget || alias == targetNoExt,
+                                sameFolder = entryDir.equals(sourceDir, ignoreCase = true),
+                                sharedAncestor = commonPrefixDepth(entryDir, sourceDir),
+                                depth = entry.path.count { it == '/' } + 1,
+                            ),
+                        )
+                        break
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            return ResolvedNativeWikilink.Unresolved(
+                target = normalizedTarget,
+                heading = parsed.heading,
+                blockRef = parsed.blockRef,
+                displayText = display,
+            )
+        }
+
+        candidates.sortWith { a, b ->
+            if (a.rank != b.rank) return@sortWith a.rank.compareTo(b.rank)
+            val aMd = if (NativeNotesPathPolicy.isMarkdownPath(a.entry.path)) 0 else 1
+            val bMd = if (NativeNotesPathPolicy.isMarkdownPath(b.entry.path)) 0 else 1
+            if (aMd != bMd) return@sortWith aMd.compareTo(bMd)
+            if (a.sameFolder != b.sameFolder) return@sortWith if (a.sameFolder) -1 else 1
+            if (a.sharedAncestor != b.sharedAncestor) return@sortWith b.sharedAncestor.compareTo(a.sharedAncestor)
+            if (a.depth != b.depth) return@sortWith a.depth.compareTo(b.depth)
+            if (a.exactCase != b.exactCase) return@sortWith if (a.exactCase) -1 else 1
+            a.entry.path.compareTo(b.entry.path, ignoreCase = true)
+        }
+
+        val winner = candidates.first().entry
+        return ResolvedNativeWikilink.Resolved(
+            path = winner.path,
+            isMarkdown = NativeNotesPathPolicy.isMarkdownPath(winner.path),
+            isImage = NativeNotesPathPolicy.isImagePath(winner.path),
+            heading = parsed.heading,
+            blockRef = parsed.blockRef,
+            displayText = display,
+        )
+    }
+
+    private fun normalizeCandidateTarget(raw: String, sourcePath: String?): String {
+        val cleaned = raw.trim().replace('\\', '/')
+        if (cleaned.startsWith("./") || cleaned.startsWith("../")) {
+            val baseParts = sourcePath?.let { NativeNotesPathPolicy.parentDir(it) }
+                ?.split('/')
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+            val resolved = ArrayList(baseParts)
+            for (seg in cleaned.split('/')) {
+                when (seg) {
+                    "", "." -> continue
+                    ".." -> {
+                        if (resolved.isEmpty()) return ""
+                        resolved.removeAt(resolved.lastIndex)
+                    }
+                    else -> resolved.add(seg)
+                }
+            }
+            return resolved.joinToString("/")
+        }
+        return cleaned.trim('/')
+    }
+
+    private fun commonPrefixDepth(dirA: String, dirB: String): Int {
+        if (dirA.isEmpty() || dirB.isEmpty()) return 0
+        val a = dirA.split('/')
+        val b = dirB.split('/')
+        var count = 0
+        while (count < a.size && count < b.size && a[count].equals(b[count], ignoreCase = true)) {
+            count += 1
+        }
+        return count
+    }
+}
+
+// ---- Rich Light-Mode Markdown Parser (Headings, Tables, Code Cards, Callouts, Wikilinks, Checklists) ----
+
+enum class NativeMarkdownTableAlignment {
+    LEADING,
+    CENTER,
+    TRAILING,
+}
+
+sealed class NativeMarkdownInlineSegment {
+    data class Text(val value: String) : NativeMarkdownInlineSegment()
+    data class Wikilink(
+        val rawInner: String,
+        val displayText: String,
+        val targetPath: String,
+        val heading: String?,
+        val isEmbed: Boolean,
+    ) : NativeMarkdownInlineSegment()
+
+    data class Tag(val value: String) : NativeMarkdownInlineSegment()
+}
+
+sealed class NativeNoteMarkdownBlock {
+    data class Heading(val level: Int, val text: String, val anchorSlug: String) : NativeNoteMarkdownBlock()
+    data class Paragraph(val segments: List<NativeMarkdownInlineSegment>) : NativeNoteMarkdownBlock()
+    data class CodeBlock(val language: String?, val code: String) : NativeNoteMarkdownBlock()
+    data class Table(
+        val headers: List<List<NativeMarkdownInlineSegment>>,
+        val alignments: List<NativeMarkdownTableAlignment>,
+        val rows: List<List<List<NativeMarkdownInlineSegment>>>,
+    ) : NativeNoteMarkdownBlock()
+
+    data class Callout(
+        val kind: String,
+        val title: String,
+        val foldable: Boolean,
+        val initiallyCollapsed: Boolean,
+        val bodyLines: List<String>,
+    ) : NativeNoteMarkdownBlock()
+
+    data class Blockquote(val segments: List<NativeMarkdownInlineSegment>) : NativeNoteMarkdownBlock()
+    data class ChecklistItem(
+        val line: Int,
+        val statusChar: String,
+        val checked: Boolean,
+        val segments: List<NativeMarkdownInlineSegment>,
+        val indentLevel: Int,
+    ) : NativeNoteMarkdownBlock()
+
+    data class BulletItem(
+        val segments: List<NativeMarkdownInlineSegment>,
+        val indentLevel: Int,
+    ) : NativeNoteMarkdownBlock()
+
+    data class NumberedItem(
+        val number: String,
+        val segments: List<NativeMarkdownInlineSegment>,
+        val indentLevel: Int,
+    ) : NativeNoteMarkdownBlock()
+
+    data object Divider : NativeNoteMarkdownBlock()
+}
+
+data class ParsedNativeMarkdownDocument(
+    val frontmatter: NativeNoteFrontmatter,
+    val blocks: List<NativeNoteMarkdownBlock>,
+)
+
+object NativeNoteMarkdownParser {
+    private data class FenceHeader(val char: Char, val length: Int, val language: String?)
+    private data class CalloutHeader(
+        val kind: String,
+        val title: String,
+        val foldable: Boolean,
+        val initiallyCollapsed: Boolean,
+    )
+
+    private data class ParsedTask(
+        val line: Int,
+        val statusChar: String,
+        val checked: Boolean,
+        val text: String,
+        val indentLevel: Int,
+    )
+
+    /** Extracts leading YAML frontmatter and returns `(frontmatter, bodyStartLineIndex)` (0-based). */
+    fun parseFrontmatter(raw: String): Pair<NativeNoteFrontmatter, Int> {
+        val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = normalized.split('\n')
+        if (lines.isEmpty()) return NativeNoteFrontmatter() to 0
+        val cleanedFirst = lines[0].removePrefix("\uFEFF")
+        if (cleanedFirst.trim() != "---") return NativeNoteFrontmatter() to 0
+
+        var endIdx = -1
+        for (idx in 1 until lines.size) {
+            val t = lines[idx].trim()
+            if (t == "---" || t == "...") {
+                endIdx = idx
+                break
+            }
+        }
+        if (endIdx < 0) return NativeNoteFrontmatter() to 0
+
+        var title: String? = null
+        val tags = LinkedHashSet<String>()
+        val aliases = ArrayList<String>()
+        var mastery: Int? = null
+        var lastReviewed: String? = null
+        var nextReview: String? = null
+        var track: String? = null
+        var trackTitle: String? = null
+        val properties = ArrayList<NativeNoteFrontmatterProperty>()
+
+        var activeListKey: String? = null
+        for (idx in 1 until endIdx) {
+            val line = lines[idx]
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+
+            if (trimmed.startsWith("- ") && (line.startsWith(" ") || line.startsWith("\t") || activeListKey != null)) {
+                val itemVal = stripYamlQuotes(trimmed.drop(2))
+                if (itemVal.isNotEmpty()) {
+                    when (activeListKey) {
+                        "tags", "tag" -> normalizeTag(itemVal).takeIf { it.isNotEmpty() }?.let { tags.add(it) }
+                        "aliases", "alias" -> aliases.add(itemVal)
+                    }
+                }
+                continue
+            }
+
+            activeListKey = null
+            val colonIdx = trimmed.indexOf(':')
+            if (colonIdx < 0) continue
+            val rawKey = trimmed.substring(0, colonIdx).trim()
+            val rawValue = trimmed.substring(colonIdx + 1).trim()
+            val keyLower = rawKey.lowercase()
+
+            if (rawValue.isEmpty()) {
+                if (keyLower in setOf("tags", "tag", "aliases", "alias")) {
+                    activeListKey = keyLower
+                }
+                continue
+            }
+
+            if (rawValue.startsWith("[") && rawValue.endsWith("]")) {
+                val items = rawValue.substring(1, rawValue.lastIndex)
+                    .split(',')
+                    .map { stripYamlQuotes(it) }
+                    .filter { it.isNotEmpty() }
+                when (keyLower) {
+                    "tags", "tag" -> items.map { normalizeTag(it) }.filter { it.isNotEmpty() }.forEach { tags.add(it) }
+                    "aliases", "alias" -> aliases.addAll(items)
+                    else -> if (items.isNotEmpty() && properties.size < 12) {
+                        properties.add(NativeNoteFrontmatterProperty(rawKey, items.joinToString(", ")))
+                    }
+                }
+                continue
+            }
+
+            val value = stripYamlQuotes(rawValue)
+            when (keyLower) {
+                "title" -> title = value.ifEmpty { null }
+                "tags", "tag" -> value.split(' ')
+                    .map { normalizeTag(it) }
+                    .filter { it.isNotEmpty() }
+                    .forEach { tags.add(it) }
+                "aliases", "alias" -> if (value.isNotEmpty()) aliases.add(value)
+                "mastery" -> value.toIntOrNull()?.takeIf { it in 0..4 }?.let { mastery = it }
+                "last_reviewed", "lastreviewed" -> if (OfflineNoteRequestValidator.isValidIsoDate(value)) {
+                    lastReviewed = value
+                }
+                "next_review", "nextreview" -> if (OfflineNoteRequestValidator.isValidIsoDate(value)) {
+                    nextReview = value
+                }
+                "track" -> track = value.ifEmpty { null }
+                "track_title", "tracktitle" -> trackTitle = value.ifEmpty { null }
+                else -> if (value.isNotEmpty() && properties.size < 12) {
+                    properties.add(NativeNoteFrontmatterProperty(rawKey, value))
+                }
+            }
+        }
+
+        val fm = NativeNoteFrontmatter(
+            title = title,
+            tags = tags.toList(),
+            aliases = aliases,
+            mastery = mastery,
+            lastReviewed = lastReviewed,
+            nextReview = nextReview,
+            track = track,
+            trackTitle = trackTitle,
+            properties = properties,
+        )
+        return fm to (endIdx + 1)
+    }
+
+    /**
+     * Parses Markdown into structured blocks while preserving exact 1-based line numbers
+     * for `- [ ]` / `- [x]` checkboxes so `POST /tasks/toggle` targets the exact line.
+     */
+    fun parse(raw: String): ParsedNativeMarkdownDocument {
+        val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = normalized.split('\n')
+        val (frontmatter, startIdx) = parseFrontmatter(raw)
+
+        val blocks = ArrayList<NativeNoteMarkdownBlock>()
+        val paragraphBuffer = ArrayList<String>()
+
+        fun flushParagraph() {
+            if (paragraphBuffer.isEmpty()) return
+            val joined = paragraphBuffer.joinToString("\n").trim()
+            if (joined.isNotEmpty()) {
+                blocks.add(NativeNoteMarkdownBlock.Paragraph(parseInlineSegments(joined)))
+            }
+            paragraphBuffer.clear()
+        }
+
+        var idx = startIdx
+        while (idx < lines.size) {
+            val rawLine = lines[idx]
+            val trimmed = rawLine.trim()
+
+            // 1. Fenced code block (``` or ~~~)
+            val fence = openingCodeFence(trimmed)
+            if (fence != null) {
+                flushParagraph()
+                val codeLines = ArrayList<String>()
+                idx += 1
+                while (idx < lines.size) {
+                    val candidate = lines[idx]
+                    if (isClosingCodeFence(candidate.trim(), fence.char, fence.length)) {
+                        idx += 1
+                        break
+                    }
+                    codeLines.add(candidate)
+                    idx += 1
+                }
+                blocks.add(NativeNoteMarkdownBlock.CodeBlock(fence.language, codeLines.joinToString("\n")))
+                continue
+            }
+
+            // 2. Blank line
+            if (trimmed.isEmpty()) {
+                flushParagraph()
+                idx += 1
+                continue
+            }
+
+            // 3. Horizontal rule
+            if (isHorizontalRule(trimmed)) {
+                flushParagraph()
+                blocks.add(NativeNoteMarkdownBlock.Divider)
+                idx += 1
+                continue
+            }
+
+            // 4. ATX Heading
+            val heading = parseHeading(trimmed)
+            if (heading != null) {
+                flushParagraph()
+                blocks.add(
+                    NativeNoteMarkdownBlock.Heading(
+                        level = heading.first,
+                        text = heading.second,
+                        anchorSlug = NativeWikilinkResolver.headingSlug(heading.second),
+                    ),
+                )
+                idx += 1
+                continue
+            }
+
+            // 5. GFM Pipe Table
+            if (idx + 1 < lines.size && rawLine.contains('|')) {
+                val alignments = parseTableDelimiterRow(lines[idx + 1])
+                if (alignments != null) {
+                    val headerCells = splitTableRow(rawLine)
+                    if (headerCells.isNotEmpty() && headerCells.size == alignments.size) {
+                        flushParagraph()
+                        val parsedHeaders = headerCells.map { parseInlineSegments(it) }
+                        val parsedRows = ArrayList<List<List<NativeMarkdownInlineSegment>>>()
+                        idx += 2
+                        while (idx < lines.size) {
+                            val rowLine = lines[idx]
+                            val rowTrimmed = rowLine.trim()
+                            if (rowTrimmed.isEmpty() || !rowTrimmed.contains('|')) break
+                            val cells = splitTableRow(rowLine)
+                            if (cells.isEmpty()) break
+                            val normalizedCells = (0 until alignments.size).map { col ->
+                                parseInlineSegments(if (col < cells.size) cells[col] else "")
+                            }
+                            parsedRows.add(normalizedCells)
+                            idx += 1
+                        }
+                        blocks.add(NativeNoteMarkdownBlock.Table(parsedHeaders, alignments, parsedRows))
+                        continue
+                    }
+                }
+            }
+
+            // 6. Obsidian Callout (`> [!note|tip|warning|...][+-]? Title`)
+            val calloutHeader = parseCalloutHeader(trimmed)
+            if (calloutHeader != null) {
+                flushParagraph()
+                val bodyLines = ArrayList<String>()
+                idx += 1
+                while (idx < lines.size) {
+                    val nextTrimmed = lines[idx].trim()
+                    if (nextTrimmed.startsWith(">")) {
+                        var stripped = nextTrimmed.drop(1)
+                        if (stripped.startsWith(" ")) stripped = stripped.drop(1)
+                        bodyLines.add(stripped)
+                        idx += 1
+                    } else {
+                        break
+                    }
+                }
+                blocks.add(
+                    NativeNoteMarkdownBlock.Callout(
+                        kind = calloutHeader.kind,
+                        title = calloutHeader.title,
+                        foldable = calloutHeader.foldable,
+                        initiallyCollapsed = calloutHeader.initiallyCollapsed,
+                        bodyLines = bodyLines,
+                    ),
+                )
+                continue
+            }
+
+            // 7. Blockquote
+            if (trimmed.startsWith(">")) {
+                flushParagraph()
+                val quoteLines = ArrayList<String>()
+                while (idx < lines.size) {
+                    val qt = lines[idx].trim()
+                    if (!qt.startsWith(">")) break
+                    if (parseCalloutHeader(qt) != null && quoteLines.isNotEmpty()) break
+                    var stripped = qt.drop(1)
+                    if (stripped.startsWith(" ")) stripped = stripped.drop(1)
+                    quoteLines.add(stripped)
+                    idx += 1
+                }
+                val joined = quoteLines.joinToString("\n").trim()
+                if (joined.isNotEmpty()) {
+                    blocks.add(NativeNoteMarkdownBlock.Blockquote(parseInlineSegments(joined)))
+                }
+                continue
+            }
+
+            // 8. Checklist item — exact 1-based line number
+            val task = parseChecklistLine(rawLine, lineNumber = idx + 1)
+            if (task != null) {
+                flushParagraph()
+                blocks.add(
+                    NativeNoteMarkdownBlock.ChecklistItem(
+                        line = task.line,
+                        statusChar = task.statusChar,
+                        checked = task.checked,
+                        segments = parseInlineSegments(task.text),
+                        indentLevel = task.indentLevel,
+                    ),
+                )
+                idx += 1
+                continue
+            }
+
+            // 9. Bullet item
+            val bullet = parseBulletLine(rawLine)
+            if (bullet != null) {
+                flushParagraph()
+                blocks.add(NativeNoteMarkdownBlock.BulletItem(parseInlineSegments(bullet.first), bullet.second))
+                idx += 1
+                continue
+            }
+
+            // 10. Numbered item
+            val numbered = parseNumberedLine(rawLine)
+            if (numbered != null) {
+                flushParagraph()
+                blocks.add(
+                    NativeNoteMarkdownBlock.NumberedItem(
+                        number = numbered.first,
+                        segments = parseInlineSegments(numbered.second),
+                        indentLevel = numbered.third,
+                    ),
+                )
+                idx += 1
+                continue
+            }
+
+            // 11. Paragraph
+            paragraphBuffer.add(rawLine)
+            idx += 1
+        }
+
+        flushParagraph()
+        return ParsedNativeMarkdownDocument(frontmatter = frontmatter, blocks = blocks)
+    }
+
+    /**
+     * Splits inline Markdown into plain text, `[[wikilinks]]` / `![[embeds]]`, and `#tags`,
+     * preserving inline `` `code` `` spans verbatim.
+     */
+    fun parseInlineSegments(raw: String): List<NativeMarkdownInlineSegment> {
+        val segments = ArrayList<NativeMarkdownInlineSegment>()
+        val buffer = StringBuilder()
+
+        fun flushBuffer() {
+            if (buffer.isNotEmpty()) {
+                segments.add(NativeMarkdownInlineSegment.Text(buffer.toString()))
+                buffer.setLength(0)
+            }
+        }
+
+        var i = 0
+        val len = raw.length
+        while (i < len) {
+            if (raw[i] == '`') {
+                var ticks = 1
+                while (i + ticks < len && raw[i + ticks] == '`') ticks += 1
+                var closeIdx = -1
+                var j = i + ticks
+                while (j + ticks <= len) {
+                    var matched = true
+                    for (k in 0 until ticks) {
+                        if (raw[j + k] != '`') {
+                            matched = false
+                            break
+                        }
+                    }
+                    if (matched) {
+                        closeIdx = j
+                        break
+                    }
+                    j += 1
+                }
+                if (closeIdx >= 0) {
+                    buffer.append(raw, i, closeIdx + ticks)
+                    i = closeIdx + ticks
+                    continue
+                }
+            }
+
+            val isEmbed = raw[i] == '!' && i + 2 < len && raw[i + 1] == '[' && raw[i + 2] == '['
+            val isWikilink = raw[i] == '[' && i + 1 < len && raw[i + 1] == '['
+            if (isEmbed || isWikilink) {
+                val startContent = if (isEmbed) i + 3 else i + 2
+                var closeIdx = -1
+                var j = startContent
+                while (j + 1 < len) {
+                    if (raw[j] == '\n') break
+                    if (raw[j] == ']' && raw[j + 1] == ']') {
+                        closeIdx = j
+                        break
+                    }
+                    j += 1
+                }
+                if (closeIdx > startContent) {
+                    val inner = raw.substring(startContent, closeIdx)
+                    val parsed = NativeWikilinkResolver.parseInner(inner)
+                    flushBuffer()
+                    segments.add(
+                        NativeMarkdownInlineSegment.Wikilink(
+                            rawInner = inner,
+                            displayText = parsed.displayText,
+                            targetPath = parsed.targetPath,
+                            heading = parsed.heading,
+                            isEmbed = isEmbed,
+                        ),
+                    )
+                    i = closeIdx + 2
+                    continue
+                }
+            }
+
+            if (raw[i] == '#') {
+                val prevOk = i == 0 || raw[i - 1].isWhitespace() || raw[i - 1] == '(' || raw[i - 1] == '['
+                if (prevOk && i + 1 < len && isTagStartChar(raw[i + 1])) {
+                    var end = i + 1
+                    var hasNonDigit = false
+                    while (end < len && isTagBodyChar(raw[end])) {
+                        if (!raw[end].isDigit()) hasNonDigit = true
+                        end += 1
+                    }
+                    if (hasNonDigit) {
+                        val tag = raw.substring(i + 1, end).trim('/')
+                        if (tag.isNotEmpty()) {
+                            flushBuffer()
+                            segments.add(NativeMarkdownInlineSegment.Tag(tag))
+                            i = end
+                            continue
+                        }
+                    }
+                }
+            }
+
+            buffer.append(raw[i])
+            i += 1
+        }
+
+        flushBuffer()
+        return segments
+    }
+
+    /**
+     * Updates a single checkbox's `[ ]` <-> `[x]` marker at 1-based [line] in [markdown]
+     * while preserving exact CRLF/LF line endings and untouched lines.
+     */
+    fun spliceChecklistStatus(markdown: String, line: Int, statusChar: String): String {
+        if (line < 1 || statusChar.length != 1) return markdown
+        val lines = ArrayList<Pair<String, String>>()
+        var cursor = 0
+        while (cursor < markdown.length) {
+            val nl = markdown.indexOf('\n', cursor)
+            if (nl >= 0) {
+                if (nl > cursor && markdown[nl - 1] == '\r') {
+                    lines.add(markdown.substring(cursor, nl - 1) to "\r\n")
+                } else {
+                    lines.add(markdown.substring(cursor, nl) to "\n")
+                }
+                cursor = nl + 1
+            } else {
+                lines.add(markdown.substring(cursor) to "")
+                break
+            }
+        }
+        if (line > lines.size) return markdown
+        val idx = line - 1
+        val (rawLine, eol) = lines[idx]
+        val openBracket = rawLine.indexOf('[')
+        if (openBracket < 0 || openBracket + 2 >= rawLine.length || rawLine[openBracket + 2] != ']') {
+            return markdown
+        }
+        val updated = rawLine.substring(0, openBracket + 1) + statusChar + rawLine.substring(openBracket + 2)
+        lines[idx] = updated to eol
+        val sb = StringBuilder(markdown.length)
+        for ((text, ending) in lines) {
+            sb.append(text).append(ending)
+        }
+        return sb.toString()
+    }
+
+    private fun stripYamlQuotes(raw: String): String {
+        val t = raw.trim()
+        return if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith('\'') && t.endsWith('\'')))) {
+            t.substring(1, t.lastIndex)
+        } else {
+            t
+        }
+    }
+
+    private fun normalizeTag(raw: String): String = raw.trim().trim('#').trim('/')
+
+    private fun openingCodeFence(trimmed: String): FenceHeader? {
+        if (trimmed.isEmpty()) return null
+        val first = trimmed[0]
+        if (first != '`' && first != '~') return null
+        val count = trimmed.takeWhile { it == first }.length
+        if (count < 3) return null
+        val rest = trimmed.drop(count)
+        if (first == '`' && rest.contains('`')) return null
+        val lang = rest.trim().takeIf { it.isNotEmpty() }
+        return FenceHeader(first, count, lang)
+    }
+
+    private fun isClosingCodeFence(trimmed: String, markerChar: Char, minLength: Int): Boolean {
+        val count = trimmed.takeWhile { it == markerChar }.length
+        if (count < minLength) return false
+        return trimmed.drop(count).isBlank()
+    }
+
+    private fun isHorizontalRule(trimmed: String): Boolean {
+        val stripped = trimmed.filterNot { it.isWhitespace() }
+        if (stripped.length < 3) return false
+        val first = stripped[0]
+        if (first != '-' && first != '*' && first != '_') return false
+        return stripped.all { it == first }
+    }
+
+    private fun parseHeading(trimmed: String): Pair<Int, String>? {
+        val hashes = trimmed.takeWhile { it == '#' }.length
+        if (hashes !in 1..6) return null
+        val rest = trimmed.drop(hashes)
+        if (rest.isEmpty() || (rest[0] != ' ' && rest[0] != '\t')) return null
+        val text = rest.trim()
+        return if (text.isEmpty()) null else hashes to text
+    }
+
+    private fun parseTableDelimiterRow(rawLine: String): List<NativeMarkdownTableAlignment>? {
+        val trimmed = rawLine.trim()
+        if (!trimmed.contains('|') || !trimmed.contains('-')) return null
+        val cells = splitTableRow(trimmed)
+        if (cells.isEmpty()) return null
+        val alignments = ArrayList<NativeMarkdownTableAlignment>(cells.size)
+        for (cell in cells) {
+            val t = cell.trim()
+            if (t.isEmpty()) return null
+            val startsColon = t.startsWith(':')
+            val endsColon = t.endsWith(':')
+            val core = t.trim(':')
+            if (core.isEmpty() || !core.all { it == '-' }) return null
+            alignments.add(
+                when {
+                    startsColon && endsColon -> NativeMarkdownTableAlignment.CENTER
+                    endsColon -> NativeMarkdownTableAlignment.TRAILING
+                    else -> NativeMarkdownTableAlignment.LEADING
+                },
+            )
+        }
+        return alignments
+    }
+
+    private fun splitTableRow(rawLine: String): List<String> {
+        var trimmed = rawLine.trim()
+        if (trimmed.startsWith('|')) trimmed = trimmed.drop(1)
+        if (trimmed.endsWith('|') && !trimmed.endsWith("\\|")) trimmed = trimmed.dropLast(1)
+        val cells = ArrayList<String>()
+        val current = StringBuilder()
+        var inBackticks = false
+        var i = 0
+        while (i < trimmed.length) {
+            val ch = trimmed[i]
+            if (ch == '`') {
+                inBackticks = !inBackticks
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if (!inBackticks && ch == '\\' && i + 1 < trimmed.length && trimmed[i + 1] == '|') {
+                current.append("\\|")
+                i += 2
+                continue
+            }
+            if (!inBackticks && ch == '|') {
+                cells.add(current.toString().trim())
+                current.setLength(0)
+                i += 1
+                continue
+            }
+            current.append(ch)
+            i += 1
+        }
+        cells.add(current.toString().trim())
+        return cells
+    }
+
+    private fun parseCalloutHeader(trimmed: String): CalloutHeader? {
+        if (!trimmed.startsWith(">")) return null
+        var after = trimmed.drop(1).trimStart()
+        if (!after.startsWith("[!")) return null
+        after = after.drop(2)
+        val closeIdx = after.indexOf(']')
+        if (closeIdx <= 0) return null
+        val kind = after.substring(0, closeIdx).trim().lowercase()
+        if (kind.isEmpty() || !kind.all { it.isLetterOrDigit() || it == '-' || it == '_' }) return null
+        var rest = after.substring(closeIdx + 1)
+        var foldable = false
+        var initiallyCollapsed = false
+        if (rest.startsWith("-")) {
+            foldable = true
+            initiallyCollapsed = true
+            rest = rest.drop(1)
+        } else if (rest.startsWith("+")) {
+            foldable = true
+            initiallyCollapsed = false
+            rest = rest.drop(1)
+        }
+        val customTitle = rest.trim()
+        val title = customTitle.ifEmpty { kind.replaceFirstChar { it.uppercase() } }
+        return CalloutHeader(kind, title, foldable, initiallyCollapsed)
+    }
+
+    private fun leadingIndentLevel(rawLine: String): Int {
+        var spaces = 0
+        for (ch in rawLine) {
+            when (ch) {
+                ' ' -> spaces += 1
+                '\t' -> spaces += 2
+                else -> break
+            }
+        }
+        return minOf(4, spaces / 2)
+    }
+
+    private fun parseChecklistLine(rawLine: String, lineNumber: Int): ParsedTask? {
+        val indent = leadingIndentLevel(rawLine)
+        var i = 0
+        val len = rawLine.length
+        while (i < len && (rawLine[i] == ' ' || rawLine[i] == '\t')) i += 1
+        if (i >= len) return null
+        val ch = rawLine[i]
+        when {
+            ch == '-' || ch == '*' || ch == '+' -> i += 1
+            ch.isDigit() -> {
+                while (i < len && rawLine[i].isDigit()) i += 1
+                if (i >= len || (rawLine[i] != '.' && rawLine[i] != ')')) return null
+                i += 1
+            }
+            else -> return null
+        }
+        var sawSpace = false
+        while (i < len && (rawLine[i] == ' ' || rawLine[i] == '\t')) {
+            sawSpace = true
+            i += 1
+        }
+        if (!sawSpace || i + 2 >= len || rawLine[i] != '[' || rawLine[i + 2] != ']') return null
+        val statusChar = rawLine[i + 1]
+        i += 3
+        var sawPostSpace = false
+        while (i < len && (rawLine[i] == ' ' || rawLine[i] == '\t')) {
+            sawPostSpace = true
+            i += 1
+        }
+        if (!sawPostSpace) return null
+        val text = rawLine.substring(i).trim()
+        if (text.isEmpty()) return null
+        return ParsedTask(
+            line = lineNumber,
+            statusChar = statusChar.toString(),
+            checked = statusChar == 'x' || statusChar == 'X',
+            text = text,
+            indentLevel = indent,
+        )
+    }
+
+    private fun parseBulletLine(rawLine: String): Pair<String, Int>? {
+        val indent = leadingIndentLevel(rawLine)
+        val trimmed = rawLine.trim()
+        if (trimmed.length < 2) return null
+        val first = trimmed[0]
+        if (first != '-' && first != '*' && first != '+') return null
+        if (trimmed[1] != ' ' && trimmed[1] != '\t') return null
+        val body = trimmed.drop(2).trim()
+        return if (body.isEmpty()) null else body to indent
+    }
+
+    private fun parseNumberedLine(rawLine: String): Triple<String, String, Int>? {
+        val indent = leadingIndentLevel(rawLine)
+        val trimmed = rawLine.trim()
+        var i = 0
+        while (i < trimmed.length && trimmed[i].isDigit()) i += 1
+        if (i == 0 || i + 1 >= trimmed.length) return null
+        if (trimmed[i] != '.' && trimmed[i] != ')') return null
+        val number = trimmed.substring(0, i)
+        if (trimmed[i + 1] != ' ' && trimmed[i + 1] != '\t') return null
+        val body = trimmed.substring(i + 2).trim()
+        return if (body.isEmpty()) null else Triple(number, body, indent)
+    }
+
+    private fun isTagStartChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_' || ch == '-'
+    private fun isTagBodyChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_' || ch == '-' || ch == '/'
+}
+
+// ---- Request Builders (Existing Server & Hub Endpoints Only) ----
+
+object NativeNotesRequestBuilder {
+    private val json = Json { encodeDefaults = false }
+
+    @Serializable
+    private data class SearchBody(
+        val query: String,
+        val vaults: List<String>? = null,
+        val limit: Int = 25,
+    )
+
+    fun listVaultsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? = AttentionInboxRequestBuilder.getRequest(
+        baseUrlString = baseUrlString,
+        path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/notes/vaults",
+        cookieHeader = cookieHeader,
+    )
+
+    fun vaultTreeRequest(
+        baseUrlString: String,
+        hostId: String?,
+        vaultId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!OfflineNoteRequestValidator.isValidOpaqueId(vaultId)) return null
+        val encVault = AttentionInboxRequestBuilder.encodeSegment(vaultId)
+        return AttentionInboxRequestBuilder.getRequest(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/notes/vaults/$encVault/tree",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun vaultIndexNotesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        vaultId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!OfflineNoteRequestValidator.isValidOpaqueId(vaultId)) return null
+        val encVault = AttentionInboxRequestBuilder.encodeSegment(vaultId)
+        return AttentionInboxRequestBuilder.getRequest(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/notes/vaults/$encVault/index/notes",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun readNoteRequest(
+        baseUrlString: String,
+        hostId: String?,
+        vaultId: String,
+        path: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!OfflineNoteRequestValidator.isValidOpaqueId(vaultId)) return null
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path) ?: return null
+        val encVault = AttentionInboxRequestBuilder.encodeSegment(vaultId)
+        val encPath = AttentionInboxRequestBuilder.encodeQueryValue(cleanPath)
+        return AttentionInboxRequestBuilder.getRequest(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/notes/vaults/$encVault/note?path=$encPath",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun toggleTaskRequest(
+        baseUrlString: String,
+        hostId: String?,
+        vaultId: String,
+        path: String,
+        line: Int,
+        baseVersion: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!OfflineNoteRequestValidator.isValidOpaqueId(vaultId)) return null
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path) ?: return null
+        if (!NativeNotesPathPolicy.isMarkdownPath(cleanPath) || line < 1 || baseVersion.length < 8) return null
+        return AttentionInboxRequestBuilder.toggleDigestTaskRequest(
+            baseUrlString = baseUrlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            notePath = cleanPath,
+            line = line,
+            baseVersion = baseVersion,
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun captureRequest(
+        baseUrlString: String,
+        hostId: String?,
+        vaultId: String,
+        target: String = "daily",
+        text: String,
+        captureId: String,
+        attachmentIds: List<String> = emptyList(),
+        timeZoneId: String = TimeZone.getDefault().id,
+        timezoneOffsetMinutes: Int = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!OfflineNoteRequestValidator.isValidOpaqueId(vaultId)) return null
+        if (text.trim().isEmpty() && attachmentIds.isEmpty()) return null
+        if (captureId.trim().length < 8) return null
+        return CaptureRequestBuilder.noteCaptureRequest(
+            baseUrlString = baseUrlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            target = target,
+            captureId = captureId,
+            text = text,
+            title = null,
+            attachmentIds = attachmentIds,
+            timeZoneId = timeZoneId,
+            timezoneOffsetMinutes = timezoneOffsetMinutes,
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun searchNotesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        vaultId: String?,
+        query: String,
+        limit: Int = 25,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return null
+        val normalized = try {
+            ServerURLNormalizer.normalize(baseUrlString)
+        } catch (_: ServerURLValidationError) {
+            return null
+        }
+        val origin = Origin.fromUrlString(normalized) ?: return null
+        val guard = OriginGuard.fromUrlString(normalized) ?: return null
+        val fullUrl = "$normalized${FastPathRouteBuilder.hostPrefix(hostId)}/api/notes/search"
+        if (!guard.isSameOriginNavigation(fullUrl)) return null
+        val body = json.encodeToString(
+            SearchBody(
+                query = trimmed.take(200),
+                vaults = vaultId?.takeIf { it.isNotBlank() }?.let { listOf(it) },
+                limit = limit.coerceIn(1, 50),
+            ),
+        )
+        return HttpRequest(
+            url = fullUrl,
+            method = "POST",
+            headers = mapOf(
+                "Content-Type" to "application/json",
+                "Accept" to "application/json",
+                "Origin" to origin.serialized,
+                "Cookie" to cookieHeader,
+            ),
+            body = body.toByteArray(Charsets.UTF_8),
+        )
+    }
+}
+
+// ---- Service Interface & Concrete Authenticated Client ----
+
+interface NativeNotesService {
+    suspend fun fetchVaults(profile: ServerProfile, hostId: String?): List<NativeNoteVault>
+    suspend fun fetchVaultTree(profile: ServerProfile, vaultId: String, hostId: String?): NativeVaultTreeSnapshot
+    suspend fun readNote(
+        profile: ServerProfile,
+        vaultId: String,
+        vaultName: String?,
+        path: String,
+        hostId: String?,
+    ): NativeNoteDocument
+
+    suspend fun toggleTask(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        line: Int,
+        baseVersion: String,
+        hostId: String?,
+    ): NativeTaskToggleOutcome
+
+    suspend fun captureQuickBullet(
+        profile: ServerProfile,
+        vaultId: String,
+        text: String,
+        captureId: String,
+        attachmentIds: List<String> = emptyList(),
+        hostId: String?,
+    ): NativeQuickAppendOutcome
+
+    suspend fun searchNotes(
+        profile: ServerProfile,
+        vaultId: String,
+        query: String,
+        hostId: String?,
+    ): List<NativeNoteSearchResult>
+}
+
+@Serializable
+private data class NativeVaultInfoDto(
+    val id: String,
+    val name: String,
+    val inboxDir: String? = null,
+    val pinned: Boolean? = null,
+    val isGitRepo: Boolean? = null,
+    val gitBranch: String? = null,
+)
+
+@Serializable
+private data class NativeVaultListDto(val vaults: List<NativeVaultInfoDto> = emptyList())
+
+@Serializable
+private data class NativeDocFileEntryDto(
+    val path: String,
+    val name: String = "",
+    val isDir: Boolean = false,
+    val size: Int? = null,
+    val mtimeMs: Double? = null,
+    val kind: String? = null,
+    val sha256: String? = null,
+    val pinned: Boolean? = null,
+    val starred: Boolean? = null,
+)
+
+@Serializable
+private data class NativeVaultTreeDto(
+    val vault: NativeVaultInfoDto,
+    val entries: List<NativeDocFileEntryDto> = emptyList(),
+    val truncated: Boolean? = null,
+)
+
+@Serializable
+private data class NativeIndexNoteItemDto(
+    val path: String,
+    val aliases: List<String>? = null,
+)
+
+@Serializable
+private data class NativeIndexNotesDto(val notes: List<NativeIndexNoteItemDto> = emptyList())
+
+@Serializable
+private data class NativeNoteDocumentDto(
+    val path: String,
+    val name: String = "",
+    val content: String,
+    val version: String,
+    val size: Int? = null,
+    val mtimeMs: Double? = null,
+    val lastActor: String? = null,
+    val lastUpdatedAt: Long? = null,
+)
+
+@Serializable
+private data class NativeToggleTaskResponseDto(
+    val ok: Boolean = false,
+    val path: String = "",
+    val version: String = "",
+    val line: Int = 0,
+    val statusChar: String = "",
+    val recurrenceCreated: Boolean? = null,
+)
+
+@Serializable
+private data class NativeCaptureResponseDto(
+    val ok: Boolean = false,
+    val path: String = "",
+    val created: Boolean? = null,
+    val version: String = "",
+    val deduplicated: Boolean? = null,
+)
+
+@Serializable
+private data class NativeSearchHitDto(
+    val vaultId: String,
+    val vault: String? = null,
+    val path: String,
+    val location: String? = null,
+    val snippet: String? = null,
+    val score: Double? = null,
+)
+
+@Serializable
+private data class NativeSearchResponseDto(val results: List<NativeSearchHitDto> = emptyList())
+
+@Serializable
+private data class NativeApiErrorEnvelopeDto(
+    val error: Inner? = null,
+) {
+    @Serializable
+    data class ConflictDetail(
+        val currentVersion: String? = null,
+        val actorLabel: String? = null,
+    )
+
+    @Serializable
+    data class Inner(
+        val code: String? = null,
+        val message: String? = null,
+        val conflict: ConflictDetail? = null,
+    )
+}
+
+class NativeNotesClient(
+    private val transport: HttpTransport,
+    private val cookieHeaderProvider: (Origin) -> String?,
+) : NativeNotesService {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    override suspend fun fetchVaults(profile: ServerProfile, hostId: String?): List<NativeNoteVault> {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesRequestBuilder.listVaultsRequest(profile.urlString, hostId, cookie)
+            ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val decoded = decodeOrThrow<NativeVaultListDto>(resp.body, "Could not decode vault list.")
+        return decoded.vaults.map { dto ->
+            NativeNoteVault(
+                vaultId = dto.id,
+                name = dto.name,
+                hostId = hostId,
+                inboxDir = dto.inboxDir ?: "inbox",
+                pinned = dto.pinned ?: false,
+                isGitRepo = dto.isGitRepo ?: false,
+                gitBranch = dto.gitBranch,
+            )
+        }
+    }
+
+    override suspend fun fetchVaultTree(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): NativeVaultTreeSnapshot {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesRequestBuilder.vaultTreeRequest(profile.urlString, hostId, vaultId, cookie)
+            ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val decoded = decodeOrThrow<NativeVaultTreeDto>(resp.body, "Could not decode vault tree.")
+
+        val entries = decoded.entries.mapNotNull { dto ->
+            val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(dto.path) ?: return@mapNotNull null
+            NativeVaultTreeEntry(
+                path = cleanPath,
+                name = dto.name.ifEmpty { NativeNotesPathPolicy.baseName(cleanPath) },
+                isDir = dto.isDir,
+                size = maxOf(0, dto.size ?: 0),
+                mtimeMs = dto.mtimeMs ?: 0.0,
+                kind = dto.kind ?: "other",
+                sha256 = dto.sha256,
+                pinned = dto.pinned ?: false,
+                starred = dto.starred ?: false,
+            )
+        }
+
+        // Best-effort alias index fetch for Obsidian frontmatter alias wikilink resolution.
+        val aliasesByPath = LinkedHashMap<String, List<String>>()
+        val idxReq = NativeNotesRequestBuilder.vaultIndexNotesRequest(profile.urlString, hostId, vaultId, cookie)
+        if (idxReq != null) {
+            try {
+                val idxResp = perform(idxReq, guard)
+                if (idxResp.statusCode in 200..299) {
+                    val idxDecoded = json.decodeFromString<NativeIndexNotesDto>(idxResp.body.toString(Charsets.UTF_8))
+                    for (item in idxDecoded.notes) {
+                        val safePath = NativeNotesPathPolicy.normalizeSafeVaultPath(item.path) ?: continue
+                        val aliases = item.aliases?.filter { it.isNotBlank() }
+                        if (!aliases.isNullOrEmpty()) {
+                            aliasesByPath[safePath] = aliases
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+            }
+        }
+
+        val vault = NativeNoteVault(
+            vaultId = decoded.vault.id,
+            name = decoded.vault.name,
+            hostId = hostId,
+            inboxDir = decoded.vault.inboxDir ?: "inbox",
+            pinned = decoded.vault.pinned ?: false,
+            isGitRepo = decoded.vault.isGitRepo ?: false,
+            gitBranch = decoded.vault.gitBranch,
+        )
+        return NativeVaultTreeSnapshot(
+            vault = vault,
+            entries = entries,
+            aliasesByPath = aliasesByPath,
+            truncated = decoded.truncated ?: false,
+            isOfflineFallback = false,
+        )
+    }
+
+    override suspend fun readNote(
+        profile: ServerProfile,
+        vaultId: String,
+        vaultName: String?,
+        path: String,
+        hostId: String?,
+    ): NativeNoteDocument {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path)
+            ?: throw NativeNotesError.ForbiddenPath(path)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesRequestBuilder.readNoteRequest(profile.urlString, hostId, vaultId, cleanPath, cookie)
+            ?: throw NativeNotesError.ForbiddenPath(path)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val decoded = decodeOrThrow<NativeNoteDocumentDto>(resp.body, "Could not decode note document.")
+        return NativeNoteDocument.fromRaw(
+            vaultId = vaultId,
+            vaultName = vaultName,
+            hostId = hostId,
+            path = decoded.path,
+            name = decoded.name.ifEmpty { NativeNotesPathPolicy.baseName(decoded.path) },
+            content = decoded.content,
+            version = decoded.version,
+            size = decoded.size ?: decoded.content.toByteArray(Charsets.UTF_8).size,
+            mtimeMs = decoded.mtimeMs ?: 0.0,
+            lastActor = decoded.lastActor,
+            lastUpdatedAt = decoded.lastUpdatedAt,
+            isOfflineFallback = false,
+            truncated = false,
+        )
+    }
+
+    override suspend fun toggleTask(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        line: Int,
+        baseVersion: String,
+        hostId: String?,
+    ): NativeTaskToggleOutcome {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path)
+        if (cleanPath == null || !NativeNotesPathPolicy.isMarkdownPath(cleanPath)) {
+            return NativeTaskToggleOutcome.Failed("Cannot edit tasks in protected or non-Markdown files.")
+        }
+        return try {
+            val (guard, cookie) = authContext(profile)
+            val req = NativeNotesRequestBuilder.toggleTaskRequest(
+                baseUrlString = profile.urlString,
+                hostId = hostId,
+                vaultId = vaultId,
+                path = cleanPath,
+                line = line,
+                baseVersion = baseVersion,
+                cookieHeader = cookie,
+            ) ?: return NativeTaskToggleOutcome.Failed("Could not construct task toggle request.")
+            val resp = perform(req, guard)
+            if (resp.statusCode == 401 || resp.statusCode == 403) {
+                return NativeTaskToggleOutcome.Unauthorized
+            }
+            if (resp.statusCode == 409) {
+                val err = parseErrorEnvelope(resp.body)
+                return NativeTaskToggleOutcome.VersionConflict(
+                    currentVersion = err?.error?.conflict?.currentVersion,
+                    actorLabel = err?.error?.conflict?.actorLabel,
+                    message = err?.error?.message ?: "Note changed on the server.",
+                )
+            }
+            if (resp.statusCode !in 200..299) {
+                val err = parseErrorEnvelope(resp.body)
+                return NativeTaskToggleOutcome.Failed(
+                    err?.error?.message ?: "Could not toggle task (HTTP ${resp.statusCode}).",
+                )
+            }
+            val dto = try {
+                json.decodeFromString<NativeToggleTaskResponseDto>(resp.body.toString(Charsets.UTF_8))
+            } catch (_: Exception) {
+                return NativeTaskToggleOutcome.Failed("Unexpected server response for task toggle.")
+            }
+            if (!dto.ok) {
+                return NativeTaskToggleOutcome.Failed("Could not toggle task.")
+            }
+            NativeTaskToggleOutcome.Toggled(
+                line = dto.line,
+                checked = dto.statusChar == "x" || dto.statusChar == "X",
+                statusChar = dto.statusChar,
+                newVersion = dto.version,
+                recurrenceCreated = dto.recurrenceCreated ?: false,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            when (err) {
+                NativeNotesError.Unauthorized -> NativeTaskToggleOutcome.Unauthorized
+                is NativeNotesError.Offline -> NativeTaskToggleOutcome.Offline(err.userMessage)
+                else -> NativeTaskToggleOutcome.Failed(err.userMessage)
+            }
+        } catch (err: Exception) {
+            NativeTaskToggleOutcome.Offline(err.message ?: "Network error.")
+        }
+    }
+
+    override suspend fun captureQuickBullet(
+        profile: ServerProfile,
+        vaultId: String,
+        text: String,
+        captureId: String,
+        attachmentIds: List<String>,
+        hostId: String?,
+    ): NativeQuickAppendOutcome {
+        return try {
+            val (guard, cookie) = authContext(profile)
+            val req = NativeNotesRequestBuilder.captureRequest(
+                baseUrlString = profile.urlString,
+                hostId = hostId,
+                vaultId = vaultId,
+                target = "daily",
+                text = text,
+                captureId = captureId,
+                attachmentIds = attachmentIds,
+                cookieHeader = cookie,
+            ) ?: return NativeQuickAppendOutcome.Failed("Quick note is empty or invalid.")
+            val resp = perform(req, guard)
+            if (resp.statusCode == 401 || resp.statusCode == 403) {
+                return NativeQuickAppendOutcome.Unauthorized
+            }
+            if (resp.statusCode !in 200..299) {
+                val err = parseErrorEnvelope(resp.body)
+                val msg = err?.error?.message ?: "Could not append quick note (HTTP ${resp.statusCode})."
+                return if (resp.statusCode == 408 || resp.statusCode == 429 || resp.statusCode in 500..599) {
+                    NativeQuickAppendOutcome.RetryableFailure(msg)
+                } else {
+                    NativeQuickAppendOutcome.Failed(msg)
+                }
+            }
+            val dto = try {
+                json.decodeFromString<NativeCaptureResponseDto>(resp.body.toString(Charsets.UTF_8))
+            } catch (_: Exception) {
+                return NativeQuickAppendOutcome.Failed("Unexpected server response for quick capture.")
+            }
+            if (!dto.ok) {
+                return NativeQuickAppendOutcome.Failed("Could not append quick note.")
+            }
+            NativeQuickAppendOutcome.SavedOnline(
+                path = dto.path,
+                version = dto.version,
+                created = dto.created ?: false,
+                deduplicated = dto.deduplicated ?: false,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            when (err) {
+                NativeNotesError.Unauthorized -> NativeQuickAppendOutcome.Unauthorized
+                is NativeNotesError.Offline -> NativeQuickAppendOutcome.RetryableFailure(err.userMessage)
+                else -> NativeQuickAppendOutcome.Failed(err.userMessage)
+            }
+        } catch (err: Exception) {
+            NativeQuickAppendOutcome.RetryableFailure(err.message ?: "Network error.")
+        }
+    }
+
+    override suspend fun searchNotes(
+        profile: ServerProfile,
+        vaultId: String,
+        query: String,
+        hostId: String?,
+    ): List<NativeNoteSearchResult> {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesRequestBuilder.searchNotesRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            query = query,
+            cookieHeader = cookie,
+        ) ?: return emptyList()
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val decoded = try {
+            json.decodeFromString<NativeSearchResponseDto>(resp.body.toString(Charsets.UTF_8))
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        return decoded.results.mapNotNull { hit ->
+            val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(hit.path) ?: return@mapNotNull null
+            NativeNoteSearchResult(
+                vaultId = hit.vaultId,
+                vaultName = hit.vault,
+                hostId = hostId,
+                path = cleanPath,
+                title = NativeNotesPathPolicy.displayTitle(cleanPath),
+                snippet = hit.snippet.orEmpty(),
+                location = hit.location,
+                score = hit.score ?: 0.5,
+                isOffline = false,
+            )
+        }
+    }
+
+    private fun authContext(profile: ServerProfile): Pair<OriginGuard, String> {
+        val origin = profile.origin ?: throw NativeNotesError.NotConfigured
+        val guard = OriginGuard.fromUrlString(profile.urlString) ?: throw NativeNotesError.NotConfigured
+        val cookie = cookieHeaderProvider(origin)?.takeIf { it.isNotBlank() }
+            ?: throw NativeNotesError.Unauthorized
+        return guard to cookie
+    }
+
+    private suspend fun perform(request: HttpRequest, guard: OriginGuard): HttpResponse {
+        if (!guard.isSameOriginNavigation(request.url)) {
+            throw NativeNotesError.CrossOriginRedirectRefused
+        }
+        return try {
+            transport.execute(request)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: SameOriginRedirectException) {
+            throw NativeNotesError.CrossOriginRedirectRefused
+        } catch (e: SocketTimeoutException) {
+            throw NativeNotesError.Offline(e.message ?: "Request timed out.")
+        } catch (e: UnknownHostException) {
+            throw NativeNotesError.Offline(e.message ?: "Server host could not be resolved.")
+        } catch (e: IOException) {
+            throw NativeNotesError.Offline(e.message ?: "Network connection unavailable.")
+        } catch (e: Exception) {
+            throw NativeNotesError.Offline(e.message ?: "Network error.")
+        }
+    }
+
+    private fun checkStatus(resp: HttpResponse) {
+        if (resp.statusCode == 401 || resp.statusCode == 403) {
+            throw NativeNotesError.Unauthorized
+        }
+        if (resp.statusCode !in 200..299) {
+            val err = parseErrorEnvelope(resp.body)
+            val msg = err?.error?.message ?: "Server returned HTTP ${resp.statusCode}."
+            if (resp.statusCode == 409) {
+                throw NativeNotesError.VersionConflict(
+                    currentVersion = err?.error?.conflict?.currentVersion,
+                    actorLabel = err?.error?.conflict?.actorLabel,
+                    detail = msg,
+                )
+            }
+            throw NativeNotesError.ServerError(resp.statusCode, msg)
+        }
+    }
+
+    private fun parseErrorEnvelope(body: ByteArray): NativeApiErrorEnvelopeDto? = try {
+        json.decodeFromString<NativeApiErrorEnvelopeDto>(body.toString(Charsets.UTF_8))
+    } catch (_: Exception) {
+        null
+    }
+
+    private inline fun <reified T> decodeOrThrow(body: ByteArray, message: String): T = try {
+        json.decodeFromString<T>(body.toString(Charsets.UTF_8))
+    } catch (_: Exception) {
+        throw NativeNotesError.DecodingError(message)
+    }
+}
+
+// ---- Strictly Memory-Only Native Notes Browser & Reader Store ----
+
+data class NativeNotesUiState(
+    val activeVault: NativeNoteVault? = null,
+    val entries: List<NativeVaultTreeEntry> = emptyList(),
+    val treeNodes: List<NativeVaultTreeNode> = emptyList(),
+    val aliasesByPath: Map<String, List<String>> = emptyMap(),
+    val activeDocument: NativeNoteDocument? = null,
+    val navigationBackstack: List<String> = emptyList(),
+    val activeHeadingAnchor: String? = null,
+    val searchQuery: String = "",
+    val onlineSearchResults: List<NativeNoteSearchResult> = emptyList(),
+    val isSearchingOnline: Boolean = false,
+    val quickAppendDraft: String = "",
+    val isAppendingQuickNote: Boolean = false,
+    val inFlightCheckboxLines: Set<Int> = emptySet(),
+    val isLoadingTree: Boolean = false,
+    val isLoadingNote: Boolean = false,
+    val isOfflineMode: Boolean = false,
+    val conflictBannerMessage: String? = null,
+    val statusBannerMessage: String? = null,
+    val errorMessage: String? = null,
+    val isLocked: Boolean = false,
+    val isAuthenticated: Boolean = true,
+) {
+    /** Instant local filtering over vault tree entries + aliases (zero network wait). */
+    val localFilteredResults: List<NativeNoteSearchResult>
+        get() {
+            if (isLocked) return emptyList()
+            val q = searchQuery.trim().lowercase()
+            val vault = activeVault ?: return emptyList()
+            if (q.isEmpty()) return emptyList()
+            return entries.asSequence()
+                .filter { !it.isDir }
+                .mapNotNull { entry ->
+                    val title = entry.displayTitle
+                    val titleLower = title.lowercase()
+                    val pathLower = entry.path.lowercase()
+                    val aliasMatch = aliasesByPath[entry.path]?.any { it.lowercase().contains(q) } == true
+                    if (!titleLower.contains(q) && !pathLower.contains(q) && !aliasMatch) {
+                        return@mapNotNull null
+                    }
+                    val score = when {
+                        titleLower == q -> 1.0
+                        titleLower.startsWith(q) -> 0.9
+                        else -> 0.7
+                    }
+                    NativeNoteSearchResult(
+                        vaultId = vault.vaultId,
+                        vaultName = vault.name,
+                        hostId = vault.hostId,
+                        path = entry.path,
+                        title = title,
+                        snippet = NativeNotesPathPolicy.parentDir(entry.path),
+                        score = score,
+                        isOffline = isOfflineMode,
+                    )
+                }
+                .sortedWith(
+                    compareByDescending<NativeNoteSearchResult> { it.score }
+                        .thenBy { it.title.lowercase() },
+                )
+                .toList()
+        }
+
+    /** Merged instant local + online full-text search results deduplicated by note path. */
+    val mergedSearchResults: List<NativeNoteSearchResult>
+        get() {
+            if (isLocked) return emptyList()
+            val seen = HashSet<String>()
+            val merged = ArrayList<NativeNoteSearchResult>()
+            for (item in localFilteredResults) {
+                if (seen.add(item.path)) merged.add(item)
+            }
+            for (item in onlineSearchResults) {
+                if (seen.add(item.path)) merged.add(item)
+            }
+            return merged
+        }
+
+    val canNavigateBack: Boolean
+        get() = navigationBackstack.isNotEmpty()
+}
+
+/**
+ * Thread-safe, strictly memory-only `StateFlow` store powering `NativeNotesBrowserScreen`
+ * and `NativeNoteReaderScreen` (`PA-409`, mirroring iOS PA-396).
+ *
+ * Security & privacy invariants:
+ * - **Strictly memory-only by default**: writes to [offlineCache] ONLY when PA-379's opt-in
+ *   **Cache Recent Notes Offline** toggle (`offlineCache?.isEnabled == true`) is explicitly ON,
+ *   unlocked, and authenticated.
+ * - **Immediate wipe**: clears every in-memory buffer and increments `stateGeneration` on
+ *   App Lock, logout, server switch, or server delete so stale in-flight async responses
+ *   can never repopulate state.
+ * - **`.obsidian/` no-write/no-read**: strictly blocks `.obsidian/`, `.git/`, etc.
+ */
+class NativeNotesBrowserStore(
+    private val service: NativeNotesService,
+    private val offlineCache: OfflineNotesCache? = null,
+    initialLocked: Boolean = false,
+    private val scope: CoroutineScope? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val lock = Any()
+    private val _state = MutableStateFlow(NativeNotesUiState(isLocked = initialLocked))
+    val state: StateFlow<NativeNotesUiState> = _state.asStateFlow()
+    val currentState: NativeNotesUiState get() = _state.value
+
+    @Volatile
+    var onUnauthorized: (() -> Unit)? = null
+
+    private var stateGeneration: Long = 0L
+    private var noteLoadToken: Long = 0L
+    private var searchJob: Job? = null
+
+    fun clearAll() = synchronized(lock) {
+        stateGeneration += 1
+        noteLoadToken += 1
+        searchJob?.cancel()
+        searchJob = null
+        val cur = _state.value
+        _state.value = NativeNotesUiState(
+            isLocked = cur.isLocked,
+            isAuthenticated = cur.isAuthenticated,
+        )
+    }
+
+    fun setLocked(locked: Boolean) = synchronized(lock) {
+        if (locked) {
+            stateGeneration += 1
+            noteLoadToken += 1
+            searchJob?.cancel()
+            searchJob = null
+            _state.value = NativeNotesUiState(
+                isLocked = true,
+                isAuthenticated = _state.value.isAuthenticated,
+            )
+        } else {
+            _state.value = _state.value.copy(isLocked = false)
+        }
+    }
+
+    fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
+        if (!authenticated) {
+            stateGeneration += 1
+            noteLoadToken += 1
+            searchJob?.cancel()
+            searchJob = null
+            _state.value = NativeNotesUiState(
+                isLocked = _state.value.isLocked,
+                isAuthenticated = false,
+            )
+        } else {
+            _state.value = _state.value.copy(isAuthenticated = true)
+        }
+    }
+
+    fun handleServerSwitched() = clearAll()
+    fun handleServerDeleted() = clearAll()
+
+    fun dismissBanners() = synchronized(lock) {
+        _state.value = _state.value.copy(
+            conflictBannerMessage = null,
+            statusBannerMessage = null,
+            errorMessage = null,
+        )
+    }
+
+    fun closeActiveDocument() = synchronized(lock) {
+        noteLoadToken += 1
+        _state.value = _state.value.copy(
+            activeDocument = null,
+            navigationBackstack = emptyList(),
+            activeHeadingAnchor = null,
+            isLoadingNote = false,
+            conflictBannerMessage = null,
+        )
+    }
+
+    fun updateSearchQuery(query: String) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(searchQuery = query)
+    }
+
+    fun updateQuickAppendDraft(draft: String) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(quickAppendDraft = draft)
+    }
+
+    suspend fun openVault(
+        profile: ServerProfile?,
+        vaultId: String,
+        vaultName: String,
+        hostId: String?,
+        initialNotePath: String? = null,
+        isOnline: Boolean = true,
+    ) {
+        val resolvedProfile = profile ?: run {
+            clearAll()
+            return
+        }
+        val startGen = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesPresentation(isLocked = cur.isLocked)) {
+                clearAllLocked()
+                return
+            }
+            val sameVault = cur.activeVault?.vaultId == vaultId && cur.activeVault.hostId == hostId
+            _state.value = cur.copy(
+                activeVault = NativeNoteVault(
+                    vaultId = vaultId,
+                    name = vaultName,
+                    hostId = hostId,
+                    isOfflineFallback = !isOnline,
+                ),
+                entries = if (sameVault) cur.entries else emptyList(),
+                treeNodes = if (sameVault) cur.treeNodes else emptyList(),
+                aliasesByPath = if (sameVault) cur.aliasesByPath else emptyMap(),
+                activeDocument = if (sameVault) cur.activeDocument else null,
+                navigationBackstack = emptyList(),
+                searchQuery = if (sameVault) cur.searchQuery else "",
+                onlineSearchResults = if (sameVault) cur.onlineSearchResults else emptyList(),
+                isLoadingTree = true,
+                errorMessage = null,
+                conflictBannerMessage = null,
+                statusBannerMessage = null,
+            )
+            stateGeneration
+        }
+
+        if (!isOnline) {
+            applyOfflineTreeFallback(resolvedProfile, vaultId, vaultName, hostId, "Offline — showing cached notes.")
+            if (!initialNotePath.isNullOrBlank()) {
+                openNote(resolvedProfile, initialNotePath, pushHistory = false, isOnline = false)
+            }
+            return
+        }
+
+        try {
+            val snapshot = service.fetchVaultTree(resolvedProfile, vaultId, hostId)
+            val tree = NativeVaultTreeBuilder.buildTree(snapshot.entries)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return
+                _state.value = cur.copy(
+                    activeVault = snapshot.vault,
+                    entries = snapshot.entries,
+                    treeNodes = tree,
+                    aliasesByPath = snapshot.aliasesByPath,
+                    isOfflineMode = false,
+                    isLoadingTree = false,
+                )
+            }
+            if (!initialNotePath.isNullOrBlank()) {
+                openNote(resolvedProfile, initialNotePath, pushHistory = false, isOnline = true)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                val notify = synchronized(lock) {
+                    if (_state.value.isLocked || stateGeneration != startGen) return
+                    clearAllLocked(authenticated = false, errorMessage = err.userMessage)
+                    true
+                }
+                if (notify) onUnauthorized?.invoke()
+            } else {
+                val proceed = synchronized(lock) {
+                    !_state.value.isLocked && stateGeneration == startGen
+                }
+                if (!proceed) return
+                applyOfflineTreeFallback(
+                    resolvedProfile,
+                    vaultId,
+                    vaultName,
+                    hostId,
+                    "Server unreachable — showing cached notes.",
+                )
+                if (!initialNotePath.isNullOrBlank()) {
+                    openNote(resolvedProfile, initialNotePath, pushHistory = false, isOnline = false)
+                }
+            }
+        } catch (_: Exception) {
+            val proceed = synchronized(lock) {
+                !_state.value.isLocked && stateGeneration == startGen
+            }
+            if (!proceed) return
+            applyOfflineTreeFallback(
+                resolvedProfile,
+                vaultId,
+                vaultName,
+                hostId,
+                "Server unreachable — showing cached notes.",
+            )
+            if (!initialNotePath.isNullOrBlank()) {
+                openNote(resolvedProfile, initialNotePath, pushHistory = false, isOnline = false)
+            }
+        }
+    }
+
+    suspend fun openNote(
+        profile: ServerProfile?,
+        path: String,
+        headingAnchor: String? = null,
+        pushHistory: Boolean = true,
+        isOnline: Boolean = true,
+    ) {
+        val resolvedProfile = profile ?: return
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path) ?: run {
+            synchronized(lock) {
+                if (!_state.value.isLocked) {
+                    _state.value = _state.value.copy(
+                        errorMessage = NativeNotesError.ForbiddenPath(path).userMessage,
+                    )
+                }
+            }
+            return
+        }
+
+        val (startGen, myToken, vault) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesPresentation(isLocked = cur.isLocked)) return
+            val activeVault = cur.activeVault ?: return
+            val nextBackstack = if (pushHistory && cur.activeDocument != null && cur.activeDocument.path != cleanPath) {
+                val list = cur.navigationBackstack + cur.activeDocument.path
+                if (list.size > 30) list.drop(list.size - 30) else list
+            } else {
+                cur.navigationBackstack
+            }
+            noteLoadToken += 1
+            val token = noteLoadToken
+            _state.value = cur.copy(
+                navigationBackstack = nextBackstack,
+                isLoadingNote = true,
+                errorMessage = null,
+                conflictBannerMessage = null,
+                activeHeadingAnchor = headingAnchor?.let { NativeWikilinkResolver.headingSlug(it) },
+            )
+            Triple(stateGeneration, token, activeVault)
+        }
+
+        val serverId = resolvedProfile.id.trim().lowercase()
+        val cachedFallback = findCachedNote(serverId, vault.hostId, vault.vaultId, cleanPath)
+        if (cachedFallback != null) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
+                _state.value = cur.copy(
+                    activeDocument = makeDocument(cachedFallback),
+                    isOfflineMode = !isOnline || cur.isOfflineMode,
+                    isLoadingNote = isOnline,
+                )
+            }
+            if (!isOnline) return
+        }
+
+        if (!isOnline) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
+                _state.value = cur.copy(
+                    isLoadingNote = false,
+                    isOfflineMode = true,
+                    errorMessage = if (offlineCache?.isEnabled == true) {
+                        "This note is not cached for offline reading yet."
+                    } else {
+                        "Offline — enable \"Cache Recent Notes Offline\" in Settings to read notes offline."
+                    },
+                )
+            }
+            return
+        }
+
+        try {
+            val doc = service.readNote(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                vaultName = vault.name,
+                path = cleanPath,
+                hostId = vault.hostId,
+            )
+            val shouldPersist = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
+                _state.value = cur.copy(
+                    activeDocument = doc,
+                    isOfflineMode = false,
+                    isLoadingNote = false,
+                )
+                cur.isAuthenticated
+            }
+            if (shouldPersist) {
+                persistToOptInCacheIfEnabled(doc, resolvedProfile)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                val notify = synchronized(lock) {
+                    if (_state.value.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
+                    clearAllLocked(authenticated = false, errorMessage = err.userMessage)
+                    true
+                }
+                if (notify) onUnauthorized?.invoke()
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
+                    _state.value = if (cachedFallback != null) {
+                        cur.copy(
+                            activeDocument = makeDocument(cachedFallback),
+                            isOfflineMode = true,
+                            isLoadingNote = false,
+                            statusBannerMessage = "Offline — showing cached copy.",
+                        )
+                    } else {
+                        cur.copy(
+                            isLoadingNote = false,
+                            errorMessage = err.userMessage,
+                        )
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
+                _state.value = if (cachedFallback != null) {
+                    cur.copy(
+                        activeDocument = makeDocument(cachedFallback),
+                        isOfflineMode = true,
+                        isLoadingNote = false,
+                        statusBannerMessage = "Offline — showing cached copy.",
+                    )
+                } else {
+                    cur.copy(
+                        isLoadingNote = false,
+                        errorMessage = err.message ?: "Could not load note.",
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun navigateBack(profile: ServerProfile?, isOnline: Boolean = true) {
+        val prevPath = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || cur.navigationBackstack.isEmpty()) return
+            val last = cur.navigationBackstack.last()
+            _state.value = cur.copy(navigationBackstack = cur.navigationBackstack.dropLast(1))
+            last
+        }
+        openNote(profile, prevPath, pushHistory = false, isOnline = isOnline)
+    }
+
+    /**
+     * Resolves a tapped `[[wikilink]]` inside the currently open note, navigating natively
+     * for Markdown notes or returning the resolved target for WebView handoff on non-Markdown.
+     */
+    suspend fun handleWikilinkTap(
+        rawInner: String,
+        profile: ServerProfile?,
+        isOnline: Boolean = true,
+    ): ResolvedNativeWikilink {
+        val snapshot = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || cur.activeVault == null) {
+                return ResolvedNativeWikilink.Unresolved(rawInner, null, null, rawInner)
+            }
+            cur
+        }
+        val resolved = NativeWikilinkResolver.resolve(
+            inner = rawInner,
+            entries = snapshot.entries,
+            sourcePath = snapshot.activeDocument?.path,
+            aliasesByPath = snapshot.aliasesByPath,
+        )
+        when (resolved) {
+            is ResolvedNativeWikilink.Resolved -> {
+                if (resolved.isMarkdown && !NativeNotesPathPolicy.prefersFullWebEditor(resolved.path)) {
+                    if (resolved.path == snapshot.activeDocument?.path) {
+                        synchronized(lock) {
+                            if (!_state.value.isLocked) {
+                                _state.value = _state.value.copy(
+                                    activeHeadingAnchor = resolved.heading?.let { NativeWikilinkResolver.headingSlug(it) },
+                                )
+                            }
+                        }
+                    } else {
+                        openNote(
+                            profile = profile,
+                            path = resolved.path,
+                            headingAnchor = resolved.heading,
+                            pushHistory = true,
+                            isOnline = isOnline,
+                        )
+                    }
+                }
+            }
+            is ResolvedNativeWikilink.Unresolved -> {
+                synchronized(lock) {
+                    if (!_state.value.isLocked) {
+                        _state.value = _state.value.copy(
+                            statusBannerMessage = "Note \"${resolved.target}\" does not exist yet — open Full Editor to create it.",
+                        )
+                    }
+                }
+            }
+        }
+        return resolved
+    }
+
+    suspend fun toggleCheckbox(
+        line: Int,
+        profile: ServerProfile?,
+    ): NativeTaskToggleOutcome {
+        val resolvedProfile = profile ?: return NativeTaskToggleOutcome.Failed("No server configured.")
+        val (startGen, doc) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked)) {
+                return NativeTaskToggleOutcome.Failed(NativeNotesError.AppLocked.userMessage)
+            }
+            val activeDoc = cur.activeDocument
+                ?: return NativeTaskToggleOutcome.Failed("No note is currently open.")
+            if (NativeNotesPathPolicy.isForbiddenSystemPath(activeDoc.path) ||
+                !NativeNotesPathPolicy.isMarkdownPath(activeDoc.path)
+            ) {
+                return NativeTaskToggleOutcome.Failed("Tasks cannot be modified in this file.")
+            }
+            if (activeDoc.isOfflineFallback) {
+                _state.value = cur.copy(statusBannerMessage = "Reconnect to save task checkbox changes.")
+                return NativeTaskToggleOutcome.Offline("Offline — connect to save task checkbox changes.")
+            }
+            if (line in cur.inFlightCheckboxLines) {
+                return NativeTaskToggleOutcome.Failed("Task update already in progress.")
+            }
+            _state.value = cur.copy(inFlightCheckboxLines = cur.inFlightCheckboxLines + line)
+            stateGeneration to activeDoc
+        }
+
+        try {
+            val outcome = service.toggleTask(
+                profile = resolvedProfile,
+                vaultId = doc.vaultId,
+                path = doc.path,
+                line = line,
+                baseVersion = doc.version,
+                hostId = doc.hostId,
+            )
+            when (outcome) {
+                is NativeTaskToggleOutcome.Toggled -> {
+                    var shouldReload = false
+                    var updatedDocToPersist: NativeNoteDocument? = null
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (cur.isLocked || stateGeneration != startGen) return outcome
+                        if (outcome.recurrenceCreated) {
+                            _state.value = cur.copy(conflictBannerMessage = null)
+                            shouldReload = true
+                        } else if (cur.activeDocument?.path == doc.path) {
+                            val spliced = NativeNoteMarkdownParser.spliceChecklistStatus(
+                                cur.activeDocument.content,
+                                outcome.line,
+                                outcome.statusChar,
+                            )
+                            val updated = cur.activeDocument.copy(
+                                content = spliced,
+                                version = outcome.newVersion,
+                            )
+                            _state.value = cur.copy(
+                                activeDocument = updated,
+                                conflictBannerMessage = null,
+                            )
+                            if (cur.isAuthenticated) {
+                                updatedDocToPersist = updated
+                            }
+                        }
+                    }
+                    if (shouldReload) {
+                        openNote(resolvedProfile, doc.path, pushHistory = false, isOnline = true)
+                    } else if (updatedDocToPersist != null) {
+                        persistToOptInCacheIfEnabled(updatedDocToPersist, resolvedProfile)
+                    }
+                }
+
+                is NativeTaskToggleOutcome.VersionConflict -> {
+                    val actor = outcome.actorLabel?.takeIf { it.isNotBlank() } ?: "another client"
+                    val message = "Note was updated by $actor (409 conflict) — reloaded latest version."
+                    val stillValid = synchronized(lock) { !_state.value.isLocked && stateGeneration == startGen }
+                    if (stillValid) {
+                        openNote(resolvedProfile, doc.path, pushHistory = false, isOnline = true)
+                        synchronized(lock) {
+                            if (!_state.value.isLocked && stateGeneration == startGen) {
+                                _state.value = _state.value.copy(conflictBannerMessage = message)
+                            }
+                        }
+                    }
+                }
+
+                NativeTaskToggleOutcome.Unauthorized -> {
+                    val notify = synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != startGen) return outcome
+                        clearAllLocked(authenticated = false)
+                        true
+                    }
+                    if (notify) onUnauthorized?.invoke()
+                }
+
+                is NativeTaskToggleOutcome.Offline -> {
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == startGen) {
+                            _state.value = cur.copy(
+                                isOfflineMode = true,
+                                statusBannerMessage = "Offline — reconnect to save checkbox changes (${outcome.message}).",
+                            )
+                        }
+                    }
+                }
+
+                is NativeTaskToggleOutcome.Failed -> {
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == startGen) {
+                            _state.value = cur.copy(errorMessage = outcome.message)
+                        }
+                    }
+                }
+            }
+            return outcome
+        } finally {
+            synchronized(lock) {
+                val cur = _state.value
+                if (line in cur.inFlightCheckboxLines) {
+                    _state.value = cur.copy(inFlightCheckboxLines = cur.inFlightCheckboxLines - line)
+                }
+            }
+        }
+    }
+
+    /**
+     * Idempotently appends a quick bullet (or voice-memo attachment) via `POST .../capture`
+     * when online, or queues into [OfflineCaptureQueueStore] when offline, with attachments,
+     * or on retryable failures (HTTP 408/429/5xx/network IO) reusing the exact same `captureId`.
+     * Permanent 4xx failures keep the draft intact and are NOT queued.
+     */
+    suspend fun appendQuickNote(
+        text: String,
+        attachments: List<CaptureAttachmentPayload> = emptyList(),
+        profile: ServerProfile?,
+        captureQueue: OfflineCaptureQueueStore,
+        isOnline: Boolean = true,
+        onEnqueuedToDisk: (() -> Unit)? = null,
+    ): NativeQuickAppendOutcome {
+        val resolvedProfile = profile ?: return NativeQuickAppendOutcome.Failed("No server configured.")
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() && attachments.isEmpty()) {
+            return NativeQuickAppendOutcome.Failed("Enter a bullet or record a voice note first.")
+        }
+
+        val (startGen, vault, isStoreOffline, openDoc) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesPresentation(isLocked = cur.isLocked)) {
+                return NativeQuickAppendOutcome.Failed(NativeNotesError.AppLocked.userMessage)
+            }
+            val activeVault = cur.activeVault
+                ?: return NativeQuickAppendOutcome.Failed("Select a Notes vault first.")
+            _state.value = cur.copy(isAppendingQuickNote = true, errorMessage = null)
+            Quadruple(stateGeneration, activeVault, cur.isOfflineMode, cur.activeDocument)
+        }
+
+        val formattedBullet = when {
+            trimmed.isEmpty() -> ""
+            trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("- [") -> trimmed
+            openDoc != null -> "- ${formatWikilinkForDocument(openDoc)}: $trimmed"
+            else -> "- $trimmed"
+        }
+
+        try {
+            if (!isOnline || isStoreOffline || attachments.isNotEmpty()) {
+                val draft = CaptureDraft(
+                    profileId = resolvedProfile.id,
+                    hostId = vault.hostId,
+                    vaultId = vault.vaultId,
+                    destination = CaptureDestination.DAILY_NOTE,
+                    text = formattedBullet,
+                    attachments = attachments,
+                    originSerialized = resolvedProfile.origin?.serialized,
+                    serverLabel = resolvedProfile.name,
+                )
+                return when (val result = captureQueue.enqueue(draft)) {
+                    is EnqueueCaptureResult.Enqueued,
+                    is EnqueueCaptureResult.Deduplicated,
+                    -> {
+                        val msg = if (!isOnline || isStoreOffline) {
+                            "Queued offline — will append to Daily Note on reconnect."
+                        } else {
+                            "Queued voice note for Daily Note upload."
+                        }
+                        synchronized(lock) {
+                            if (!_state.value.isLocked && stateGeneration == startGen) {
+                                _state.value = _state.value.copy(
+                                    quickAppendDraft = "",
+                                    statusBannerMessage = msg,
+                                )
+                            }
+                        }
+                        onEnqueuedToDisk?.invoke()
+                        NativeQuickAppendOutcome.QueuedOffline(msg)
+                    }
+
+                    is EnqueueCaptureResult.Rejected -> {
+                        val msg = result.reason.userMessage
+                        synchronized(lock) {
+                            if (!_state.value.isLocked && stateGeneration == startGen) {
+                                _state.value = _state.value.copy(errorMessage = msg)
+                            }
+                        }
+                        NativeQuickAppendOutcome.Failed(msg)
+                    }
+                }
+            }
+
+            val captureUuid = UUID.randomUUID().toString()
+            val captureId = "android-${captureUuid.lowercase()}"
+            val outcome = service.captureQuickBullet(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                text = formattedBullet,
+                captureId = captureId,
+                attachmentIds = emptyList(),
+                hostId = vault.hostId,
+            )
+
+            when (outcome) {
+                is NativeQuickAppendOutcome.SavedOnline -> {
+                    val reloadPath = synchronized(lock) {
+                        val cur = _state.value
+                        if (cur.isLocked || stateGeneration != startGen) return outcome
+                        val msg = "Appended to ${NativeNotesPathPolicy.baseName(outcome.path)}."
+                        _state.value = cur.copy(
+                            quickAppendDraft = "",
+                            statusBannerMessage = msg,
+                        )
+                        if (cur.activeDocument?.path == outcome.path) outcome.path else null
+                    }
+                    if (reloadPath != null) {
+                        openNote(resolvedProfile, reloadPath, pushHistory = false, isOnline = true)
+                    }
+                    return outcome
+                }
+
+                NativeQuickAppendOutcome.Unauthorized -> {
+                    val notify = synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != startGen) return outcome
+                        clearAllLocked(authenticated = false)
+                        true
+                    }
+                    if (notify) onUnauthorized?.invoke()
+                    return outcome
+                }
+
+                is NativeQuickAppendOutcome.RetryableFailure -> {
+                    val draft = CaptureDraft(
+                        id = captureUuid,
+                        captureId = captureId,
+                        profileId = resolvedProfile.id,
+                        hostId = vault.hostId,
+                        vaultId = vault.vaultId,
+                        destination = CaptureDestination.DAILY_NOTE,
+                        text = formattedBullet,
+                        originSerialized = resolvedProfile.origin?.serialized,
+                        serverLabel = resolvedProfile.name,
+                    )
+                    return when (val result = captureQueue.enqueue(draft)) {
+                        is EnqueueCaptureResult.Enqueued,
+                        is EnqueueCaptureResult.Deduplicated,
+                        -> {
+                            val msg = "Server temporarily unreachable — queued bullet to retry safely."
+                            synchronized(lock) {
+                                if (!_state.value.isLocked && stateGeneration == startGen) {
+                                    _state.value = _state.value.copy(
+                                        quickAppendDraft = "",
+                                        statusBannerMessage = msg,
+                                    )
+                                }
+                            }
+                            onEnqueuedToDisk?.invoke()
+                            NativeQuickAppendOutcome.QueuedOffline(msg)
+                        }
+
+                        is EnqueueCaptureResult.Rejected -> {
+                            val msg = result.reason.userMessage
+                            synchronized(lock) {
+                                if (!_state.value.isLocked && stateGeneration == startGen) {
+                                    _state.value = _state.value.copy(errorMessage = msg)
+                                }
+                            }
+                            NativeQuickAppendOutcome.Failed(msg)
+                        }
+                    }
+                }
+
+                is NativeQuickAppendOutcome.Failed -> {
+                    synchronized(lock) {
+                        if (!_state.value.isLocked && stateGeneration == startGen) {
+                            _state.value = _state.value.copy(errorMessage = outcome.message)
+                        }
+                    }
+                    return outcome
+                }
+
+                is NativeQuickAppendOutcome.QueuedOffline -> {
+                    synchronized(lock) {
+                        if (!_state.value.isLocked && stateGeneration == startGen) {
+                            _state.value = _state.value.copy(quickAppendDraft = "")
+                        }
+                    }
+                    return outcome
+                }
+            }
+        } finally {
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isAppendingQuickNote) {
+                    _state.value = cur.copy(isAppendingQuickNote = false)
+                }
+            }
+        }
+    }
+
+    fun scheduleOnlineSearch(
+        profile: ServerProfile?,
+        isOnline: Boolean = true,
+        coroutineScope: CoroutineScope? = scope,
+    ) {
+        val (startGen, vault, query) = synchronized(lock) {
+            searchJob?.cancel()
+            searchJob = null
+            val cur = _state.value
+            val q = cur.searchQuery.trim()
+            if (cur.isLocked || !isOnline || cur.isOfflineMode || profile == null || cur.activeVault == null || q.length < 2 || coroutineScope == null) {
+                _state.value = cur.copy(onlineSearchResults = emptyList(), isSearchingOnline = false)
+                return
+            }
+            _state.value = cur.copy(isSearchingOnline = true)
+            Triple(stateGeneration, cur.activeVault, q)
+        }
+        val targetProfile = profile ?: return
+        val job = coroutineScope?.launch {
+            delay(220L)
+            try {
+                val hits = service.searchNotes(
+                    profile = targetProfile,
+                    vaultId = vault.vaultId,
+                    query = query,
+                    hostId = vault.hostId,
+                )
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen && cur.searchQuery.trim() == query) {
+                        _state.value = cur.copy(onlineSearchResults = hits, isSearchingOnline = false)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isSearchingOnline = false)
+                    }
+                }
+            }
+        }
+        synchronized(lock) {
+            if (stateGeneration == startGen && !_state.value.isLocked) {
+                searchJob = job
+            } else {
+                job?.cancel()
+            }
+        }
+    }
+
+    private fun clearAllLocked(authenticated: Boolean = _state.value.isAuthenticated, errorMessage: String? = null) {
+        stateGeneration += 1
+        noteLoadToken += 1
+        searchJob?.cancel()
+        searchJob = null
+        _state.value = NativeNotesUiState(
+            isLocked = _state.value.isLocked,
+            isAuthenticated = authenticated,
+            errorMessage = errorMessage,
+        )
+    }
+
+    private fun applyOfflineTreeFallback(
+        profile: ServerProfile,
+        vaultId: String,
+        vaultName: String,
+        hostId: String?,
+        reason: String,
+    ) {
+        val cache = offlineCache
+        if (cache == null || !cache.isEnabled) {
+            synchronized(lock) {
+                _state.value = _state.value.copy(
+                    isOfflineMode = true,
+                    isLoadingTree = false,
+                    activeVault = NativeNoteVault(
+                        vaultId = vaultId,
+                        name = vaultName,
+                        hostId = hostId,
+                        isOfflineFallback = true,
+                    ),
+                    entries = emptyList(),
+                    treeNodes = emptyList(),
+                    statusBannerMessage = "Offline — enable \"Cache Recent Notes Offline\" in Settings to read notes offline.",
+                )
+            }
+            return
+        }
+        val cached = cache.notes(profile.id.trim().lowercase())
+        val synthetic = NativeVaultTreeBuilder.syntheticEntries(cached, vaultId, hostId)
+        val tree = NativeVaultTreeBuilder.buildTree(synthetic)
+        synchronized(lock) {
+            _state.value = _state.value.copy(
+                isOfflineMode = true,
+                isLoadingTree = false,
+                activeVault = NativeNoteVault(
+                    vaultId = vaultId,
+                    name = vaultName,
+                    hostId = hostId,
+                    isOfflineFallback = true,
+                ),
+                entries = synthetic,
+                treeNodes = tree,
+                statusBannerMessage = if (synthetic.isEmpty()) "No cached notes for this vault yet." else reason,
+            )
+        }
+    }
+
+    private fun findCachedNote(
+        serverId: String,
+        hostId: String?,
+        vaultId: String,
+        path: String,
+    ): OfflineCachedNote? {
+        val cache = offlineCache ?: return null
+        if (!cache.isEnabled) return null
+        return cache.notes(serverId).firstOrNull {
+            it.hostId == hostId && it.vaultId == vaultId && it.path == path
+        }
+    }
+
+    private fun makeDocument(cached: OfflineCachedNote): NativeNoteDocument =
+        NativeNoteDocument.fromRaw(
+            vaultId = cached.vaultId,
+            vaultName = cached.vaultName,
+            hostId = cached.hostId,
+            path = cached.path,
+            titleOverride = cached.title,
+            content = cached.markdown,
+            version = cached.version.orEmpty(),
+            size = cached.approximateBytes,
+            mtimeMs = cached.updatedAtMs.toDouble(),
+            isOfflineFallback = true,
+            truncated = cached.truncated,
+            mastery = cached.mastery,
+            lastReviewed = cached.lastReviewed,
+            nextReview = cached.nextReview,
+            track = cached.track,
+            trackTitle = cached.trackTitle,
+        )
+
+    private fun persistToOptInCacheIfEnabled(doc: NativeNoteDocument, profile: ServerProfile) {
+        val cache = offlineCache ?: return
+        val allowed = synchronized(lock) { !_state.value.isLocked && _state.value.isAuthenticated }
+        if (!allowed || !cache.isEnabled) return
+        if (!NativeNotesPathPolicy.isMarkdownPath(doc.path) || NativeNotesPathPolicy.isForbiddenSystemPath(doc.path)) {
+            return
+        }
+        val serverId = profile.id.trim().lowercase()
+        val (boundedMarkdown, wasTruncated) = NativeNotesTextUtils.sanitizeAndTruncateUtf8(
+            doc.content,
+            OfflineNotesLimits.MAX_BRIDGE_MARKDOWN_BYTES,
+        )
+        val req = OfflineNoteSyncRequest(
+            serverId = serverId,
+            hostId = doc.hostId,
+            vaultId = doc.vaultId,
+            vaultName = doc.vaultName?.let {
+                NativeNotesTextUtils.sanitizeSingleLine(it, OfflineNotesLimits.MAX_VAULT_NAME_LENGTH, "")
+                    .ifEmpty { null }
+            },
+            path = doc.path,
+            title = NativeNotesTextUtils.sanitizeSingleLine(doc.title, OfflineNotesLimits.MAX_TITLE_LENGTH),
+            markdown = boundedMarkdown,
+            version = NativeNotesTextUtils.sanitizeVersion(doc.version),
+            mastery = doc.mastery,
+            lastReviewed = doc.lastReviewed,
+            nextReview = doc.nextReview,
+            track = doc.track?.let {
+                NativeNotesTextUtils.sanitizeSingleLine(it, OfflineNotesLimits.MAX_TRACK_LENGTH, "").ifEmpty { null }
+            },
+            trackTitle = doc.trackTitle?.let {
+                NativeNotesTextUtils.sanitizeSingleLine(it, OfflineNotesLimits.MAX_TRACK_LENGTH, "").ifEmpty { null }
+            },
+            updatedAtMs = if (doc.mtimeMs > 0.0) doc.mtimeMs.toLong() else clockMs(),
+            truncated = wasTruncated || doc.truncated,
+        )
+        cache.upsert(req, serverId = serverId)
+    }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    companion object {
+        /**
+         * Formats an Obsidian wikilink pointing unambiguously to [doc]'s vault-relative path
+         * (without Markdown extension), using [doc.title] as the display alias when it differs.
+         * Falls back to plain text if the path contains wikilink delimiter characters.
+         */
+        fun formatWikilinkForDocument(doc: NativeNoteDocument): String {
+            val targetNoExt = NativeNotesPathPolicy.stripMarkdownExtension(doc.path).trim()
+            val display = doc.title
+                .replace('\n', ' ')
+                .replace('\r', ' ')
+                .replace('[', '(')
+                .replace(']', ')')
+                .replace('|', '-')
+                .trim()
+            if (targetNoExt.isEmpty() ||
+                targetNoExt.contains('[') ||
+                targetNoExt.contains(']') ||
+                targetNoExt.contains('|') ||
+                targetNoExt.contains('\n') ||
+                targetNoExt.contains('\r')
+            ) {
+                return display.ifEmpty { NativeNotesPathPolicy.displayTitle(doc.path) }
+            }
+            return if (display.isNotEmpty() && !display.equals(targetNoExt, ignoreCase = true)) {
+                "[[$targetNoExt|$display]]"
+            } else {
+                "[[$targetNoExt]]"
+            }
+        }
+    }
+}

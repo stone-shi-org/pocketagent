@@ -266,6 +266,8 @@ data class ServerProfile(
     val lastConnectedAtEpochMs: Long? = null,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long = createdAtEpochMs,
+    val colorTag: HostColorTag? = null,
+    val hostColorTags: Map<String, HostColorTag> = emptyMap(),
 ) {
     val origin: Origin?
         get() = Origin.fromUrlString(urlString)
@@ -287,6 +289,8 @@ data class ServerProfile(
             lastConnectedAtEpochMs: Long? = null,
             createdAtEpochMs: Long = System.currentTimeMillis(),
             updatedAtEpochMs: Long = createdAtEpochMs,
+            colorTag: HostColorTag? = null,
+            hostColorTags: Map<String, HostColorTag> = emptyMap(),
         ): ServerProfile {
             val normalized = ServerURLNormalizer.normalize(urlString)
             val trimmedName = name.trim()
@@ -301,6 +305,8 @@ data class ServerProfile(
                 lastConnectedAtEpochMs = lastConnectedAtEpochMs,
                 createdAtEpochMs = createdAtEpochMs,
                 updatedAtEpochMs = updatedAtEpochMs,
+                colorTag = colorTag,
+                hostColorTags = HostColorTagValidator.sanitizeHostColorTags(hostColorTags),
             )
         }
     }

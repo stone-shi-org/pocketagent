@@ -303,9 +303,10 @@ fun InAppWebSheet(
                 } else if (message is BridgeMessage.SetAuthenticated) {
                     windowTitleMachine = windowTitleMachine.withAuthenticated(message.authenticated)
                     if (!message.authenticated) {
-                        (context.applicationContext as? PocketAgentApplication)
-                            ?.appLockManager
-                            ?.clearExpectedExternalActivityLease()
+                        (context.applicationContext as? PocketAgentApplication)?.let { app ->
+                            app.appLockManager.clearExpectedExternalActivityLease()
+                            app.wipeAllNativeStoresOnLogout()
+                        }
                         toastPresenter.dismiss()
                         sheetControllerRef?.clearPendingNetworkChange()
                         keepAwakeManager?.handleLogout(ownerId = sheetOwnerId, profileId = profile.id)

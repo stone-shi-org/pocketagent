@@ -33,15 +33,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.NoteAdd
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ViewColumn
 import androidx.compose.material.icons.rounded.ViewStream
@@ -93,6 +96,7 @@ import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DiffViewerTab
 import com.shifamily.pocketagent.core.DiffViewerTargetKind
+import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.GitDiffDocument
 import com.shifamily.pocketagent.core.GitDiffFile
 import com.shifamily.pocketagent.core.GitDiffFileChangeKind
@@ -100,6 +104,7 @@ import com.shifamily.pocketagent.core.GitDiffHunk
 import com.shifamily.pocketagent.core.GitDiffLine
 import com.shifamily.pocketagent.core.GitDiffLineKind
 import com.shifamily.pocketagent.core.GitDiffPromptFormatter
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
@@ -107,6 +112,8 @@ import com.shifamily.pocketagent.core.QuickLookMimeAllowlist
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import kotlinx.coroutines.launch
@@ -138,6 +145,11 @@ fun NativeDiffViewerScreen(
     supportsSplitDiff: Boolean,
     quickLookTempStaging: QuickLookTempStaging,
     cookieHeaderProvider: (Origin) -> String?,
+    colorBadge: HostColorBadgeInfo? = null,
+    onOpenFileBrowser: ((FileBrowserOpenRequest) -> Unit)? = null,
+    onShareRouteQr: (() -> Unit)? = null,
+    showSummarizeAction: Boolean = false,
+    onSummarizeDiff: ((GitDiffDocument) -> Unit)? = null,
     onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
@@ -411,12 +423,24 @@ fun NativeDiffViewerScreen(
                                     }
 
                                     Column {
-                                        Text(
-                                            text = if (activeTab == DiffViewerTab.DIFF) "Git Diff" else "Artifacts",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = PocketColors.Text,
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = if (activeTab == DiffViewerTab.DIFF) "Git Diff" else "Artifacts",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = PocketColors.Text,
+                                            )
+                                            if (colorBadge != null) {
+                                                HostColorBadgePill(
+                                                    badge = colorBadge,
+                                                    isDarkSurface = false,
+                                                    compact = true,
+                                                )
+                                            }
+                                        }
                                         if (displayedCwd.isNotEmpty()) {
                                             Text(
                                                 text = displayedCwd,
@@ -431,15 +455,80 @@ fun NativeDiffViewerScreen(
                                     }
                                 }
 
-                                TextButton(
-                                    onClick = { cleanupAndDismiss() },
-                                    modifier = Modifier.testTag("diffViewer.doneButton"),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    Text(
-                                        text = "Done",
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = PocketColors.Accent,
-                                    )
+                                    if (onOpenFileBrowser != null &&
+                                        request.kind == DiffViewerTargetKind.SESSION &&
+                                        !isLocked
+                                    ) {
+                                        FileBrowserToolbarButton(
+                                            isLocked = isLocked,
+                                            onClick = {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onOpenFileBrowser(
+                                                    FileBrowserOpenRequest.forSession(
+                                                        sessionId = request.sessionId,
+                                                        hostId = request.hostId,
+                                                        title = "Workspace Files",
+                                                        cwd = displayedCwd.ifEmpty { null },
+                                                        transport = request.transport,
+                                                    ),
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("diffViewer.filesButton"),
+                                        )
+                                    }
+                                    if (showSummarizeAction &&
+                                        onSummarizeDiff != null &&
+                                        activeTab == DiffViewerTab.DIFF &&
+                                        displayedDocument.files.isNotEmpty() &&
+                                        !isLocked
+                                    ) {
+                                        IconButton(
+                                            onClick = {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onSummarizeDiff(displayedDocument)
+                                            },
+                                            modifier = Modifier
+                                                .testTag("diffViewer.summarizeButton")
+                                                .semantics { contentDescription = "Summarize Git diff on device" },
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.AutoAwesome,
+                                                contentDescription = "Summarize Diff",
+                                                tint = PocketColors.Accent,
+                                            )
+                                        }
+                                    }
+                                    if (onShareRouteQr != null && !isLocked) {
+                                        IconButton(
+                                            onClick = {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onShareRouteQr()
+                                            },
+                                            modifier = Modifier
+                                                .testTag("diffViewer.shareQrButton")
+                                                .semantics { contentDescription = "Share diff view as QR" },
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.QrCode2,
+                                                contentDescription = "Share View as QR",
+                                                tint = PocketColors.Text,
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { cleanupAndDismiss() },
+                                        modifier = Modifier.testTag("diffViewer.doneButton"),
+                                    ) {
+                                        Text(
+                                            text = "Done",
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = PocketColors.Accent,
+                                        )
+                                    }
                                 }
                             }
 
@@ -680,7 +769,32 @@ fun NativeDiffViewerScreen(
 
                                     for (file in displayedDocument.files) {
                                         item(key = file.id) {
-                                            DiffFileHeaderCard(file = file)
+                                            val canOpenInReader = onOpenFileBrowser != null &&
+                                                request.kind == DiffViewerTargetKind.SESSION &&
+                                                !file.isBinary &&
+                                                file.kind != GitDiffFileChangeKind.DELETED &&
+                                                file.newPath.isNotBlank() &&
+                                                !isLocked
+                                            DiffFileHeaderCard(
+                                                file = file,
+                                                onOpenFile = if (canOpenInReader) {
+                                                    {
+                                                        onHaptic(NativeHapticStyle.LIGHT)
+                                                        onOpenFileBrowser(
+                                                            FileBrowserOpenRequest.forSession(
+                                                                sessionId = request.sessionId,
+                                                                hostId = request.hostId,
+                                                                title = "Workspace Files",
+                                                                cwd = displayedCwd.ifEmpty { null },
+                                                                transport = request.transport,
+                                                                initialPath = file.newPath,
+                                                            ),
+                                                        )
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                            )
                                         }
                                         if (file.hunks.isEmpty()) {
                                             item(key = "${file.id}:empty") {
@@ -931,7 +1045,10 @@ private fun DiffNavigationToolbar(
 }
 
 @Composable
-private fun DiffFileHeaderCard(file: GitDiffFile) {
+private fun DiffFileHeaderCard(
+    file: GitDiffFile,
+    onOpenFile: (() -> Unit)? = null,
+) {
     val badgeColor = badgeColorFor(file.kind)
     Surface(
         shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
@@ -989,6 +1106,22 @@ private fun DiffFileHeaderCard(file: GitDiffFile) {
                             color = PocketColors.Danger,
                         )
                     }
+                }
+            }
+            if (onOpenFile != null) {
+                IconButton(
+                    onClick = onOpenFile,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .testTag("diffViewer.openFile.${file.newPath}")
+                        .semantics { contentDescription = "Open ${file.newPath} in code reader" },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = "Open full file",
+                        tint = PocketColors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
             }
         }

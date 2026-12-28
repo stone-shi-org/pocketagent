@@ -18,6 +18,7 @@
     <exclude domain="sharedpref" path="pocketagent_spoken_cues_prefs.xml" />
     <exclude domain="sharedpref" path="pocketagent_bubbles_prefs.xml" />
     <exclude domain="sharedpref" path="pocketagent_fast_path_prefs.xml" />
+    <exclude domain="sharedpref" path="pocketagent_on_device_summary_prefs.xml" />
     <!-- Exclude all remaining SharedPreferences (including UnifiedPush connector & FCM SDK prefs)
          as well as all DataStore files under files/. -->
     <exclude domain="sharedpref" path="." />

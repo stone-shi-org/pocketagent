@@ -118,6 +118,41 @@ sealed class FastPathTargetSelection {
             }
     }
 
+    data class TerminalSession(
+        val sessionId: String,
+        override val hostId: String?,
+        val title: String,
+        val agentDisplayName: String = "Shell",
+        val cwd: String? = null,
+        val isLive: Boolean = true,
+        val adopted: Boolean = false,
+        val skipPermissionsEnabled: Boolean = false,
+    ) : FastPathTargetSelection() {
+        override val id: String = "terminal:${hostId ?: "local"}:$sessionId"
+        override val displayTitle: String
+            get() = title.trim().ifEmpty { agentDisplayName }
+        override val subtitle: String
+            get() {
+                val state = if (isLive) "Live" else "Finished"
+                val base = "$agentDisplayName · $state"
+                return hostId?.let { "$it · $base" } ?: base
+            }
+        override val fullWebHashRoute: String
+            get() = FastPathRouteBuilder.sessionHash(sessionId = sessionId, hostId = hostId)
+        override val diffViewerRequest: DiffViewerOpenRequest?
+            get() {
+                if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+                val safeHost = hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+                return DiffViewerOpenRequest(
+                    sessionId = sessionId,
+                    hostId = safeHost,
+                    kind = DiffViewerTargetKind.SESSION,
+                    initialTab = DiffViewerTab.DIFF,
+                    transport = DiffViewerSessionTransport.TERMINAL,
+                )
+            }
+    }
+
     data class Conversation(
         val conversationId: String,
         override val hostId: String?,
@@ -150,7 +185,18 @@ sealed class FastPathTargetSelection {
         override val subtitle: String
             get() = hostId?.let { "$it · Notes Vault" } ?: "Notes Vault"
         override val fullWebHashRoute: String
-            get() = FastPathRouteBuilder.notesVaultHash(vaultId = vaultId, hostId = hostId)
+            get() {
+                val note = initialNotePath?.trim()?.takeIf { it.isNotEmpty() }
+                return if (note != null) {
+                    FastPathRouteBuilder.notesDocumentHash(
+                        vaultId = vaultId,
+                        notePath = note,
+                        hostId = hostId,
+                    )
+                } else {
+                    FastPathRouteBuilder.notesVaultHash(vaultId = vaultId, hostId = hostId)
+                }
+            }
         override val diffViewerRequest: DiffViewerOpenRequest? = null
     }
 
@@ -162,6 +208,9 @@ sealed class FastPathTargetSelection {
 
     val isNotesVault: Boolean
         get() = this is NotesVault
+
+    val isTerminalSession: Boolean
+        get() = this is TerminalSession
 
     /**
      * Returns true strictly when this native target matches [payload]'s session, host, and kind
@@ -208,6 +257,13 @@ object FastPathRouteBuilder {
         val safeHost = sanitizeSegment(hostId) ?: return "#/$leaf"
         return "#/h/${encodeSegment(safeHost)}/$leaf"
     }
+
+    fun notesDocumentHash(vaultId: String, notePath: String, hostId: String? = null): String =
+        AttentionInboxRequestBuilder.buildNoteHashRoute(
+            vaultId = vaultId,
+            notePath = notePath,
+            hostId = sanitizeSegment(hostId),
+        )
 
     fun composeHash(cwd: String? = null, hostId: String? = null): String {
         val leaf = if (!cwd.isNullOrEmpty()) "new/${encodeSegment(cwd)}" else "new"
@@ -271,40 +327,67 @@ object FastPathRouteBuilder {
 }
 
 /**
- * Persistence seam for ONLY the single boolean opt-in Fast-Path preference (default `false`).
- * Never persists home lists, chat transcripts, selections, or secrets.
+ * Persistence seam for ONLY the boolean opt-in Fast-Path preferences.
+ * Never persists home lists, chat transcripts, terminal buffers, selections, or secrets.
  */
 interface FastPathPreferenceStore {
     fun loadEnabled(): Boolean
     fun saveEnabled(enabled: Boolean)
+
+    /** Opt-in Native PTY Terminal preference (defaults `true` when Fast-Path is enabled, PA-407). */
+    fun loadNativeTerminalEnabled(): Boolean = true
+
+    fun saveNativeTerminalEnabled(enabled: Boolean) {}
 }
 
 class InMemoryFastPathPreferenceStore(
     initialEnabled: Boolean = false,
+    initialNativeTerminalEnabled: Boolean = true,
 ) : FastPathPreferenceStore {
     @Volatile
     private var enabled: Boolean = initialEnabled
+
+    @Volatile
+    private var nativeTerminalEnabled: Boolean = initialNativeTerminalEnabled
 
     override fun loadEnabled(): Boolean = enabled
 
     override fun saveEnabled(enabled: Boolean) {
         this.enabled = enabled
     }
+
+    override fun loadNativeTerminalEnabled(): Boolean = nativeTerminalEnabled
+
+    override fun saveNativeTerminalEnabled(enabled: Boolean) {
+        this.nativeTerminalEnabled = enabled
+    }
 }
 
 /** Immutable snapshot published by [FastPathRouter]. */
 data class FastPathRouterState(
     val isFastPathEnabled: Boolean = false,
+    val isNativeTerminalEnabled: Boolean = true,
     val activeSurface: FastPathSurface = FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED),
     val selectedTarget: FastPathTargetSelection? = null,
+    /** True when the full-width 120 Hz Native Agent Mission Control Kanban board is active (`PA-406`). */
+    val isShowingMissionControl: Boolean = false,
     val warmupState: FastPathWebWarmupState = FastPathWebWarmupState.IDLE,
     val isLocked: Boolean = false,
 ) {
-    /** True when the pure Compose Home/Chat surface should be presented on top. */
+    /** True when the pure Compose Home/Chat/Terminal surface should be presented on top. */
     val shouldShowNativeSurface: Boolean
         get() = isFastPathEnabled &&
             activeSurface.isNative &&
             AppLockPolicy.allowsFastPathPresentation(isLocked = isLocked)
+
+    /**
+     * True when PTY terminal sessions should open in the 120 Hz native Compose/Canvas renderer
+     * instead of handing off to WebView `xterm.js` (PA-407, mirroring iOS PA-394).
+     */
+    val shouldUseNativeTerminal: Boolean
+        get() = isFastPathEnabled &&
+            isNativeTerminalEnabled &&
+            AppLockPolicy.allowsNativeTerminalPresentation(isLocked = isLocked)
 
     /**
      * True once Chromium WebView should be mounted in the hierarchy:
@@ -361,6 +444,7 @@ class FastPathRouter(
 
     init {
         val enabled = preferenceStore.loadEnabled()
+        val nativeTerminalEnabled = preferenceStore.loadNativeTerminalEnabled()
         val initialSurface = if (startInWebView) {
             FastPathSurface.WebView(
                 if (enabled) WebViewHandoffReason.ROUTE else WebViewHandoffReason.FAST_PATH_DISABLED,
@@ -373,11 +457,23 @@ class FastPathRouter(
         _state = MutableStateFlow(
             FastPathRouterState(
                 isFastPathEnabled = enabled,
+                isNativeTerminalEnabled = nativeTerminalEnabled,
                 activeSurface = initialSurface,
                 selectedTarget = null,
                 warmupState = FastPathWebWarmupState.IDLE,
                 isLocked = initialLocked,
             ),
+        )
+    }
+
+    /** Toggles the opt-in Native PTY Terminal renderer on or off at any time (PA-407). */
+    fun setNativeTerminalEnabled(enabled: Boolean) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isNativeTerminalEnabled == enabled) return@synchronized
+        preferenceStore.saveNativeTerminalEnabled(enabled)
+        _state.value = cur.copy(
+            isNativeTerminalEnabled = enabled,
+            selectedTarget = if (!enabled && cur.selectedTarget?.isTerminalSession == true) null else cur.selectedTarget,
         )
     }
 
@@ -395,9 +491,29 @@ class FastPathRouter(
             cur.copy(
                 isFastPathEnabled = false,
                 selectedTarget = null,
+                isShowingMissionControl = false,
                 activeSurface = FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED),
             )
         }
+    }
+
+    /** Opens the full-width native 120 Hz Agent Mission Control Kanban board (`PA-406`). */
+    fun openMissionControl() = synchronized(lock) {
+        val cur = _state.value
+        if (!cur.isFastPathEnabled || !AppLockPolicy.allowsMissionControlPresentation(isLocked = cur.isLocked)) {
+            return@synchronized
+        }
+        _state.value = cur.copy(
+            activeSurface = FastPathSurface.Native,
+            isShowingMissionControl = true,
+        )
+    }
+
+    /** Closes Mission Control and returns to the Native Home sidebar/detail view (`PA-406`). */
+    fun closeMissionControl() = synchronized(lock) {
+        val cur = _state.value
+        if (!cur.isShowingMissionControl) return@synchronized
+        _state.value = cur.copy(isShowingMissionControl = false)
     }
 
     /**
@@ -424,11 +540,12 @@ class FastPathRouter(
     fun selectNativeTarget(target: FastPathTargetSelection?) = synchronized(lock) {
         val cur = _state.value
         if (!AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)) {
-            _state.value = cur.copy(selectedTarget = null)
+            _state.value = cur.copy(selectedTarget = null, isShowingMissionControl = false)
             return@synchronized
         }
         _state.value = cur.copy(
             selectedTarget = target,
+            isShowingMissionControl = if (target != null) false else cur.isShowingMissionControl,
             activeSurface = if (cur.isFastPathEnabled) FastPathSurface.Native else cur.activeSurface,
         )
     }
@@ -449,6 +566,7 @@ class FastPathRouter(
         }
         _state.value = cur.copy(
             warmupState = nextWarmup,
+            isShowingMissionControl = false,
             activeSurface = FastPathSurface.WebView(reason),
         )
     }
@@ -475,6 +593,7 @@ class FastPathRouter(
         }
         _state.value = cur.copy(
             selectedTarget = null,
+            isShowingMissionControl = false,
             warmupState = nextWarmup,
             activeSurface = FastPathSurface.WebView(WebViewHandoffReason.AUTH_REQUIRED),
         )
@@ -486,6 +605,7 @@ class FastPathRouter(
         if (!authenticated) {
             _state.value = cur.copy(
                 selectedTarget = null,
+                isShowingMissionControl = false,
                 activeSurface = if (cur.isFastPathEnabled) {
                     FastPathSurface.WebView(WebViewHandoffReason.AUTH_REQUIRED)
                 } else {
@@ -506,6 +626,7 @@ class FastPathRouter(
         _state.value = cur.copy(
             isLocked = locked,
             selectedTarget = if (locked) null else cur.selectedTarget,
+            isShowingMissionControl = if (locked) false else cur.isShowingMissionControl,
         )
     }
 
@@ -514,6 +635,7 @@ class FastPathRouter(
         val cur = _state.value
         _state.value = cur.copy(
             selectedTarget = null,
+            isShowingMissionControl = false,
             warmupState = FastPathWebWarmupState.IDLE,
             activeSurface = if (cur.isFastPathEnabled) {
                 FastPathSurface.Native
@@ -528,6 +650,7 @@ class FastPathRouter(
         val cur = _state.value
         _state.value = cur.copy(
             selectedTarget = null,
+            isShowingMissionControl = false,
             warmupState = FastPathWebWarmupState.IDLE,
             activeSurface = if (remainingEmpty || !cur.isFastPathEnabled) {
                 FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED)
@@ -540,6 +663,7 @@ class FastPathRouter(
     companion object {
         const val PREFS_FILE_NAME: String = "pocketagent_fast_path_prefs"
         const val PREF_KEY_ENABLED: String = "fast_path_enabled_v1"
+        const val PREF_KEY_NATIVE_TERMINAL_ENABLED: String = "native_terminal_enabled_v1"
     }
 }
 

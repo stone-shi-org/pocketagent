@@ -229,6 +229,7 @@ object DeepLinkRouter {
         PocketAgentDeepLink.OpenSwitcher,
         is PocketAgentDeepLink.PrefillServer,
         is PocketAgentDeepLink.PairServer,
+        is PocketAgentDeepLink.HandoffRoute,
         is PocketAgentDeepLink.OpenDiffViewer,
         -> null
     }

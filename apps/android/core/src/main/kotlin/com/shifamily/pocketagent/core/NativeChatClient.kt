@@ -189,7 +189,9 @@ sealed class NativeChatEvent {
 
     data class BrowserHelpRequest(val id: String, val browserId: String, val reason: String) : NativeChatEvent()
     data class BrowserHelpResolved(val id: String, val outcome: String) : NativeChatEvent()
-    data class PromptQueue(val count: Int) : NativeChatEvent()
+    data class PromptQueue(val prompts: List<NativeQueuedPromptSummary>) : NativeChatEvent() {
+        val count: Int get() = prompts.size
+    }
     data class Unknown(val kind: String) : NativeChatEvent()
 
     /** Deduplication key shared across `GET /events` observer and `POST /messages` active turn. */
@@ -398,7 +400,10 @@ object NativeChatEventParser {
 
             "prompt_queue" -> {
                 val promptsArr = obj["prompts"] as? JsonArray
-                NativeChatEvent.PromptQueue(count = promptsArr?.size ?: 0)
+                val parsed = promptsArr
+                    ?.mapNotNull { (it as? JsonObject)?.let { itemObj -> NativeQueuedPromptSummary.parse(itemObj) } }
+                    .orEmpty()
+                NativeChatEvent.PromptQueue(prompts = parsed)
             }
 
             else -> NativeChatEvent.Unknown(kind = kind)
@@ -556,7 +561,14 @@ sealed class NativeStructuredWSFrame {
     data class Status(val status: String, val busy: Boolean?) : NativeStructuredWSFrame()
     data class Exit(val exitCode: Int?) : NativeStructuredWSFrame()
     data class Error(val code: String, val message: String) : NativeStructuredWSFrame()
-    data class PromptQueued(val promptId: String, val position: Int) : NativeStructuredWSFrame()
+    data class PromptQueued(
+        val promptId: String,
+        val position: Int,
+        val treeRoot: String = "",
+        val waitingForResume: Boolean = false,
+        val failedReason: String? = null,
+        val text: String? = null,
+    ) : NativeStructuredWSFrame()
     data class PromptReleased(val promptId: String, val reason: String) : NativeStructuredWSFrame()
     data object Pong : NativeStructuredWSFrame()
     data class Unknown(val type: String) : NativeStructuredWSFrame()
@@ -638,6 +650,10 @@ sealed class NativeStructuredWSFrame {
                 "prompt_queued" -> PromptQueued(
                     promptId = (raw["promptId"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
                     position = (raw["position"] as? JsonPrimitive)?.intOrNull ?: 1,
+                    treeRoot = (raw["treeRoot"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                    waitingForResume = (raw["waitingForResume"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                    failedReason = (raw["failedReason"] as? JsonPrimitive)?.contentOrNull,
+                    text = (raw["text"] as? JsonPrimitive)?.contentOrNull,
                 )
 
                 "prompt_released" -> PromptReleased(
@@ -705,6 +721,18 @@ object NativeChatRequestBuilder {
         )
     }
 
+    fun plannerChatDetailsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        return makeGet(baseUrlString, "$prefix/api/planner/chats/$enc", "application/json", cookieHeader)
+    }
+
     fun plannerQueuePromptRequest(
         baseUrlString: String,
         hostId: String?,
@@ -727,6 +755,50 @@ object NativeChatRequestBuilder {
             path = "$prefix/api/planner/chats/$enc/queue",
             bodyJson = Json.encodeToString(body),
             accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun plannerCancelQueuedPromptRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        promptId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId) ||
+            !NativeChromeValidator.isValidOpaqueId(promptId)
+        ) {
+            return null
+        }
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val encChat = FastPathRouteBuilder.encodeSegment(chatId)
+        val encPrompt = FastPathRouteBuilder.encodeSegment(promptId)
+        return makeDelete(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/planner/chats/$encChat/queue/$encPrompt",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun sessionCancelQueuedPromptRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String,
+        promptId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(sessionId) ||
+            !NativeChromeValidator.isValidOpaqueId(promptId)
+        ) {
+            return null
+        }
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val encSession = FastPathRouteBuilder.encodeSegment(sessionId)
+        val encPrompt = FastPathRouteBuilder.encodeSegment(promptId)
+        return makeDelete(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/sessions/$encSession/queued-prompts/$encPrompt",
             cookieHeader = cookieHeader,
         )
     }
@@ -906,6 +978,43 @@ object NativeChatRequestBuilder {
         return Json.encodeToString(obj)
     }
 
+    fun encodeWsQueuedPromptFrame(
+        sessionId: String,
+        promptId: String,
+        action: String,
+    ): String? {
+        if (action != "cancel" && action != "force") return null
+        val obj = buildJsonObject {
+            put("type", "queued_prompt")
+            put("sessionId", sessionId)
+            put("promptId", promptId)
+            put("action", action)
+        }
+        return Json.encodeToString(obj)
+    }
+
+    private fun makeDelete(
+        baseUrlString: String,
+        path: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val normalized = try {
+            ServerURLNormalizer.normalize(baseUrlString)
+        } catch (_: Exception) {
+            return null
+        }
+        val origin = Origin.fromUrlString(normalized) ?: return null
+        return HttpRequest(
+            url = "$normalized$path",
+            method = "DELETE",
+            headers = mapOf(
+                "Accept" to "application/json",
+                "Origin" to origin.serialized,
+                "Cookie" to cookieHeader,
+            ),
+        )
+    }
+
     private fun makeGet(
         baseUrlString: String,
         path: String,
@@ -959,6 +1068,7 @@ object NativeChatRequestBuilder {
 interface NativeStructuredSessionSocket {
     suspend fun sendPrompt(text: String, attachmentIds: List<String> = emptyList())
     suspend fun sendInterrupt()
+    suspend fun sendQueuedPromptAction(promptId: String, action: String) {}
     fun close()
 }
 
@@ -1006,6 +1116,51 @@ interface NativeChatService {
         content: String,
         attachmentIds: List<String> = emptyList(),
     ): Int
+
+    suspend fun fetchPlannerQueuedPrompts(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+    ): List<NativeQueuedPromptSummary> = emptyList()
+
+    suspend fun queuePlannerMessageWithSnapshot(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        content: String,
+        attachmentIds: List<String> = emptyList(),
+    ): List<NativeQueuedPromptSummary> {
+        queuePlannerMessage(
+            profile = profile,
+            chatId = chatId,
+            hostId = hostId,
+            content = content,
+            attachmentIds = attachmentIds,
+        )
+        return listOf(
+            NativeQueuedPromptSummary(
+                id = "q-${UUID.randomUUID()}",
+                text = content,
+                hasImage = false,
+                attachmentNames = attachmentIds,
+                createdAtMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    suspend fun cancelPlannerQueuedPrompt(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        promptId: String,
+    ) {}
+
+    suspend fun cancelSessionQueuedPrompt(
+        profile: ServerProfile,
+        sessionId: String,
+        hostId: String?,
+        promptId: String,
+    ) {}
 
     suspend fun resolvePlannerApproval(
         profile: ServerProfile,
@@ -1093,7 +1248,9 @@ class NativeChatClient(
                 cookieHeader = cookieHeader,
             )
 
-            is FastPathTargetSelection.NotesVault -> null
+            is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.TerminalSession,
+            -> null
         } ?: throw NativeChatError.NotConfigured
 
         val resp = performData(req, originGuard)
@@ -1143,6 +1300,39 @@ class NativeChatClient(
         content: String,
         attachmentIds: List<String>,
     ): Int {
+        val snapshot = queuePlannerMessageWithSnapshot(
+            profile = profile,
+            chatId = chatId,
+            hostId = hostId,
+            content = content,
+            attachmentIds = attachmentIds,
+        )
+        return maxOf(1, snapshot.size)
+    }
+
+    override suspend fun fetchPlannerQueuedPrompts(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+    ): List<NativeQueuedPromptSummary> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerChatDetailsRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            chatId = chatId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        val resp = performData(req, originGuard)
+        return parseQueuedPromptsArray(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun queuePlannerMessageWithSnapshot(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        content: String,
+        attachmentIds: List<String>,
+    ): List<NativeQueuedPromptSummary> {
         val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
         val req = NativeChatRequestBuilder.plannerQueuePromptRequest(
             baseUrlString = normalized,
@@ -1153,13 +1343,53 @@ class NativeChatClient(
             cookieHeader = cookieHeader,
         ) ?: throw NativeChatError.NotConfigured
         val resp = performData(req, originGuard)
+        return parseQueuedPromptsArray(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun cancelPlannerQueuedPrompt(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        promptId: String,
+    ) {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerCancelQueuedPromptRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            chatId = chatId,
+            promptId = promptId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        performData(req, originGuard)
+    }
+
+    override suspend fun cancelSessionQueuedPrompt(
+        profile: ServerProfile,
+        sessionId: String,
+        hostId: String?,
+        promptId: String,
+    ) {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.sessionCancelQueuedPromptRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            sessionId = sessionId,
+            promptId = promptId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        performData(req, originGuard)
+    }
+
+    private fun parseQueuedPromptsArray(rawJson: String): List<NativeQueuedPromptSummary> {
         val obj = try {
-            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+            json.parseToJsonElement(rawJson) as? JsonObject
         } catch (_: Exception) {
             null
+        } ?: return emptyList()
+        val arr = (obj["queuedPrompts"] as? JsonArray) ?: (obj["prompts"] as? JsonArray) ?: return emptyList()
+        return arr.mapNotNull { entry ->
+            (entry as? JsonObject)?.let { NativeQueuedPromptSummary.parse(it) }
         }
-        val queued = obj?.get("queuedPrompts") as? JsonArray
-        return maxOf(1, queued?.size ?: 1)
     }
 
     override suspend fun resolvePlannerApproval(
@@ -1288,6 +1518,7 @@ class NativeChatClient(
             is FastPathTargetSelection.CodingSession -> "session" to target.sessionId
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.TerminalSession,
             -> return
         }
         val req = NativeFleetRequestBuilder.markChatReadRequest(

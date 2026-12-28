@@ -37,7 +37,9 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MonitorHeart
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
@@ -67,15 +69,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.os.Build
+import com.shifamily.pocketagent.ai.OnDeviceSummaryUiState
 import com.shifamily.pocketagent.audio.SpokenCueUiState
 import com.shifamily.pocketagent.core.AppLockPolicy
+import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.LiveConnectionStatus
 import com.shifamily.pocketagent.core.LiveConnectionUiState
+import com.shifamily.pocketagent.core.OnDeviceSummaryAvailability
 import com.shifamily.pocketagent.core.RemotePushUiState
 import com.shifamily.pocketagent.core.ScopedCaptureQueueCounts
 import com.shifamily.pocketagent.core.ServerProfile
@@ -84,6 +91,7 @@ import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.security.ExternalAutomationUiState
 import com.shifamily.pocketagent.sync.ProfileBackupUiState
+import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
@@ -118,6 +126,11 @@ fun ServerSwitcherSheet(
     onToggleFloatingBubbles: (Boolean) -> Unit = {},
     fastPathEnabled: Boolean = false,
     onToggleFastPath: (Boolean) -> Unit = {},
+    nativeTerminalEnabled: Boolean = true,
+    onToggleNativeTerminal: (Boolean) -> Unit = {},
+    onShareRouteQr: (() -> Unit)? = null,
+    onDeviceSummaryState: OnDeviceSummaryUiState = OnDeviceSummaryUiState(),
+    onToggleOnDeviceSummaries: (Boolean) -> Unit = {},
     onOpenFloatingBubbleNow: (() -> Unit)? = null,
     onOpenBubbleSettings: (() -> Unit)? = null,
     onOpenNewWindow: (() -> Unit)? = null,
@@ -125,6 +138,7 @@ fun ServerSwitcherSheet(
     onOpenMeetingRecorder: (() -> Unit)? = null,
     meetingRecorderActive: Boolean = false,
     meetingRecorderPendingCount: Int = 0,
+    onOpenOpsConsole: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onOpenDiagnostics: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
@@ -178,6 +192,7 @@ fun ServerSwitcherSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .semantics { testTagsAsResourceId = true }
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
@@ -243,6 +258,21 @@ fun ServerSwitcherSheet(
                             )
                             HorizontalDivider(color = PocketColors.Border)
                         }
+                        if (onOpenOpsConsole != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Schedule,
+                                label = "Cron, Webhooks & CI",
+                                enabled = AppLockPolicy.allowsOpsConsolePresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.opsConsoleButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsOpsConsolePresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenOpsConsole()
+                                    }
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
                         if (onOpenCommandPalette != null) {
                             SwitcherActionRow(
                                 icon = Icons.Rounded.Search,
@@ -293,6 +323,21 @@ fun ServerSwitcherSheet(
                                 }
                             },
                         )
+                        if (onShareRouteQr != null) {
+                            HorizontalDivider(color = PocketColors.Border)
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.QrCode2,
+                                label = "Share View as QR",
+                                enabled = AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockState.isLocked),
+                                testTag = "switcher.shareRouteQrButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onShareRouteQr()
+                                    }
+                                },
+                            )
+                        }
                         HorizontalDivider(color = PocketColors.Border)
                         SwitcherActionRow(
                             icon = if (cacheCleared) Icons.Rounded.Check else Icons.Rounded.DeleteSweep,
@@ -415,7 +460,19 @@ fun ServerSwitcherSheet(
                                         color = PocketColors.Text,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
+                                    val tag = profile.colorTag
+                                    if (tag != null) {
+                                        HostColorBadgePill(
+                                            badge = HostColorBadgeInfo(
+                                                tag = tag,
+                                                label = tag.displayName,
+                                            ),
+                                            isDarkSurface = false,
+                                            compact = true,
+                                        )
+                                    }
                                 }
                                 Text(
                                     text = profile.urlString,
@@ -955,7 +1012,52 @@ fun ServerSwitcherSheet(
                             ),
                             modifier = Modifier
                                 .testTag("switcher.fastPathToggle")
-                                .semantics { contentDescription = "Native Fast-Path Home & Chat" },
+                                .semantics {
+                                    contentDescription =
+                                        "Native Fast-Path Home & Chat (${if (fastPathEnabled) "On" else "Off"})"
+                                    stateDescription = if (fastPathEnabled) "On" else "Off"
+                                },
+                        )
+                    }
+                    HorizontalDivider(color = PocketColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Native PTY Terminal",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = PocketColors.Text,
+                            )
+                            Text(
+                                text = "Uses the 120 Hz native Compose/Canvas PTY renderer with native touch selection, pinch-to-zoom, macro/trackpad bar, and foldable tabletop deck inside Native Fast-Path (1-tap Web xterm.js fallback always available). Defaults ON when Fast-Path is enabled; strictly memory-only and wiped on dismiss, App Lock, logout, or server switch.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = nativeTerminalEnabled,
+                            onCheckedChange = { requested -> onToggleNativeTerminal(requested) },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PocketColors.OnAccent,
+                                checkedTrackColor = PocketColors.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.nativeTerminalToggle")
+                                .semantics {
+                                    contentDescription =
+                                        "Native PTY Terminal (${if (nativeTerminalEnabled) "On" else "Off"})"
+                                    stateDescription = if (nativeTerminalEnabled) "On" else "Off"
+                                },
                         )
                     }
                     HorizontalDivider(color = PocketColors.Border)
@@ -1005,6 +1107,84 @@ fun ServerSwitcherSheet(
                             color = PocketColors.Ok,
                             modifier = Modifier.testTag("switcher.keepAwakeLeaseNote"),
                         )
+                    }
+                }
+            }
+
+            if (onDeviceSummaryState.shouldShowSettingsToggle) {
+                SectionHeader("On-Device AI Summaries")
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PocketColors.Elevated,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "On-Device Summaries",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = PocketColors.Text,
+                                )
+                                Text(
+                                    text = "Off by default. Adds 1-tap strictly on-device (Android AICore / ML Kit GenAI, zero cloud fallback) summarization for long terminal logs, multi-file Git diffs, and offline voice notes. Strictly memory-only, denied while App Locked, and never auto-sends or executes actions.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PocketColors.TextDim,
+                                )
+                            }
+                            Switch(
+                                checked = onDeviceSummaryState.isEnabled,
+                                onCheckedChange = { requested -> onToggleOnDeviceSummaries(requested) },
+                                enabled = !appLockState.isLocked &&
+                                    onDeviceSummaryState.availability == OnDeviceSummaryAvailability.Available,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = PocketColors.OnAccent,
+                                    checkedTrackColor = PocketColors.Accent,
+                                ),
+                                modifier = Modifier
+                                    .testTag("switcher.onDeviceSummaryToggle")
+                                    .semantics { contentDescription = "On-Device Summaries" },
+                            )
+                        }
+                        val availabilityNote = when (val avail = onDeviceSummaryState.availability) {
+                            OnDeviceSummaryAvailability.Available ->
+                                "Ready on device · Zero cloud fallback"
+                            OnDeviceSummaryAvailability.Downloadable ->
+                                "On-device GenAI model is not downloaded on this device yet."
+                            OnDeviceSummaryAvailability.Downloading ->
+                                "On-device GenAI model is downloading via Android AICore."
+                            is OnDeviceSummaryAvailability.ModelUnavailable -> avail.reason
+                            OnDeviceSummaryAvailability.UnsupportedDevice,
+                            OnDeviceSummaryAvailability.FrameworkUnavailable,
+                            -> null
+                        }
+                        if (!availabilityNote.isNullOrBlank()) {
+                            Text(
+                                text = availabilityNote,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (onDeviceSummaryState.availability == OnDeviceSummaryAvailability.Available) {
+                                    PocketColors.Ok
+                                } else {
+                                    PocketColors.Warn
+                                },
+                                modifier = Modifier.testTag("switcher.onDeviceSummaryStatus"),
+                            )
+                        }
                     }
                 }
             }
