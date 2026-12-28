@@ -80,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.ai.OnDeviceSummaryManager
 import com.shifamily.pocketagent.ai.OnDeviceSummarySheet
 import com.shifamily.pocketagent.ai.OnDeviceSummaryUiState
@@ -1610,7 +1611,6 @@ fun RootShellScreen(
                         if (!message.authenticated) {
                             activeRouteHandoffPayload = null
                             showingOnDeviceSummary = false
-                            onDeviceSummaryManager?.clearAll()
                             latestActiveProfile?.id?.let { desktopWindowRegistry?.detachWindowsOnLogout(it) }
                         }
                         captureQueueCoordinator.onAuthenticated(
@@ -1640,20 +1640,25 @@ fun RootShellScreen(
                             liveUpdateNotificationManager.clearAll()
                             appSearchIndexManager.handleLogout(latestActiveProfile)
                             commandPaletteStore.handleLogout(latestActiveProfile)
-                            attentionInboxStore.setAuthenticated(false)
                             offlineNotesCoordinator.handleLogout(latestActiveProfile)
                             externalAutomationManager.handleLogout()
-                            diffViewerStoreRegistry.handleLogout()
-                            fastPathRouter.handleAuthenticatedChanged(false)
-                            nativeHomeStore.setAuthenticated(false)
-                            nativeChatStore.setAuthenticated(false)
-                            nativeTerminalStore.setAuthenticated(false)
-                            nativeNotesStore.setAuthenticated(false)
-                            nativeStudyDeckStore.setAuthenticated(false)
-                            nativeFileBrowserStore.setAuthenticated(false)
-                            nativeCiLogStore.setAuthenticated(false)
-                            nativeOpsConsoleStore.setAuthenticated(false)
-                            syncMissionControlStoresAuth(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, false)
+                            PocketAgentApplication.wipeAllNativeStoresOnLogout(
+                                attentionInboxStore = attentionInboxStore,
+                                diffViewerStoreRegistry = diffViewerStoreRegistry,
+                                fastPathRouter = fastPathRouter,
+                                nativeHomeStore = nativeHomeStore,
+                                nativeChatStore = nativeChatStore,
+                                nativeTerminalStore = nativeTerminalStore,
+                                nativeNotesStore = nativeNotesStore,
+                                nativeStudyDeckStore = nativeStudyDeckStore,
+                                nativeFileBrowserStore = nativeFileBrowserStore,
+                                nativeCiLogStore = nativeCiLogStore,
+                                nativeOpsConsoleStore = nativeOpsConsoleStore,
+                                nativeSessionLauncherStore = nativeSessionLauncherStore,
+                                nativeMissionControlStore = nativeMissionControlStore,
+                                nativeUsageStore = nativeUsageStore,
+                                onDeviceSummaryManager = onDeviceSummaryManager,
+                            )
                             activeDiffViewerRequest = null
                             codeOpsState.clearAll()
                             activeFlashcardStudyRequest = null

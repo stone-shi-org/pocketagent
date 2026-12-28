@@ -830,15 +830,11 @@ fun NativeChatScreen(
                                 chatStore.canMoveQueuedPrompt(item.id, NativePromptQueueMoveDirection.DOWN)
                             },
                             onMoveUp = { item ->
-                                scope.launch {
-                                    chatStore.moveQueuedPrompt(item.id, NativePromptQueueMoveDirection.UP, profile)
-                                }
+                                chatStore.launchMoveQueuedPrompt(item.id, NativePromptQueueMoveDirection.UP, profile)
                                 onHaptic(NativeHapticStyle.SELECTION)
                             },
                             onMoveDown = { item ->
-                                scope.launch {
-                                    chatStore.moveQueuedPrompt(item.id, NativePromptQueueMoveDirection.DOWN, profile)
-                                }
+                                chatStore.launchMoveQueuedPrompt(item.id, NativePromptQueueMoveDirection.DOWN, profile)
                                 onHaptic(NativeHapticStyle.SELECTION)
                             },
                             onEdit = { item ->
@@ -846,15 +842,11 @@ fun NativeChatScreen(
                                 editingQueuedPromptText = item.text
                             },
                             onForceSend = { item ->
-                                scope.launch {
-                                    chatStore.forceQueuedPrompt(item.id)
-                                }
+                                chatStore.launchForceQueuedPrompt(item.id)
                                 onHaptic(NativeHapticStyle.LIGHT)
                             },
                             onCancel = { item ->
-                                scope.launch {
-                                    chatStore.cancelQueuedPrompt(item.id, profile)
-                                }
+                                chatStore.launchCancelQueuedPrompt(item.id, profile)
                                 onHaptic(NativeHapticStyle.LIGHT)
                             },
                         )
@@ -1171,9 +1163,7 @@ fun NativeChatScreen(
                         val updated = editingQueuedPromptText
                         editingQueuedPrompt = null
                         editingQueuedPromptText = ""
-                        scope.launch {
-                            chatStore.editQueuedPrompt(editTarget.id, updated, profile)
-                        }
+                        chatStore.launchEditQueuedPrompt(editTarget.id, updated, profile)
                         onHaptic(NativeHapticStyle.LIGHT)
                     },
                     modifier = Modifier.testTag("fastpath.chat.editQueueSaveButton"),
@@ -1692,10 +1682,18 @@ private fun PromptQueueTray(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(1.dp),
                         ) {
+                            val displayText = item.text.ifBlank {
+                                val origin = item.origin
+                                if (origin is NativeQueuedPromptOrigin.SessionServer && origin.waitingForResume) {
+                                    "Waiting for session resume"
+                                } else {
+                                    "Queued prompt"
+                                }
+                            }
                             Text(
-                                text = item.text,
+                                text = displayText,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.Text,
+                                color = if (item.text.isBlank()) PocketColors.TextDim else PocketColors.Text,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )

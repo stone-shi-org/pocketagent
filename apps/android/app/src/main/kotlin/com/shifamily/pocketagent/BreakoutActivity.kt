@@ -834,6 +834,8 @@ private fun BreakoutShellScreen(
                             app.commandPaletteStore.handleLogin(profile)
                             app.offlineNotesCoordinator.handleLogin(profile, isLocked = app.appLockManager.isLocked)
                         } else {
+                            activeRouteHandoffPayload = null
+                            showingOnDeviceSummary = false
                             app.desktopWindowRegistry.detachWindowsOnLogout(profile.id)
                             app.appLockManager.clearExpectedExternalActivityLease()
                             toastPresenter.dismiss()
@@ -844,18 +846,15 @@ private fun BreakoutShellScreen(
                                 ownerId = windowInstanceId,
                                 profileId = profile.id,
                             )
+                            app.liveUpdateNotificationManager.clearAll()
                             app.appSearchIndexManager.handleLogout(profile)
                             app.commandPaletteStore.handleLogout(profile)
-                            app.attentionInboxStore.setAuthenticated(false)
-                            app.diffViewerStoreRegistry.handleLogout()
-                            app.nativeFileBrowserStore.setAuthenticated(false)
-                            app.nativeCiLogStore.setAuthenticated(false)
-                            app.nativeOpsConsoleStore.setAuthenticated(false)
-                            app.nativeTerminalStore.setAuthenticated(false)
+                            app.offlineNotesCoordinator.handleLogout(profile)
+                            app.externalAutomationManager.handleLogout()
+                            app.wipeAllNativeStoresOnLogout()
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
-                            app.offlineNotesCoordinator.handleLogout(profile)
                             showingCommandPalette = false
                             showingOfflineReader = false
                             showingAttentionInbox = false

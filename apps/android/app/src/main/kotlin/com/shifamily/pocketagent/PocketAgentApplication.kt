@@ -752,7 +752,74 @@ class PocketAgentApplication : Application() {
         )
     }
 
+    /**
+     * Immediately wipes every process-scoped native store, on-device summary buffer, and
+     * Fast-Path router auth state on logout. Shared across [BreakoutActivity], `InAppWebSheet`,
+     * and (via [Companion.wipeAllNativeStoresOnLogout]) `RootShellScreen` so no window can
+     * leave prompt drafts, queues, summaries, or native caches behind.
+     */
+    fun wipeAllNativeStoresOnLogout() {
+        Companion.wipeAllNativeStoresOnLogout(
+            attentionInboxStore = attentionInboxStore,
+            diffViewerStoreRegistry = diffViewerStoreRegistry,
+            fastPathRouter = fastPathRouter,
+            nativeHomeStore = nativeHomeStore,
+            nativeChatStore = nativeChatStore,
+            nativeTerminalStore = nativeTerminalStore,
+            nativeNotesStore = nativeNotesStore,
+            nativeStudyDeckStore = nativeStudyDeckStore,
+            nativeFileBrowserStore = nativeFileBrowserStore,
+            nativeCiLogStore = nativeCiLogStore,
+            nativeOpsConsoleStore = nativeOpsConsoleStore,
+            nativeSessionLauncherStore = nativeSessionLauncherStore,
+            nativeMissionControlStore = nativeMissionControlStore,
+            nativeUsageStore = nativeUsageStore,
+            onDeviceSummaryManager = onDeviceSummaryManager,
+        )
+    }
+
     companion object {
+        /**
+         * Single shared logout-wipe helper invoked by both the main window (`RootShellScreen`)
+         * and secondary/breakout windows (via [PocketAgentApplication.wipeAllNativeStoresOnLogout]).
+         *
+         * All parameters are required so adding a new native store fails compilation until both
+         * call sites wire it.
+         */
+        internal fun wipeAllNativeStoresOnLogout(
+            attentionInboxStore: AttentionInboxStore,
+            diffViewerStoreRegistry: DiffViewerStoreRegistry,
+            fastPathRouter: FastPathRouter,
+            nativeHomeStore: NativeHomeStore,
+            nativeChatStore: NativeChatStore,
+            nativeTerminalStore: NativeTerminalStore,
+            nativeNotesStore: NativeNotesBrowserStore,
+            nativeStudyDeckStore: NativeStudyDeckStore,
+            nativeFileBrowserStore: NativeFileBrowserStore,
+            nativeCiLogStore: NativeCiLogStore,
+            nativeOpsConsoleStore: NativeOpsConsoleStore,
+            nativeSessionLauncherStore: NativeSessionLauncherStore,
+            nativeMissionControlStore: NativeMissionControlStore,
+            nativeUsageStore: NativeUsageStore,
+            onDeviceSummaryManager: OnDeviceSummaryManager?,
+        ) {
+            attentionInboxStore.setAuthenticated(false)
+            diffViewerStoreRegistry.handleLogout()
+            fastPathRouter.handleAuthenticatedChanged(false)
+            nativeHomeStore.setAuthenticated(false)
+            nativeChatStore.setAuthenticated(false)
+            nativeTerminalStore.setAuthenticated(false)
+            nativeNotesStore.setAuthenticated(false)
+            nativeStudyDeckStore.setAuthenticated(false)
+            nativeFileBrowserStore.setAuthenticated(false)
+            nativeCiLogStore.setAuthenticated(false)
+            nativeOpsConsoleStore.setAuthenticated(false)
+            nativeSessionLauncherStore.setAuthenticated(false)
+            nativeMissionControlStore.setAuthenticated(false)
+            nativeUsageStore.setAuthenticated(false)
+            onDeviceSummaryManager?.clearAll()
+        }
+
         /**
          * Connects [AppLockManager.effectiveLockState] to every component that caches lock state
          * or owns background/external surfaces. Invoked from [PocketAgentApplication.onCreate]

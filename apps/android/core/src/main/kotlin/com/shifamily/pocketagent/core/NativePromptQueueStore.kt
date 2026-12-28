@@ -1,8 +1,12 @@
 package com.shifamily.pocketagent.core
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -588,39 +592,46 @@ class NativePromptQueueStore(
                 if (cancelServerPrompt == null || enqueueServerPrompt == null) {
                     throw NativePromptQueueError.MutationUnsupported("Session queue edit is unavailable.")
                 }
-                setMutatingLocked(true, capturedGen)
-                try {
-                    cancelServerPrompt(item.id)
-                    if (isWipedOrStale(capturedGen)) {
-                        if (shouldRestoreServerOnAppLock()) {
-                            runCatching { enqueueServerPrompt(item.text) }
-                        }
-                        return
-                    }
-                    applySessionPromptReleased(promptId = item.id, key = key)
+                currentCoroutineContext().ensureActive()
+                // Run the entire cancel -> re-queue -> restore transaction under NonCancellable
+                // so leaving the chat or locking the app cannot abort mid-flight and strand a
+                // deleted server prompt without restoring or completing it.
+                withContext(NonCancellable) {
+                    setMutatingLocked(true, capturedGen)
                     try {
-                        enqueueServerPrompt(trimmed)
-                    } catch (err: Throwable) {
+                        if (isWipedOrStale(capturedGen)) return@withContext
+                        cancelServerPrompt(item.id)
                         if (isWipedOrStale(capturedGen)) {
                             if (shouldRestoreServerOnAppLock()) {
                                 runCatching { enqueueServerPrompt(item.text) }
                             }
-                            return
+                            return@withContext
                         }
+                        applySessionPromptReleased(promptId = item.id, key = key)
                         try {
-                            enqueueServerPrompt(item.text)
-                        } catch (_: Throwable) {
-                            if (!isWipedOrStale(capturedGen)) {
-                                preserveUnrestoredTextsAsDraft(listOf(trimmed), key)
+                            enqueueServerPrompt(trimmed)
+                        } catch (err: Throwable) {
+                            if (isWipedOrStale(capturedGen)) {
+                                if (shouldRestoreServerOnAppLock()) {
+                                    runCatching { enqueueServerPrompt(item.text) }
+                                }
+                                return@withContext
                             }
+                            try {
+                                enqueueServerPrompt(item.text)
+                            } catch (_: Throwable) {
+                                if (!isWipedOrStale(capturedGen)) {
+                                    preserveUnrestoredTextsAsDraft(listOf(trimmed), key)
+                                }
+                            }
+                            if (!isWipedOrStale(capturedGen)) {
+                                setQueueError(err.message ?: "Failed to update queued prompt.")
+                            }
+                            throw err
                         }
-                        if (!isWipedOrStale(capturedGen)) {
-                            setQueueError(err.message ?: "Failed to update queued prompt.")
-                        }
-                        throw err
+                    } finally {
+                        setMutatingLocked(false, capturedGen)
                     }
-                } finally {
-                    setMutatingLocked(false, capturedGen)
                 }
             }
         }
@@ -737,13 +748,17 @@ class NativePromptQueueStore(
                 if (cancelServerPrompt == null) {
                     throw NativePromptQueueError.MutationUnsupported("Server cancel action is unavailable.")
                 }
-                setMutatingLocked(true, capturedGen)
-                try {
-                    cancelServerPrompt(item.id)
-                    if (isWipedOrStale(capturedGen)) return
-                    applySessionPromptReleased(promptId = item.id, key = key)
-                } finally {
-                    setMutatingLocked(false, capturedGen)
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                    setMutatingLocked(true, capturedGen)
+                    try {
+                        if (isWipedOrStale(capturedGen)) return@withContext
+                        cancelServerPrompt(item.id)
+                        if (isWipedOrStale(capturedGen)) return@withContext
+                        applySessionPromptReleased(promptId = item.id, key = key)
+                    } finally {
+                        setMutatingLocked(false, capturedGen)
+                    }
                 }
             }
         }
@@ -764,26 +779,19 @@ class NativePromptQueueStore(
         cancelServerPrompt: suspend (String) -> Unit,
         enqueueServerPrompt: suspend (String) -> List<NativeQueuedPromptSummary>,
     ) {
-        setMutatingLocked(true, capturedGen)
-        try {
-            val originalSuffix = originalItems.subList(startIndex, originalItems.size)
-            val cancelledEntries = ArrayList<NativeQueuedPromptItem>()
+        currentCoroutineContext().ensureActive()
+        // Shield the entire cancel -> re-queue -> restore transaction from caller cancellation
+        // (e.g., navigating away from NativeChatScreen or App Lock disposing the screen) so
+        // in-flight deletes finish and either complete cleanly or restore on the server.
+        withContext(NonCancellable) {
+            setMutatingLocked(true, capturedGen)
+            try {
+                if (isWipedOrStale(capturedGen)) return@withContext
+                val originalSuffix = originalItems.subList(startIndex, originalItems.size)
+                val cancelledEntries = ArrayList<NativeQueuedPromptItem>()
 
-            // Cancel tail-to-head so rolling back `cancelledEntries.reversed()` restores FIFO order.
-            for (entry in originalSuffix.asReversed()) {
-                if (isWipedOrStale(capturedGen)) {
-                    if (shouldRestoreServerOnAppLock() && cancelledEntries.isNotEmpty()) {
-                        bestEffortServerRestoreWhileLocked(
-                            cancelledEntries.asReversed().map { it.text },
-                            enqueueServerPrompt,
-                        )
-                    }
-                    return
-                }
-                try {
-                    cancelServerPrompt(entry.id)
-                    cancelledEntries.add(entry)
-                } catch (cancelError: Throwable) {
+                // Cancel tail-to-head so rolling back `cancelledEntries.reversed()` restores FIFO order.
+                for (entry in originalSuffix.asReversed()) {
                     if (isWipedOrStale(capturedGen)) {
                         if (shouldRestoreServerOnAppLock() && cancelledEntries.isNotEmpty()) {
                             bestEffortServerRestoreWhileLocked(
@@ -791,43 +799,41 @@ class NativePromptQueueStore(
                                 enqueueServerPrompt,
                             )
                         }
-                        return
+                        return@withContext
                     }
-                    val toRestore = cancelledEntries.asReversed().map { it.text }
-                    val cancelledIds = cancelledEntries.map { it.id }.toSet()
-                    rollbackOrPreserveDraft(
-                        textsToRestore = toRestore,
-                        fallbackRemainingItems = originalItems.filterNot { it.id in cancelledIds },
-                        key = key,
-                        capturedGen = capturedGen,
-                        enqueueServerPrompt = enqueueServerPrompt,
-                    )
-                    if (!isWipedOrStale(capturedGen)) {
-                        setQueueError(cancelError.message ?: "Failed to update queued prompt.")
-                    }
-                    throw cancelError
-                }
-            }
-
-            var latestSnapshot: List<NativeQueuedPromptSummary>? = null
-            var enqueuedCount = 0
-
-            for ((idx, text) in desiredSuffixTexts.withIndex()) {
-                if (isWipedOrStale(capturedGen)) {
-                    if (shouldRestoreServerOnAppLock()) {
-                        val serverRestoreTexts = if (enqueuedCount == 0) {
-                            originalSuffix.map { it.text }
-                        } else {
-                            desiredSuffixTexts.subList(enqueuedCount, desiredSuffixTexts.size)
+                    try {
+                        cancelServerPrompt(entry.id)
+                        cancelledEntries.add(entry)
+                    } catch (cancelError: Throwable) {
+                        if (isWipedOrStale(capturedGen)) {
+                            if (shouldRestoreServerOnAppLock() && cancelledEntries.isNotEmpty()) {
+                                bestEffortServerRestoreWhileLocked(
+                                    cancelledEntries.asReversed().map { it.text },
+                                    enqueueServerPrompt,
+                                )
+                            }
+                            return@withContext
                         }
-                        bestEffortServerRestoreWhileLocked(serverRestoreTexts, enqueueServerPrompt)
+                        val toRestore = cancelledEntries.asReversed().map { it.text }
+                        val cancelledIds = cancelledEntries.map { it.id }.toSet()
+                        rollbackOrPreserveDraft(
+                            textsToRestore = toRestore,
+                            fallbackRemainingItems = originalItems.filterNot { it.id in cancelledIds },
+                            key = key,
+                            capturedGen = capturedGen,
+                            enqueueServerPrompt = enqueueServerPrompt,
+                        )
+                        if (!isWipedOrStale(capturedGen)) {
+                            setQueueError(cancelError.message ?: "Failed to update queued prompt.")
+                        }
+                        throw cancelError
                     }
-                    return
                 }
-                try {
-                    latestSnapshot = enqueueServerPrompt(text)
-                    enqueuedCount = idx + 1
-                } catch (enqueueError: Throwable) {
+
+                var latestSnapshot: List<NativeQueuedPromptSummary>? = null
+                var enqueuedCount = 0
+
+                for ((idx, text) in desiredSuffixTexts.withIndex()) {
                     if (isWipedOrStale(capturedGen)) {
                         if (shouldRestoreServerOnAppLock()) {
                             val serverRestoreTexts = if (enqueuedCount == 0) {
@@ -837,48 +843,64 @@ class NativePromptQueueStore(
                             }
                             bestEffortServerRestoreWhileLocked(serverRestoreTexts, enqueueServerPrompt)
                         }
-                        return
+                        return@withContext
                     }
-                    val textsToRestore = if (enqueuedCount == 0) {
-                        originalSuffix.map { it.text }
-                    } else {
-                        desiredSuffixTexts.subList(enqueuedCount, desiredSuffixTexts.size)
-                    }
-                    val fallbackItems = if (latestSnapshot != null) {
-                        latestSnapshot.mapIndexed { offset, summary ->
-                            NativeQueuedPromptItem(
-                                id = summary.id,
-                                text = summary.text,
-                                position = offset + 1,
-                                hasImage = summary.hasImage,
-                                attachmentNames = summary.attachmentNames,
-                                createdAtMs = summary.createdAtMs,
-                                origin = NativeQueuedPromptOrigin.PlannerServer,
-                            )
+                    try {
+                        latestSnapshot = enqueueServerPrompt(text)
+                        enqueuedCount = idx + 1
+                    } catch (enqueueError: Throwable) {
+                        if (isWipedOrStale(capturedGen)) {
+                            if (shouldRestoreServerOnAppLock()) {
+                                val serverRestoreTexts = if (enqueuedCount == 0) {
+                                    originalSuffix.map { it.text }
+                                } else {
+                                    desiredSuffixTexts.subList(enqueuedCount, desiredSuffixTexts.size)
+                                }
+                                bestEffortServerRestoreWhileLocked(serverRestoreTexts, enqueueServerPrompt)
+                            }
+                            return@withContext
                         }
-                    } else {
-                        originalItems.subList(0, startIndex)
+                        val textsToRestore = if (enqueuedCount == 0) {
+                            originalSuffix.map { it.text }
+                        } else {
+                            desiredSuffixTexts.subList(enqueuedCount, desiredSuffixTexts.size)
+                        }
+                        val fallbackItems = if (latestSnapshot != null) {
+                            latestSnapshot.mapIndexed { offset, summary ->
+                                NativeQueuedPromptItem(
+                                    id = summary.id,
+                                    text = summary.text,
+                                    position = offset + 1,
+                                    hasImage = summary.hasImage,
+                                    attachmentNames = summary.attachmentNames,
+                                    createdAtMs = summary.createdAtMs,
+                                    origin = NativeQueuedPromptOrigin.PlannerServer,
+                                )
+                            }
+                        } else {
+                            originalItems.subList(0, startIndex)
+                        }
+                        rollbackOrPreserveDraft(
+                            textsToRestore = textsToRestore,
+                            fallbackRemainingItems = fallbackItems,
+                            key = key,
+                            capturedGen = capturedGen,
+                            enqueueServerPrompt = enqueueServerPrompt,
+                        )
+                        if (!isWipedOrStale(capturedGen)) {
+                            setQueueError(enqueueError.message ?: "Failed to re-queue prompt.")
+                        }
+                        throw enqueueError
                     }
-                    rollbackOrPreserveDraft(
-                        textsToRestore = textsToRestore,
-                        fallbackRemainingItems = fallbackItems,
-                        key = key,
-                        capturedGen = capturedGen,
-                        enqueueServerPrompt = enqueueServerPrompt,
-                    )
-                    if (!isWipedOrStale(capturedGen)) {
-                        setQueueError(enqueueError.message ?: "Failed to re-queue prompt.")
-                    }
-                    throw enqueueError
                 }
-            }
 
-            if (isWipedOrStale(capturedGen)) return
-            if (latestSnapshot != null) {
-                applyPlannerQueueSnapshot(latestSnapshot, key)
+                if (isWipedOrStale(capturedGen)) return@withContext
+                if (latestSnapshot != null) {
+                    applyPlannerQueueSnapshot(latestSnapshot, key)
+                }
+            } finally {
+                setMutatingLocked(false, capturedGen)
             }
-        } finally {
-            setMutatingLocked(false, capturedGen)
         }
     }
 

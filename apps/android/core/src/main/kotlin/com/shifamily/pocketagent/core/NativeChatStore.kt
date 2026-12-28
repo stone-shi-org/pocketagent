@@ -4,13 +4,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 
@@ -495,10 +499,10 @@ class NativeChatStore(
     private var pendingIdleFlushConnectionId: Long? = null
     /** Prevents concurrent local follow-up flushes while a WS `sendPrompt` is in flight. */
     private var isFlushingLocalFollowUp: Boolean = false
-    /** Tracks an active SessionServer edit socket so App Lock can defer close until server restore finishes. */
+    /** Tracks an active SessionServer edit socket so App Lock or navigation can defer close until completion/restore. */
     private var inFlightSessionServerEditSocket: NativeStructuredSessionSocket? = null
+    private var inFlightSessionServerEditProfileId: String? = null
     private var deferredCloseAfterLockRestoreSocket: NativeStructuredSessionSocket? = null
-    private var lastSubmittedCodingPromptText: String? = null
     private var isNetworkOnline: Boolean = true
     private var isStreamClosedForSessionEnd: Boolean = false
     private var pendingAskAgentPrefill: PendingAskAgentPrefill? = null
@@ -747,7 +751,7 @@ class NativeChatStore(
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
-            deferSessionEditSocketClose = false,
+            deferSessionEditSocketClose = true,
         )
         pendingAskAgentPrefill = preservedPrefill
     }
@@ -761,7 +765,7 @@ class NativeChatStore(
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
-            deferSessionEditSocketClose = false,
+            deferSessionEditSocketClose = true,
         )
     }
 
@@ -821,12 +825,19 @@ class NativeChatStore(
                 return
             }
             val prevProfile = activeProfile
+            val deferEditSocket = when {
+                prevProfile != null -> prevProfile.id == resolvedProfile.id
+                inFlightSessionServerEditProfileId != null -> inFlightSessionServerEditProfileId == resolvedProfile.id
+                else -> false
+            }
             if (!cur.isLocked && prevProfile != null && prevProfile.id == resolvedProfile.id) {
                 persistActiveDraftInMemoryLocked()
-            } else if (prevProfile != null && prevProfile.id != resolvedProfile.id) {
+            } else if ((prevProfile != null && prevProfile.id != resolvedProfile.id) ||
+                (inFlightSessionServerEditProfileId != null && inFlightSessionServerEditProfileId != resolvedProfile.id)
+            ) {
                 promptQueueStore.handleServerSwitched()
             }
-            teardownStreamsLocked(deferSessionEditSocketClose = false)
+            teardownStreamsLocked(deferSessionEditSocketClose = deferEditSocket)
             stateGeneration += 1
             activeConnectionId += 1
             activeProfile = resolvedProfile
@@ -838,7 +849,6 @@ class NativeChatStore(
             attachedStructuredConnectionId = null
             pendingIdleFlushConnectionId = null
             isFlushingLocalFollowUp = false
-            lastSubmittedCodingPromptText = null
             isStreamClosedForSessionEnd = false
             val live = when (target) {
                 is FastPathTargetSelection.PlannerChat -> true
@@ -1430,7 +1440,6 @@ class NativeChatStore(
                     }
                 }
                 try {
-                    synchronized(lock) { lastSubmittedCodingPromptText = text }
                     socket.sendPrompt(text = text, attachmentIds = uploadedIds)
                     synchronized(lock) {
                         val cur = _state.value
@@ -1452,7 +1461,6 @@ class NativeChatStore(
                     synchronized(lock) {
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
-                            lastSubmittedCodingPromptText = null
                             restoreFailedDraftInMemoryLocked(text, attachmentsToSend, sessionKey, capturedGen)
                             clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                             _state.value = _state.value.copy(
@@ -1493,124 +1501,161 @@ class NativeChatStore(
         promptQueueStore.canMove(itemId = itemId, direction = direction, key = key)
     }
 
+    /** Runs [editQueuedPrompt] in this store's own scope so screen disposal or App Lock cannot cancel it. */
+    fun launchEditQueuedPrompt(
+        itemId: String,
+        newText: String,
+        profile: ServerProfile?,
+    ): Job = scope.launch { editQueuedPrompt(itemId, newText, profile) }
+
+    /** Runs [moveQueuedPrompt] in this store's own scope so screen disposal or App Lock cannot cancel it. */
+    fun launchMoveQueuedPrompt(
+        itemId: String,
+        direction: NativePromptQueueMoveDirection,
+        profile: ServerProfile?,
+    ): Job = scope.launch { moveQueuedPrompt(itemId, direction, profile) }
+
+    /** Runs [cancelQueuedPrompt] in this store's own scope so screen disposal or App Lock cannot cancel it. */
+    fun launchCancelQueuedPrompt(
+        itemId: String,
+        profile: ServerProfile?,
+    ): Job = scope.launch { cancelQueuedPrompt(itemId, profile) }
+
+    /** Runs [forceQueuedPrompt] in this store's own scope so screen disposal cannot cancel it. */
+    fun launchForceQueuedPrompt(itemId: String): Job =
+        scope.launch { forceQueuedPrompt(itemId) }
+
     suspend fun editQueuedPrompt(
         itemId: String,
         newText: String,
         profile: ServerProfile?,
     ) {
+        currentCoroutineContext().ensureActive()
         val (target, key, capturedGen, editSocket) = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked ||
                 !AppLockPolicy.allowsPromptQueueMutation(isLocked = cur.isLocked) ||
+                cur.isMutatingQueue ||
+                promptQueueStore.isMutatingQueue ||
                 profile == null ||
                 cur.target == null
             ) {
                 return
             }
             val sessionKey = activeSessionKeyLocked() ?: return
+            val isSessionServerEdit = cur.target is FastPathTargetSelection.CodingSession &&
+                promptQueueStore.queuedPrompts(sessionKey).firstOrNull { it.id == itemId }
+                    ?.origin is NativeQueuedPromptOrigin.SessionServer
+            val capturedSocket = if (isSessionServerEdit) structuredSocket else null
+            if (capturedSocket != null) {
+                inFlightSessionServerEditSocket = capturedSocket
+                inFlightSessionServerEditProfileId = profile.id
+            }
             _state.value = cur.copy(errorMessage = null, isMutatingQueue = true)
-            QueueEditContext(cur.target, sessionKey, stateGeneration, structuredSocket)
+            QueueEditContext(cur.target, sessionKey, stateGeneration, capturedSocket)
         }
 
-        try {
-            when (target) {
-                is FastPathTargetSelection.PlannerChat -> {
-                    promptQueueStore.editQueuedPrompt(
-                        itemId = itemId,
-                        newText = newText,
-                        key = key,
-                        cancelServerPrompt = { promptId ->
-                            service.cancelPlannerQueuedPrompt(
-                                profile = profile!!,
-                                chatId = target.chatId,
-                                hostId = target.hostId,
-                                promptId = promptId,
-                            )
-                        },
-                        enqueueServerPrompt = { text ->
-                            service.queuePlannerMessageWithSnapshot(
-                                profile = profile!!,
-                                chatId = target.chatId,
-                                hostId = target.hostId,
-                                content = text,
-                                attachmentIds = emptyList(),
-                            )
-                        },
-                    )
-                }
-
-                is FastPathTargetSelection.CodingSession -> {
-                    synchronized(lock) {
-                        inFlightSessionServerEditSocket = editSocket
-                    }
-                    try {
+        withContext(NonCancellable) {
+            try {
+                when (target) {
+                    is FastPathTargetSelection.PlannerChat -> {
                         promptQueueStore.editQueuedPrompt(
                             itemId = itemId,
                             newText = newText,
                             key = key,
                             cancelServerPrompt = { promptId ->
-                                service.cancelSessionQueuedPrompt(
+                                service.cancelPlannerQueuedPrompt(
                                     profile = profile!!,
-                                    sessionId = target.sessionId,
+                                    chatId = target.chatId,
                                     hostId = target.hostId,
                                     promptId = promptId,
                                 )
                             },
                             enqueueServerPrompt = { text ->
-                                val activeSocket = synchronized(lock) {
-                                    structuredSocket ?: inFlightSessionServerEditSocket
-                                } ?: throw NativeChatError.NetworkError("Session stream is not connected.")
-                                synchronized(lock) {
-                                    if (!_state.value.isLocked) {
-                                        lastSubmittedCodingPromptText = text
-                                    }
-                                }
-                                activeSocket.sendPrompt(text = text, attachmentIds = emptyList())
-                                emptyList()
+                                service.queuePlannerMessageWithSnapshot(
+                                    profile = profile!!,
+                                    chatId = target.chatId,
+                                    hostId = target.hostId,
+                                    content = text,
+                                    attachmentIds = emptyList(),
+                                )
                             },
                         )
-                    } finally {
-                        val deferredToClose = synchronized(lock) {
-                            if (inFlightSessionServerEditSocket === editSocket) {
-                                inFlightSessionServerEditSocket = null
-                            }
-                            val pendingClose = deferredCloseAfterLockRestoreSocket
-                            if (pendingClose === editSocket) {
-                                deferredCloseAfterLockRestoreSocket = null
-                                pendingClose
-                            } else {
-                                null
-                            }
-                        }
-                        deferredToClose?.close()
                     }
-                }
 
-                is FastPathTargetSelection.Conversation,
-                is FastPathTargetSelection.NotesVault,
-                is FastPathTargetSelection.TerminalSession,
-                -> Unit
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (err: NativeChatError) {
-            if (err == NativeChatError.Unauthorized) {
-                val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != capturedGen) false
-                    else {
-                        clearLocked(_state.value.isLocked, requiresWebLogin = true)
-                        true
+                    is FastPathTargetSelection.CodingSession -> {
+                        try {
+                            promptQueueStore.editQueuedPrompt(
+                                itemId = itemId,
+                                newText = newText,
+                                key = key,
+                                cancelServerPrompt = { promptId ->
+                                    if (editSocket == null) {
+                                        throw NativeChatError.NetworkError("Session stream is not connected.")
+                                    }
+                                    service.cancelSessionQueuedPrompt(
+                                        profile = profile!!,
+                                        sessionId = target.sessionId,
+                                        hostId = target.hostId,
+                                        promptId = promptId,
+                                    )
+                                },
+                                enqueueServerPrompt = { text ->
+                                    val activeSocket = synchronized(lock) {
+                                        when {
+                                            editSocket != null && inFlightSessionServerEditSocket === editSocket -> editSocket
+                                            stateGeneration == capturedGen -> structuredSocket
+                                            else -> null
+                                        }
+                                    } ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+                                    activeSocket.sendPrompt(text = text, attachmentIds = emptyList())
+                                    emptyList()
+                                },
+                            )
+                        } finally {
+                            val deferredToClose = synchronized(lock) {
+                                if (editSocket != null && inFlightSessionServerEditSocket === editSocket) {
+                                    inFlightSessionServerEditSocket = null
+                                    inFlightSessionServerEditProfileId = null
+                                }
+                                val pendingClose = deferredCloseAfterLockRestoreSocket
+                                if (editSocket != null && pendingClose === editSocket) {
+                                    deferredCloseAfterLockRestoreSocket = null
+                                    pendingClose
+                                } else {
+                                    null
+                                }
+                            }
+                            deferredToClose?.close()
+                        }
                     }
+
+                    is FastPathTargetSelection.Conversation,
+                    is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.TerminalSession,
+                    -> Unit
                 }
-                if (notify) onUnauthorized?.invoke()
-            } else {
-                recoverDraftAfterQueueError(key, capturedGen, err.userMessage)
-            }
-        } catch (err: Exception) {
-            recoverDraftAfterQueueError(key, capturedGen, err.message ?: "Failed to edit queued prompt.")
-        } finally {
-            synchronized(lock) {
-                syncPublishedQueueFromStoreLocked()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: NativeChatError) {
+                if (err == NativeChatError.Unauthorized) {
+                    val notify = synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != capturedGen) false
+                        else {
+                            clearLocked(_state.value.isLocked, requiresWebLogin = true)
+                            true
+                        }
+                    }
+                    if (notify) onUnauthorized?.invoke()
+                } else {
+                    recoverDraftAfterQueueError(key, capturedGen, err.userMessage)
+                }
+            } catch (err: Exception) {
+                recoverDraftAfterQueueError(key, capturedGen, err.message ?: "Failed to edit queued prompt.")
+            } finally {
+                synchronized(lock) {
+                    syncPublishedQueueFromStoreLocked()
+                }
             }
         }
     }
@@ -1620,10 +1665,13 @@ class NativeChatStore(
         direction: NativePromptQueueMoveDirection,
         profile: ServerProfile?,
     ) {
+        currentCoroutineContext().ensureActive()
         val (target, key, capturedGen) = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked ||
                 !AppLockPolicy.allowsPromptQueueMutation(isLocked = cur.isLocked) ||
+                cur.isMutatingQueue ||
+                promptQueueStore.isMutatingQueue ||
                 profile == null ||
                 cur.target == null
             ) {
@@ -1634,66 +1682,68 @@ class NativeChatStore(
             Triple(cur.target, sessionKey, stateGeneration)
         }
 
-        try {
-            when (target) {
-                is FastPathTargetSelection.PlannerChat -> {
-                    promptQueueStore.moveQueuedPrompt(
-                        itemId = itemId,
-                        direction = direction,
-                        key = key,
-                        cancelServerPrompt = { promptId ->
-                            service.cancelPlannerQueuedPrompt(
-                                profile = profile!!,
-                                chatId = target.chatId,
-                                hostId = target.hostId,
-                                promptId = promptId,
-                            )
-                        },
-                        enqueueServerPrompt = { text ->
-                            service.queuePlannerMessageWithSnapshot(
-                                profile = profile!!,
-                                chatId = target.chatId,
-                                hostId = target.hostId,
-                                content = text,
-                                attachmentIds = emptyList(),
-                            )
-                        },
-                    )
-                }
-
-                is FastPathTargetSelection.CodingSession -> {
-                    promptQueueStore.moveQueuedPrompt(
-                        itemId = itemId,
-                        direction = direction,
-                        key = key,
-                    )
-                }
-
-                is FastPathTargetSelection.Conversation,
-                is FastPathTargetSelection.NotesVault,
-                is FastPathTargetSelection.TerminalSession,
-                -> Unit
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (err: NativeChatError) {
-            if (err == NativeChatError.Unauthorized) {
-                val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != capturedGen) false
-                    else {
-                        clearLocked(_state.value.isLocked, requiresWebLogin = true)
-                        true
+        withContext(NonCancellable) {
+            try {
+                when (target) {
+                    is FastPathTargetSelection.PlannerChat -> {
+                        promptQueueStore.moveQueuedPrompt(
+                            itemId = itemId,
+                            direction = direction,
+                            key = key,
+                            cancelServerPrompt = { promptId ->
+                                service.cancelPlannerQueuedPrompt(
+                                    profile = profile!!,
+                                    chatId = target.chatId,
+                                    hostId = target.hostId,
+                                    promptId = promptId,
+                                )
+                            },
+                            enqueueServerPrompt = { text ->
+                                service.queuePlannerMessageWithSnapshot(
+                                    profile = profile!!,
+                                    chatId = target.chatId,
+                                    hostId = target.hostId,
+                                    content = text,
+                                    attachmentIds = emptyList(),
+                                )
+                            },
+                        )
                     }
+
+                    is FastPathTargetSelection.CodingSession -> {
+                        promptQueueStore.moveQueuedPrompt(
+                            itemId = itemId,
+                            direction = direction,
+                            key = key,
+                        )
+                    }
+
+                    is FastPathTargetSelection.Conversation,
+                    is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.TerminalSession,
+                    -> Unit
                 }
-                if (notify) onUnauthorized?.invoke()
-            } else {
-                recoverDraftAfterQueueError(key, capturedGen, err.userMessage)
-            }
-        } catch (err: Exception) {
-            recoverDraftAfterQueueError(key, capturedGen, err.message ?: "Failed to reorder queued prompt.")
-        } finally {
-            synchronized(lock) {
-                syncPublishedQueueFromStoreLocked()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: NativeChatError) {
+                if (err == NativeChatError.Unauthorized) {
+                    val notify = synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != capturedGen) false
+                        else {
+                            clearLocked(_state.value.isLocked, requiresWebLogin = true)
+                            true
+                        }
+                    }
+                    if (notify) onUnauthorized?.invoke()
+                } else {
+                    recoverDraftAfterQueueError(key, capturedGen, err.userMessage)
+                }
+            } catch (err: Exception) {
+                recoverDraftAfterQueueError(key, capturedGen, err.message ?: "Failed to reorder queued prompt.")
+            } finally {
+                synchronized(lock) {
+                    syncPublishedQueueFromStoreLocked()
+                }
             }
         }
     }
@@ -1702,10 +1752,13 @@ class NativeChatStore(
         itemId: String,
         profile: ServerProfile?,
     ) {
+        currentCoroutineContext().ensureActive()
         val (target, key, capturedGen) = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked ||
                 !AppLockPolicy.allowsPromptQueueMutation(isLocked = cur.isLocked) ||
+                cur.isMutatingQueue ||
+                promptQueueStore.isMutatingQueue ||
                 profile == null ||
                 cur.target == null
             ) {
@@ -1716,78 +1769,81 @@ class NativeChatStore(
             Triple(cur.target, sessionKey, stateGeneration)
         }
 
-        try {
-            when (target) {
-                is FastPathTargetSelection.PlannerChat -> {
-                    promptQueueStore.cancelQueuedPrompt(
-                        itemId = itemId,
-                        key = key,
-                        cancelServerPrompt = { promptId ->
-                            service.cancelPlannerQueuedPrompt(
-                                profile = profile!!,
-                                chatId = target.chatId,
-                                hostId = target.hostId,
-                                promptId = promptId,
-                            )
-                        },
-                    )
-                }
+        withContext(NonCancellable) {
+            try {
+                when (target) {
+                    is FastPathTargetSelection.PlannerChat -> {
+                        promptQueueStore.cancelQueuedPrompt(
+                            itemId = itemId,
+                            key = key,
+                            cancelServerPrompt = { promptId ->
+                                service.cancelPlannerQueuedPrompt(
+                                    profile = profile!!,
+                                    chatId = target.chatId,
+                                    hostId = target.hostId,
+                                    promptId = promptId,
+                                )
+                            },
+                        )
+                    }
 
-                is FastPathTargetSelection.CodingSession -> {
-                    promptQueueStore.cancelQueuedPrompt(
-                        itemId = itemId,
-                        key = key,
-                        cancelServerPrompt = { promptId ->
-                            service.cancelSessionQueuedPrompt(
-                                profile = profile!!,
-                                sessionId = target.sessionId,
-                                hostId = target.hostId,
-                                promptId = promptId,
-                            )
-                        },
-                    )
-                }
+                    is FastPathTargetSelection.CodingSession -> {
+                        promptQueueStore.cancelQueuedPrompt(
+                            itemId = itemId,
+                            key = key,
+                            cancelServerPrompt = { promptId ->
+                                service.cancelSessionQueuedPrompt(
+                                    profile = profile!!,
+                                    sessionId = target.sessionId,
+                                    hostId = target.hostId,
+                                    promptId = promptId,
+                                )
+                            },
+                        )
+                    }
 
-                is FastPathTargetSelection.Conversation,
-                is FastPathTargetSelection.NotesVault,
-                is FastPathTargetSelection.TerminalSession,
-                -> Unit
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (err: NativeChatError) {
-            if (err == NativeChatError.Unauthorized) {
-                val notify = synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != capturedGen) false
-                    else {
-                        clearLocked(_state.value.isLocked, requiresWebLogin = true)
-                        true
+                    is FastPathTargetSelection.Conversation,
+                    is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.TerminalSession,
+                    -> Unit
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: NativeChatError) {
+                if (err == NativeChatError.Unauthorized) {
+                    val notify = synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != capturedGen) false
+                        else {
+                            clearLocked(_state.value.isLocked, requiresWebLogin = true)
+                            true
+                        }
+                    }
+                    if (notify) onUnauthorized?.invoke()
+                } else {
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == capturedGen) {
+                            _state.value = cur.copy(errorMessage = err.userMessage)
+                        }
                     }
                 }
-                if (notify) onUnauthorized?.invoke()
-            } else {
+            } catch (err: Exception) {
                 synchronized(lock) {
                     val cur = _state.value
                     if (!cur.isLocked && stateGeneration == capturedGen) {
-                        _state.value = cur.copy(errorMessage = err.userMessage)
+                        _state.value = cur.copy(errorMessage = err.message ?: "Failed to cancel queued prompt.")
                     }
                 }
-            }
-        } catch (err: Exception) {
-            synchronized(lock) {
-                val cur = _state.value
-                if (!cur.isLocked && stateGeneration == capturedGen) {
-                    _state.value = cur.copy(errorMessage = err.message ?: "Failed to cancel queued prompt.")
+            } finally {
+                synchronized(lock) {
+                    syncPublishedQueueFromStoreLocked()
                 }
-            }
-        } finally {
-            synchronized(lock) {
-                syncPublishedQueueFromStoreLocked()
             }
         }
     }
 
     suspend fun forceQueuedPrompt(itemId: String) {
+        currentCoroutineContext().ensureActive()
         val socket = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked || !AppLockPolicy.allowsPromptQueueMutation(isLocked = cur.isLocked)) return
@@ -1796,12 +1852,14 @@ class NativeChatStore(
             if (!item.canForceSend) return
             structuredSocket
         } ?: return
-        try {
-            socket.sendQueuedPromptAction(promptId = itemId, action = "force")
-        } catch (err: Exception) {
-            synchronized(lock) {
-                if (!_state.value.isLocked) {
-                    _state.value = _state.value.copy(errorMessage = err.message ?: "Failed to send prompt.")
+        withContext(NonCancellable) {
+            try {
+                socket.sendQueuedPromptAction(promptId = itemId, action = "force")
+            } catch (err: Exception) {
+                synchronized(lock) {
+                    if (!_state.value.isLocked) {
+                        _state.value = _state.value.copy(errorMessage = err.message ?: "Failed to send prompt.")
+                    }
                 }
             }
         }
@@ -1840,7 +1898,6 @@ class NativeChatStore(
         val (next, originalIndex) = popped
         val capturedGen = stateGeneration
         isFlushingLocalFollowUp = true
-        lastSubmittedCodingPromptText = next.text
         _state.value = _state.value.copy(isStreaming = true)
         syncPublishedQueueFromStoreLocked()
 
@@ -2532,13 +2589,17 @@ class NativeChatStore(
                 is NativeStructuredWSFrame.PromptQueued -> {
                     val key = activeSessionKeyLocked()
                     if (key != null) {
-                        val resolvedText = frame.text ?: lastSubmittedCodingPromptText
-                        lastSubmittedCodingPromptText = null
+                        // Never guess text from a prior `sendPrompt`: the server's `prompt_queued`
+                        // frame carries no client correlation ID and omits `text` except on failure,
+                        // so attaching a cached submission could mislabel an already-running prompt,
+                        // another tab's prompt, a reconnect replay, or a position update and cause
+                        // editing to send the wrong text. Passing `frame.text` preserves previously
+                        // known text for the same `promptId` and otherwise disables in-place edit.
                         promptQueueStore.applySessionPromptQueued(
                             promptId = frame.promptId,
                             position = frame.position,
                             treeRoot = frame.treeRoot,
-                            text = resolvedText,
+                            text = frame.text,
                             waitingForResume = frame.waitingForResume,
                             failedReason = frame.failedReason,
                             key = key,
@@ -2988,17 +3049,28 @@ class NativeChatStore(
         activeTurnJob?.cancel()
         activeTurnJob = null
         val currentSocket = structuredSocket
+        structuredSocket = null
         if (deferSessionEditSocketClose &&
             currentSocket != null &&
             currentSocket === inFlightSessionServerEditSocket
         ) {
+            if (deferredCloseAfterLockRestoreSocket !== currentSocket) {
+                deferredCloseAfterLockRestoreSocket?.close()
+            }
             deferredCloseAfterLockRestoreSocket = currentSocket
-            structuredSocket = null
         } else {
-            deferredCloseAfterLockRestoreSocket?.close()
-            deferredCloseAfterLockRestoreSocket = null
-            structuredSocket?.close()
-            structuredSocket = null
+            currentSocket?.close()
+            val keepDeferred = deferSessionEditSocketClose &&
+                deferredCloseAfterLockRestoreSocket != null &&
+                deferredCloseAfterLockRestoreSocket === inFlightSessionServerEditSocket
+            if (!keepDeferred) {
+                deferredCloseAfterLockRestoreSocket?.close()
+                deferredCloseAfterLockRestoreSocket = null
+            }
+        }
+        if (!deferSessionEditSocketClose) {
+            inFlightSessionServerEditSocket = null
+            inFlightSessionServerEditProfileId = null
         }
     }
 
@@ -3024,7 +3096,6 @@ class NativeChatStore(
         attachedStructuredConnectionId = null
         pendingIdleFlushConnectionId = null
         isFlushingLocalFollowUp = false
-        lastSubmittedCodingPromptText = null
         isStreamClosedForSessionEnd = false
         pendingAskAgentPrefill = null
         pendingLaunchInitialPrompt = null

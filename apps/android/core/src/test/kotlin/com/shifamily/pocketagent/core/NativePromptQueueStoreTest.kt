@@ -1,9 +1,13 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -517,6 +521,597 @@ class NativePromptQueueStoreTest {
         assertEquals("Deferred socket must close immediately after restore finishes", 1, socketClosedCount)
         assertTrue(chatStore.currentState.queuedPrompts.isEmpty())
         assertEquals("", chatStore.currentState.draftText)
+    }
+
+    @Test
+    fun plannerServerEditSurvivesCallerCancellationWithoutAppLockAndCompletes() = runTest {
+        val store = NativePromptQueueStore()
+        val serverQueue = mutableListOf(
+            NativeQueuedPromptSummary(id = "p1", text = "Prompt One"),
+            NativeQueuedPromptSummary(id = "p2", text = "Prompt Two"),
+        )
+        store.applyPlannerQueueSnapshot(serverQueue, keyA)
+
+        val cancelStarted = CompletableDeferred<Unit>()
+        val cancelGate = CompletableDeferred<Unit>()
+        var seq = 10
+
+        val editJob = launch {
+            store.editQueuedPrompt(
+                itemId = "p1",
+                newText = "Prompt One Edited",
+                key = keyA,
+                cancelServerPrompt = { id ->
+                    if (id == "p1") {
+                        cancelStarted.complete(Unit)
+                        cancelGate.await()
+                    }
+                    serverQueue.removeAll { it.id == id }
+                },
+                enqueueServerPrompt = { text ->
+                    seq += 1
+                    serverQueue.add(NativeQueuedPromptSummary(id = "p$seq", text = text))
+                    serverQueue.toList()
+                },
+            )
+        }
+
+        cancelStarted.await()
+        // Simulate navigating away from NativeChatScreen (caller scope cancelled, NO App Lock).
+        editJob.cancel()
+        cancelGate.complete(Unit)
+        editJob.join()
+
+        assertEquals(listOf("Prompt One Edited", "Prompt Two"), serverQueue.map { it.text })
+        assertEquals(listOf("Prompt One Edited", "Prompt Two"), store.queuedPrompts(keyA).map { it.text })
+        assertFalse(store.isMutatingQueue)
+    }
+
+    @Test
+    fun plannerServerEditCallerCancellationWithAppLockRestoresAllIncludingInFlightAndWipesLocal() = runTest {
+        val store = NativePromptQueueStore()
+        val serverQueue = mutableListOf(
+            NativeQueuedPromptSummary(id = "p1", text = "Prompt One"),
+            NativeQueuedPromptSummary(id = "p2", text = "Prompt Two"),
+        )
+        store.applyPlannerQueueSnapshot(serverQueue, keyA)
+
+        val cancelStarted = CompletableDeferred<Unit>()
+        val cancelGate = CompletableDeferred<Unit>()
+        var seq = 10
+
+        val editJob = launch {
+            store.editQueuedPrompt(
+                itemId = "p1",
+                newText = "Prompt One Edited",
+                key = keyA,
+                cancelServerPrompt = { id ->
+                    if (id == "p1") {
+                        cancelStarted.complete(Unit)
+                        cancelGate.await()
+                    }
+                    serverQueue.removeAll { it.id == id }
+                },
+                enqueueServerPrompt = { text ->
+                    // Real cancellation-checking suspension point (must NOT throw CancellationException on restore!)
+                    yield()
+                    seq += 1
+                    serverQueue.add(NativeQueuedPromptSummary(id = "r$seq", text = text))
+                    serverQueue.toList()
+                },
+            )
+        }
+
+        cancelStarted.await()
+        // Both App Lock wipe AND caller coroutine cancellation happen while p1 cancel is in flight.
+        store.setLocked(true)
+        editJob.cancel()
+        cancelGate.complete(Unit)
+        editJob.join()
+
+        // Both p1 (in-flight when cancelled) and p2 (already cancelled) are restored in FIFO order.
+        assertEquals(listOf("Prompt One", "Prompt Two"), serverQueue.map { it.text })
+        assertEquals(0, store.draftCount)
+        assertTrue(store.queuedPrompts(keyA).isEmpty())
+        assertFalse(store.isMutatingQueue)
+    }
+
+    @Test
+    fun plannerServerEditCallerCancellationWithAppLockDuringEnqueueRestoresAllWithoutLosingPrompts() = runTest {
+        // Case A: first re-enqueue fails after App Lock + cancel -> restores original [p1, p2].
+        run {
+            val store = NativePromptQueueStore()
+            val serverQueue = mutableListOf(
+                NativeQueuedPromptSummary(id = "p1", text = "Prompt One"),
+                NativeQueuedPromptSummary(id = "p2", text = "Prompt Two"),
+            )
+            store.applyPlannerQueueSnapshot(serverQueue, keyA)
+
+            val firstEnqueueStarted = CompletableDeferred<Unit>()
+            val firstEnqueueGate = CompletableDeferred<Unit>()
+            var attempt = 0
+
+            val editJob = launch {
+                runCatching {
+                    store.editQueuedPrompt(
+                        itemId = "p1",
+                        newText = "Prompt One Edited",
+                        key = keyA,
+                        cancelServerPrompt = { id -> serverQueue.removeAll { it.id == id } },
+                        enqueueServerPrompt = { text ->
+                            attempt += 1
+                            if (attempt == 1) {
+                                firstEnqueueStarted.complete(Unit)
+                                firstEnqueueGate.await()
+                                throw IllegalStateException("transient 502")
+                            }
+                            serverQueue.add(NativeQueuedPromptSummary(id = "r$attempt", text = text))
+                            serverQueue.toList()
+                        },
+                    )
+                }
+            }
+
+            firstEnqueueStarted.await()
+            store.setLocked(true)
+            editJob.cancel()
+            firstEnqueueGate.complete(Unit)
+            editJob.join()
+
+            assertEquals(listOf("Prompt One", "Prompt Two"), serverQueue.map { it.text })
+            assertEquals(0, store.draftCount)
+            assertTrue(store.queuedPrompts(keyA).isEmpty())
+        }
+
+        // Case B: first re-enqueue succeeds after App Lock + cancel -> restores remaining [p2].
+        run {
+            val store = NativePromptQueueStore()
+            val serverQueue = mutableListOf(
+                NativeQueuedPromptSummary(id = "p1", text = "Prompt One"),
+                NativeQueuedPromptSummary(id = "p2", text = "Prompt Two"),
+            )
+            store.applyPlannerQueueSnapshot(serverQueue, keyA)
+
+            val firstEnqueueStarted = CompletableDeferred<Unit>()
+            val firstEnqueueGate = CompletableDeferred<Unit>()
+            var attempt = 0
+
+            val editJob = launch {
+                store.editQueuedPrompt(
+                    itemId = "p1",
+                    newText = "Prompt One Edited",
+                    key = keyA,
+                    cancelServerPrompt = { id -> serverQueue.removeAll { it.id == id } },
+                    enqueueServerPrompt = { text ->
+                        attempt += 1
+                        if (attempt == 1) {
+                            firstEnqueueStarted.complete(Unit)
+                            firstEnqueueGate.await()
+                        }
+                        serverQueue.add(NativeQueuedPromptSummary(id = "r$attempt", text = text))
+                        serverQueue.toList()
+                    },
+                )
+            }
+
+            firstEnqueueStarted.await()
+            store.setLocked(true)
+            editJob.cancel()
+            firstEnqueueGate.complete(Unit)
+            editJob.join()
+
+            assertEquals(listOf("Prompt One Edited", "Prompt Two"), serverQueue.map { it.text })
+            assertEquals(0, store.draftCount)
+            assertTrue(store.queuedPrompts(keyA).isEmpty())
+        }
+    }
+
+    @Test
+    fun plannerServerReorderSurvivesCallerCancellationWithAndWithoutAppLock() = runTest {
+        // Without App Lock -> completes reorder.
+        run {
+            val store = NativePromptQueueStore()
+            val serverQueue = mutableListOf(
+                NativeQueuedPromptSummary(id = "p1", text = "First"),
+                NativeQueuedPromptSummary(id = "p2", text = "Second"),
+            )
+            store.applyPlannerQueueSnapshot(serverQueue, keyA)
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            var seq = 0
+
+            val moveJob = launch {
+                store.moveQueuedPrompt(
+                    itemId = "p2",
+                    direction = NativePromptQueueMoveDirection.UP,
+                    key = keyA,
+                    cancelServerPrompt = { id ->
+                        if (id == "p1") {
+                            started.complete(Unit)
+                            gate.await()
+                        }
+                        serverQueue.removeAll { it.id == id }
+                    },
+                    enqueueServerPrompt = { text ->
+                        seq += 1
+                        serverQueue.add(NativeQueuedPromptSummary(id = "m$seq", text = text))
+                        serverQueue.toList()
+                    },
+                )
+            }
+
+            started.await()
+            moveJob.cancel()
+            gate.complete(Unit)
+            moveJob.join()
+
+            assertEquals(listOf("Second", "First"), serverQueue.map { it.text })
+            assertFalse(store.isMutatingQueue)
+        }
+
+        // With App Lock -> restores original order and wipes local RAM.
+        run {
+            val store = NativePromptQueueStore()
+            val serverQueue = mutableListOf(
+                NativeQueuedPromptSummary(id = "p1", text = "First"),
+                NativeQueuedPromptSummary(id = "p2", text = "Second"),
+            )
+            store.applyPlannerQueueSnapshot(serverQueue, keyA)
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            var seq = 0
+
+            val moveJob = launch {
+                store.moveQueuedPrompt(
+                    itemId = "p2",
+                    direction = NativePromptQueueMoveDirection.UP,
+                    key = keyA,
+                    cancelServerPrompt = { id ->
+                        if (id == "p1") {
+                            started.complete(Unit)
+                            gate.await()
+                        }
+                        serverQueue.removeAll { it.id == id }
+                    },
+                    enqueueServerPrompt = { text ->
+                        seq += 1
+                        serverQueue.add(NativeQueuedPromptSummary(id = "r$seq", text = text))
+                        serverQueue.toList()
+                    },
+                )
+            }
+
+            started.await()
+            store.setLocked(true)
+            moveJob.cancel()
+            gate.complete(Unit)
+            moveJob.join()
+
+            assertEquals(listOf("First", "Second"), serverQueue.map { it.text })
+            assertTrue(store.queuedPrompts(keyA).isEmpty())
+            assertFalse(store.isMutatingQueue)
+        }
+    }
+
+    @Test
+    fun sessionServerEditSurvivesCancellationAndSwitchingToAnotherSessionOnSameProfile() = runTest {
+        val targetA = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-a",
+            hostId = null,
+            title = "Session A",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo-a",
+            isLive = true,
+        )
+        val targetB = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-b",
+            hostId = null,
+            title = "Session B",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo-b",
+            isLive = true,
+        )
+        val frameCallbacks = mutableMapOf<String, (NativeStructuredWSFrame) -> Unit>()
+        val sentBySession = mutableMapOf<String, MutableList<String>>()
+        val closedBySession = mutableMapOf<String, Int>()
+        val cancelStarted = CompletableDeferred<Unit>()
+        val cancelGate = CompletableDeferred<Unit>()
+
+        val fakeService = object : StubChatService() {
+            override suspend fun cancelSessionQueuedPrompt(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                promptId: String,
+            ) {
+                cancelStarted.complete(Unit)
+                cancelGate.await()
+            }
+
+            override suspend fun connectStructuredSession(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                afterSeq: Int?,
+                epoch: String?,
+                onFrame: (NativeStructuredWSFrame) -> Unit,
+                onClosed: (NativeChatError?) -> Unit,
+            ): NativeStructuredSessionSocket {
+                frameCallbacks[sessionId] = onFrame
+                return object : NativeStructuredSessionSocket {
+                    override suspend fun sendPrompt(text: String, attachmentIds: List<String>) {
+                        assertEquals("Socket for $sessionId must stay open during deferred edit", 0, closedBySession[sessionId] ?: 0)
+                        sentBySession.getOrPut(sessionId) { mutableListOf() }.add(text)
+                    }
+
+                    override suspend fun sendInterrupt() = Unit
+                    override fun close() {
+                        closedBySession[sessionId] = (closedBySession[sessionId] ?: 0) + 1
+                    }
+                }
+            }
+        }
+
+        val chatStore = NativeChatStore(service = fakeService, scope = this)
+        chatStore.open(target = targetA, profile = profile)
+        advanceUntilIdle()
+        frameCallbacks["sess-a"]!!.invoke(
+            NativeStructuredWSFrame.Attached("running", true, "ep-1", emptyList(), emptyList()),
+        )
+        frameCallbacks["sess-a"]!!.invoke(
+            NativeStructuredWSFrame.PromptQueued("srv-a1", 1, "/repo-a", text = "Original A"),
+        )
+        advanceUntilIdle()
+
+        // Launch via a disposable child scope simulating NativeChatScreen's rememberCoroutineScope.
+        val screenScope = CoroutineScope(coroutineContext + SupervisorJob())
+        val editJob = screenScope.launch {
+            chatStore.editQueuedPrompt("srv-a1", "Edited A", profile)
+        }
+        cancelStarted.await()
+
+        // Navigate away from Session A, dispose screen scope, AND open Session B on same profile.
+        screenScope.cancel()
+        chatStore.disconnectStreamsForDisappear(targetA.id)
+        chatStore.open(target = targetB, profile = profile)
+        advanceUntilIdle()
+
+        assertEquals("Session A socket must remain open until edit completes", 0, closedBySession["sess-a"] ?: 0)
+        cancelGate.complete(Unit)
+        editJob.join()
+        advanceUntilIdle()
+
+        assertEquals(listOf("Edited A"), sentBySession["sess-a"])
+        assertTrue("Edited A must never be sent to Session B's socket", sentBySession["sess-b"].isNullOrEmpty())
+        assertEquals("Session A deferred socket must close once after edit completes", 1, closedBySession["sess-a"])
+        assertEquals("Session B socket must remain open", 0, closedBySession["sess-b"] ?: 0)
+    }
+
+    @Test
+    fun sessionServerEditSurvivesCallerCancellationWithDuplicateAppLockAndRestoresBeforeClose() = runTest {
+        val target = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-lock",
+            hostId = null,
+            title = "Code Session",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo",
+            isLive = true,
+        )
+        var capturedFrame: ((NativeStructuredWSFrame) -> Unit)? = null
+        val cancelStarted = CompletableDeferred<Unit>()
+        val cancelGate = CompletableDeferred<Unit>()
+        var closedCount = 0
+        val restored = mutableListOf<String>()
+
+        val fakeService = object : StubChatService() {
+            override suspend fun cancelSessionQueuedPrompt(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                promptId: String,
+            ) {
+                cancelStarted.complete(Unit)
+                cancelGate.await()
+            }
+
+            override suspend fun connectStructuredSession(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                afterSeq: Int?,
+                epoch: String?,
+                onFrame: (NativeStructuredWSFrame) -> Unit,
+                onClosed: (NativeChatError?) -> Unit,
+            ): NativeStructuredSessionSocket {
+                capturedFrame = onFrame
+                return object : NativeStructuredSessionSocket {
+                    override suspend fun sendPrompt(text: String, attachmentIds: List<String>) {
+                        assertEquals("Socket must still be open during restore", 0, closedCount)
+                        restored.add(text)
+                    }
+
+                    override suspend fun sendInterrupt() = Unit
+                    override fun close() {
+                        closedCount += 1
+                    }
+                }
+            }
+        }
+
+        val chatStore = NativeChatStore(service = fakeService, scope = this)
+        chatStore.open(target = target, profile = profile)
+        advanceUntilIdle()
+        capturedFrame!!.invoke(NativeStructuredWSFrame.Attached("running", true, "ep-1", emptyList(), emptyList()))
+        capturedFrame.invoke(NativeStructuredWSFrame.PromptQueued("srv-1", 1, "/repo", text = "Keep me"))
+        advanceUntilIdle()
+
+        val editJob = launch {
+            chatStore.editQueuedPrompt("srv-1", "New text", profile)
+        }
+        cancelStarted.await()
+
+        // Duplicate setLocked(true) (Collector A + Collector B) AND caller cancellation.
+        chatStore.setLocked(true)
+        chatStore.setLocked(true)
+        editJob.cancel()
+        assertEquals("Duplicate setLocked(true) must not close deferred edit socket prematurely", 0, closedCount)
+
+        cancelGate.complete(Unit)
+        editJob.join()
+
+        assertEquals(listOf("Keep me"), restored)
+        assertEquals(1, closedCount)
+        assertTrue(chatStore.currentState.queuedPrompts.isEmpty())
+    }
+
+    @Test
+    fun sessionServerEditLogoutAfterNavigationAwayClosesDeferredSocketAndNeverRestores() = runTest {
+        val target = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-logout",
+            hostId = null,
+            title = "Code Session",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo",
+            isLive = true,
+        )
+        var capturedFrame: ((NativeStructuredWSFrame) -> Unit)? = null
+        val cancelStarted = CompletableDeferred<Unit>()
+        val cancelGate = CompletableDeferred<Unit>()
+        var closedCount = 0
+        val sent = mutableListOf<String>()
+
+        val fakeService = object : StubChatService() {
+            override suspend fun cancelSessionQueuedPrompt(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                promptId: String,
+            ) {
+                cancelStarted.complete(Unit)
+                cancelGate.await()
+            }
+
+            override suspend fun connectStructuredSession(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                afterSeq: Int?,
+                epoch: String?,
+                onFrame: (NativeStructuredWSFrame) -> Unit,
+                onClosed: (NativeChatError?) -> Unit,
+            ): NativeStructuredSessionSocket {
+                capturedFrame = onFrame
+                return object : NativeStructuredSessionSocket {
+                    override suspend fun sendPrompt(text: String, attachmentIds: List<String>) {
+                        sent.add(text)
+                    }
+
+                    override suspend fun sendInterrupt() = Unit
+                    override fun close() {
+                        closedCount += 1
+                    }
+                }
+            }
+        }
+
+        val chatStore = NativeChatStore(service = fakeService, scope = this)
+        chatStore.open(target = target, profile = profile)
+        advanceUntilIdle()
+        capturedFrame!!.invoke(NativeStructuredWSFrame.Attached("running", true, "ep-1", emptyList(), emptyList()))
+        capturedFrame.invoke(NativeStructuredWSFrame.PromptQueued("srv-1", 1, "/repo", text = "Secret prompt"))
+        advanceUntilIdle()
+
+        val job = chatStore.launchEditQueuedPrompt("srv-1", "Edited secret", profile)
+        cancelStarted.await()
+
+        chatStore.disconnectStreamsForDisappear(target.id)
+        assertEquals(0, closedCount)
+
+        // Logout must immediately close deferred socket and suppress any re-enqueue.
+        chatStore.setAuthenticated(false)
+        assertEquals(1, closedCount)
+
+        cancelGate.complete(Unit)
+        job.join()
+
+        assertTrue("Must never re-enqueue onto logged-out server", sent.isEmpty())
+        assertEquals(1, closedCount)
+    }
+
+    @Test
+    fun promptQueuedWithoutTextNeverMisattributesPriorSubmissionAndPreservesKnownText() = runTest {
+        val target = FastPathTargetSelection.CodingSession(
+            sessionId = "sess-text",
+            hostId = null,
+            title = "Code Session",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo",
+            isLive = true,
+        )
+        var capturedFrame: ((NativeStructuredWSFrame) -> Unit)? = null
+        val sent = mutableListOf<String>()
+
+        val fakeService = object : StubChatService() {
+            override suspend fun connectStructuredSession(
+                profile: ServerProfile,
+                sessionId: String,
+                hostId: String?,
+                afterSeq: Int?,
+                epoch: String?,
+                onFrame: (NativeStructuredWSFrame) -> Unit,
+                onClosed: (NativeChatError?) -> Unit,
+            ): NativeStructuredSessionSocket {
+                capturedFrame = onFrame
+                return object : NativeStructuredSessionSocket {
+                    override suspend fun sendPrompt(text: String, attachmentIds: List<String>) {
+                        sent.add(text)
+                    }
+
+                    override suspend fun sendInterrupt() = Unit
+                    override fun close() = Unit
+                }
+            }
+        }
+
+        val chatStore = NativeChatStore(service = fakeService, scope = this)
+        chatStore.open(target = target, profile = profile)
+        advanceUntilIdle()
+        capturedFrame!!.invoke(NativeStructuredWSFrame.Attached("running", false, "ep-1", emptyList(), emptyList()))
+        advanceUntilIdle()
+
+        // 1. Submit "Prompt A" while idle -> starts running immediately (no prompt_queued).
+        chatStore.updateDraftText("Prompt A")
+        chatStore.sendDraft(profile)
+        advanceUntilIdle()
+        assertEquals(listOf("Prompt A"), sent)
+
+        // 2. An unrelated prompt_queued frame arrives without text (e.g. another tab or replay).
+        //    It must NOT inherit "Prompt A" and must NOT be editable.
+        capturedFrame.invoke(
+            NativeStructuredWSFrame.PromptQueued("srv-other", position = 1, treeRoot = "/repo", text = null),
+        )
+        advanceUntilIdle()
+        val other = chatStore.currentState.queuedPrompts.single { it.id == "srv-other" }
+        assertEquals("", other.text)
+        assertFalse("Unknown-text queued prompt must disable in-place edit", other.canEdit)
+
+        // 3. A prompt_queued frame with explicit text is stored and editable; a subsequent
+        //    text-less position update preserves that known text even after another submission.
+        capturedFrame.invoke(
+            NativeStructuredWSFrame.PromptQueued("srv-known", position = 2, treeRoot = "/repo", text = "Real prompt"),
+        )
+        capturedFrame.invoke(NativeStructuredWSFrame.AgentEvent(seq = 1, event = NativeChatEvent.TurnComplete()))
+        advanceUntilIdle()
+        chatStore.updateDraftText("Prompt B")
+        chatStore.sendDraft(profile)
+        advanceUntilIdle()
+        capturedFrame.invoke(
+            NativeStructuredWSFrame.PromptQueued("srv-known", position = 1, treeRoot = "/repo", text = null),
+        )
+        advanceUntilIdle()
+        val known = chatStore.currentState.queuedPrompts.single { it.id == "srv-known" }
+        assertEquals("Real prompt", known.text)
+        assertTrue(known.canEdit)
     }
 
     private open class StubChatService : NativeChatService {
