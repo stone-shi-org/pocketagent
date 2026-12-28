@@ -82,6 +82,8 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return parseDiffViewer(queryItems: queryItems, hostID: hostParam)
         case "note", "notes":
             return parseNote(components: components, queryItems: queryItems, hostID: hostParam)
+        case "browser", "browsers":
+            return parseBrowser(components: components, queryItems: queryItems, hostID: hostParam)
         case "pair":
             guard case .success(let payload) = QRPairingParser.parse(url) else {
                 return nil
@@ -220,6 +222,45 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
         }
 
         let route = FastPathRouteBuilder.notesVaultHash(vaultID: vaultID, hostID: nil)
+        return .openRoute(rawRoute: route, hostID: safeHost)
+    }
+
+    private static func parseBrowser(
+        components: URLComponents,
+        queryItems: [URLQueryItem],
+        hostID: String?
+    ) -> PocketAgentDeepLink? {
+        var safeHost: String?
+        if let hostID {
+            guard NativeChromeValidator.isValidOpaqueID(hostID) else { return nil }
+            safeHost = hostID
+        }
+
+        let rawPathSegments = components.path
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        if rawPathSegments.count > 1 {
+            return nil
+        }
+
+        let rawBrowserID = trimmedQueryValue("id", in: queryItems)
+            ?? trimmedQueryValue("browser", in: queryItems)
+            ?? trimmedQueryValue("browserId", in: queryItems)
+            ?? rawPathSegments.first
+
+        guard let rawBrowserID else {
+            return .openRoute(rawRoute: "#/browsers", hostID: safeHost)
+        }
+        guard NativeBrowserIDValidator.isValid(rawBrowserID) else {
+            return nil
+        }
+
+        var route = FastPathRouteBuilder.browserHash(browserID: rawBrowserID, hostID: nil)
+        if let rawHelpID = trimmedQueryValue("help", in: queryItems)
+            ?? trimmedQueryValue("helpId", in: queryItems) {
+            guard NativeChromeValidator.isValidOpaqueID(rawHelpID) else { return nil }
+            route += "?help=\(AttentionInboxRequestBuilder.encodeQueryValue(rawHelpID))"
+        }
         return .openRoute(rawRoute: route, hostID: safeHost)
     }
 

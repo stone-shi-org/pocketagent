@@ -85,6 +85,7 @@ extension Notification.Name {
     static let pocketAgentMacQuickCaptureCommitted = Notification.Name("com.shifamily.pocketagent.macos.quickCaptureCommitted")
     static let pocketAgentMacOfflineNotesResync = Notification.Name("com.shifamily.pocketagent.macos.offlineNotesResync")
     static let pocketAgentMacOpenImportTriageActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openImportTriage")
+    static let pocketAgentMacOpenBrowserActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openBrowser")
 }
 
 /// Profile/vault-scoped notification payload posted when Quick Capture delivers a note
@@ -112,6 +113,7 @@ enum MacPendingShellPresentation: Equatable, Sendable {
     case offlineReader
     case importTriage(MacImportTriageRequest)
     case docWorkspaces(MacDocWorkspaceOpenRequest?)
+    case sharedBrowser(NativeBrowserOpenRequest?, hostID: String?)
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -1408,6 +1410,15 @@ public final class MacAppState: ObservableObject {
         guard !isLocked,
               AppLockPolicy.allowsDocWorkspacesPresentation(isLocked: isLocked) else { return }
         presentInMainShellWindow(.docWorkspaces(request))
+    }
+
+    public func openSharedBrowserInWindow(
+        _ request: NativeBrowserOpenRequest? = nil,
+        hostID: String? = nil
+    ) {
+        guard !isLocked,
+              AppLockPolicy.allowsNativeBrowserPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.sharedBrowser(request, hostID: hostID ?? request?.hostID))
     }
 
     private func presentInMainShellWindow(_ presentation: MacPendingShellPresentation) {

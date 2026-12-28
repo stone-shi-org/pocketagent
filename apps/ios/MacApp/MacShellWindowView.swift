@@ -1346,6 +1346,7 @@ public struct MacShellWindowView: View {
     @StateObject private var studyDeckStore: NativeStudyDeckStore
     @StateObject private var importTriageStore: NativeImportTriageStore
     @StateObject private var docWorkspacesStore: NativeDocWorkspacesStore
+    @StateObject private var nativeBrowserStore: NativeBrowserStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
@@ -1364,6 +1365,7 @@ public struct MacShellWindowView: View {
     @State private var showOfflineReader = false
     @State private var importTriageRequest: MacImportTriageRequest?
     @State private var docWorkspacesSheetRequest: MacDocWorkspaceOpenRequest?
+    @State private var browserSheetPresentation: MacBrowserSheetPresentation?
     @State private var inspectedMissionCardURL: URL?
     @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
@@ -1449,6 +1451,10 @@ public struct MacShellWindowView: View {
             service: NativeDocWorkspacesClient(cookieProvider: appState.cookieProvider)
         )
         docWorkspaces.setLocked(appState.isLocked)
+        let browser = NativeBrowserStore(
+            service: NativeBrowserClient(cookieProvider: appState.cookieProvider)
+        )
+        browser.setLocked(appState.isLocked)
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
         _nativeChatStore = StateObject(wrappedValue: chat)
@@ -1466,6 +1472,7 @@ public struct MacShellWindowView: View {
         _studyDeckStore = StateObject(wrappedValue: studyDeck)
         _importTriageStore = StateObject(wrappedValue: importTriage)
         _docWorkspacesStore = StateObject(wrappedValue: docWorkspaces)
+        _nativeBrowserStore = StateObject(wrappedValue: browser)
     }
 
     private var activeProfile: ServerProfile? {
@@ -1519,7 +1526,9 @@ public struct MacShellWindowView: View {
     public var body: some View {
         applyLifecycleHandlers(
             to: applyNotificationObservers(
-                to: applyM2BSheets(to: rootShellBody)
+                to: applyM2CSheets(
+                    to: applyM2BSheets(to: rootShellBody)
+                )
             )
         )
     }
@@ -1624,6 +1633,12 @@ public struct MacShellWindowView: View {
                                         },
                                         onOpenFileBrowser: { fileReq in
                                             presentFileBrowser(fileReq)
+                                        },
+                                        onOpenBrowser: { browserReq in
+                                            presentSharedBrowser(browserReq)
+                                        },
+                                        onOpenBrowserPicker: { hostID in
+                                            presentSharedBrowser(nil, hostIDOverride: hostID)
                                         },
                                         onOpenOpsConsole: { tab, hostID in
                                             presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
@@ -1902,6 +1917,26 @@ public struct MacShellWindowView: View {
                     .accessibilityLabel("Notes")
                     .accessibilityIdentifier("macShell.notesButton")
 
+                    Button {
+                        presentSharedBrowser(nil)
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "globe")
+                                .foregroundStyle(
+                                    appState.attentionInboxStore.browserHelps.isEmpty ? Color.secondary : Color.orange
+                                )
+                            if !appState.attentionInboxStore.browserHelps.isEmpty {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -1)
+                            }
+                        }
+                    }
+                    .help("Shared Browser (⌘⌥B)")
+                    .accessibilityLabel("Shared Browser")
+                    .accessibilityIdentifier("macShell.browserButton")
+
                     Menu {
                         Button {
                             presentNewSessionSheet(
@@ -2081,6 +2116,13 @@ public struct MacShellWindowView: View {
                         handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
                     }
                 },
+                onOpenBrowser: { browserReq in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentSharedBrowser(browserReq)
+                    }
+                },
                 onOpenDiffViewer: { diffReq in
                     showAttentionInbox = false
                     attentionInboxInitialSection = nil
@@ -2191,6 +2233,12 @@ public struct MacShellWindowView: View {
                     onOpenWebRoute: { hashRoute, reason in
                         showMissionControlSheet = false
                         handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    },
+                    onOpenBrowser: { browserReq in
+                        showMissionControlSheet = false
+                        scheduleSheetTransition {
+                            presentSharedBrowser(browserReq)
+                        }
                     },
                     onOpenInspector: { card, tab in
                         showMissionControlSheet = false
@@ -2545,6 +2593,49 @@ public struct MacShellWindowView: View {
     }
 
     @ViewBuilder
+    private func applyM2CSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $browserSheetPresentation, onDismiss: {
+                nativeBrowserStore.disconnectAndWipe()
+            }) { presentation in
+                if let profile = activeProfile {
+                    MacNativeBrowserView(
+                        appState: appState,
+                        browserStore: nativeBrowserStore,
+                        profile: profile,
+                        initialPresentation: presentation,
+                        onOpenFullWebView: { hashRoute in
+                            browserSheetPresentation = nil
+                            nativeBrowserStore.disconnectAndWipe()
+                            handoffToWebView(hashRoute: hashRoute, reason: .fullWebView, profile: profile)
+                        },
+                        onOpenInNewWindow: { hashRoute in
+                            browserSheetPresentation = nil
+                            nativeBrowserStore.disconnectAndWipe()
+                            openRouteInNewWindow(hashRoute, profile: profile)
+                        },
+                        onHelpResolved: { helpID, outcome in
+                            nativeChatStore.markBrowserHelpResolvedLocally(helpID: helpID, outcome: outcome)
+                            Task { @MainActor in
+                                await appState.refreshAll()
+                                if isShowingNativeFastPath {
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
+                                if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                                    await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                }
+                            }
+                        },
+                        onDismiss: {
+                            browserSheetPresentation = nil
+                            nativeBrowserStore.disconnectAndWipe()
+                        }
+                    )
+                }
+            }
+    }
+
+    @ViewBuilder
     private func applyNotificationObservers<Content: View>(to content: Content) -> some View {
         content
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
@@ -2569,6 +2660,10 @@ public struct MacShellWindowView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                 nativeChatStore.handleSceneDidEnterBackground()
+                if appState.isLocked {
+                    browserSheetPresentation = nil
+                    nativeBrowserStore.handleSceneBackgrounded(isLocked: true)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
@@ -2637,6 +2732,11 @@ public struct MacShellWindowView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenImportTriageActiveWindow)) { _ in
                 handleOpenImportTriageNotification()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenBrowserActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                presentSharedBrowser(nil)
             }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacQuickCaptureCommitted)) { note in
                 handleQuickCaptureCommittedNotification(note)
@@ -2716,6 +2816,9 @@ public struct MacShellWindowView: View {
             Task { @MainActor in
                 await studyDeckStore.handleNetworkAvailabilityChanged(isOnline: online, profile: profile)
             }
+        }
+        if online, !appState.isLocked, browserSheetPresentation != nil {
+            nativeBrowserStore.handleNetworkPathRecovered()
         }
         if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
             nativeChatStore.handleNetworkPathChanged(isOnline: online, profile: profile)
@@ -2833,6 +2936,8 @@ public struct MacShellWindowView: View {
             studyDeckStore.clearAll()
             importTriageStore.clearAll()
             docWorkspacesStore.clearAll()
+            nativeBrowserStore.disconnectAndWipe()
+            browserSheetPresentation = nil
             bridgeController.nativeTargetURL = nil
             inspectedMissionCardURL = nil
         }
@@ -2893,6 +2998,7 @@ public struct MacShellWindowView: View {
         studyDeckStore.clearAll()
         importTriageStore.clearAll()
         docWorkspacesStore.clearAll()
+        nativeBrowserStore.disconnectAndWipe()
     }
 
     private func setAllWindowStoresLocked(_ locked: Bool) {
@@ -2912,6 +3018,7 @@ public struct MacShellWindowView: View {
         studyDeckStore.setLocked(locked)
         importTriageStore.setLocked(locked)
         docWorkspacesStore.setLocked(locked)
+        nativeBrowserStore.setLocked(locked)
     }
 
     private func setAllWindowStoresAuthenticated(_ authenticated: Bool) {
@@ -2931,6 +3038,7 @@ public struct MacShellWindowView: View {
         studyDeckStore.setAuthenticated(authenticated)
         importTriageStore.setAuthenticated(authenticated)
         docWorkspacesStore.setAuthenticated(authenticated)
+        nativeBrowserStore.setAuthenticated(authenticated)
     }
 
     private func handleAllWindowStoresServerSwitched() {
@@ -2950,6 +3058,7 @@ public struct MacShellWindowView: View {
         studyDeckStore.handleServerSwitched()
         importTriageStore.handleServerSwitched()
         docWorkspacesStore.handleServerSwitched()
+        nativeBrowserStore.handleServerSwitched()
     }
 
     private func handleAllWindowStoresServerDeleted() {
@@ -2969,6 +3078,7 @@ public struct MacShellWindowView: View {
         studyDeckStore.handleServerDeleted()
         importTriageStore.handleServerDeleted()
         docWorkspacesStore.handleServerDeleted()
+        nativeBrowserStore.handleServerDeleted()
     }
 
     // MARK: - Native Fast-Path Coordination
@@ -3049,6 +3159,9 @@ public struct MacShellWindowView: View {
         docWorkspacesStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
+        nativeBrowserStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
         bridgeController.nativeDiffAskAgentHandler = { payload in
             deliverAskAgentToNativeChat(payload)
         }
@@ -3088,6 +3201,8 @@ public struct MacShellWindowView: View {
         studyDeckStore.setAuthenticated(false)
         importTriageStore.setAuthenticated(false)
         docWorkspacesStore.setAuthenticated(false)
+        nativeBrowserStore.setAuthenticated(false)
+        browserSheetPresentation = nil
         if fastPathRouter.isFastPathEnabled {
             fastPathRouter.handleUnauthorizedHandoff()
             if shouldReloadWeb && profile != nil {
@@ -3147,6 +3262,15 @@ public struct MacShellWindowView: View {
                 hostID: parsedNote.hostID,
                 notePath: parsedNote.notePath
             ))
+            return
+        }
+        if fastPathRouter.isFastPathEnabled,
+           AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked),
+           let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(normalized) {
+            presentSharedBrowser(
+                parsedBrowser.openRequest,
+                hostIDOverride: parsedBrowser.hostID
+            )
             return
         }
         if fastPathRouter.shouldShowNativeSurface {
@@ -3634,6 +3758,49 @@ public struct MacShellWindowView: View {
             presentImportTriage(request)
         case .docWorkspaces(let request):
             presentDocWorkspaces(request)
+        case .sharedBrowser(let request, let hostID):
+            presentSharedBrowser(request, hostIDOverride: hostID)
+        }
+    }
+
+    private func presentSharedBrowser(
+        _ request: NativeBrowserOpenRequest?,
+        hostIDOverride: String? = nil
+    ) {
+        guard let profile = activeProfile else { return }
+        let fallbackHostID: String?
+        if profile.kind == .hub {
+            fallbackHostID = hostIDOverride
+                ?? request?.hostID
+                ?? (isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
+        } else {
+            fallbackHostID = nil
+        }
+
+        let decision = MacBrowserPolicy.resolvePresentation(
+            request: request,
+            fallbackHostID: fallbackHostID,
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            isLocked: appState.isLocked
+        )
+        switch decision {
+        case .deniedWhileLocked:
+            browserSheetPresentation = nil
+            nativeBrowserStore.setLocked(true)
+        case .fullWeb(let hashRoute):
+            browserSheetPresentation = nil
+            nativeBrowserStore.disconnectAndWipe()
+            handoffToWebView(hashRoute: hashRoute, reason: .fullWebView, profile: profile)
+        case .nativeViewer(let openReq):
+            browserSheetPresentation = .viewer(openReq)
+        case .nativePicker(let hostID):
+            let hostLabel = hostID.flatMap { id in
+                nativeHomeStore.hosts.first(where: { $0.id == id })?.label
+                    ?? appState.hubHosts.first(where: { $0.id == id })?.label
+            }
+            browserSheetPresentation = .picker(hostID: hostID, hostLabel: hostLabel)
         }
     }
 
@@ -3792,6 +3959,8 @@ public struct MacShellWindowView: View {
         showOfflineReader = false
         importTriageRequest = nil
         docWorkspacesSheetRequest = nil
+        browserSheetPresentation = nil
+        nativeBrowserStore.disconnectAndWipe()
         inspectedMissionCardURL = nil
         routeHandoffItem = nil
     }

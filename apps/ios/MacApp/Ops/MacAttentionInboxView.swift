@@ -28,6 +28,7 @@ public struct MacAttentionInboxView: View {
     public let activeHostID: String?
     public let initialSection: AttentionInboxSection?
     public let onOpenRoute: (String) -> Void
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public let onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)?
     public let onOpenOpsConsole: ((MacOpsConsoleTab, String?) -> Void)?
@@ -47,6 +48,7 @@ public struct MacAttentionInboxView: View {
         activeHostID: String? = nil,
         initialSection: AttentionInboxSection? = nil,
         onOpenRoute: @escaping (String) -> Void,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)? = nil,
         onOpenOpsConsole: ((MacOpsConsoleTab, String?) -> Void)? = nil,
@@ -61,6 +63,7 @@ public struct MacAttentionInboxView: View {
         self.activeHostID = activeHostID
         self.initialSection = initialSection
         self.onOpenRoute = onOpenRoute
+        self.onOpenBrowser = onOpenBrowser
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenCiLogViewer = onOpenCiLogViewer
         self.onOpenOpsConsole = onOpenOpsConsole
@@ -397,18 +400,48 @@ public struct MacAttentionInboxView: View {
 
                     Spacer(minLength: 8)
 
-                    Button {
-                        guard !appState.isLocked else { return }
-                        onOpenRoute(item.route)
-                        onDismiss()
-                    } label: {
-                        Label("Open in Web", systemImage: "safari")
-                            .font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        if let onOpenBrowser {
+                            Button {
+                                guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                                onOpenBrowser(item.openRequest)
+                            } label: {
+                                Label("Take Over", systemImage: "cursorarrow.click.2")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(appState.isLocked)
+                            .accessibilityIdentifier("macInbox.browserHelp.takeOver.\(item.browserID)")
+
+                            Button {
+                                guard !appState.isLocked else { return }
+                                onOpenRoute(item.route)
+                                onDismiss()
+                            } label: {
+                                Label("Full Web", systemImage: "safari")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(appState.isLocked)
+                            .accessibilityIdentifier("macInbox.browserHelp.open.\(item.browserID)")
+                        } else {
+                            Button {
+                                guard !appState.isLocked else { return }
+                                onOpenRoute(item.route)
+                                onDismiss()
+                            } label: {
+                                Label("Open in Web", systemImage: "safari")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(appState.isLocked)
+                            .accessibilityIdentifier("macInbox.browserHelp.open.\(item.browserID)")
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(appState.isLocked)
-                    .accessibilityIdentifier("macInbox.browserHelp.open.\(item.browserID)")
                 }
                 .padding(.vertical, 4)
             }

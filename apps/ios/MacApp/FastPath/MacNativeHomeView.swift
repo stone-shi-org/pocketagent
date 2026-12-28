@@ -38,6 +38,8 @@ public struct MacNativeHomeView: View {
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void
     public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
+    public let onOpenBrowser: (NativeBrowserOpenRequest) -> Void
+    public let onOpenBrowserPicker: (String?) -> Void
     public let onOpenOpsConsole: (MacOpsConsoleTab, String?) -> Void
     public let onOpenMissionInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
     public let onOpenFilesInspector: () -> Void
@@ -80,6 +82,8 @@ public struct MacNativeHomeView: View {
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void,
         onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void,
+        onOpenBrowser: @escaping (NativeBrowserOpenRequest) -> Void,
+        onOpenBrowserPicker: @escaping (String?) -> Void,
         onOpenOpsConsole: @escaping (MacOpsConsoleTab, String?) -> Void,
         onOpenMissionInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
         onOpenFilesInspector: @escaping () -> Void,
@@ -115,6 +119,8 @@ public struct MacNativeHomeView: View {
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenBrowser = onOpenBrowser
+        self.onOpenBrowserPicker = onOpenBrowserPicker
         self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenMissionInspector = onOpenMissionInspector
         self.onOpenFilesInspector = onOpenFilesInspector
@@ -161,6 +167,7 @@ public struct MacNativeHomeView: View {
                         router.selectNativeTarget(target)
                     },
                     onOpenWebRoute: onOpenWebRoute,
+                    onOpenBrowser: onOpenBrowser,
                     onOpenInspector: onOpenMissionInspector,
                     onOpenNewSession: { kind, hostID in
                         onOpenNewSession(kind, hostID, nil)
@@ -369,6 +376,10 @@ public struct MacNativeHomeView: View {
 
                 if !filteredDocWorkspaces.isEmpty {
                     docWorkspacesSection
+                }
+
+                if !homeStore.filteredBrowsers.isEmpty {
+                    sharedBrowsersSection
                 }
 
                 if !homeStore.filteredProjects.isEmpty {
@@ -633,6 +644,49 @@ public struct MacNativeHomeView: View {
             .disabled(appState.isLocked)
             .accessibilityIdentifier("macNativeHome.opsConsoleRow")
 
+            let browserHelpCount = max(
+                appState.attentionInboxStore.browserHelps.count,
+                homeStore.browsers.reduce(0) { $0 + $1.pendingHelp }
+            )
+            let activeBrowserCount = homeStore.browsers.filter { $0.state.isActive }.count
+            Button {
+                guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                onOpenBrowserPicker(homeStore.selectedHostID)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "globe")
+                        .font(.caption)
+                        .foregroundStyle(browserHelpCount > 0 ? Color.orange : Color.accentColor)
+                        .frame(width: 14)
+                    Text("Shared Browsers")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    if browserHelpCount > 0 {
+                        Text("\(browserHelpCount) help")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange, in: Capsule())
+                    } else if activeBrowserCount > 0 {
+                        Text("\(activeBrowserCount) live")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                    } else {
+                        Text("⌘⌥B")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .accessibilityIdentifier("macNativeHome.sharedBrowsersRow")
+
             if !effectiveVaults.isEmpty || !appState.attentionInboxStore.dueReviews.isEmpty {
                 let dueCount = appState.attentionInboxStore.dueReviews.count
                 Button {
@@ -881,14 +935,30 @@ public struct MacNativeHomeView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    Button {
-                        onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
-                    } label: {
-                        Label("Open Browser in Full Web", systemImage: "safari")
-                            .font(.caption2.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Button {
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                            onOpenBrowser(browserReq)
+                        } label: {
+                            Label("Take Over Browser", systemImage: "cursorarrow.click.2")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .disabled(appState.isLocked)
+                        .accessibilityIdentifier("macNativeHome.approval.takeOverBrowser.\(item.sessionID)")
+
+                        Button {
+                            onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
+                        } label: {
+                            Label("Full Web", systemImage: "safari")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isLocked)
                     }
-                    .controlSize(.mini)
-                    .buttonStyle(.borderedProminent)
                 }
             } else {
                 HStack(spacing: 6) {
@@ -1649,6 +1719,69 @@ public struct MacNativeHomeView: View {
         }
     }
 
+    private var sharedBrowsersSection: some View {
+        Section {
+            ForEach(homeStore.filteredBrowsers) { browser in
+                Button {
+                    guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                    onOpenBrowser(browser.openRequest)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "globe")
+                            .font(.caption)
+                            .foregroundStyle(browser.pendingHelp > 0 ? Color.orange : (browser.state.isActive ? Color.green : Color.secondary))
+                            .frame(width: 14)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text(browser.label)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                if browser.pendingHelp > 0 {
+                                    Text("Needs Help")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange, in: Capsule())
+                                }
+                            }
+                            Text("\(browser.state.displayLabel) · Shared Chromium")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isLocked)
+                .contextMenu {
+                    Button {
+                        onOpenBrowser(browser.openRequest)
+                    } label: {
+                        Label("Open Native Browser", systemImage: "cursorarrow.click.2")
+                    }
+                    Button {
+                        onOpenWebRoute(browser.openRequest.fullWebHashRoute, .fullWebView)
+                    } label: {
+                        Label("Open Full Web", systemImage: "safari")
+                    }
+                    Button {
+                        onOpenInNewWindow(browser.openRequest.fullWebHashRoute)
+                    } label: {
+                        Label("Open in New Window", systemImage: "rectangle.badge.plus")
+                    }
+                }
+                .accessibilityIdentifier("macNativeHome.browser.\(browser.id)")
+            }
+        } header: {
+            Text("Shared Browsers")
+                .accessibilityIdentifier("macNativeHome.section.browsers")
+        }
+    }
+
     private var projectsSection: some View {
         Section("Projects") {
             ForEach(homeStore.filteredProjects) { project in
@@ -1731,6 +1864,18 @@ public struct MacNativeHomeView: View {
                         onOpenFileBrowser(fileReq)
                     } label: {
                         Label("Browse Files…", systemImage: "folder")
+                    }
+                }
+                if let browserID = project.browserID {
+                    Button {
+                        onOpenBrowser(NativeBrowserOpenRequest(
+                            browserID: browserID,
+                            hostID: project.hostID ?? homeStore.selectedHostID,
+                            hostLabel: project.hostLabel ?? homeStore.selectedHostLabel,
+                            label: project.name
+                        ))
+                    } label: {
+                        Label("Open Shared Browser", systemImage: "globe")
                     }
                 }
                 if project.isGitRepo {
@@ -1870,6 +2015,9 @@ public struct MacNativeHomeView: View {
                     },
                     onOpenDiffViewer: { diffReq in
                         onOpenDiffViewer(diffReq, target)
+                    },
+                    onOpenBrowser: { browserReq in
+                        onOpenBrowser(browserReq)
                     },
                     onOpenFilesInspector: {
                         if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: target) {

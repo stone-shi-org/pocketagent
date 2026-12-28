@@ -31,6 +31,7 @@ public struct MacMissionControlView: View {
     public let onBackToHome: () -> Void
     public let onOpenNativeTarget: (FastPathTargetSelection) -> Void
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onOpenInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
     public let onOpenNewSession: (NativeSessionLaunchKind, String?) -> Void
     public let onApprovalResolved: (String, String?) -> Void
@@ -51,6 +52,7 @@ public struct MacMissionControlView: View {
         onBackToHome: @escaping () -> Void,
         onOpenNativeTarget: @escaping (FastPathTargetSelection) -> Void,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onOpenInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
         onOpenNewSession: @escaping (NativeSessionLaunchKind, String?) -> Void,
         onApprovalResolved: @escaping (String, String?) -> Void = { _, _ in }
@@ -65,6 +67,7 @@ public struct MacMissionControlView: View {
         self.onBackToHome = onBackToHome
         self.onOpenNativeTarget = onOpenNativeTarget
         self.onOpenWebRoute = onOpenWebRoute
+        self.onOpenBrowser = onOpenBrowser
         self.onOpenInspector = onOpenInspector
         self.onOpenNewSession = onOpenNewSession
         self.onApprovalResolved = onApprovalResolved
@@ -824,15 +827,43 @@ public struct MacMissionControlView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Button {
-                    onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
-                } label: {
-                    Label("Open Browser in Full Web", systemImage: "safari")
-                        .font(.caption2.weight(.semibold))
+                HStack(spacing: 6) {
+                    if let onOpenBrowser {
+                        Button {
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                            onOpenBrowser(browserReq)
+                        } label: {
+                            Label("Take Over Browser", systemImage: "cursorarrow.click.2")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                        .disabled(appState.isLocked)
+                        .accessibilityIdentifier("macMissionControl.browserHelp.takeOver.\(card.itemID)")
+
+                        Button {
+                            onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
+                        } label: {
+                            Label("Full Web", systemImage: "safari")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(appState.isLocked)
+                        .accessibilityIdentifier("macMissionControl.browserHelp.fullWeb.\(card.itemID)")
+                    } else {
+                        Button {
+                            onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
+                        } label: {
+                            Label("Open Browser in Full Web", systemImage: "safari")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(appState.isLocked)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-                .disabled(appState.isLocked)
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)

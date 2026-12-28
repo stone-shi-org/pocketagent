@@ -33,6 +33,7 @@ public struct MacNativeChatView: View {
     public let isInspectorOpen: Bool
     public let onOpenFullWebView: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onOpenFilesInspector: () -> Void
     public let onToggleInspector: () -> Void
     public let onToast: (NativeToastPayload) -> Void
@@ -56,6 +57,7 @@ public struct MacNativeChatView: View {
         isInspectorOpen: Bool,
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onOpenFilesInspector: @escaping () -> Void,
         onToggleInspector: @escaping () -> Void,
         onToast: @escaping (NativeToastPayload) -> Void,
@@ -69,6 +71,7 @@ public struct MacNativeChatView: View {
         self.isInspectorOpen = isInspectorOpen
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenBrowser = onOpenBrowser
         self.onOpenFilesInspector = onOpenFilesInspector
         self.onToggleInspector = onToggleInspector
         self.onToast = onToast
@@ -849,6 +852,19 @@ public struct MacNativeChatView: View {
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else {
             let route = FastPathRouteBuilder.browserHash(browserID: help.browserID, hostID: target.hostID)
+            let initialChatID: String? = {
+                if case .plannerChat(let chatID, _, _, _, _) = target { return chatID }
+                return nil
+            }()
+            let browserReq = NativeBrowserOpenRequest(
+                browserID: help.browserID,
+                hostID: target.hostID,
+                label: target.displayTitle,
+                initialHelpID: help.id,
+                initialHelpReason: help.reason,
+                initialChatID: initialChatID,
+                initialChatTitle: target.displayTitle
+            )
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "globe.badge.chevron.backward")
@@ -868,15 +884,43 @@ public struct MacNativeChatView: View {
                     }
                     Spacer()
                 }
-                Button {
-                    onOpenFullWebView(route)
-                } label: {
-                    Label("Open Browser in Full Web", systemImage: "safari")
-                        .font(.caption.weight(.semibold))
+                HStack(spacing: 8) {
+                    if let onOpenBrowser {
+                        Button {
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                            onOpenBrowser(browserReq)
+                        } label: {
+                            Label("Take Over Browser", systemImage: "cursorarrow.click.2")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .disabled(appState.isLocked)
+                        .accessibilityIdentifier("macNativeChat.browserHelp.takeOver.\(help.id)")
+
+                        Button {
+                            onOpenFullWebView(route)
+                        } label: {
+                            Label("Full Web", systemImage: "safari")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isLocked)
+                        .accessibilityIdentifier("macNativeChat.browserHelp.fullWeb.\(help.id)")
+                    } else {
+                        Button {
+                            onOpenFullWebView(route)
+                        } label: {
+                            Label("Open Browser in Full Web", systemImage: "safari")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(appState.isLocked)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(appState.isLocked)
             }
             .padding(10)
             .background(Color.orange.opacity(isInlineTimeline ? 0.08 : 0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))

@@ -151,6 +151,12 @@ struct PocketAgentMacApp: App {
                         hostID: parsedNote.hostID,
                         notePath: parsedNote.notePath
                     ))
+                } else if appState.fastPathRouter.isFastPathEnabled,
+                          let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(resolved.hashRoute) {
+                    appState.openSharedBrowserInWindow(
+                        parsedBrowser.openRequest,
+                        hostID: parsedBrowser.hostID
+                    )
                 } else {
                     appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
                 }
@@ -167,7 +173,15 @@ struct PocketAgentMacApp: App {
                 let ctx = DeepLinkContext(serverKind: existing.kind)
                 if let resolved = DeepLinkRouter.resolve(rawRoute: payload.hashRoute, context: ctx),
                    !resolved.hashRoute.isEmpty {
-                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                    if appState.fastPathRouter.isFastPathEnabled,
+                       let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(resolved.hashRoute) {
+                        appState.openSharedBrowserInWindow(
+                            parsedBrowser.openRequest,
+                            hostID: parsedBrowser.hostID
+                        )
+                    } else {
+                        appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                    }
                 } else {
                     appState.openMainWindow()
                 }
@@ -332,6 +346,13 @@ struct MacMenuCommands: Commands {
                 wireWindowOpenerIfNeeded()
                 appState.openDocWorkspacesInWindow()
             }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Shared Browser…") {
+                wireWindowOpenerIfNeeded()
+                appState.openSharedBrowserInWindow()
+            }
+            .keyboardShortcut("b", modifiers: [.command, .option])
             .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
             Button("Agents & Approvals") {

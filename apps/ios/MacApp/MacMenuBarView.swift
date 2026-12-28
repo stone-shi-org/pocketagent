@@ -88,6 +88,10 @@ public struct MacMenuBarView: View {
                             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
                     }
 
+                    if !appState.attentionInboxStore.browserHelps.isEmpty {
+                        browserHelpsSection
+                    }
+
                     if !appState.attentionInboxStore.approvals.isEmpty {
                         approvalsSection
                     }
@@ -261,6 +265,57 @@ public struct MacMenuBarView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Shared Browser Help Needed
+
+    private var browserHelpsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Browser Help Needed", systemImage: "globe.badge.chevron.backward")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+
+            ForEach(appState.attentionInboxStore.browserHelps.prefix(4)) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.chatTitle)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                            if let host = item.hostLabel, !host.isEmpty {
+                                Text("· \(host)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(item.reason)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Take Over") {
+                            wireWindowOpener()
+                            appState.openSharedBrowserInWindow(item.openRequest)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button("Full Web") {
+                            wireWindowOpener()
+                            appState.openRouteInWindow(item.route, preferNewWindow: false)
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(8)
+                .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
     }
 
     // MARK: - Pending Approvals (Explicit Click Required — Never Auto-Approves)
@@ -582,6 +637,12 @@ public struct MacMenuBarView: View {
             menuRow(title: "Ops Console…", systemImage: "clock.badge.checkmark", shortcut: "⌘⌥O") {
                 wireWindowOpener()
                 appState.openOpsConsoleInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Shared Browser…", systemImage: "globe", shortcut: "⌘⌥B") {
+                wireWindowOpener()
+                appState.openSharedBrowserInWindow()
             }
             .disabled(appState.serverStore.activeProfile == nil)
 
