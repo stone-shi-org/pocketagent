@@ -68,6 +68,9 @@ public final class MacAppLockManager: ObservableObject {
 
     /// Invoked whenever `isLocked` changes (`true` = locked, `false` = unlocked).
     public var onLockStateChanged: ((Bool) -> Void)?
+    /// Invoked whenever either `isEnabled` or `isLocked` mutates so `MacAppState`
+    /// mirrors App Lock state into `SharedAppLockStateStore` immediately (PA-428).
+    public var onLockConfigurationChanged: ((Bool, Bool) -> Void)?
 
     private let defaults: UserDefaults
     private let preferencesStore: MacAppLockPreferencesStore
@@ -269,6 +272,7 @@ public final class MacAppLockManager: ObservableObject {
                 MacAppLockRuntimeTracker.shared.setLocked(nextState.isLocked)
                 defaults.set(nextState.isEnabled, forKey: Self.enabledDefaultsKey)
                 restartIdleMonitorIfNeeded()
+                onLockConfigurationChanged?(nextState.isEnabled, nextState.isLocked)
                 return true
             }
             objectWillChange.send()
@@ -290,6 +294,7 @@ public final class MacAppLockManager: ObservableObject {
     }
 
     private func emitLockStateChanged(_ locked: Bool) {
+        onLockConfigurationChanged?(isEnabled, locked)
         onLockStateChanged?(locked)
         NotificationCenter.default.post(
             name: Self.lockStateDidChangeNotification,

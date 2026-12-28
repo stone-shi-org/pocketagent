@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform static verification for PA-427 (macOS PaidRelease isolation,
-# plists, entitlements, PrivacyInfo.xcprivacy, project.yml, and release scripts).
+# Cross-platform static verification for PA-427 & PA-428 (macOS PaidRelease
+# isolation, embedded Desktop WidgetKit & Share extensions, plists, entitlements,
+# PrivacyInfo.xcprivacy, project.yml, Package.swift, and release scripts).
 #
 # Safe to run on both Linux and macOS (performs zero signing, zero notarization,
 # and requires zero Apple credentials).
@@ -138,7 +139,63 @@ assert {"CA92.1", "1C8F.1"}.issubset(api_types.get("NSPrivacyAccessedAPICategory
 assert "C617.1" in api_types.get("NSPrivacyAccessedAPICategoryFileTimestamp", set())
 assert "35F9.1" in api_types.get("NSPrivacyAccessedAPICategorySystemBootTime", set())
 
-# 4d. ExportOptions-MacPaidRelease.plist.template
+# 4d. PA-428 macOS WidgetKit & Share Extension plists, entitlements, and privacy manifests
+mac_widget_info = load_plist("Extensions/MacWidgetExtension/Info.plist")
+assert mac_widget_info.get("PocketAgentAppIdentifierPrefix") == "$(AppIdentifierPrefix)"
+assert mac_widget_info.get("LSMinimumSystemVersion") == "$(MACOSX_DEPLOYMENT_TARGET)"
+assert mac_widget_info.get("NSAppTransportSecurity", {}).get("NSAllowsLocalNetworking") is True
+assert mac_widget_info.get("NSExtension", {}).get("NSExtensionPointIdentifier") == "com.apple.widgetkit-extension"
+
+mac_share_info = load_plist("Extensions/MacShareExtension/Info.plist")
+assert mac_share_info.get("PocketAgentAppIdentifierPrefix") == "$(AppIdentifierPrefix)"
+assert mac_share_info.get("LSMinimumSystemVersion") == "$(MACOSX_DEPLOYMENT_TARGET)"
+assert mac_share_info.get("NSAppTransportSecurity", {}).get("NSAllowsLocalNetworking") is True
+share_ns_ext = mac_share_info.get("NSExtension", {})
+assert share_ns_ext.get("NSExtensionPointIdentifier") == "com.apple.share-services"
+assert share_ns_ext.get("NSExtensionPrincipalClass") == "$(PRODUCT_MODULE_NAME).MacShareViewController"
+activation_rule = share_ns_ext.get("NSExtensionAttributes", {}).get("NSExtensionActivationRule", {})
+assert activation_rule.get("NSExtensionActivationSupportsWebURLWithMaxCount") == 1
+assert activation_rule.get("NSExtensionActivationSupportsWebPageWithMaxCount") == 1
+assert activation_rule.get("NSExtensionActivationSupportsText") is True
+assert activation_rule.get("NSExtensionActivationSupportsImageWithMaxCount") == 5
+assert activation_rule.get("NSExtensionActivationSupportsFileWithMaxCount") == 5
+
+for ext_ent_path in (
+    "Extensions/MacWidgetExtension/MacWidgetExtension.entitlements",
+    "Extensions/MacShareExtension/MacShareExtension.entitlements",
+):
+    ext_ent = load_plist(ext_ent_path)
+    assert ext_ent.get("com.apple.security.app-sandbox") is True, f"{ext_ent_path}: missing app-sandbox"
+    assert ext_ent.get("com.apple.security.network.client") is True, f"{ext_ent_path}: missing network.client"
+    assert ext_ent.get("com.apple.security.application-groups") == ["group.com.shifamily.pocketagent"]
+    assert ext_ent.get("keychain-access-groups") == ["$(AppIdentifierPrefix)com.shifamily.pocketagent.shared"]
+    for forbidden_key in (
+        "com.apple.security.get-task-allow",
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.cs.allow-unsigned-executable-memory",
+        "aps-environment",
+        "com.apple.developer.ubiquity-kvstore-identifier",
+        "com.apple.security.device.microphone",
+        "com.apple.security.device.camera",
+    ):
+        assert forbidden_key not in ext_ent, f"unexpected entitlement {forbidden_key} in {ext_ent_path}"
+
+for ext_privacy_path in (
+    "Extensions/MacWidgetExtension/PrivacyInfo.xcprivacy",
+    "Extensions/MacShareExtension/PrivacyInfo.xcprivacy",
+):
+    ext_privacy = load_plist(ext_privacy_path)
+    assert ext_privacy.get("NSPrivacyTracking") is False
+    assert ext_privacy.get("NSPrivacyTrackingDomains") == []
+    assert ext_privacy.get("NSPrivacyCollectedDataTypes") == []
+    ext_api_types = {
+        entry["NSPrivacyAccessedAPIType"]: set(entry["NSPrivacyAccessedAPITypeReasons"])
+        for entry in ext_privacy.get("NSPrivacyAccessedAPITypes", [])
+    }
+    assert {"CA92.1", "1C8F.1"}.issubset(ext_api_types.get("NSPrivacyAccessedAPICategoryUserDefaults", set()))
+    assert "C617.1" in ext_api_types.get("NSPrivacyAccessedAPICategoryFileTimestamp", set())
+
+# 4e. ExportOptions-MacPaidRelease.plist.template
 export_tpl = load_plist("Resources/ExportOptions-MacPaidRelease.plist.template")
 assert export_tpl.get("destination") == "export"
 assert export_tpl.get("method") == "developer-id"
@@ -146,7 +203,7 @@ assert export_tpl.get("signingStyle") == "__SIGNING_STYLE__"
 assert export_tpl.get("teamID") == "__APPLE_TEAM_ID__"
 assert export_tpl.get("stripSwiftSymbols") is True
 
-# 4e. project.yml structural isolation checks
+# 4f. project.yml structural isolation checks
 project_text = (ios_dir / "project.yml").read_text(encoding="utf-8")
 assert "SUPPORTS_MACCATALYST: NO" in project_text
 
@@ -155,21 +212,68 @@ def extract_block(text: str, header: str, next_pattern: str) -> str:
     assert m, f"missing section {header!r} in project.yml"
     return m.group(1)
 
+ios_free_block = extract_block(project_text, "  PocketAgent:", r"  [A-Za-z0-9_]+:|^schemes:")
+ios_paid_block = extract_block(project_text, "  PocketAgentPaid:", r"  [A-Za-z0-9_]+:|^schemes:")
+core_mac_block = extract_block(project_text, "  PocketAgentCoreMac:", r"  [A-Za-z0-9_]+:|^schemes:")
 free_mac_block = extract_block(project_text, "  PocketAgentMac:", r"  [A-Za-z0-9_]+:|^schemes:")
+mac_widgets_block = extract_block(project_text, "  PocketAgentMacWidgetsExtension:", r"  [A-Za-z0-9_]+:|^schemes:")
+mac_share_block = extract_block(project_text, "  PocketAgentMacShareExtension:", r"  [A-Za-z0-9_]+:|^schemes:")
 paid_mac_block = extract_block(project_text, "  PocketAgentMacPaid:", r"  [A-Za-z0-9_]+:|^schemes:")
 schemes_text = project_text.split("\nschemes:\n", 1)[1]
 free_mac_scheme = extract_block(schemes_text, "  PocketAgentMac:", r"  [A-Za-z0-9_]+:")
 paid_mac_scheme = extract_block(schemes_text, "  PocketAgentMacPaid:", r"  [A-Za-z0-9_]+:")
 
-# Free PocketAgentMac invariants
+# PocketAgentCoreMac extension safety
+assert "APPLICATION_EXTENSION_API_ONLY: YES" in core_mac_block
+
+# Free PocketAgentMac invariants (zero paid entitlements, zero extensions, zero WidgetKit)
 assert "INFOPLIST_FILE: MacApp/Info.plist" in free_mac_block
 assert "ENABLE_HARDENED_RUNTIME: NO" in free_mac_block
 assert "ENABLE_APP_SANDBOX: NO" in free_mac_block
 assert "CODE_SIGN_ENTITLEMENTS" not in free_mac_block
+for forbidden_in_free in (
+    "PocketAgentMacWidgetsExtension",
+    "PocketAgentMacShareExtension",
+    "MacWidgetExtension",
+    "MacShareExtension",
+    "WidgetKit.framework",
+):
+    assert forbidden_in_free not in free_mac_block, f"Free PocketAgentMac must not reference {forbidden_in_free}"
 for excluded in ("Info-PaidRelease.plist", "PocketAgentMac-PaidRelease.entitlements", "PrivacyInfo.xcprivacy"):
     assert f"- {excluded}" in free_mac_block, f"PocketAgentMac must exclude {excluded}"
 
-# Paid PocketAgentMacPaid invariants
+# iOS targets must not reference macOS extensions
+for ios_name, ios_block in (("PocketAgent", ios_free_block), ("PocketAgentPaid", ios_paid_block)):
+    for forbidden_mac in ("PocketAgentMacWidgetsExtension", "PocketAgentMacShareExtension", "MacWidgetExtension", "MacShareExtension"):
+        assert forbidden_mac not in ios_block, f"iOS target {ios_name} must not reference {forbidden_mac}"
+
+# macOS Widgets Extension invariants
+assert "type: app-extension" in mac_widgets_block
+assert "platform: macOS" in mac_widgets_block
+assert "PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.macos.widgets" in mac_widgets_block
+assert "INFOPLIST_FILE: Extensions/MacWidgetExtension/Info.plist" in mac_widgets_block
+assert "path: Extensions/MacWidgetExtension/PrivacyInfo.xcprivacy" in mac_widgets_block
+assert "path: MacApp/Platform/MacSharedKeychain.swift" in mac_widgets_block
+assert "APPLICATION_EXTENSION_API_ONLY: YES" in mac_widgets_block
+assert "CODE_SIGN_ENTITLEMENTS: Extensions/MacWidgetExtension/MacWidgetExtension.entitlements" in mac_widgets_block
+assert "ENABLE_HARDENED_RUNTIME: YES" in mac_widgets_block
+assert "ENABLE_APP_SANDBOX: YES" in mac_widgets_block
+assert "CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO" in mac_widgets_block
+
+# macOS Share Extension invariants
+assert "type: app-extension" in mac_share_block
+assert "platform: macOS" in mac_share_block
+assert "PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.macos.share" in mac_share_block
+assert "INFOPLIST_FILE: Extensions/MacShareExtension/Info.plist" in mac_share_block
+assert "path: Extensions/MacShareExtension/PrivacyInfo.xcprivacy" in mac_share_block
+assert "path: MacApp/Platform/MacSharedKeychain.swift" in mac_share_block
+assert "APPLICATION_EXTENSION_API_ONLY: YES" in mac_share_block
+assert "CODE_SIGN_ENTITLEMENTS: Extensions/MacShareExtension/MacShareExtension.entitlements" in mac_share_block
+assert "ENABLE_HARDENED_RUNTIME: YES" in mac_share_block
+assert "ENABLE_APP_SANDBOX: YES" in mac_share_block
+assert "CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO" in mac_share_block
+
+# Paid PocketAgentMacPaid invariants (embeds BOTH macOS extensions strictly under PaidRelease)
 assert "INFOPLIST_FILE: MacApp/Info-PaidRelease.plist" in paid_mac_block
 assert "path: MacApp/PrivacyInfo.xcprivacy" in paid_mac_block
 assert "ENABLE_HARDENED_RUNTIME: YES" in paid_mac_block
@@ -177,6 +281,22 @@ assert "ENABLE_APP_SANDBOX: YES" in paid_mac_block
 assert "CODE_SIGN_ENTITLEMENTS: MacApp/PocketAgentMac-PaidRelease.entitlements" in paid_mac_block
 assert "CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO" in paid_mac_block
 assert "FreeDev:\n          DEVELOPMENT_TEAM: \"\"\n        FreeRelease:\n          DEVELOPMENT_TEAM: \"\"\n        PaidRelease:" in paid_mac_block
+assert "- target: PocketAgentMacWidgetsExtension\n        embed: true\n        codeSign: true" in paid_mac_block
+assert "- target: PocketAgentMacShareExtension\n        embed: true\n        codeSign: true" in paid_mac_block
+assert "- sdk: WidgetKit.framework" in paid_mac_block
+
+# Package.swift isolation (zero macOS app / extensions)
+pkg_swift = (ios_dir / "Package.swift").read_text(encoding="utf-8")
+for forbidden_pkg in ("MacWidgetExtension", "MacShareExtension", "PocketAgentMac", "MacApp"):
+    assert forbidden_pkg not in pkg_swift, f"Package.swift must not reference {forbidden_pkg}"
+
+# Static safety invariant: widget extension must never contain Approve/Deny resolution code
+widget_swift = (ios_dir / "Extensions/MacWidgetExtension/PocketAgentMacStatusWidget.swift").read_text(encoding="utf-8")
+assert "WidgetSummaryRefreshCoordinator" in widget_swift
+assert "MacSharedSessionKeychain" in widget_swift
+assert "SharedAppLockStateChecker" in widget_swift
+for forbidden_widget_token in ("resolveApproval", "approvalAllow", "approvalDeny", "POST /api/permissions"):
+    assert forbidden_widget_token not in widget_swift, f"Widget extension must never contain {forbidden_widget_token}"
 
 # Verify no hardcoded 10-char Team IDs in project.yml
 for line in project_text.splitlines():
@@ -191,10 +311,14 @@ assert "PocketAgentMacPaid: all" in paid_mac_scheme
 assert "run:\n      config: PaidRelease" in paid_mac_scheme
 assert "archive:\n      config: PaidRelease" in paid_mac_scheme
 
-# Ensure no real-looking credentials in script or templates
+# Ensure no real-looking credentials in scripts, plists, entitlements, or templates
 for rel in (
     "MacApp/PocketAgentMac-PaidRelease.entitlements",
     "MacApp/Info-PaidRelease.plist",
+    "Extensions/MacWidgetExtension/Info.plist",
+    "Extensions/MacWidgetExtension/MacWidgetExtension.entitlements",
+    "Extensions/MacShareExtension/Info.plist",
+    "Extensions/MacShareExtension/MacShareExtension.entitlements",
     "Resources/ExportOptions-MacPaidRelease.plist.template",
     "scripts/archive-macos-release.sh",
 ):
@@ -202,7 +326,7 @@ for rel in (
     assert "BEGIN PRIVATE KEY" not in content, f"private key marker found in {rel}"
     assert "BEGIN EC PRIVATE KEY" not in content, f"EC private key marker found in {rel}"
 
-print("All PA-427 plist, entitlements, privacy manifest, and project.yml assertions passed.")
+print("All PA-427 & PA-428 plist, entitlements, privacy manifest, extension, and project.yml assertions passed.")
 PY
 
-echo "==> PA-427 static & script verification PASSED."
+echo "==> PA-427 & PA-428 static & script verification PASSED."

@@ -27,6 +27,10 @@ set -euo pipefail
 #   PROVISIONING_PROFILE_SPECIFIER
 #                                 Provisioning profile name/UUID for com.shifamily.pocketagent.macos
 #                                 (switches export signingStyle from automatic to manual)
+#   WIDGETS_PROVISIONING_PROFILE_SPECIFIER
+#                                 Optional manual provisioning profile for com.shifamily.pocketagent.macos.widgets
+#   SHARE_PROVISIONING_PROFILE_SPECIFIER
+#                                 Optional manual provisioning profile for com.shifamily.pocketagent.macos.share
 #
 # Notarization auth env vars (choose EXACTLY ONE unless --skip-notarize or --archive-only):
 #   1) Keychain profile (recommended for interactive mbp runs):
@@ -58,7 +62,7 @@ set -euo pipefail
 #   DEVELOPMENT_TEAM=ABCDE12345 ./scripts/archive-macos-release.sh --skip-notarize
 
 print_help() {
-  sed -n '4,58p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,62p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 SKIP_NOTARIZE=0
@@ -171,6 +175,8 @@ fi
 
 DEV_ID_IDENTITY="${DEVELOPER_ID_IDENTITY:-}"
 PROFILE_SPEC="${PROVISIONING_PROFILE_SPECIFIER:-}"
+WIDGETS_PROFILE_SPEC="${WIDGETS_PROVISIONING_PROFILE_SPECIFIER:-}"
+SHARE_PROFILE_SPEC="${SHARE_PROVISIONING_PROFILE_SPECIFIER:-}"
 if [[ -n "$PROFILE_SPEC" && -z "$DEV_ID_IDENTITY" ]]; then
   echo "error: PROVISIONING_PROFILE_SPECIFIER requires DEVELOPER_ID_IDENTITY to be set for manual signing." >&2
   exit 1
@@ -334,6 +340,12 @@ if [[ "$SIGNING_STYLE" == "manual" ]]; then
   plutil -replace signingCertificate -string "${DEV_ID_IDENTITY}" "${EXPORT_OPTIONS_PATH}"
   plutil -replace provisioningProfiles -xml "<dict/>" "${EXPORT_OPTIONS_PATH}"
   plutil -replace "provisioningProfiles.com\.shifamily\.pocketagent\.macos" -string "${PROFILE_SPEC}" "${EXPORT_OPTIONS_PATH}"
+  if [[ -n "${WIDGETS_PROFILE_SPEC}" ]]; then
+    plutil -replace "provisioningProfiles.com\.shifamily\.pocketagent\.macos\.widgets" -string "${WIDGETS_PROFILE_SPEC}" "${EXPORT_OPTIONS_PATH}"
+  fi
+  if [[ -n "${SHARE_PROFILE_SPEC}" ]]; then
+    plutil -replace "provisioningProfiles.com\.shifamily\.pocketagent\.macos\.share" -string "${SHARE_PROFILE_SPEC}" "${EXPORT_OPTIONS_PATH}"
+  fi
 fi
 plutil -lint "${EXPORT_OPTIONS_PATH}" >/dev/null
 
@@ -402,6 +414,77 @@ if echo "${ENTITLEMENTS_XML}" | grep -Fq "com.apple.security.get-task-allow"; th
   echo "error: forbidden debug entitlement com.apple.security.get-task-allow found in release build." >&2
   exit 1
 fi
+
+echo "==> Verifying embedded PaidRelease extensions (PA-428: Widgets & Share Extension)"
+verify_embedded_extension() {
+  local appex_name="$1"
+  local expected_bundle_id="$2"
+  local expected_ext_point="$3"
+  local appex_path="${EXPORTED_APP}/Contents/PlugIns/${appex_name}"
+
+  if [[ ! -d "${appex_path}" ]]; then
+    echo "error: expected embedded extension missing: Contents/PlugIns/${appex_name}" >&2
+    exit 1
+  fi
+  local ext_info="${appex_path}/Contents/Info.plist"
+  plutil -lint "${ext_info}" >/dev/null
+  local ext_id
+  ext_id="$(plutil -extract CFBundleIdentifier raw "${ext_info}")"
+  if [[ "${ext_id}" != "${expected_bundle_id}" ]]; then
+    echo "error: unexpected extension CFBundleIdentifier '${ext_id}' (expected ${expected_bundle_id})" >&2
+    exit 1
+  fi
+  local ext_point
+  ext_point="$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "${ext_info}")"
+  if [[ "${ext_point}" != "${expected_ext_point}" ]]; then
+    echo "error: unexpected NSExtensionPointIdentifier '${ext_point}' in ${appex_name} (expected ${expected_ext_point})" >&2
+    exit 1
+  fi
+  local ext_prefix
+  ext_prefix="$(plutil -extract PocketAgentAppIdentifierPrefix raw "${ext_info}" 2>/dev/null || true)"
+  if [[ -z "${ext_prefix}" || "${ext_prefix}" == *'$('* ]]; then
+    echo "error: PocketAgentAppIdentifierPrefix was not expanded in ${ext_info}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${appex_path}/Contents/Resources/PrivacyInfo.xcprivacy" ]]; then
+    echo "error: PrivacyInfo.xcprivacy missing from ${appex_name}" >&2
+    exit 1
+  fi
+  plutil -lint "${appex_path}/Contents/Resources/PrivacyInfo.xcprivacy" >/dev/null
+
+  codesign --verify --strict --verbose=2 "${appex_path}"
+  local ext_cs
+  ext_cs="$(codesign -dvv "${appex_path}" 2>&1)"
+  if ! echo "${ext_cs}" | grep -Eq 'flags=.*runtime'; then
+    echo "error: ${appex_name} does not have Hardened Runtime enabled." >&2
+    exit 1
+  fi
+  local ext_ent
+  ext_ent="$(codesign -d --entitlements - --xml "${appex_path}" 2>/dev/null || true)"
+  for req_ent in \
+    com.apple.security.app-sandbox \
+    com.apple.security.network.client \
+    group.com.shifamily.pocketagent \
+    com.shifamily.pocketagent.shared; do
+    if ! echo "${ext_ent}" | grep -Fq "${req_ent}"; then
+      echo "error: expected entitlement '${req_ent}' missing from ${appex_name}" >&2
+      exit 1
+    fi
+  done
+  if echo "${ext_ent}" | grep -Fq "com.apple.security.get-task-allow"; then
+    echo "error: forbidden debug entitlement com.apple.security.get-task-allow found in ${appex_name}" >&2
+    exit 1
+  fi
+}
+
+verify_embedded_extension \
+  "PocketAgentMacWidgetsExtension.appex" \
+  "com.shifamily.pocketagent.macos.widgets" \
+  "com.apple.widgetkit-extension"
+verify_embedded_extension \
+  "PocketAgentMacShareExtension.appex" \
+  "com.shifamily.pocketagent.macos.share" \
+  "com.apple.share-services"
 
 APP_VERSION="$(plutil -extract CFBundleShortVersionString raw "${INFO_PLIST}")"
 echo "==> Signature & entitlements verified (id=${BUNDLE_ID}, version=${APP_VERSION} (${BUILD_NUMBER}))"

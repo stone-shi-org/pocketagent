@@ -296,6 +296,10 @@ public struct MacDiagnosticsView: View {
                             "Keychain Scope",
                             appState.keychain.isUsingSharedAccessGroup ? "Shared Access Group" : "App-Private"
                         )
+                        row(
+                            "Desktop Extensions",
+                            AppGroupConfig.isPaidRelease ? "Widgets & Share (PaidRelease)" : "Excluded (Free)"
+                        )
                         row("Notifications", snapshot.push.notificationAuthorization.rawValue)
                         row("App Lock", appState.appLock.isEnabled ? "Enabled (\(appState.appLock.biometryDisplayName))" : "Off")
                         row("Keep Awake", keepAwake.isAssertionActive ? "Active (\(keepAwake.activeLeaseCount) lease\(keepAwake.activeLeaseCount == 1 ? "" : "s"))" : "Inactive")

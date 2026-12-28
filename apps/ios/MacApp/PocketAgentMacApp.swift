@@ -66,6 +66,18 @@ struct PocketAgentMacApp: App {
                 state.applyHandoffTarget(target)
             }
         }
+        state.onConsumePendingLaunch = { [weak state] url in
+            guard let state, let parsed = PocketAgentDeepLink.parse(url) else { return }
+            let action = state.deferredUnlockBuffer.enqueue(.deepLink(parsed), isLocked: state.isLocked)
+            switch action {
+            case .allow:
+                PocketAgentMacApp.dispatchDeepLink(parsed, appState: state, quickCaptureController: qc)
+            case .deferUntilUnlocked:
+                state.openMainWindow()
+            case .deny:
+                break
+            }
+        }
         _appState = StateObject(wrappedValue: state)
         self.quickCaptureController = qc
         self.commandPaletteController = cp
@@ -168,6 +180,16 @@ struct PocketAgentMacApp: App {
                 let resolved = DeepLinkRouter.resolve(action: .openDailyNote, context: ctx, hostID: hostID)
                 if !resolved.hashRoute.isEmpty {
                     appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                }
+            case .openInkNotebook:
+                let profile = appState.serverStore.activeProfile
+                let ctx = DeepLinkContext(
+                    serverKind: profile?.kind ?? .unknown,
+                    lastInkBreakoutHash: profile.flatMap { appState.lastRouteStore.lastInkBreakoutHash(for: $0.id) }
+                )
+                let resolved = DeepLinkRouter.resolve(action: .openInkNotebook, context: ctx, hostID: hostID)
+                if !resolved.hashRoute.isEmpty {
+                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
                 }
             case .openAgents:
                 if appState.fastPathRouter.isFastPathEnabled && hostID == nil {

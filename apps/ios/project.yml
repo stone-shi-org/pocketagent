@@ -356,6 +356,7 @@ targets:
         DEFINES_MODULE: YES
         SKIP_INSTALL: YES
         SWIFT_INSTALL_OBJC_HEADER: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGNING_ALLOWED: NO
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         SDKROOT: macosx
@@ -433,11 +434,107 @@ targets:
         PaidRelease:
           DEVELOPMENT_TEAM: ""
 
-  # PaidRelease macOS 14+ distribution target (PA-427, requires a $99/yr Apple
+  # macOS 14+ Desktop & Notification Center WidgetKit extension (PA-428, PaidRelease only).
+  # Embedded strictly inside `PocketAgentMacPaid` so free `PocketAgentMac` (`FreeDev` /
+  # `FreeRelease`) and `Package.swift` / `x86sim` iOS builds stay completely untouched.
+  PocketAgentMacWidgetsExtension:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Extensions/MacWidgetExtension
+        excludes:
+          - Info.plist
+          - MacWidgetExtension.entitlements
+          - PrivacyInfo.xcprivacy
+      - path: Extensions/MacWidgetExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: MacApp/Platform/MacSharedKeychain.swift
+    dependencies:
+      - target: PocketAgentCoreMac
+      - sdk: AppIntents.framework
+      - sdk: Security.framework
+      - sdk: SwiftUI.framework
+      - sdk: WidgetKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: PocketAgentMacWidgetsExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.macos.widgets
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Extensions/MacWidgetExtension/Info.plist
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        SDKROOT: macosx
+        SUPPORTED_PLATFORMS: macosx
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        FreeDev:
+          DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
+        PaidRelease:
+          DEVELOPMENT_TEAM: ""
+          ENABLE_HARDENED_RUNTIME: YES
+          ENABLE_APP_SANDBOX: YES
+          CODE_SIGN_ENTITLEMENTS: Extensions/MacWidgetExtension/MacWidgetExtension.entitlements
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+  # macOS 14+ Share Extension for Safari/Finder text, URL, image, and file capture
+  # (PA-428, PaidRelease only). Embedded strictly inside `PocketAgentMacPaid`.
+  PocketAgentMacShareExtension:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Extensions/MacShareExtension
+        excludes:
+          - Info.plist
+          - MacShareExtension.entitlements
+          - PrivacyInfo.xcprivacy
+      - path: Extensions/MacShareExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: MacApp/Platform/MacSharedKeychain.swift
+    dependencies:
+      - target: PocketAgentCoreMac
+      - sdk: AppKit.framework
+      - sdk: Security.framework
+      - sdk: SwiftUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+    settings:
+      base:
+        PRODUCT_NAME: PocketAgentMacShareExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.macos.share
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Extensions/MacShareExtension/Info.plist
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        SDKROOT: macosx
+        SUPPORTED_PLATFORMS: macosx
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        FreeDev:
+          DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
+        PaidRelease:
+          DEVELOPMENT_TEAM: ""
+          ENABLE_HARDENED_RUNTIME: YES
+          ENABLE_APP_SANDBOX: YES
+          CODE_SIGN_ENTITLEMENTS: Extensions/MacShareExtension/MacShareExtension.entitlements
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+  # PaidRelease macOS 14+ distribution target (PA-427 / PA-428, requires a $99/yr Apple
   # Developer Program membership). Mirrors iOS `PocketAgentPaid` isolation:
   # enables Hardened Runtime, App Sandbox, App Group `group.com.shifamily.pocketagent`,
   # shared Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`,
-  # and `MacApp/PrivacyInfo.xcprivacy` strictly under `PaidRelease`, leaving free
+  # `MacApp/PrivacyInfo.xcprivacy`, and embeds `PocketAgentMacWidgetsExtension` +
+  # `PocketAgentMacShareExtension` strictly under `PaidRelease`, leaving free
   # `PocketAgentMac` (`FreeDev` / `FreeRelease`) unsandboxed with zero paid entitlements.
   PocketAgentMacPaid:
     type: application
@@ -462,6 +559,12 @@ targets:
         buildPhase: resources
     dependencies:
       - target: PocketAgentCoreMac
+      - target: PocketAgentMacWidgetsExtension
+        embed: true
+        codeSign: true
+      - target: PocketAgentMacShareExtension
+        embed: true
+        codeSign: true
       - sdk: AppIntents.framework
       - sdk: AppKit.framework
       - sdk: AVFoundation.framework
@@ -484,6 +587,7 @@ targets:
       - sdk: UniformTypeIdentifiers.framework
       - sdk: UserNotifications.framework
       - sdk: WebKit.framework
+      - sdk: WidgetKit.framework
     settings:
       base:
         PRODUCT_NAME: PocketAgent

@@ -7,6 +7,9 @@ import ServiceManagement
 import SwiftUI
 import UserNotifications
 import WebKit
+#if PAID_RELEASE && canImport(WidgetKit)
+import WidgetKit
+#endif
 
 /// Reads strictly matching PocketAgent session cookies (`pocketagent_sid` / `pocketagent_hub_sid`)
 /// from macOS Keychain first (app-private on `FreeDev`/`FreeRelease`, shared Keychain access group
@@ -197,6 +200,12 @@ final class MacLocalNotificationManager: NSObject, UNUserNotificationCenterDeleg
 public final class MacAppState: ObservableObject {
     public let serverStore: ServerStore
     public let container: ResolvedAppGroupContainer
+    public let serverSnapshotStore: SharedServerSnapshotStore
+    public let widgetSnapshotStore: WidgetSummarySnapshotStore
+    public let widgetThrottleStore: WidgetRefreshThrottleStore
+    public let appLockStateStore: SharedAppLockStateStore
+    public let pendingLaunchStore: SharedPendingLaunchStore
+    public let lastRouteStore: LastRouteStore
     public let queueStore: OfflineCaptureQueueStore
     public let hintsStore: SharedCaptureHintsStore
     public let entityCacheStore: PocketAgentEntityCacheStore
@@ -286,6 +295,9 @@ public final class MacAppState: ObservableObject {
     public var onDidLockDismissPanels: (() -> Void)?
     /// Injected from `PocketAgentMacApp` to replay a deferred deep link right after unlock.
     public var onReplayDeferredUnlock: ((DeferredUnlockEvent) -> Void)?
+    /// Injected from `PocketAgentMacApp` to route a fresh `SharedPendingLaunchStore` deep link
+    /// (written by a macOS 14 widget button fallback) through `DeferredUnlockBuffer` / `AppLockPolicy`.
+    public var onConsumePendingLaunch: ((URL) -> Void)?
 
     private struct RegisteredShellWindow {
         let id: UUID
@@ -339,6 +351,12 @@ public final class MacAppState: ObservableObject {
 
         self.serverStore = ServerStore()
         self.container = resolvedContainer
+        self.serverSnapshotStore = SharedServerSnapshotStore(paths: resolvedContainer.paths)
+        self.widgetSnapshotStore = WidgetSummarySnapshotStore(paths: resolvedContainer.paths)
+        self.widgetThrottleStore = WidgetRefreshThrottleStore(paths: resolvedContainer.paths)
+        self.appLockStateStore = SharedAppLockStateStore(paths: resolvedContainer.paths)
+        self.pendingLaunchStore = SharedPendingLaunchStore(paths: resolvedContainer.paths)
+        self.lastRouteStore = LastRouteStore()
         self.queueStore = OfflineCaptureQueueStore(paths: resolvedContainer.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: resolvedContainer.paths)
         self.entityCacheStore = PocketAgentEntityCacheStore(paths: resolvedContainer.paths)
@@ -392,8 +410,16 @@ public final class MacAppState: ObservableObject {
 
         let storedHotkeys = hotkeyConfigStore.load()
         self.hotkeyConfiguration = storedHotkeys
+        syncSharedAppLockState(isEnabled: lockManager.isEnabled, isLocked: lockManager.isLocked)
+        syncSharedServerSnapshot()
         if lockManager.isLocked {
-            self.summarySnapshot = WidgetSummaryMapper.locked(profile: self.serverStore.activeProfile)
+            let lockedSnap = WidgetSummaryMapper.locked(profile: nil)
+            self.summarySnapshot = lockedSnap
+            try? widgetSnapshotStore.save(lockedSnap)
+            reloadWidgets()
+        } else if self.serverStore.activeProfile == nil {
+            try? widgetSnapshotStore.save(WidgetSummaryMapper.unconfigured())
+            reloadWidgets()
         }
 
         // Clean up any stale interrupted uploads or orphaned transient voice/Quick Look files on launch.
@@ -417,6 +443,12 @@ public final class MacAppState: ObservableObject {
         // Mirror sub-store changes so menu-bar, menu commands, and settings views stay live.
         serverStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        Publishers.CombineLatest(serverStore.$profiles, serverStore.$activeProfileID)
+            .dropFirst()
+            .sink { [weak self] _, _ in
+                self?.syncSharedServerSnapshot()
+            }
             .store(in: &cancellables)
         attentionInboxStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -484,9 +516,28 @@ public final class MacAppState: ObservableObject {
             activeProfileProvider: { [weak self] in self?.serverStore.activeProfile }
         )
 
+        appLock.onLockConfigurationChanged = { [weak self] enabled, locked in
+            self?.syncSharedAppLockState(isEnabled: enabled, isLocked: locked)
+            if !locked {
+                self?.reloadWidgets()
+            }
+        }
         appLock.onLockStateChanged = { [weak self] locked in
             self?.handleLockStateChanged(locked)
         }
+
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.consumePendingWidgetLaunchIfAny()
+                self.refreshCaptureCounts()
+                if !self.isLocked && self.pendingCaptureCount > 0 {
+                    Task { @MainActor [weak self] in
+                        await self?.flushOfflineCaptures()
+                    }
+                }
+            }
+            .store(in: &cancellables)
 
         netObserver.onConnectivityChanged = { [weak wakeManager, weak handoff] online in
             wakeManager?.setNetworkConnected(online)
@@ -592,12 +643,17 @@ public final class MacAppState: ObservableObject {
             offlineNotesStore.handleLockStateChanged(true, activeProfile: serverStore.activeProfile)
             diagnosticsHealthTracker.clearAll()
             hubHosts = []
-            summarySnapshot = WidgetSummaryMapper.locked()
+            let lockedSnap = WidgetSummaryMapper.locked(profile: nil)
+            summarySnapshot = lockedSnap
+            syncSharedAppLockState(isEnabled: appLock.isEnabled, isLocked: true)
+            try? widgetSnapshotStore.save(lockedSnap)
+            reloadWidgets()
             redactAllWindowTitles()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .locked)
             onDidLockDismissPanels?()
         } else {
             isLocked = false
+            syncSharedAppLockState(isEnabled: appLock.isEnabled, isLocked: false)
             fastPathRouter.setLocked(false)
             attentionInboxStore.setLocked(false)
             let needsResync = commandPaletteState.setLocked(false)
@@ -615,6 +671,8 @@ public final class MacAppState: ObservableObject {
             if let deferred = deferredUnlockBuffer.takeIfUnlocked(isLocked: false) {
                 onReplayDeferredUnlock?(deferred)
             }
+            consumePendingWidgetLaunchIfAny()
+            reloadWidgets()
             Task { @MainActor [weak self] in
                 await self?.refreshAll()
             }
@@ -665,13 +723,19 @@ public final class MacAppState: ObservableObject {
 
     public func refreshAll() async {
         guard !isLocked else {
-            summarySnapshot = WidgetSummaryMapper.locked()
+            let lockedSnap = WidgetSummaryMapper.locked(profile: nil)
+            summarySnapshot = lockedSnap
+            try? widgetSnapshotStore.save(lockedSnap)
+            reloadWidgets()
             hubHosts = []
             attentionInboxStore.clearAll()
             return
         }
         guard let profile = serverStore.activeProfile else {
-            summarySnapshot = WidgetSummaryMapper.unconfigured()
+            let unconfiguredSnap = WidgetSummaryMapper.unconfigured()
+            summarySnapshot = unconfiguredSnap
+            try? widgetSnapshotStore.save(unconfiguredSnap)
+            reloadWidgets()
             hubHosts = []
             attentionInboxStore.clearAll()
             refreshCaptureCounts()
@@ -693,12 +757,19 @@ public final class MacAppState: ObservableObject {
             previous: summarySnapshot,
             includeCIStatus: true
         )
-        guard refreshGeneration == startGen, serverStore.activeProfileID == profile.id else {
+        guard refreshGeneration == startGen, serverStore.activeProfileID == profile.id, !isLocked else {
+            if isLocked {
+                let lockedSnap = WidgetSummaryMapper.locked(profile: nil)
+                summarySnapshot = lockedSnap
+                try? widgetSnapshotStore.save(lockedSnap)
+                reloadWidgets()
+            }
             return
         }
         summarySnapshot = outcome.snapshot
 
         if outcome.snapshot.reachability == .online || outcome.snapshot.reachability == .degraded {
+            persistSharedWidgetSnapshot(outcome.snapshot, for: profile, isAuthenticated: true)
             if !isAuthenticated {
                 isAuthenticated = true
                 fastPathRouter.handleAuthenticatedChanged(true)
@@ -727,9 +798,15 @@ public final class MacAppState: ObservableObject {
             await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: isLocked)
             await meetingRecorder.uploadAllPending(for: profile, isLocked: isLocked)
         } else if outcome.snapshot.reachability == .offline {
+            persistSharedWidgetSnapshot(outcome.snapshot, for: profile, isAuthenticated: isAuthenticated)
             handoffManager.setConnected(false)
             floatingMonitor.applySummary(snapshot: outcome.snapshot)
         } else if outcome.snapshot.reachability == .unauthenticated {
+            if let origin = profile.origin {
+                keychain.delete(for: origin)
+            }
+            widgetThrottleStore.clear()
+            persistSharedWidgetSnapshot(outcome.snapshot, for: profile, isAuthenticated: false)
             if isAuthenticated {
                 isAuthenticated = false
                 authLogoutSequence &+= 1
@@ -908,9 +985,18 @@ public final class MacAppState: ObservableObject {
             commandPaletteState.handleLogout(serverID: profile.id.uuidString)
             offlineNotesStore.handleLogout(for: profile)
             hubHosts = []
-            summarySnapshot = isLocked
-                ? WidgetSummaryMapper.locked()
-                : WidgetSummaryMapper.unauthenticated(profile: profile)
+            let nextSnap = MacSharedWidgetSyncPlanner.snapshotToPersist(
+                candidate: nil,
+                activeProfile: profile,
+                isLocked: isLocked,
+                isAuthenticated: false
+            )
+            summarySnapshot = nextSnap
+            if affectsActiveProfile {
+                widgetThrottleStore.clear()
+                try? widgetSnapshotStore.save(nextSnap)
+                reloadWidgets()
+            }
         }
     }
 
@@ -939,7 +1025,11 @@ public final class MacAppState: ObservableObject {
             fastPathRouter.handleServerSwitched()
             hubHosts = []
             summarySnapshot = nil
+            widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
         }
+        syncSharedServerSnapshot()
+        reloadWidgets()
         offlineNotesStore.refresh(for: serverStore.activeProfile)
         refreshCaptureCounts()
         Task { @MainActor [weak self] in
@@ -1030,11 +1120,19 @@ public final class MacAppState: ObservableObject {
                 hubHosts = []
                 summarySnapshot = nil
             }
+            if widgetSnapshotStore.load()?.profileID == id {
+                widgetSnapshotStore.clear()
+                widgetThrottleStore.clear()
+            }
+            syncSharedServerSnapshot()
+            reloadWidgets()
             refreshCaptureCounts()
             Task { @MainActor [weak self] in
                 await self?.refreshAll()
             }
         } else {
+            syncSharedServerSnapshot()
+            reloadWidgets()
             spotlightManager.syncServerProfiles(serverStore.profiles)
         }
         return updated
@@ -1095,6 +1193,12 @@ public final class MacAppState: ObservableObject {
             hubHosts = []
             summarySnapshot = nil
         }
+        if widgetSnapshotStore.load()?.profileID == id || remaining.isEmpty {
+            widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
+        }
+        syncSharedServerSnapshot()
+        reloadWidgets()
         offlineNotesStore.refresh(for: serverStore.activeProfile)
         refreshCaptureCounts()
         Task { @MainActor [weak self] in
@@ -1352,7 +1456,78 @@ public final class MacAppState: ObservableObject {
             handoffManager.invalidate()
             return
         }
+        if let profile, let currentURL {
+            lastRouteStore.record(url: currentURL, for: profile.id)
+        }
         handoffManager.updateRoute(profile: profile, currentURL: currentURL)
+    }
+
+    // MARK: - Shared App Group & WidgetKit Mirroring (PA-428)
+
+    /// Mirrors non-secret `ServerProfile` metadata & mTLS profile flags into
+    /// `shared-servers.json` for `PocketAgentMacWidgetsExtension` and
+    /// `PocketAgentMacShareExtension` (never cookies, tokens, logs, or transcripts).
+    public func syncSharedServerSnapshot() {
+        let profiles = serverStore.profiles
+        let mtlsProfileIDs = Set(
+            profiles
+                .filter { ClientIdentityStore.shared.metadata(forProfileID: $0.id) != nil }
+                .map(\.id)
+        )
+        let snapshot = SharedServerSnapshot(
+            profiles: profiles,
+            activeProfileID: serverStore.activeProfileID,
+            mtlsProfileIDs: mtlsProfileIDs
+        )
+        try? serverSnapshotStore.save(snapshot)
+        if profiles.isEmpty {
+            keychain.deleteAll()
+            widgetThrottleStore.clear()
+            let emptySnap = isLocked
+                ? WidgetSummaryMapper.locked(profile: nil)
+                : WidgetSummaryMapper.unconfigured()
+            try? widgetSnapshotStore.save(emptySnap)
+        }
+    }
+
+    /// Mirrors non-secret App Lock status into `app-lock-state.json` so extensions
+    /// fail closed immediately whenever App Lock is active (or file is corrupt).
+    public func syncSharedAppLockState(isEnabled: Bool, isLocked: Bool) {
+        try? appLockStateStore.save(
+            SharedAppLockState(isEnabled: isEnabled, isLocked: isLocked)
+        )
+    }
+
+    private func persistSharedWidgetSnapshot(
+        _ candidate: WidgetSummarySnapshot,
+        for profile: ServerProfile,
+        isAuthenticated: Bool
+    ) {
+        let safeSnap = MacSharedWidgetSyncPlanner.snapshotToPersist(
+            candidate: candidate,
+            activeProfile: profile,
+            isLocked: isLocked,
+            isAuthenticated: isAuthenticated
+        )
+        try? widgetSnapshotStore.save(safeSnap)
+        reloadWidgets()
+    }
+
+    /// Consumes a fresh allowlisted deep link written by a macOS 14 widget button
+    /// fallback (`SharedPendingLaunchStore`) and forwards it to `PocketAgentMacApp`
+    /// where `DeferredUnlockBuffer` enforces App Lock.
+    public func consumePendingWidgetLaunchIfAny() {
+        guard let url = pendingLaunchStore.consumeIfFresh() else { return }
+        onConsumePendingLaunch?(url)
+    }
+
+    /// Reloads Desktop & Notification Center WidgetKit timelines strictly on
+    /// `PaidRelease` builds (`PocketAgentMacPaid`). Strict no-op on free `PocketAgentMac`.
+    public func reloadWidgets() {
+        #if PAID_RELEASE && canImport(WidgetKit)
+        WidgetCenter.shared.reloadTimelines(ofKind: MacPaidExtensionIdentifiers.statusWidgetKind)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
     }
 
     /// Central entry point for incoming CoreSpotlight, Handoff, and window-launch
