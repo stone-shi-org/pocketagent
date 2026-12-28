@@ -139,9 +139,83 @@ public struct AppGroupPaths: Equatable, Hashable, Sendable {
     }
 
     public func ensureDirectoriesExist(fileManager: FileManager = .default) throws {
-        try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        try fileManager.createDirectory(at: captureQueueDirectoryURL, withIntermediateDirectories: true)
-        try fileManager.createDirectory(at: captureAttachmentsDirectoryURL, withIntermediateDirectories: true)
+        try MacFileProtection.createProtectedDirectory(at: rootURL, fileManager: fileManager)
+        try MacFileProtection.createProtectedDirectory(at: captureQueueDirectoryURL, fileManager: fileManager)
+        try MacFileProtection.createProtectedDirectory(at: captureAttachmentsDirectoryURL, fileManager: fileManager)
+    }
+}
+
+/// Enforces restrictive POSIX permissions (`0700` directories, `0600` files) and
+/// `isExcludedFromBackup = true` on macOS wherever iOS `FileProtectionType` is skipped
+/// (PA-417). Safe no-op on iOS/watchOS where `FileProtectionType` handles protection.
+public enum MacFileProtection {
+    public static let directoryMode: Int = 0o700
+    public static let fileMode: Int = 0o600
+
+    public static func createProtectedDirectory(
+        at url: URL,
+        fileManager: FileManager = .default
+    ) throws {
+        #if os(macOS)
+        try fileManager.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: directoryMode)]
+        )
+        protectDirectory(at: url, fileManager: fileManager)
+        #else
+        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+        #endif
+    }
+
+    public static func protectDirectory(
+        at url: URL,
+        fileManager: FileManager = .default
+    ) {
+        #if os(macOS)
+        try? fileManager.setAttributes(
+            [.posixPermissions: NSNumber(value: directoryMode)],
+            ofItemAtPath: url.path
+        )
+        excludeFromBackup(at: url)
+        #endif
+    }
+
+    public static func protectFile(
+        at url: URL,
+        fileManager: FileManager = .default
+    ) {
+        #if os(macOS)
+        try? fileManager.setAttributes(
+            [.posixPermissions: NSNumber(value: fileMode)],
+            ofItemAtPath: url.path
+        )
+        excludeFromBackup(at: url)
+        #endif
+    }
+
+    public static func protectItem(
+        at url: URL,
+        fileManager: FileManager = .default
+    ) {
+        #if os(macOS)
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
+        if isDir.boolValue {
+            protectDirectory(at: url, fileManager: fileManager)
+        } else {
+            protectFile(at: url, fileManager: fileManager)
+        }
+        #endif
+    }
+
+    private static func excludeFromBackup(at url: URL) {
+        #if os(macOS)
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+        #endif
     }
 }
 
@@ -216,13 +290,14 @@ public protocol SessionCookieProvider: Sendable {
 enum SharedContainerFileIO {
     static func writeAtomically(_ data: Data, to url: URL, fileManager: FileManager = .default) throws {
         let dir = url.deletingLastPathComponent()
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try MacFileProtection.createProtectedDirectory(at: dir, fileManager: fileManager)
         #if os(iOS)
         let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         #else
         let options: Data.WritingOptions = [.atomic]
         #endif
         try data.write(to: url, options: options)
+        MacFileProtection.protectFile(at: url, fileManager: fileManager)
     }
 
     static func makeEncoder() -> JSONEncoder {

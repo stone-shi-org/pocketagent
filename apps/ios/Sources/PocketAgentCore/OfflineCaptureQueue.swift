@@ -1137,7 +1137,7 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
         processLock.lock()
         defer { processLock.unlock() }
 
-        try fileManager.createDirectory(at: paths.captureQueueDirectoryURL, withIntermediateDirectories: true)
+        try MacFileProtection.createProtectedDirectory(at: paths.captureQueueDirectoryURL, fileManager: fileManager)
         #if canImport(Darwin) || canImport(Glibc)
         let fd = open(paths.captureQueueLockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         if fd < 0 {
@@ -1147,6 +1147,7 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
             _ = flock(fd, LOCK_UN)
             _ = close(fd)
         }
+        MacFileProtection.protectFile(at: paths.captureQueueLockURL, fileManager: fileManager)
         while flock(fd, LOCK_EX) != 0 {
             if errno == EINTR { continue }
             throw CaptureQueueIndexError.unreadable("flock(queue.lock) failed (errno \(errno))")

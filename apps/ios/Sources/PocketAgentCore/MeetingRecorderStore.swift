@@ -2234,7 +2234,7 @@ public final class MeetingRecorderStore: @unchecked Sendable {
 
     private func createProtectedDirectoryLocked(at url: URL) throws {
         do {
-            try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+            try MacFileProtection.createProtectedDirectory(at: url, fileManager: fileManager)
             var mutableURL = url
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
@@ -2251,6 +2251,8 @@ public final class MeetingRecorderStore: @unchecked Sendable {
             [.protectionKey: FileProtectionType.completeUnlessOpen],
             ofItemAtPath: url.path
         )
+        #elseif os(macOS)
+        MacFileProtection.protectItem(at: url, fileManager: fileManager)
         #endif
     }
 
@@ -2345,6 +2347,7 @@ public final class MeetingRecorderStore: @unchecked Sendable {
         #endif
         do {
             try data.write(to: manifestFileURL, options: options)
+            MacFileProtection.protectFile(at: manifestFileURL, fileManager: fileManager)
             var url = manifestFileURL
             var values = URLResourceValues()
             values.isExcludedFromBackup = true

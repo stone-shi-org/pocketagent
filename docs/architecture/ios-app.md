@@ -536,6 +536,31 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - **Separation from `helpers/macos-desktop/`:** `PocketAgentMac` (`apps/ios/MacApp/`) is strictly the end-user macOS
     GUI companion client; `helpers/macos-desktop/` remains the standalone headless MCP stdio desktop-control helper
     spawned by `apps/server`. They share no bundle ID, executable, or TCC grants.
+  - **M1A Baseline Gate, Touch ID App Lock & Shell Essentials (PA-417):** `apps/ios/MacApp/` is organized into
+    `FastPath/`, `Terminal/`, `Notes/`, `Ops/`, and `Platform/` subfolders (`**/.gitkeep` excluded in `project.yml`,
+    still zero `package.json` under `apps/ios/`), with `apps/ios/scripts/test-macos.sh` wrapping `xcodegen`,
+    `xcodebuild test -scheme PocketAgentMac` (ad-hoc signed), and a post-build `.app` bundle/entitlements smoke check
+    (plus optional `--launch-smoke`). `MacAppLockManager` (`Platform/`) enforces optional Touch ID / macOS account
+    password locking via `LAContext`, `AppLockPolicy`, configurable HID idle timeout (`MacAppLockIdleTimeout` /
+    `MacAppLockIdleEvaluator`, zero Accessibility permission), display/system sleep (`NSWorkspace.screensDidSleepNotification`,
+    `willSleepNotification`, `sessionDidResignActiveNotification`, `com.apple.screenIsLocked`), fail-closed startup,
+    opaque `MacLockScreenView` overlays across windows, `Settings`, and `MenuBarExtra`, immediate memory-only store
+    wipes (`memoryWipeSequence`), floating panel dismissal, and window title redaction (`"PocketAgent"`).
+    `MacWebCacheManager` installs a `0700` backup-excluded 16 MiB memory / 100 MiB disk `URLCache.shared` plus
+    cookie-free `AssetPrefetcher` warming and per-origin eviction; `MacNetworkPathObserver` (`NWPathMonitor`, 250 ms
+    debounce) dispatches `OriginGuard`-checked `pocketagent:network-change` (deferred while locked); `setThemeSurface`
+    syncs `underPageBackgroundColor` and `NSWindow.appearance`; `MacBonjourBrowser` discovers `_pocketagent._tcp` in
+    `MacServerOnboardingView` (prefills + `/health` probes, never auto-connects); `MacMTLSCertificateSection` &
+    `MacServerEditSheet` import `.p12`/`.pfx` via `NSOpenPanel` -> `ClientIdentityStore` (passphrase and raw bytes
+    zeroed, revoked on server removal or real origin edit via `ServerLifecycleCleanupPolicy`); `MacKeepAwakeManager`
+    holds ref-counted `ProcessInfo.beginActivity` assertions via `KeepAwakeState` (released on lock/logout/offline);
+    `PocketAgentMacWebView` intercepts drag-and-drop through `DropPayloadValidator` (`pocketagent:native-drop`,
+    `capabilities.nativeDrop = true`, denied while locked/off-origin); `MacHostColorBadgePill` /
+    `MacHostColorTagPicker` render per-server and per-Hub-host tags; `MacRouteHandoffQRView` generates zero-secret
+    `pocketagent://handoff` QRs (denied while locked); and `MacDiagnosticsView` renders/copies `DiagnosticsSnapshot`
+    scrubbed summaries (denied while locked). `MacFileProtection` (`AppGroupContainer.swift`) enforces `0700`
+    directories, `0600` files, and `isExcludedFromBackup = true` on macOS wherever `#if os(iOS)` `FileProtectionType`
+    is skipped across Core on-disk cache/staging helpers (and inline in standalone `WatchCompanion.swift`).
 - **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
     Stages sequential bounded truncation-tolerant AAC-in-CAF (`.caf`) segments (default 5-minute chunks, capped at

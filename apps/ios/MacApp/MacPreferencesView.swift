@@ -12,28 +12,37 @@ public struct MacPreferencesView: View {
     }
 
     public var body: some View {
-        TabView {
-            MacGeneralPreferencesTab(appState: appState)
-                .tabItem {
-                    Label("General", systemImage: "gearshape")
-                }
+        ZStack {
+            TabView {
+                MacGeneralPreferencesTab(appState: appState)
+                    .tabItem {
+                        Label("General", systemImage: "gearshape")
+                    }
 
-            MacShortcutsPreferencesTab(appState: appState)
-                .tabItem {
-                    Label("Shortcuts", systemImage: "keyboard")
-                }
+                MacShortcutsPreferencesTab(appState: appState)
+                    .tabItem {
+                        Label("Shortcuts", systemImage: "keyboard")
+                    }
 
-            MacServersPreferencesTab(appState: appState)
-                .tabItem {
-                    Label("Servers", systemImage: "server.rack")
-                }
+                MacServersPreferencesTab(appState: appState)
+                    .tabItem {
+                        Label("Servers", systemImage: "server.rack")
+                    }
 
-            MacFleetAdminView(appState: appState)
-                .tabItem {
-                    Label("Fleet Admin", systemImage: "wrench.and.screwdriver")
-                }
+                MacFleetAdminView(appState: appState)
+                    .tabItem {
+                        Label("Fleet Admin", systemImage: "wrench.and.screwdriver")
+                    }
+            }
+            .opacity(appState.isLocked ? 0 : 1)
+            .allowsHitTesting(!appState.isLocked)
+            .accessibilityHidden(appState.isLocked)
+
+            if appState.isLocked {
+                MacLockScreenView(appLock: appState.appLock, compact: true)
+            }
         }
-        .frame(width: 560, height: 420)
+        .frame(width: 580, height: 480)
         .padding(12)
     }
 }
@@ -41,16 +50,76 @@ public struct MacPreferencesView: View {
 private struct MacGeneralPreferencesTab: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject private var loginItem: MacLoginItemManager
+    @ObservedObject private var appLock: MacAppLockManager
+    @ObservedObject private var keepAwake: MacKeepAwakeManager
     @State private var cacheNotice: String?
+    @State private var showDiagnostics = false
 
     init(appState: MacAppState) {
         self.appState = appState
         self._loginItem = ObservedObject(wrappedValue: appState.loginItemManager)
+        self._appLock = ObservedObject(wrappedValue: appState.appLock)
+        self._keepAwake = ObservedObject(wrappedValue: appState.keepAwakeManager)
     }
 
     var body: some View {
         Form {
-            Section("Startup") {
+            Section("Security (App Lock)") {
+                Toggle(
+                    "Require \(appLock.biometryDisplayName) or Account Password",
+                    isOn: Binding(
+                        get: { appLock.isEnabled },
+                        set: { requested in
+                            Task { @MainActor in
+                                _ = await appLock.setEnabled(requested)
+                            }
+                        }
+                    )
+                )
+                .disabled(appLock.isAuthenticating || appLock.isLocked || !appLock.isDeviceAuthenticationAvailable)
+
+                if appLock.isEnabled {
+                    Picker(
+                        "Lock After Inactivity",
+                        selection: Binding(
+                            get: { appLock.idleTimeout },
+                            set: { appLock.setIdleTimeout($0) }
+                        )
+                    ) {
+                        ForEach(MacAppLockIdleTimeout.allCases) { timeout in
+                            Text(timeout.displayName).tag(timeout)
+                        }
+                    }
+
+                    Toggle(
+                        "Lock When Display Sleeps",
+                        isOn: Binding(
+                            get: { appLock.lockOnDisplaySleep },
+                            set: { appLock.setLockOnDisplaySleep($0) }
+                        )
+                    )
+
+                    HStack {
+                        Button("Lock Now") {
+                            appLock.lockIfEnabled()
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                }
+
+                if let err = appLock.lastErrorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else {
+                    Text("Hides all windows, menu-bar status, and panels while locked, and immediately wipes memory-only stores.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Startup & Power") {
                 Toggle(
                     "Launch PocketAgent at Login",
                     isOn: Binding(
@@ -68,9 +137,25 @@ private struct MacGeneralPreferencesTab: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
+
+                Toggle(
+                    "Keep Display Awake",
+                    isOn: Binding(
+                        get: { keepAwake.isUserToggleEnabled },
+                        set: { keepAwake.setUserToggle($0) }
+                    )
+                )
+                .disabled(!keepAwake.canEnable)
+                Text(
+                    keepAwake.isAssertionActive
+                        ? "Active (\(keepAwake.activeLeaseCount) lease\(keepAwake.activeLeaseCount == 1 ? "" : "s")). Released automatically on lock, logout, or offline."
+                        : "Inactive. Released automatically on lock, logout, or offline."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
-            Section("Cache & Offline Queue") {
+            Section("Cache, Offline Queue & Diagnostics") {
                 HStack {
                     Button("Clear Web Cache") {
                         Task { @MainActor in
@@ -85,6 +170,10 @@ private struct MacGeneralPreferencesTab: View {
                             }
                         }
                     }
+                    Button("Diagnostics…") {
+                        showDiagnostics = true
+                    }
+                    .disabled(appState.isLocked)
                 }
                 if let cacheNotice {
                     Text(cacheNotice)
@@ -102,6 +191,15 @@ private struct MacGeneralPreferencesTab: View {
         .formStyle(.grouped)
         .onAppear {
             loginItem.refreshStatus()
+            appLock.refreshAvailability()
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            MacDiagnosticsView(appState: appState) {
+                showDiagnostics = false
+            }
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked { showDiagnostics = false }
         }
     }
 }
@@ -197,6 +295,7 @@ private struct MacServersPreferencesTab: View {
     @State private var newURL = ""
     @State private var newName = ""
     @State private var errorMessage: String?
+    @State private var editingProfile: ServerProfile?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -204,13 +303,27 @@ private struct MacServersPreferencesTab: View {
                 ForEach(appState.serverStore.profiles) { profile in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(profile.name)
-                                .font(.body.weight(.medium))
+                            HStack(spacing: 6) {
+                                Text(profile.name)
+                                    .font(.body.weight(.medium))
+                                if let tag = profile.colorTag {
+                                    MacHostColorBadgePill(tag: tag, label: tag.displayName, compact: true)
+                                }
+                                if ClientIdentityStore.shared.metadata(forProfileID: profile.id) != nil {
+                                    Label("mTLS", systemImage: "key.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.green)
+                                }
+                            }
                             Text("\(profile.urlString) · \(profile.kind.displayName)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        Button("Edit…") {
+                            editingProfile = profile
+                        }
+                        .controlSize(.small)
                         if profile.id == appState.serverStore.activeProfileID {
                             Text("Active")
                                 .font(.caption)
@@ -257,6 +370,14 @@ private struct MacServersPreferencesTab: View {
             }
         }
         .padding(8)
+        .sheet(item: $editingProfile) { profile in
+            MacServerEditSheet(appState: appState, profile: profile) {
+                editingProfile = nil
+            }
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked { editingProfile = nil }
+        }
     }
 }
 #endif

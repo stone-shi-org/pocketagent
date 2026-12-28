@@ -136,6 +136,16 @@ public struct MacFleetAdminView: View {
         .onChange(of: appState.authLogoutSequence) { _, _ in
             wipeAllAdminState(reason: .loggedOut)
         }
+        .onChange(of: appState.memoryWipeSequence) { _, _ in
+            wipeAllAdminState(reason: .dismissed)
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            deviceApprovalStore.setLocked(locked)
+            fleetAdminStore.setLocked(locked)
+            if locked {
+                wipeAllAdminState(reason: .dismissed)
+            }
+        }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
                 wipeAllAdminState(reason: .loggedOut)
@@ -227,7 +237,7 @@ public struct MacFleetAdminView: View {
     }
 
     private func refreshCurrent() async {
-        guard appState.isAuthenticated, let profile else { return }
+        guard !appState.isLocked, appState.isAuthenticated, let profile else { return }
         switch selectedSection {
         case .hosts:
             await fleetAdminStore.refreshHosts(profile: profile, preferredHostID: fleetAdminStore.selectedHostID)

@@ -41,6 +41,35 @@ public struct MacMenuBarView: View {
 
     public var body: some View {
         let status = appState.menuBarStatus
+        Group {
+            if appState.isLocked {
+                VStack(spacing: 0) {
+                    MacLockScreenView(appLock: appState.appLock, compact: true)
+                    Divider()
+                    menuRow(title: "Quit PocketAgent", systemImage: "power", shortcut: "⌘Q") {
+                        NSApp.terminate(nil)
+                    }
+                    .padding(8)
+                }
+                .frame(width: 300)
+            } else {
+                unlockedBody(status: status)
+            }
+        }
+        .onAppear {
+            wireWindowOpener()
+            if !appState.isLocked {
+                Task { @MainActor in
+                    await appState.refreshAll()
+                }
+            }
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked { actionFeedback = nil }
+        }
+    }
+
+    private func unlockedBody(status: MacMenuBarStatusModel) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection(status: status)
             Divider()
@@ -92,12 +121,6 @@ public struct MacMenuBarView: View {
             quickLinksFooter
         }
         .frame(width: 360)
-        .onAppear {
-            wireWindowOpener()
-            Task { @MainActor in
-                await appState.refreshAll()
-            }
-        }
     }
 
     private func wireWindowOpener() {
@@ -123,6 +146,10 @@ public struct MacMenuBarView: View {
                     Text(appState.serverStore.activeProfile?.name ?? "PocketAgent")
                         .font(.headline)
                         .lineLimit(1)
+                    if let profile = appState.serverStore.activeProfile,
+                       let tag = profile.colorTag {
+                        MacHostColorBadgePill(tag: tag, label: tag.displayName, compact: true)
+                    }
                     if let kind = appState.serverStore.activeProfile?.kind, kind != .unknown {
                         Text(kind == .hub ? "Hub" : "Server")
                             .font(.caption2.weight(.medium))
@@ -238,9 +265,17 @@ public struct MacMenuBarView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                 if let host = item.hostLabel, !host.isEmpty {
-                                    Text("· \(host)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    if let badge = HostColorTagResolver.resolveBadge(
+                                        for: appState.serverStore.activeProfile,
+                                        hostID: item.hostID,
+                                        hostLabel: host
+                                    ) {
+                                        MacHostColorBadgePill(badge: badge, compact: true)
+                                    } else {
+                                        Text("· \(host)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }
@@ -356,9 +391,16 @@ public struct MacMenuBarView: View {
                         Circle()
                             .fill(host.isHealthy ? Color.green : Color.orange)
                             .frame(width: 7, height: 7)
-                        Text(host.label)
-                            .font(.subheadline)
-                            .lineLimit(1)
+                        if let tag = HostColorTagResolver.resolveTag(
+                            for: appState.serverStore.activeProfile,
+                            hostID: host.id
+                        ) {
+                            MacHostColorBadgePill(tag: tag, label: host.label, compact: true)
+                        } else {
+                            Text(host.label)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                        }
                         Spacer()
                         if host.pendingApprovals > 0 {
                             Text("\(host.pendingApprovals) approval")
@@ -508,6 +550,26 @@ public struct MacMenuBarView: View {
                 menuRow(title: "Switch Server…", systemImage: "server.rack", shortcut: "⌘⇧S") {
                     wireWindowOpener()
                     appState.openServerSwitcherInWindow()
+                }
+            }
+
+            menuRow(
+                title: appState.keepAwakeManager.isAssertionActive ? "Keep Display Awake (On)" : "Keep Display Awake",
+                systemImage: appState.keepAwakeManager.isAssertionActive ? "sun.max.fill" : "sun.max",
+                shortcut: nil
+            ) {
+                appState.keepAwakeManager.setUserToggle(!appState.keepAwakeManager.isUserToggleEnabled)
+            }
+            .disabled(!appState.keepAwakeManager.canEnable)
+
+            menuRow(title: "Diagnostics…", systemImage: "stethoscope", shortcut: nil) {
+                wireWindowOpener()
+                appState.openDiagnosticsInWindow()
+            }
+
+            if appState.appLock.isEnabled {
+                menuRow(title: "Lock Now", systemImage: "lock.fill", shortcut: "⌃⌘L") {
+                    appState.appLock.lockIfEnabled()
                 }
             }
 

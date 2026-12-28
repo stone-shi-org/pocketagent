@@ -18,11 +18,28 @@ struct PocketAgentMacApp: App {
         let state = MacAppState()
         let qc = MacQuickCapturePanelController(appState: state)
         let cp = MacCommandPalettePanelController(appState: state)
-        state.openQuickCaptureAction = {
+        state.openQuickCaptureAction = { [weak state] in
+            guard state?.isLocked != true else { return }
             qc.toggle()
         }
-        state.openCommandPaletteAction = {
+        state.openCommandPaletteAction = { [weak state] in
+            guard state?.isLocked != true else { return }
             cp.toggle()
+        }
+        state.onDidLockDismissPanels = {
+            qc.dismiss()
+            cp.dismiss()
+        }
+        state.onReplayDeferredUnlock = { [weak state] event in
+            guard let state, !state.isLocked else { return }
+            switch event {
+            case .deepLink(let link):
+                PocketAgentMacApp.dispatchDeepLink(link, appState: state, quickCaptureController: qc)
+            case .userActivity(let req):
+                state.openMainWindow(request: req)
+            case .spotlightActivity, .handoffActivity:
+                state.openMainWindow()
+            }
         }
         _appState = StateObject(wrappedValue: state)
         self.quickCaptureController = qc
@@ -57,6 +74,24 @@ struct PocketAgentMacApp: App {
 
     private func handleIncomingURL(_ url: URL) {
         guard let parsed = PocketAgentDeepLink.parse(url) else { return }
+        let action = appState.deferredUnlockBuffer.enqueue(.deepLink(parsed), isLocked: appState.isLocked)
+        switch action {
+        case .allow:
+            Self.dispatchDeepLink(parsed, appState: appState, quickCaptureController: quickCaptureController)
+        case .deferUntilUnlocked:
+            appState.openMainWindow()
+        case .deny:
+            break
+        }
+    }
+
+    @MainActor
+    private static func dispatchDeepLink(
+        _ parsed: PocketAgentDeepLink,
+        appState: MacAppState,
+        quickCaptureController: MacQuickCapturePanelController
+    ) {
+        guard !appState.isLocked else { return }
         switch parsed {
         case .quickAction(let action, let hostID):
             switch action {
@@ -113,6 +148,7 @@ struct MacMenuCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Window") {
+                guard !appState.isLocked else { return }
                 if let active = appState.serverStore.activeProfile {
                     openWindow(
                         id: WindowLaunchRequest.sceneID,
@@ -127,11 +163,21 @@ struct MacMenuCommands: Commands {
                 }
             }
             .keyboardShortcut("n", modifiers: [.command])
+            .disabled(appState.isLocked)
 
             Button("Quick Capture") {
                 appState.openQuickCaptureAction?()
             }
             .keyboardShortcut(.space, modifiers: [.option])
+            .disabled(appState.isLocked)
+
+            Divider()
+
+            Button("Lock PocketAgent") {
+                appState.appLock.lockIfEnabled()
+            }
+            .keyboardShortcut("l", modifiers: [.command, .control])
+            .disabled(!appState.appLock.isEnabled || appState.isLocked)
         }
 
         CommandMenu("Navigation") {
@@ -139,44 +185,79 @@ struct MacMenuCommands: Commands {
                 appState.openCommandPaletteAction?()
             }
             .keyboardShortcut("k", modifiers: [.command])
+            .disabled(appState.isLocked)
 
             Button("Global Search") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacOpenGlobalSearchActiveWindow, object: nil)
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
+            .disabled(appState.isLocked)
 
             Button("Reload") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacReloadActiveWindow, object: nil)
             }
             .keyboardShortcut("r", modifiers: [.command])
+            .disabled(appState.isLocked)
 
             Button("Switch Server…") {
                 appState.openServerSwitcherInWindow()
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(appState.isLocked)
 
             Divider()
 
             Button("Back") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacGoBackActiveWindow, object: nil)
             }
             .keyboardShortcut("[", modifiers: [.command])
+            .disabled(appState.isLocked)
 
             Button("Agents & Approvals") {
                 let route = appState.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
                 appState.openRouteInWindow(route, preferNewWindow: false)
             }
+            .disabled(appState.isLocked)
 
             Divider()
 
             Button("Toggle Inspector") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacToggleInspectorActiveWindow, object: nil)
             }
             .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(appState.isLocked)
 
             Button("Git Worktrees…") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacOpenWorktreesActiveWindow, object: nil)
             }
+            .disabled(appState.isLocked)
+
+            Divider()
+
+            Button("Share View as QR…") {
+                guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacShareRouteQRActiveWindow, object: nil)
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Diagnostics…") {
+                appState.openDiagnosticsInWindow()
+            }
+            .disabled(appState.isLocked)
+
+            Toggle(
+                "Keep Display Awake",
+                isOn: Binding(
+                    get: { appState.keepAwakeManager.isUserToggleEnabled },
+                    set: { appState.keepAwakeManager.setUserToggle($0) }
+                )
+            )
+            .disabled(appState.isLocked || !appState.keepAwakeManager.canEnable)
         }
     }
 }

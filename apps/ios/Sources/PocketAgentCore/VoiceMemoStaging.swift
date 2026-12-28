@@ -149,7 +149,7 @@ public final class VoiceMemoStagingStore: @unchecked Sendable {
         defer { lock.unlock() }
 
         do {
-            try fileManager.createDirectory(at: stagingDirectoryURL, withIntermediateDirectories: true)
+            try MacFileProtection.createProtectedDirectory(at: stagingDirectoryURL, fileManager: fileManager)
         } catch {
             throw VoiceMemoStagingError.invalidDirectory
         }
@@ -208,6 +208,8 @@ public final class VoiceMemoStagingStore: @unchecked Sendable {
             [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
             ofItemAtPath: standardized.path
         )
+        #elseif os(macOS)
+        MacFileProtection.protectFile(at: standardized, fileManager: fileManager)
         #endif
 
         activeStagedURLs.insert(standardized)

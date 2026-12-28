@@ -143,7 +143,7 @@ public struct MacWorkspaceInspectorView: View {
         VStack(spacing: 0) {
             headerBar
 
-            if !appState.isAuthenticated {
+            if !appState.isAuthenticated || appState.isLocked {
                 VStack(spacing: 8) {
                     Image(systemName: "lock.fill")
                         .font(.title2)
@@ -178,7 +178,7 @@ public struct MacWorkspaceInspectorView: View {
             if sessionState.activeProfileID != profile.id {
                 wipeAllMemory(nextProfileID: profile.id)
             }
-            guard appState.isAuthenticated else {
+            guard appState.isAuthenticated, !appState.isLocked else {
                 wipeAllMemory(nextProfileID: profile.id)
                 return
             }
@@ -194,6 +194,14 @@ public struct MacWorkspaceInspectorView: View {
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
             wipeAllMemory(nextProfileID: profile.id)
+        }
+        .onChange(of: appState.memoryWipeSequence) { _, _ in
+            wipeAllMemory(nextProfileID: profile.id)
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked {
+                wipeAllMemory(nextProfileID: nil)
+            }
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
@@ -1023,10 +1031,11 @@ public struct MacWorkspaceInspectorView: View {
             cleanupPreviewTempDir()
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("pa-mac-artifact-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try MacFileProtection.createProtectedDirectory(at: dir)
             let safeName = FilenameSanitizer.sanitize(item.displayName)
             let dest = dir.appendingPathComponent(safeName)
             try data.write(to: dest, options: .atomic)
+            MacFileProtection.protectFile(at: dest)
             previewTempDir = dir
             NSWorkspace.shared.open(dest)
         } catch {

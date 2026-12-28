@@ -1010,7 +1010,7 @@ public final class OfflineNotesCache: @unchecked Sendable {
 
     private func ensureProtectedExcludedDirectory(_ dirURL: URL) throws {
         var mutableURL = dirURL
-        try fileManager.createDirectory(at: mutableURL, withIntermediateDirectories: true)
+        try MacFileProtection.createProtectedDirectory(at: mutableURL, fileManager: fileManager)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? mutableURL.setResourceValues(values)
@@ -1024,6 +1024,7 @@ public final class OfflineNotesCache: @unchecked Sendable {
         let options: Data.WritingOptions = [.atomic]
         #endif
         try data.write(to: mutableURL, options: options)
+        MacFileProtection.protectFile(at: mutableURL, fileManager: fileManager)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? mutableURL.setResourceValues(values)
@@ -2089,7 +2090,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
 
     private func saveEnvelopeLocked(_ envelope: StudySyncQueueEnvelope) throws {
         var dir = queueFileURL.deletingLastPathComponent()
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try MacFileProtection.createProtectedDirectory(at: dir, fileManager: fileManager)
         var dirValues = URLResourceValues()
         dirValues.isExcludedFromBackup = true
         try? dir.setResourceValues(dirValues)
@@ -2102,6 +2103,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         let options: Data.WritingOptions = [.atomic]
         #endif
         try data.write(to: mutableURL, options: options)
+        MacFileProtection.protectFile(at: mutableURL, fileManager: fileManager)
         var fileValues = URLResourceValues()
         fileValues.isExcludedFromBackup = true
         try? mutableURL.setResourceValues(fileValues)

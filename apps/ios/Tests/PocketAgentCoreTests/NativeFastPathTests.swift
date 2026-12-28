@@ -1244,8 +1244,8 @@ final class NativeFastPathTests: XCTestCase {
         let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
         let service = ReconnectableMockChatService()
         let slowBackoff = NativeChatReconnectBackoffPolicy(
-            baseDelayNs: 40_000_000,
-            maxDelayNs: 80_000_000
+            baseDelayNs: 250_000_000,
+            maxDelayNs: 500_000_000
         )
         let store = NativeChatStore(service: service, reconnectBackoff: slowBackoff)
         let target = FastPathTargetSelection.codingSession(
@@ -1295,9 +1295,12 @@ final class NativeFastPathTests: XCTestCase {
         XCTAssertEqual(service.connectCalls.count, 2)
 
         service.dropLatestSocket(error: .networkError("Drop 2"))
-        try await Task.sleep(nanoseconds: 10_000_000)
+        for _ in 0..<20 where !store.isReconnecting {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(store.isReconnecting)
         store.clearAll()
-        try await Task.sleep(nanoseconds: 80_000_000)
+        try await Task.sleep(nanoseconds: 320_000_000)
         XCTAssertEqual(service.connectCalls.count, 2, "clearAll() must cancel any scheduled reconnect")
     }
 

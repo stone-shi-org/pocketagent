@@ -73,6 +73,9 @@ extension Notification.Name {
     static let pocketAgentMacToggleInspectorActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.toggleInspector")
     static let pocketAgentMacOpenWorktreesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openWorktrees")
     static let pocketAgentMacOpenGlobalSearchActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openGlobalSearch")
+    static let pocketAgentMacOpenDiagnosticsActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openDiagnostics")
+    static let pocketAgentMacShareRouteQRActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.shareRouteQR")
+    static let pocketAgentMacCommandPaletteResync = Notification.Name("com.shifamily.pocketagent.macos.commandPaletteResync")
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -98,18 +101,21 @@ final class MacLocalNotificationManager: NSObject, UNUserNotificationCenterDeleg
     }
 
     func post(_ payload: NativeNotificationPayload) {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+        let title = payload.title
+        let body = payload.body
+        let url = payload.url
+        let identifier = payload.tag ?? UUID().uuidString
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
             guard granted else { return }
             let content = UNMutableNotificationContent()
-            content.title = payload.title
-            content.body = payload.body
+            content.title = title
+            content.body = body
             content.sound = .default
-            content.userInfo = ["url": payload.url]
-
-            let identifier = payload.tag ?? UUID().uuidString
+            content.userInfo = ["url": url]
             let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-            center.add(request, withCompletionHandler: nil)
+            try? await center.add(request)
         }
     }
 
@@ -156,6 +162,11 @@ public final class MacAppState: ObservableObject {
     public let loginItemManager: MacLoginItemManager
     public let hotkeyConfigStore: MacHotkeyConfigurationStore
     public let hotkeyManager: MacGlobalHotkeyManager
+    public let appLock: MacAppLockManager
+    public let webCacheManager: MacWebCacheManager
+    public let networkObserver: MacNetworkPathObserver
+    public let keepAwakeManager: MacKeepAwakeManager
+    public let diagnosticsHealthTracker: MacDiagnosticsHealthTracker
 
     @Published public private(set) var summarySnapshot: WidgetSummarySnapshot?
     @Published public private(set) var hubHosts: [MacMenuBarHostRow] = []
@@ -166,6 +177,11 @@ public final class MacAppState: ObservableObject {
     @Published public private(set) var lastFlushMessage: String?
     @Published public private(set) var hotkeyConfiguration: MacHotkeyConfiguration
     @Published public private(set) var hotkeyErrorMessage: String?
+    /// Tracks current Touch ID / password App Lock state (`true` = locked, fail-closed).
+    @Published public private(set) var isLocked: Bool
+    /// Monotonic counter incremented on every App Lock, logout, server switch,
+    /// origin change, or server deletion so view-owned memory-only stores wipe immediately.
+    @Published public private(set) var memoryWipeSequence: UInt64 = 0
     /// Tracks current session authentication state so view-owned admin stores
     /// (`MacFleetAdminView`) wipe immediately on logout and refuse stale reads.
     @Published public private(set) var isAuthenticated: Bool = true
@@ -173,8 +189,11 @@ public final class MacAppState: ObservableObject {
     /// so view-owned stores wipe strictly in memory without waiting for view dismissal.
     @Published public private(set) var authLogoutSequence: UInt64 = 0
 
-    /// Strictly in-memory Command Palette index (wiped immediately on logout, server switch, or delete).
-    @Published public private(set) var commandPaletteState = CommandPaletteIndexState(isLocked: false)
+    /// Strictly in-memory Command Palette index (wiped immediately on lock, logout, server switch, or delete).
+    @Published public private(set) var commandPaletteState: CommandPaletteIndexState
+
+    /// Latest-wins deferred deep-link / activity buffer populated while App Lock is active.
+    public var deferredUnlockBuffer = DeferredUnlockBuffer()
 
     /// Injected from SwiftUI scenes to open new `WindowGroup` windows from `MenuBarExtra` or floating panels.
     public var openWindowAction: ((WindowLaunchRequest?) -> Void)?
@@ -182,6 +201,10 @@ public final class MacAppState: ObservableObject {
     public var openQuickCaptureAction: (() -> Void)?
     /// Injected from `PocketAgentMacApp` to present the floating Command Palette `NSPanel`.
     public var openCommandPaletteAction: (() -> Void)?
+    /// Injected from `PocketAgentMacApp` to immediately dismiss and wipe floating panels on lock.
+    public var onDidLockDismissPanels: (() -> Void)?
+    /// Injected from `PocketAgentMacApp` to replay a deferred deep link right after unlock.
+    public var onReplayDeferredUnlock: ((DeferredUnlockEvent) -> Void)?
 
     private struct RegisteredShellWindow {
         let id: UUID
@@ -211,6 +234,15 @@ public final class MacAppState: ObservableObject {
         let provider = MacSessionCookieProvider(keychain: localKeychain)
         let httpTransport = URLSessionHeadlessTransport()
         let inboxClient = AttentionInboxClient(transport: httpTransport, cookieProvider: provider)
+        let lockManager = MacAppLockManager()
+        let cacheManager = MacWebCacheManager.shared
+        let netObserver = MacNetworkPathObserver.shared
+        let wakeManager = MacKeepAwakeManager.shared
+        let healthTracker = MacDiagnosticsHealthTracker()
+        let inboxStore = AttentionInboxStore(service: inboxClient)
+        inboxStore.setLocked(lockManager.isLocked)
+        wakeManager.setLocked(lockManager.isLocked)
+        wakeManager.setNetworkConnected(netObserver.isOnline)
 
         self.serverStore = ServerStore()
         self.container = resolvedContainer
@@ -219,40 +251,79 @@ public final class MacAppState: ObservableObject {
         self.voiceMemoStagingStore = VoiceMemoStagingStore(paths: resolvedContainer.paths)
         self.keychain = localKeychain
         self.cookieProvider = provider
-        self.attentionInboxStore = AttentionInboxStore(service: inboxClient)
+        self.attentionInboxStore = inboxStore
         self.loginItemManager = MacLoginItemManager()
         self.hotkeyConfigStore = MacHotkeyConfigurationStore()
         self.hotkeyManager = MacGlobalHotkeyManager.shared
+        self.appLock = lockManager
+        self.webCacheManager = cacheManager
+        self.networkObserver = netObserver
+        self.keepAwakeManager = wakeManager
+        self.diagnosticsHealthTracker = healthTracker
+        self.isLocked = lockManager.isLocked
+        self.commandPaletteState = CommandPaletteIndexState(isLocked: lockManager.isLocked)
         self.transport = httpTransport
         self.session = .shared
         self.summaryClient = WidgetSummaryClient(transport: httpTransport, cookieProvider: provider)
 
         let storedHotkeys = hotkeyConfigStore.load()
         self.hotkeyConfiguration = storedHotkeys
+        if lockManager.isLocked {
+            self.summarySnapshot = WidgetSummaryMapper.locked(profile: self.serverStore.activeProfile)
+        }
 
         // Clean up any stale interrupted uploads or orphaned transient voice files on launch.
         _ = queueStore.recoverInterruptedUploads(staleAfterSeconds: 180)
         _ = queueStore.pruneOrphanedAttachmentFiles()
         _ = voiceMemoStagingStore.pruneStaleFiles()
 
-        configureSharedURLCache()
+        cacheManager.configureSharedCache()
         refreshCaptureCounts()
 
-        // Mirror `serverStore` and `attentionInboxStore` changes so menu-bar views stay live.
+        // Mirror sub-store changes so menu-bar, menu commands, and settings views stay live.
         serverStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         attentionInboxStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        appLock.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        keepAwakeManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        appLock.onLockStateChanged = { [weak self] locked in
+            self?.handleLockStateChanged(locked)
+        }
+
+        netObserver.onConnectivityChanged = { [weak wakeManager] online in
+            wakeManager?.setNetworkConnected(online)
+        }
+        NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)
+            .sink { [weak self] _ in
+                guard let self, !self.isLocked else { return }
+                Task { @MainActor [weak self] in
+                    await self?.refreshAll()
+                }
+            }
+            .store(in: &cancellables)
+        netObserver.start()
 
         MacLocalNotificationManager.shared.configure()
         MacLocalNotificationManager.shared.onOpenRoute = { [weak self] route in
-            self?.openRouteInWindow(route, preferNewWindow: false)
+            guard let self else { return }
+            if self.isLocked {
+                _ = self.deferredUnlockBuffer.enqueue(.deepLink(.openRoute(rawRoute: route, hostID: nil)), isLocked: true)
+                self.openMainWindow()
+                return
+            }
+            self.openRouteInWindow(route, preferNewWindow: false)
         }
 
         hotkeyManager.onAction = { [weak self] action in
-            guard let self else { return }
+            guard let self, !self.isLocked else { return }
             switch action {
             case .quickCapture:
                 self.openQuickCaptureAction?()
@@ -268,9 +339,56 @@ public final class MacAppState: ObservableObject {
         pollTask?.cancel()
     }
 
+    // MARK: - App Lock Lifecycle
+
+    private func handleLockStateChanged(_ locked: Bool) {
+        if locked {
+            refreshGeneration &+= 1
+            memoryWipeSequence &+= 1
+            isLocked = true
+            isRefreshing = false
+            webCacheManager.cancelAllPrefetches()
+            keepAwakeManager.setLocked(true)
+            attentionInboxStore.setLocked(true)
+            attentionInboxStore.clearAll()
+            commandPaletteState.clearAll()
+            _ = commandPaletteState.setLocked(true)
+            diagnosticsHealthTracker.clearAll()
+            hubHosts = []
+            summarySnapshot = WidgetSummaryMapper.locked()
+            redactAllWindowTitles()
+            onDidLockDismissPanels?()
+        } else {
+            isLocked = false
+            attentionInboxStore.setLocked(false)
+            let needsResync = commandPaletteState.setLocked(false)
+            keepAwakeManager.setLocked(false)
+            if needsResync {
+                NotificationCenter.default.post(name: .pocketAgentMacCommandPaletteResync, object: nil)
+            }
+            if let deferred = deferredUnlockBuffer.takeIfUnlocked(isLocked: false) {
+                onReplayDeferredUnlock?(deferred)
+            }
+            Task { @MainActor [weak self] in
+                await self?.refreshAll()
+            }
+        }
+    }
+
+    private func redactAllWindowTitles() {
+        pruneClosedShellWindows()
+        for entry in registeredShellWindows.values {
+            entry.window?.title = WindowTitleConstants.defaultTitle
+            entry.window?.subtitle = ""
+        }
+    }
+
     // MARK: - Computed Menu-Bar Presentation Model
 
     public var menuBarStatus: MacMenuBarStatusModel {
+        if isLocked {
+            return MacMenuBarStatusFormatter.format(snapshot: WidgetSummaryMapper.locked())
+        }
         let liveApprovals: Int?
         let liveCIFailed: Int?
         if attentionInboxStore.lastRefreshedAt != nil && attentionInboxStore.isAuthenticated {
@@ -300,6 +418,12 @@ public final class MacAppState: ObservableObject {
     }
 
     public func refreshAll() async {
+        guard !isLocked else {
+            summarySnapshot = WidgetSummaryMapper.locked()
+            hubHosts = []
+            attentionInboxStore.clearAll()
+            return
+        }
         guard let profile = serverStore.activeProfile else {
             summarySnapshot = WidgetSummaryMapper.unconfigured()
             hubHosts = []
@@ -379,6 +503,9 @@ public final class MacAppState: ObservableObject {
         decision: AttentionApprovalDecision,
         explicitUserAction: Bool
     ) async -> AttentionApprovalActionOutcome {
+        guard !isLocked, AppLockPolicy.allows(chromeAction: decision == .allow ? .approvalAllow : .approvalDeny, isLocked: isLocked) else {
+            return .deniedWhileLocked
+        }
         guard explicitUserAction else {
             return .requiresExplicitUserAction
         }
@@ -413,6 +540,7 @@ public final class MacAppState: ObservableObject {
 
     @discardableResult
     public func sendCIFailureToAgent(itemID: String) async -> AttentionCISendOutcome {
+        guard !isLocked else { return .deniedWhileLocked }
         let targetProfile = serverStore.activeProfile
         let outcome = await attentionInboxStore.sendCIFailure(
             itemID: itemID,
@@ -454,6 +582,7 @@ public final class MacAppState: ObservableObject {
                 isAuthenticated = false
             }
             authLogoutSequence &+= 1
+            memoryWipeSequence &+= 1
         }
         guard let profile else { return }
         if authenticated {
@@ -471,19 +600,27 @@ public final class MacAppState: ObservableObject {
             if let origin = profile.origin {
                 keychain.delete(for: origin)
             }
+            keepAwakeManager.handleLogout(profileID: profile.id)
+            diagnosticsHealthTracker.remove(for: profile.id)
             attentionInboxStore.setAuthenticated(false)
             commandPaletteState.handleLogout(serverID: profile.id.uuidString)
             hubHosts = []
-            summarySnapshot = WidgetSummaryMapper.unauthenticated(profile: profile)
+            summarySnapshot = isLocked
+                ? WidgetSummaryMapper.locked()
+                : WidgetSummaryMapper.unauthenticated(profile: profile)
         }
     }
 
     public func selectServer(id: UUID) {
+        guard !isLocked else { return }
         let previousID = serverStore.activeProfileID
         guard serverStore.select(id: id) else { return }
         if let previousID, previousID != id {
             refreshGeneration &+= 1
+            memoryWipeSequence &+= 1
             isAuthenticated = true
+            keepAwakeManager.handleServerSwitched(from: previousID)
+            diagnosticsHealthTracker.clearAll()
             commandPaletteState.handleServerSwitched(fromServerID: previousID.uuidString)
             attentionInboxStore.handleServerSwitched()
             hubHosts = []
@@ -495,12 +632,97 @@ public final class MacAppState: ObservableObject {
         }
     }
 
+    /// Updates a saved server profile, enforcing `ServerLifecycleCleanupPolicy` on
+    /// real origin edits (revoking old-origin mTLS certs and mirrored cookies,
+    /// detaching unsent captures rather than silently deleting them).
+    @discardableResult
+    public func updateServer(
+        id: UUID,
+        name: String,
+        urlString: String,
+        kind: ServerKind? = nil,
+        lastVersion: String? = nil,
+        colorTag: HostColorTag?? = nil
+    ) throws -> ServerProfile {
+        guard let previous = serverStore.profile(id: id) else {
+            throw ServerStoreError.notFound
+        }
+        let updated = try serverStore.update(
+            id: id,
+            name: name,
+            urlString: urlString,
+            kind: kind,
+            lastVersion: lastVersion,
+            colorTag: colorTag
+        )
+        let plan = ServerLifecycleCleanupPolicy.planForEdit(previous: previous, updated: updated)
+        if plan.hasAnyAction {
+            refreshGeneration &+= 1
+            memoryWipeSequence &+= 1
+            authLogoutSequence &+= 1
+            let remaining = serverStore.profiles
+            if plan.revokeMTLSIdentity {
+                ClientIdentityStore.shared.handleServerOriginChanged(
+                    profileID: id,
+                    oldOrigin: previous.origin,
+                    newOrigin: updated.origin
+                )
+            }
+            if plan.clearMirroredCookies, let oldOrigin = previous.origin {
+                let stillUsed = remaining.contains { $0.origin == oldOrigin }
+                if !stillUsed {
+                    keychain.delete(for: oldOrigin)
+                }
+            }
+            if plan.detachUnsentDataToPreviousOrigin {
+                let detachReason = ServerLifecycleCleanupPolicy.detachedServerReason(
+                    previousProfile: previous,
+                    mutation: .originChanged
+                )
+                _ = queueStore.detachItemsFromServer(
+                    forProfileID: id,
+                    previousProfileName: previous.name,
+                    previousOrigin: previous.origin,
+                    reason: detachReason
+                )
+            }
+            if plan.clearReadOnlyCaches {
+                hintsStore.remove(forProfileID: id)
+                commandPaletteState.handleServerSwitched(fromServerID: id.uuidString)
+                attentionInboxStore.handleServerSwitched()
+                diagnosticsHealthTracker.remove(for: id)
+                keepAwakeManager.handleServerSwitched(from: id)
+                if let oldOrigin = previous.origin {
+                    Task { @MainActor [weak self] in
+                        await self?.webCacheManager.evictCache(forOrigin: oldOrigin, remainingProfiles: remaining)
+                    }
+                }
+            }
+            if serverStore.activeProfileID == id {
+                hubHosts = []
+                summarySnapshot = nil
+            }
+            refreshCaptureCounts()
+            Task { @MainActor [weak self] in
+                await self?.refreshAll()
+            }
+        }
+        return updated
+    }
+
     public func deleteServer(id: UUID) {
+        guard !isLocked else { return }
         guard let profile = serverStore.profile(id: id) else { return }
+        let wasActive = (serverStore.activeProfileID == id)
+        let oldOrigin = profile.origin
         refreshGeneration &+= 1
         authLogoutSequence &+= 1
-        if let origin = profile.origin {
-            keychain.delete(for: origin)
+        memoryWipeSequence &+= 1
+        if let oldOrigin {
+            let stillUsed = serverStore.profiles.contains { $0.id != id && $0.origin == oldOrigin }
+            if !stillUsed {
+                keychain.delete(for: oldOrigin)
+            }
         }
         ClientIdentityStore.shared.handleServerDeleted(profile)
         // Follow ServerLifecycleCleanupPolicy: keep unsent captures detached to the
@@ -516,13 +738,23 @@ public final class MacAppState: ObservableObject {
             reason: detachReason
         )
         hintsStore.remove(forProfileID: id)
+        diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()
         serverStore.delete(id: id)
-        hubHosts = []
-        summarySnapshot = nil
+        let remaining = serverStore.profiles
+        keepAwakeManager.handleServerDeleted(
+            profileID: id,
+            wasActiveProfile: wasActive,
+            remainingProfilesEmpty: remaining.isEmpty
+        )
+        if wasActive {
+            hubHosts = []
+            summarySnapshot = nil
+        }
         refreshCaptureCounts()
         Task { @MainActor [weak self] in
+            await self?.webCacheManager.evictCache(forOrigin: oldOrigin, remainingProfiles: remaining)
             await self?.refreshAll()
         }
     }
@@ -534,6 +766,7 @@ public final class MacAppState: ObservableObject {
     }
 
     public func searchCommandPalette(query: String) -> [CommandPaletteItem] {
+        guard !isLocked else { return [] }
         var candidates: [CommandPaletteItem] = []
 
         // Built-in macOS quick actions
@@ -623,6 +856,7 @@ public final class MacAppState: ObservableObject {
     }
 
     public func flushOfflineCaptures(for profile: ServerProfile? = nil) async {
+        guard !isLocked else { return }
         guard let targetProfile = profile ?? serverStore.activeProfile, !isFlushingCaptures else {
             return
         }
@@ -649,6 +883,7 @@ public final class MacAppState: ObservableObject {
     }
 
     public func refreshCaptureHints(for profile: ServerProfile) async {
+        guard !isLocked else { return }
         guard let baseURL = profile.url,
               let originGuard = OriginGuard(allowedURLString: profile.urlString),
               let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
@@ -765,6 +1000,10 @@ public final class MacAppState: ObservableObject {
             focusClock &+= 1
             seq = focusClock
         }
+        if isLocked {
+            window.title = WindowTitleConstants.defaultTitle
+            window.subtitle = ""
+        }
         registeredShellWindows[id] = RegisteredShellWindow(
             id: id,
             window: window,
@@ -853,7 +1092,7 @@ public final class MacAppState: ObservableObject {
 
     public func openMainWindow(request: WindowLaunchRequest? = nil) {
         NSApp.activate(ignoringOtherApps: true)
-        if let request {
+        if let request, !isLocked {
             openWindowAction?(request)
             return
         }
@@ -874,7 +1113,9 @@ public final class MacAppState: ObservableObject {
             break
         }
 
-        if let activeProfile {
+        if isLocked {
+            openWindowAction?(nil)
+        } else if let activeProfile {
             openNewWindow(url: activeProfile.url, isBreakout: false, profileID: activeProfile.id)
         } else {
             openWindowAction?(nil)
@@ -882,6 +1123,7 @@ public final class MacAppState: ObservableObject {
     }
 
     public func openServerSwitcherInWindow() {
+        guard !isLocked, AppLockPolicy.allows(.modalPresentation, isLocked: isLocked) else { return }
         NSApp.activate(ignoringOtherApps: true)
         let activeProfile = serverStore.activeProfile
         let decision = MacWindowRoutingPolicy.selectWindowForMainFocus(
@@ -905,7 +1147,14 @@ public final class MacAppState: ObservableObject {
         }
     }
 
+    public func openDiagnosticsInWindow() {
+        guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: isLocked) else { return }
+        openMainWindow()
+        NotificationCenter.default.post(name: .pocketAgentMacOpenDiagnosticsActiveWindow, object: nil)
+    }
+
     public func openNewWindow(url: URL? = nil, isBreakout: Bool = false, profileID: UUID? = nil) {
+        guard !isLocked, AppLockPolicy.allows(.windowCreation, isLocked: isLocked) else { return }
         NSApp.activate(ignoringOtherApps: true)
         let resolvedProfileID = profileID ?? serverStore.activeProfileID
         if let url {
@@ -932,6 +1181,7 @@ public final class MacAppState: ObservableObject {
         preferNewWindow: Bool,
         forProfile explicitProfile: ServerProfile? = nil
     ) {
+        guard !isLocked else { return }
         guard let profile = explicitProfile ?? serverStore.activeProfile else {
             openMainWindow()
             return
@@ -973,21 +1223,7 @@ public final class MacAppState: ObservableObject {
     /// Clears `URLCache.shared` and WebKit's disk/memory/fetch caches while
     /// preserving `HttpOnly` login cookies in `WKWebsiteDataStore.default()`.
     public func clearWebCachePreservingCookies() async {
-        URLCache.shared.removeAllCachedResponses()
-        let cacheTypes: Set<String> = [
-            WKWebsiteDataTypeDiskCache,
-            WKWebsiteDataTypeMemoryCache,
-            WKWebsiteDataTypeFetchCache,
-        ]
-        await WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast)
-    }
-
-    private func configureSharedURLCache() {
-        URLCache.shared = URLCache(
-            memoryCapacity: 16 * 1024 * 1024,
-            diskCapacity: 100 * 1024 * 1024,
-            diskPath: "PocketAgentMacURLCache"
-        )
+        await webCacheManager.clearAllWebCache()
     }
 }
 #endif

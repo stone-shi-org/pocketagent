@@ -374,6 +374,8 @@ targets:
           - Info.plist
           - Assets.xcassets
           - Assets.xcassets/**
+          - "**/.gitkeep"
+          - "**/README.md"
       - path: MacApp/Assets.xcassets
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
       - path: Resources/PrivacyInfo.xcprivacy
@@ -385,11 +387,15 @@ targets:
       - sdk: AppKit.framework
       - sdk: AVFoundation.framework
       - sdk: Carbon.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreImage.framework
       - sdk: LocalAuthentication.framework
+      - sdk: Network.framework
       - sdk: Security.framework
       - sdk: ServiceManagement.framework
       - sdk: Speech.framework
       - sdk: SwiftUI.framework
+      - sdk: UniformTypeIdentifiers.framework
       - sdk: UserNotifications.framework
       - sdk: WebKit.framework
     settings:

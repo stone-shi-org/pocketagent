@@ -427,13 +427,14 @@ public struct QuickLookTempStaging: Sendable {
         guard fileURL.deletingLastPathComponent() == dirURL else {
             throw QuickLookStagingError.unsafePath
         }
-        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try MacFileProtection.createProtectedDirectory(at: dirURL, fileManager: FileManager.default)
         #if os(iOS)
         let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         #else
         let options: Data.WritingOptions = [.atomic]
         #endif
         try data.write(to: fileURL, options: options)
+        MacFileProtection.protectFile(at: fileURL, fileManager: FileManager.default)
         return (dirURL, fileURL)
     }
 

@@ -893,6 +893,79 @@ public final class MacHotkeyConfigurationStore: @unchecked Sendable {
     }
 }
 
+// MARK: - macOS App Lock Idle Timeout Policy (PA-417)
+
+/// Closed set of inactivity timeouts for optional macOS Touch ID / account password App Lock.
+public enum MacAppLockIdleTimeout: Int, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+    case never = 0
+    case oneMinute = 60
+    case fiveMinutes = 300
+    case fifteenMinutes = 900
+    case thirtyMinutes = 1800
+
+    public static let defaultTimeout: MacAppLockIdleTimeout = .fiveMinutes
+
+    public var id: Int { rawValue }
+
+    public var seconds: TimeInterval { TimeInterval(rawValue) }
+
+    public var displayName: String {
+        switch self {
+        case .never: return "Never"
+        case .oneMinute: return "1 minute"
+        case .fiveMinutes: return "5 minutes"
+        case .fifteenMinutes: return "15 minutes"
+        case .thirtyMinutes: return "30 minutes"
+        }
+    }
+}
+
+/// Pure Foundation evaluator determining whether macOS App Lock should engage
+/// based on reported HID idle duration.
+public enum MacAppLockIdleEvaluator {
+    public static func shouldLock(
+        isEnabled: Bool,
+        isLocked: Bool,
+        timeout: MacAppLockIdleTimeout,
+        idleSeconds: TimeInterval
+    ) -> Bool {
+        guard isEnabled, !isLocked, timeout != .never else { return false }
+        guard idleSeconds.isFinite, idleSeconds >= 0 else { return false }
+        return idleSeconds >= timeout.seconds
+    }
+}
+
+/// Persists `MacAppLockIdleTimeout` and `lockOnDisplaySleep` in `UserDefaults`.
+public struct MacAppLockPreferencesStore: Sendable {
+    public static let idleTimeoutDefaultsKey = "com.shifamily.pocketagent.macos.appLock.idleTimeoutSeconds"
+    public static let lockOnDisplaySleepDefaultsKey = "com.shifamily.pocketagent.macos.appLock.lockOnDisplaySleep"
+
+    public init() {}
+
+    public func loadIdleTimeout(from defaults: UserDefaults = .standard) -> MacAppLockIdleTimeout {
+        guard defaults.object(forKey: Self.idleTimeoutDefaultsKey) != nil else {
+            return .defaultTimeout
+        }
+        let raw = defaults.integer(forKey: Self.idleTimeoutDefaultsKey)
+        return MacAppLockIdleTimeout(rawValue: raw) ?? .defaultTimeout
+    }
+
+    public func saveIdleTimeout(_ timeout: MacAppLockIdleTimeout, to defaults: UserDefaults = .standard) {
+        defaults.set(timeout.rawValue, forKey: Self.idleTimeoutDefaultsKey)
+    }
+
+    public func loadLockOnDisplaySleep(from defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: Self.lockOnDisplaySleepDefaultsKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: Self.lockOnDisplaySleepDefaultsKey)
+    }
+
+    public func saveLockOnDisplaySleep(_ enabled: Bool, to defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: Self.lockOnDisplaySleepDefaultsKey)
+    }
+}
+
 // MARK: - macOS Bridge Capabilities & Window Routing Policy
 
 public extension BridgeCapabilities {
@@ -911,7 +984,7 @@ public extension BridgeCapabilities {
             nativeChrome: false,
             quickLook: false,
             commandPalette: true,
-            nativeDrop: false,
+            nativeDrop: true,
             offlineNotes: false,
             voiceMode: false,
             spokenCues: false,

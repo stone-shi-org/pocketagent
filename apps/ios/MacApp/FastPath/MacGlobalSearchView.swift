@@ -225,6 +225,13 @@ public struct MacGlobalSearchView: View {
         }
         .frame(width: 640, height: 500)
         .onAppear {
+            store.setLocked(appState.isLocked)
+            guard !appState.isLocked,
+                  AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else {
+                store.clearAll()
+                onDismiss()
+                return
+            }
             isSearchFocused = true
             Task { @MainActor in
                 await store.refreshTranscriptStatus(profile: profile, hostID: store.selectedHostID)
@@ -263,6 +270,17 @@ public struct MacGlobalSearchView: View {
         .onChange(of: appState.authLogoutSequence) { _, _ in
             store.setAuthenticated(false)
             onDismiss()
+        }
+        .onChange(of: appState.memoryWipeSequence) { _, _ in
+            store.clearAll()
+            onDismiss()
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            store.setLocked(locked)
+            if locked {
+                store.clearAll()
+                onDismiss()
+            }
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {

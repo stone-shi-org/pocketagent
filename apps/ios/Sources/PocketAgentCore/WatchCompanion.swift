@@ -1551,8 +1551,24 @@ public struct WatchComplicationSnapshotStore: Sendable {
     }
 
     public func save(_ snapshot: WatchComplicationSnapshot) throws {
+        #if os(macOS)
+        var dir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o700)],
+            ofItemAtPath: dir.path
+        )
+        var dirValues = URLResourceValues()
+        dirValues.isExcludedFromBackup = true
+        try? dir.setResourceValues(dirValues)
+        #else
         let dir = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        #endif
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .secondsSince1970
@@ -1563,6 +1579,16 @@ public struct WatchComplicationSnapshotStore: Sendable {
         let options: Data.WritingOptions = [.atomic]
         #endif
         try data.write(to: fileURL, options: options)
+        #if os(macOS)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o600)],
+            ofItemAtPath: fileURL.path
+        )
+        var mutableFileURL = fileURL
+        var fileValues = URLResourceValues()
+        fileValues.isExcludedFromBackup = true
+        try? mutableFileURL.setResourceValues(fileValues)
+        #endif
     }
 
     public func clear() {

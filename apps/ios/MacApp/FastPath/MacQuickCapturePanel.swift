@@ -627,7 +627,7 @@ final class MacQuickCaptureViewModel: ObservableObject {
         }
         let input = CaptureSubmissionInput(
             destination: destination,
-            isLocked: false,
+            isLocked: appState.isLocked,
             hasServerProfile: appState.serverStore.activeProfile != nil,
             hasVault: selectedVaultID != nil && !availableVaults.isEmpty,
             urlText: urlText,
@@ -641,6 +641,10 @@ final class MacQuickCaptureViewModel: ObservableObject {
     }
 
     func submit() async -> Bool {
+        guard !appState.isLocked else {
+            errorMessage = CaptureSubmissionBlocker.locked.userMessage
+            return false
+        }
         guard let profile = appState.serverStore.activeProfile else {
             errorMessage = CaptureSubmissionBlocker.noServerConfigured.userMessage
             return false
@@ -804,6 +808,10 @@ public final class MacQuickCapturePanelController {
     }
 
     public func show() {
+        guard !appState.isLocked else {
+            dismiss()
+            return
+        }
         let panel = ensurePanel()
         viewModel.prepareForPresentation()
         centerPanelUpperThird(panel)
@@ -1061,6 +1069,10 @@ public final class MacCommandPalettePanelController {
     }
 
     public func show() {
+        guard !appState.isLocked else {
+            dismiss()
+            return
+        }
         let panel = ensurePanel()
         centerPanelUpperThird(panel)
         panel.makeKeyAndOrderFront(nil)
@@ -1195,6 +1207,13 @@ private struct MacCommandPaletteView: View {
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked {
+                query = ""
+                selectedIndex = 0
+                onDismiss()
+            }
         }
         .onKeyPress(.upArrow) {
             if !results.isEmpty {

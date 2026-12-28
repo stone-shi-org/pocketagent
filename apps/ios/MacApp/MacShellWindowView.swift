@@ -79,6 +79,7 @@ private final class WeakMacScriptMessageHandler: NSObject, WKScriptMessageHandle
 }
 
 /// Loads `BridgeScript.js` from the app bundle and wraps it with `platform: 'macos'`.
+@MainActor
 private enum MacBridgeScriptLoader {
     static func makeUserScript(allowedOrigin: Origin, serverId: String?) -> WKUserScript? {
         guard let url = Bundle.main.url(forResource: "BridgeScript", withExtension: "js"),
@@ -345,7 +346,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         )
     }
 
-    func makeNSView(context: Context) -> WKWebView {
+    func makeNSView(context: Context) -> PocketAgentMacWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -361,17 +362,24 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
         config.userContentController = ucc
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = PocketAgentMacWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsMagnification = false
+        let coordinator = context.coordinator
+        webView.isDropAllowed = { [weak coordinator] in
+            coordinator?.canAcceptDrop() ?? false
+        }
+        webView.onDropValidated = { [weak coordinator] batch in
+            coordinator?.handleValidatedDrop(batch)
+        }
         context.coordinator.attach(webView: webView, profile: profile)
         webView.load(URLRequest(url: initialURL))
         return webView
     }
 
-    func updateNSView(_ webView: WKWebView, context: Context) {
+    func updateNSView(_ webView: PocketAgentMacWebView, context: Context) {
         context.coordinator.updateCallbacks(
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
@@ -383,7 +391,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
     }
 
-    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+    static func dismantleNSView(_ webView: PocketAgentMacWebView, coordinator: Coordinator) {
+        webView.cancelActiveDrop()
+        webView.isDropAllowed = nil
+        webView.onDropValidated = nil
         coordinator.detachBridgeController()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: BridgeMessageDecoder.handlerName)
         webView.navigationDelegate = nil
@@ -402,10 +413,13 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         var onToast: (NativeToastPayload) -> Void
         var onLoadError: (String?) -> Void
 
-        private weak var webView: WKWebView?
+        private weak var webView: PocketAgentMacWebView?
         private var urlObservation: NSKeyValueObservation?
         private var originGuard: OriginGuard?
         private let downloadHandler = MacDownloadHandler()
+        private var titleState: WindowTitleStateMachine
+        private var pendingNetworkChangePayload: NetworkChangeEventPayload?
+        private var currentThemeSurface: ThemeSurfacePayload?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
         init(
@@ -425,6 +439,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.appState = appState
             self.bridgeController = bridgeController
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
+            self.titleState = WindowTitleStateMachine(
+                isLocked: appState.isLocked,
+                isLoggedOut: !appState.isAuthenticated
+            )
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
             self.onToast = onToast
@@ -445,7 +463,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 self?.navigate(payload: payload, fallbackURL: fallbackURL, expectedProfileID: expectedProfileID)
             }
             bridgeController.dispatchDiffAskAgentHandler = { [weak self] payload in
-                guard let self, let webView = self.webView, let originGuard = self.originGuard,
+                guard let self, !self.appState.isLocked, let webView = self.webView, let originGuard = self.originGuard,
                       originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
                     return false
                 }
@@ -457,6 +475,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         func detachBridgeController() {
             urlObservation?.invalidate()
             urlObservation = nil
+            pendingNetworkChangePayload = nil
+            webView?.cancelActiveDrop()
+            appState.keepAwakeManager.releaseWebOwner(shellWindowID)
             bridgeController.navigateHandler = nil
             bridgeController.dispatchDiffAskAgentHandler = nil
             bridgeController.loadedProfileID = nil
@@ -468,7 +489,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         /// `expectedProfileID`, preventing another server's route or IDs from ever
         /// landing in the wrong server's window.
         func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
-            guard profile.id == expectedProfileID, let webView, let originGuard else {
+            guard !appState.isLocked, profile.id == expectedProfileID, let webView, let originGuard else {
                 return
             }
             if originGuard.isAllowed(url: webView.url, isMainFrame: true) {
@@ -478,7 +499,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             }
         }
 
-        func attach(webView: WKWebView, profile: ServerProfile) {
+        func attach(webView: PocketAgentMacWebView, profile: ServerProfile) {
             self.webView = webView
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
@@ -492,6 +513,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 }
             }
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
+            applyWindowTitle(titleState.effective)
         }
 
         func updateCallbacks(
@@ -506,9 +528,16 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.onLoadError = onLoadError
         }
 
-        func reconfigure(webView: WKWebView, profile: ServerProfile, targetURL: URL) {
+        func reconfigure(webView: PocketAgentMacWebView, profile: ServerProfile, targetURL: URL) {
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
+            self.pendingNetworkChangePayload = nil
+            self.currentThemeSurface = nil
+            webView.cancelActiveDrop()
+            appState.keepAwakeManager.releaseWebOwner(shellWindowID)
+            applyWindowTitle(titleState.resetForServerSwitch())
+            webView.window?.appearance = nil
+            webView.underPageBackgroundColor = .windowBackgroundColor
             bridgeController.loadedProfileID = profile.id
             bridgeController.currentURL = targetURL
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
@@ -534,7 +563,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    guard let self, !self.appState.isLocked, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
                     self.onLoadError(nil)
                     webView.reload()
                 }
@@ -546,7 +575,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    guard let self, !self.appState.isLocked, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
                     if webView.canGoBack {
                         webView.goBack()
                     } else {
@@ -565,10 +594,105 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             ) { [weak self] note in
                 let scoped = note.object as? MacScopedAttentionAction
                 Task { @MainActor [weak self] in
-                    guard let self, let scoped, scoped.profileID == self.profile.id else { return }
+                    guard let self, !self.appState.isLocked, let scoped, scoped.profileID == self.profile.id else { return }
                     self.dispatchEvent(name: "pocketagent:attention-inbox-action", payload: scoped.payload)
                 }
             })
+
+            observers.append(nc.addObserver(
+                forName: MacNetworkPathObserver.networkDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let payload = note.userInfo?[MacNetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
+                Task { @MainActor [weak self] in
+                    guard let self, let payload else { return }
+                    if self.appState.isLocked {
+                        self.pendingNetworkChangePayload = payload
+                    } else {
+                        self.dispatchEvent(name: "pocketagent:network-change", payload: payload)
+                    }
+                }
+            })
+
+            observers.append(nc.addObserver(
+                forName: MacAppLockManager.lockStateDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let locked = (note.userInfo?[MacAppLockManager.isLockedUserInfoKey] as? Bool) ?? false
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let effective = self.titleState.setLocked(locked)
+                    self.applyWindowTitle(effective)
+                    if locked {
+                        self.webView?.cancelActiveDrop()
+                    } else if let deferred = self.pendingNetworkChangePayload {
+                        self.pendingNetworkChangePayload = nil
+                        self.dispatchEvent(name: "pocketagent:network-change", payload: deferred)
+                    }
+                }
+            })
+
+            observers.append(nc.addObserver(
+                forName: .pocketAgentMacCommandPaletteResync,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked else { return }
+                    self.dispatchEvent(
+                        name: "pocketagent:native-command-palette-resync",
+                        payload: CommandPaletteResyncEventPayload(reason: .unlocked)
+                    )
+                }
+            })
+        }
+
+        func canAcceptDrop() -> Bool {
+            guard !appState.isLocked,
+                  AppLockPolicy.allows(.bridgeAction, isLocked: appState.isLocked),
+                  let webView,
+                  let originGuard else {
+                return false
+            }
+            return originGuard.isAllowed(url: webView.url, isMainFrame: true)
+        }
+
+        func handleValidatedDrop(_ batch: ValidatedDropBatch) {
+            guard canAcceptDrop(), let webView else { return }
+            if !batch.isEmpty {
+                MacNativeDropDispatcher.dispatch(batch.eventPayload, to: webView, originGuard: originGuard)
+            }
+            if let warning = batch.warningMessage {
+                onToast(NativeToastPayload(kind: .info, message: warning))
+            }
+        }
+
+        private func applyWindowTitle(_ payload: WindowTitlePayload) {
+            let effective = AppLockPolicy.effectiveWindowTitle(payload, isLocked: appState.isLocked)
+            let window = webView?.window ?? bridgeController.attachedWindow
+            window?.title = effective.title
+            window?.subtitle = effective.subtitle ?? ""
+        }
+
+        private func applyThemeSurface(_ payload: ThemeSurfacePayload) {
+            currentThemeSurface = payload
+            let color = NSColor(
+                srgbRed: CGFloat(payload.rgb.redUnit),
+                green: CGFloat(payload.rgb.greenUnit),
+                blue: CGFloat(payload.rgb.blueUnit),
+                alpha: 1.0
+            )
+            webView?.underPageBackgroundColor = color
+            let window = webView?.window ?? bridgeController.attachedWindow
+            window?.backgroundColor = color
+            switch payload.surface {
+            case .dark, .terminal:
+                window?.appearance = NSAppearance(named: .darkAqua)
+            case .light:
+                window?.appearance = NSAppearance(named: .aqua)
+            }
         }
 
         private func dispatchEvent<T: Encodable>(name: String, payload: T) {
@@ -623,6 +747,11 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         private func handleBridgeMessage(_ message: BridgeMessage) {
+            let lockAction = AppLockPolicy.evaluate(bridgeMessage: message, isLocked: appState.isLocked)
+            if lockAction == .deny {
+                return
+            }
+
             switch message {
             case .openWindow(let hashOrUrl):
                 if let url = MacWindowRoutingPolicy.resolveBridgeWindowURL(
@@ -634,8 +763,16 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 }
 
             case .setWindowTitle(let payload):
-                webView?.window?.title = payload.title
-                webView?.window?.subtitle = payload.subtitle ?? ""
+                let effective = titleState.apply(payload)
+                applyWindowTitle(effective)
+
+            case .setThemeSurface(let payload):
+                applyThemeSurface(payload)
+
+            case .setKeepAwake(let active):
+                // KeepAwakeState retains requested web leases in memory while locked/offline
+                // and releases/re-acquires the ProcessInfo assertion automatically.
+                appState.keepAwakeManager.setWebLease(active, for: shellWindowID, profileID: profile.id)
 
             case .syncCommandPaletteIndex(let request):
                 appState.syncCommandPaletteItems(request, for: profile)
@@ -644,6 +781,11 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 onShowServerSwitcher()
 
             case .setAuthenticated(let authenticated):
+                applyWindowTitle(titleState.setAuthenticated(authenticated))
+                if !authenticated {
+                    pendingNetworkChangePayload = nil
+                    webView?.cancelActiveDrop()
+                }
                 appState.handleAuthenticationChanged(authenticated, for: profile)
 
             case .notify(let payload):
@@ -661,12 +803,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                  .syncSpotlightItems,
                  .haptic,
                  .setSwipeBackEnabled,
-                 .setThemeSurface,
                  .syncNavState,
                  .showApprovalBanner,
                  .dismissApprovalBanner,
                  .syncVoiceState,
-                 .setKeepAwake,
                  .openQuickLook,
                  .syncOfflineNote,
                  .openVoiceMode,
@@ -702,7 +842,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
             if navigationAction.shouldPerformDownload {
-                decisionHandler(.download)
+                decisionHandler(appState.isLocked ? .cancel : .download)
                 return
             }
             guard let url = navigationAction.request.url else {
@@ -710,7 +850,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 return
             }
             if navigationAction.targetFrame == nil {
-                routeNewWindowURL(url)
+                if !appState.isLocked {
+                    routeNewWindowURL(url)
+                }
                 decisionHandler(.cancel)
                 return
             }
@@ -720,7 +862,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 case .openNewWindow:
                     decisionHandler(.allow)
                 case .openInDefaultBrowser(let ext), .openSystemURL(let ext):
-                    NSWorkspace.shared.open(ext)
+                    if !appState.isLocked && AppLockPolicy.allows(.externalNavigation, isLocked: appState.isLocked) {
+                        NSWorkspace.shared.open(ext)
+                    }
                     decisionHandler(.cancel)
                 case .ignore:
                     decisionHandler(.cancel)
@@ -736,7 +880,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
         ) {
             if !navigationResponse.canShowMIMEType {
-                decisionHandler(.download)
+                decisionHandler(appState.isLocked ? .cancel : .download)
             } else {
                 decisionHandler(.allow)
             }
@@ -753,10 +897,34 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             bridgeController.currentURL = webView.url
             onLoadError(nil)
+            applyWindowTitle(titleState.effective)
+            if let surface = currentThemeSurface {
+                applyThemeSurface(surface)
+            }
+            let currentProfile = self.profile
+            let currentOriginGuard = self.originGuard
+            let loadedURL = webView.url
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.appState.syncSessionCookie(for: self.profile)
-                await self.appState.flushOfflineCaptures(for: self.profile)
+                await self.appState.syncSessionCookie(for: currentProfile)
+                await self.appState.flushOfflineCaptures(for: currentProfile)
+            }
+            if !appState.isLocked,
+               let currentOriginGuard,
+               let loadedURL,
+               currentOriginGuard.isAllowed(url: loadedURL, isMainFrame: true),
+               let script = MacWebCacheManager.makeAssetTagsSnapshotScript(allowedOrigin: currentOriginGuard.allowedOrigin) {
+                webView.evaluateJavaScript(script) { [weak self] result, _ in
+                    guard let html = result as? String, !html.isEmpty else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.appState.isLocked else { return }
+                        self.appState.webCacheManager.warmAssets(
+                            fromHTML: html,
+                            baseURL: loadedURL,
+                            originGuard: currentOriginGuard
+                        )
+                    }
+                }
             }
         }
 
@@ -784,7 +952,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if let url = navigationAction.request.url {
+            if !appState.isLocked, let url = navigationAction.request.url {
                 routeNewWindowURL(url)
             }
             return nil
@@ -797,6 +965,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             type: WKMediaCaptureType,
             decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
         ) {
+            guard !appState.isLocked, AppLockPolicy.allows(.mediaCapture, isLocked: appState.isLocked) else {
+                decisionHandler(.deny)
+                return
+            }
             let allowed = originGuard?.shouldGrantMediaPermission(
                 securityOriginScheme: origin.protocol,
                 host: origin.host,
@@ -813,6 +985,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor ([URL]?) -> Void
         ) {
+            guard !appState.isLocked, AppLockPolicy.allows(.modalPresentation, isLocked: appState.isLocked) else {
+                completionHandler(nil)
+                return
+            }
             let panel = NSOpenPanel()
             panel.allowsMultipleSelection = parameters.allowsMultipleSelection
             panel.canChooseDirectories = parameters.allowsDirectories
@@ -835,6 +1011,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor () -> Void
         ) {
+            guard !appState.isLocked else {
+                completionHandler()
+                return
+            }
             let alert = NSAlert()
             alert.messageText = profile.name
             alert.informativeText = message
@@ -853,6 +1033,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor (Bool) -> Void
         ) {
+            guard !appState.isLocked else {
+                completionHandler(false)
+                return
+            }
             let alert = NSAlert()
             alert.messageText = profile.name
             alert.informativeText = message
@@ -874,6 +1058,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor (String?) -> Void
         ) {
+            guard !appState.isLocked else {
+                completionHandler(nil)
+                return
+            }
             let alert = NSAlert()
             alert.messageText = profile.name
             alert.informativeText = prompt
@@ -918,6 +1106,8 @@ public struct MacShellWindowView: View {
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
     @State private var showGlobalSearch = false
+    @State private var showDiagnostics = false
+    @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
@@ -956,9 +1146,17 @@ public struct MacShellWindowView: View {
         return false
     }
 
+    private struct MacRouteHandoffSheetItem: Identifiable {
+        let id = UUID()
+        let payload: RouteHandoffQRPayload
+        let serverName: String
+        let colorBadge: HostColorBadgeInfo?
+    }
+
     public var body: some View {
         ZStack(alignment: .top) {
-            if let profile = activeProfile, let url = targetURL {
+            ZStack(alignment: .top) {
+                if let profile = activeProfile, let url = targetURL {
                 GeometryReader { proxy in
                     let showDocked = inspectorStore.isInspectorOpen
                         && WorkspaceSplitLayoutCalculator.presentationMode(
@@ -1098,8 +1296,56 @@ public struct MacShellWindowView: View {
                 .padding(.top, 14)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
+            }
+            .opacity(appState.isLocked ? 0 : 1)
+            .allowsHitTesting(!appState.isLocked)
+            .accessibilityHidden(appState.isLocked)
+
+            if appState.isLocked {
+                MacLockScreenView(appLock: appState.appLock)
+                    .transition(.opacity)
+            }
         }
         .frame(minWidth: 720, minHeight: 480)
+        .toolbar {
+            ToolbarItemGroup(placement: .automatic) {
+                if !appState.isLocked, let profile = activeProfile {
+                    if let badge = HostColorTagResolver.resolveBadge(
+                        for: profile,
+                        hostID: MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+                    ) {
+                        MacHostColorBadgePill(badge: badge, compact: true)
+                    }
+
+                    Button {
+                        presentRouteHandoffQR(for: profile)
+                    } label: {
+                        Image(systemName: "qrcode")
+                    }
+                    .help("Share View as QR (zero-secret)")
+                    .accessibilityLabel("Share View as QR")
+
+                    Button {
+                        appState.keepAwakeManager.setUserToggle(!appState.keepAwakeManager.isUserToggleEnabled)
+                    } label: {
+                        Image(systemName: appState.keepAwakeManager.isAssertionActive ? "sun.max.fill" : "sun.max")
+                            .foregroundStyle(appState.keepAwakeManager.isAssertionActive ? .orange : .secondary)
+                    }
+                    .help(appState.keepAwakeManager.isAssertionActive ? "Keep Display Awake (On)" : "Keep Display Awake")
+                    .disabled(!appState.keepAwakeManager.canEnable)
+                    .accessibilityLabel("Keep Display Awake")
+
+                    Button {
+                        guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appState.isLocked) else { return }
+                        showDiagnostics = true
+                    } label: {
+                        Image(systemName: "stethoscope")
+                    }
+                    .help("Diagnostics")
+                    .accessibilityLabel("Diagnostics")
+                }
+            }
+        }
         .background(
             MacShellWindowRegistrar(
                 windowID: shellWindowID,
@@ -1128,12 +1374,28 @@ public struct MacShellWindowView: View {
                     openWindow(id: WindowLaunchRequest.sceneID)
                 }
             }
-            if appState.consumePendingServerSwitcherPresentation() {
+            if !appState.isLocked && appState.consumePendingServerSwitcherPresentation() {
                 showServerSwitcher = true
             }
+            inspectorStore.setLocked(appState.isLocked)
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            MacDiagnosticsView(appState: appState) {
+                showDiagnostics = false
+            }
+        }
+        .sheet(item: $routeHandoffItem) { item in
+            MacRouteHandoffQRView(
+                appState: appState,
+                payload: item.payload,
+                serverName: item.serverName,
+                colorBadge: item.colorBadge
+            ) {
+                routeHandoffItem = nil
+            }
         }
         .sheet(isPresented: $showWorktreeManager) {
             VStack(spacing: 0) {
@@ -1176,37 +1438,79 @@ public struct MacShellWindowView: View {
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow else { return }
-            inspectorStore.toggleInspector(isLocked: false)
+            guard bridgeController.isKeyWindow, !appState.isLocked else { return }
+            inspectorStore.toggleInspector(isLocked: appState.isLocked)
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow else { return }
+            guard bridgeController.isKeyWindow, !appState.isLocked,
+                  AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
             worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
             showWorktreeManager = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow else { return }
+            guard bridgeController.isKeyWindow, !appState.isLocked,
+                  AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
             showGlobalSearch = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiagnosticsActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow,
+                  AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appState.isLocked) else { return }
+            showDiagnostics = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacShareRouteQRActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow, let profile = activeProfile else { return }
+            presentRouteHandoffQR(for: profile)
+        }
         .onChange(of: activeProfile?.id) { _, _ in
-            inspectorStore.clearTransientState()
-            showWorktreeManager = false
-            worktreeManagerInitialHostID = nil
-            showGlobalSearch = false
+            dismissTransientOverlaysAndClearInspector()
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
-            inspectorStore.clearTransientState()
-            showWorktreeManager = false
-            worktreeManagerInitialHostID = nil
-            showGlobalSearch = false
+            dismissTransientOverlaysAndClearInspector()
+        }
+        .onChange(of: appState.memoryWipeSequence) { _, _ in
+            dismissTransientOverlaysAndClearInspector()
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            inspectorStore.setLocked(locked)
+            if locked {
+                dismissTransientOverlaysAndClearInspector()
+                activeToast = nil
+                loadError = nil
+            }
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
-                inspectorStore.clearTransientState()
-                showWorktreeManager = false
-                worktreeManagerInitialHostID = nil
-                showGlobalSearch = false
+                dismissTransientOverlaysAndClearInspector()
             }
+        }
+    }
+
+    private func dismissTransientOverlaysAndClearInspector() {
+        inspectorStore.clearTransientState()
+        showServerSwitcher = false
+        showWorktreeManager = false
+        worktreeManagerInitialHostID = nil
+        showGlobalSearch = false
+        showDiagnostics = false
+        routeHandoffItem = nil
+    }
+
+    private func presentRouteHandoffQR(for profile: ServerProfile) {
+        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+        switch RouteHandoffQRBuilder.build(fromCurrentURL: bridgeController.currentURL, profile: profile) {
+        case .success(let payload):
+            let hostID = MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+            let badge = HostColorTagResolver.resolveBadge(for: profile, hostID: hostID)
+            routeHandoffItem = MacRouteHandoffSheetItem(
+                payload: payload,
+                serverName: profile.name,
+                colorBadge: badge
+            )
+        case .failure(let error):
+            showToast(NativeToastPayload(
+                kind: .info,
+                message: error.errorDescription ?? "Cannot share this route as a QR code."
+            ))
         }
     }
 
@@ -1237,69 +1541,179 @@ public struct MacShellWindowView: View {
 
 struct MacServerOnboardingView: View {
     @ObservedObject var appState: MacAppState
+    @StateObject private var bonjour = MacBonjourBrowser()
 
+    @State private var draftProfileID = UUID()
     @State private var serverURL = ""
     @State private var displayName = ""
+    @State private var colorTag: HostColorTag?
+    @State private var importedCertificate: MTLSClientIdentityMetadata?
+    @State private var didImportCertDuringDraft = false
+    @State private var didSave = false
     @State private var isProbing = false
     @State private var probeResult: HealthProbeSuccess?
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Label("Connect PocketAgent", systemImage: "terminal.fill")
-                    .font(.title2.weight(.semibold))
-                Text("Enter your PocketAgent Hub or standalone server URL. Session cookies stay in persistent native WebKit storage.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Connect PocketAgent", systemImage: "terminal.fill")
+                        .font(.title2.weight(.semibold))
+                    Text("Enter your PocketAgent Hub or standalone server URL, or pick a nearby server discovered via Bonjour. Session cookies stay in persistent native WebKit storage.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
 
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("https://hub.example.com or http://100.x.y.z:8787", text: $serverURL)
-                    .textFieldStyle(.roundedBorder)
-                TextField("Display name (optional)", text: $displayName)
-                    .textFieldStyle(.roundedBorder)
-            }
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("https://hub.example.com or http://100.x.y.z:8787", text: $serverURL)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Display name (optional)", text: $displayName)
+                        .textFieldStyle(.roundedBorder)
+                }
 
-            if let notice = TransportNotice.forURLString(serverURL) {
-                Text("\(notice.title): \(notice.message)")
-                    .font(.caption)
-                    .foregroundStyle(notice.severity == .warning ? .orange : .secondary)
-            }
+                bonjourSection
 
-            if let success = probeResult {
-                Label(
-                    "Reachable \(success.kind.displayName) (v\(success.version))",
-                    systemImage: "checkmark.circle.fill"
+                MacHostColorTagPicker(selection: $colorTag)
+
+                MacMTLSCertificateSection(
+                    profileID: draftProfileID,
+                    serverURLString: serverURL,
+                    isLocked: appState.isLocked,
+                    importedMetadata: $importedCertificate,
+                    onDidImport: {
+                        didImportCertDuringDraft = true
+                    }
                 )
-                .font(.caption)
-                .foregroundStyle(.green)
-            }
 
-            if let errorMessage {
-                Text(errorMessage)
+                if let notice = TransportNotice.forURLString(serverURL) {
+                    Text("\(notice.title): \(notice.message)")
+                        .font(.caption)
+                        .foregroundStyle(notice.severity == .warning ? .orange : .secondary)
+                }
+
+                if let success = probeResult {
+                    Label(
+                        "Reachable \(success.kind.displayName) (v\(success.version))",
+                        systemImage: "checkmark.circle.fill"
+                    )
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(.green)
+                }
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                HStack {
+                    Button("Test Connection") {
+                        Task { @MainActor in await probe() }
+                    }
+                    .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Spacer()
+
+                    Button("Connect") {
+                        Task { @MainActor in await saveAndConnect() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
-
-            HStack {
-                Button("Test Connection") {
-                    Task { @MainActor in await probe() }
-                }
-                .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                Button("Connect") {
-                    Task { @MainActor in await saveAndConnect() }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .padding(28)
+            .frame(maxWidth: 500)
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            if !appState.isLocked {
+                bonjour.start()
             }
         }
-        .padding(28)
-        .frame(maxWidth: 460)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked {
+                bonjour.stop()
+            } else {
+                bonjour.start()
+            }
+        }
+        .onDisappear {
+            bonjour.stop()
+            if !didSave && didImportCertDuringDraft {
+                ClientIdentityStore.shared.removeIdentity(forProfileID: draftProfileID)
+                didImportCertDuringDraft = false
+                importedCertificate = nil
+            }
+        }
+    }
+
+    private var bonjourSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Label("Nearby Servers (Bonjour)", systemImage: "bonjour")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if bonjour.state == .browsing {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Spacer()
+            }
+
+            if bonjour.state == .permissionDenied {
+                Text("Local network discovery permission denied. Allow PocketAgent in System Settings → Privacy & Security → Local Network, or enter a URL manually.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if case .failed(let msg) = bonjour.state {
+                Text(msg)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if bonjour.servers.isEmpty {
+                Text("Searching for \(BonjourDiscoveryConstants.serviceType) on your local network… Selecting a server fills its URL and checks /health without auto-connecting.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(bonjour.servers) { server in
+                        Button {
+                            serverURL = server.urlString
+                            displayName = server.displayName
+                            probeResult = nil
+                            errorMessage = nil
+                            Task { @MainActor in await probe() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: server.role == .hub ? "network" : "server.rack")
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(server.displayName)
+                                        .font(.caption.weight(.medium))
+                                    Text(server.urlString)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if let ver = server.version {
+                                    Text("v\(ver)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text("Fill & Test")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+        }
     }
 
     private func probe() async {
@@ -1339,13 +1753,22 @@ struct MacServerOnboardingView: View {
         }
 
         do {
-            _ = try appState.serverStore.add(
+            let added = try appState.serverStore.add(
+                id: draftProfileID,
                 name: displayName,
                 urlString: serverURL,
                 kind: probedKind,
                 lastVersion: probedVersion,
+                colorTag: colorTag,
                 select: true
             )
+            // Ensure any imported draft mTLS cert still matches the final saved origin.
+            ClientIdentityStore.shared.handleServerOriginChanged(
+                profileID: added.id,
+                oldOrigin: nil,
+                newOrigin: added.origin
+            )
+            didSave = true
             await appState.refreshAll()
         } catch {
             errorMessage = error.localizedDescription
@@ -1359,7 +1782,9 @@ private struct MacServerSwitcherSheet: View {
 
     @State private var newURL = ""
     @State private var newName = ""
+    @State private var newColorTag: HostColorTag?
     @State private var addError: String?
+    @State private var editingProfile: ServerProfile?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1375,13 +1800,28 @@ private struct MacServerSwitcherSheet: View {
                 ForEach(appState.serverStore.profiles) { profile in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(profile.name)
-                                .font(.body.weight(.medium))
+                            HStack(spacing: 6) {
+                                Text(profile.name)
+                                    .font(.body.weight(.medium))
+                                if let tag = profile.colorTag {
+                                    MacHostColorBadgePill(tag: tag, label: tag.displayName, compact: true)
+                                }
+                                if ClientIdentityStore.shared.metadata(forProfileID: profile.id) != nil {
+                                    Image(systemName: "key.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.green)
+                                        .help("mTLS client certificate configured")
+                                }
+                            }
                             Text(profile.urlString)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        Button("Edit…") {
+                            editingProfile = profile
+                        }
+                        .controlSize(.small)
                         if profile.id == appState.serverStore.activeProfileID {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(Color.accentColor)
@@ -1401,7 +1841,7 @@ private struct MacServerSwitcherSheet: View {
                     }
                 }
             }
-            .frame(height: 180)
+            .frame(height: 190)
 
             Divider()
 
@@ -1417,9 +1857,15 @@ private struct MacServerSwitcherSheet: View {
                     Button("Add") {
                         addError = nil
                         do {
-                            _ = try appState.serverStore.add(name: newName, urlString: newURL, select: true)
+                            _ = try appState.serverStore.add(
+                                name: newName,
+                                urlString: newURL,
+                                colorTag: newColorTag,
+                                select: true
+                            )
                             newURL = ""
                             newName = ""
+                            newColorTag = nil
                             isPresented = false
                         } catch {
                             addError = error.localizedDescription
@@ -1427,6 +1873,7 @@ private struct MacServerSwitcherSheet: View {
                     }
                     .disabled(newURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                MacHostColorTagPicker(selection: $newColorTag, title: "Color Tag (optional)")
                 if let addError {
                     Text(addError)
                         .font(.caption)
@@ -1435,7 +1882,18 @@ private struct MacServerSwitcherSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 480)
+        .frame(width: 520)
+        .sheet(item: $editingProfile) { profile in
+            MacServerEditSheet(appState: appState, profile: profile) {
+                editingProfile = nil
+            }
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked {
+                editingProfile = nil
+                isPresented = false
+            }
+        }
     }
 }
 #endif
