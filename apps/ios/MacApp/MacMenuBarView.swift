@@ -199,24 +199,47 @@ public struct MacMenuBarView: View {
 
     private func summaryPills(status: MacMenuBarStatusModel) -> some View {
         HStack(spacing: 8) {
-            statusMetricTile(
-                title: "Agents",
-                value: "\(status.runningAgents)",
-                icon: "bolt.fill",
-                tint: status.runningAgents > 0 ? .blue : .secondary
-            )
-            statusMetricTile(
-                title: "Approvals",
-                value: "\(status.pendingApprovals)",
-                icon: "exclamationmark.shield.fill",
-                tint: status.pendingApprovals > 0 ? .red : .secondary
-            )
-            statusMetricTile(
-                title: "CI",
-                value: status.ciSummaryText ?? "—",
-                icon: status.ciFailedCount > 0 ? "xmark.octagon.fill" : "checkmark.circle",
-                tint: status.ciFailedCount > 0 ? .red : (status.ciStatusKnown ? .green : .secondary)
-            )
+            Button {
+                wireWindowOpener()
+                appState.openMissionControlInWindow()
+            } label: {
+                statusMetricTile(
+                    title: "Agents",
+                    value: "\(status.runningAgents)",
+                    icon: "bolt.fill",
+                    tint: status.runningAgents > 0 ? .blue : .secondary
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            Button {
+                wireWindowOpener()
+                appState.openAttentionInboxInWindow(section: .approvals)
+            } label: {
+                statusMetricTile(
+                    title: "Approvals",
+                    value: "\(status.pendingApprovals)",
+                    icon: "exclamationmark.shield.fill",
+                    tint: status.pendingApprovals > 0 ? .red : .secondary
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            Button {
+                wireWindowOpener()
+                appState.openAttentionInboxInWindow(section: .ci)
+            } label: {
+                statusMetricTile(
+                    title: "CI",
+                    value: status.ciSummaryText ?? "—",
+                    icon: status.ciFailedCount > 0 ? "xmark.octagon.fill" : "checkmark.circle",
+                    tint: status.ciFailedCount > 0 ? .red : (status.ciStatusKnown ? .green : .secondary)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
         }
     }
 
@@ -491,6 +514,48 @@ public struct MacMenuBarView: View {
                 wireWindowOpener()
                 appState.openMainWindow()
             }
+
+            Button {
+                wireWindowOpener()
+                appState.openAttentionInboxInWindow()
+            } label: {
+                HStack {
+                    Label("Attention Inbox…", systemImage: "tray.full")
+                        .font(.subheadline)
+                    if appState.attentionInboxStore.totalBadgeCount > 0 {
+                        Text("\(appState.attentionInboxStore.totalBadgeCount)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red,
+                                in: Capsule()
+                            )
+                    }
+                    Spacer()
+                    Text("⌘⇧I")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Mission Control", systemImage: "rectangle.split.3x1", shortcut: "⌘⇧M") {
+                wireWindowOpener()
+                appState.openMissionControlInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "New Session…", systemImage: "plus.circle", shortcut: "⌘⇧N") {
+                wireWindowOpener()
+                appState.openNewSessionInWindow(kind: .codingSession)
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
 
             menuRow(
                 title: "Quick Capture",

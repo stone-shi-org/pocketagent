@@ -586,6 +586,39 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     Keychain cookie sync (`MacAppState.authLoginSequence` / `lastAuthenticatedProfileID`). All home lists, transcripts,
     queues, and drafts remain strictly memory-only and wipe immediately on App Lock, logout, server switch, or
     deletion.
+  - **M1C Mission Control, New Session Launcher, Attention Inbox & Usage Rings (PA-419):** Mirrors iOS Batch 7A
+    (PA-393) and Batch 5B (PA-357) with zero new backend endpoints by reusing Foundation-only `AttentionInboxStore`,
+    `NativeMissionControlStore`, `NativeSessionLauncherStore` / `NativeSessionLauncherClient`, and
+    `NativeUsageStore` / `NativeUsageClient` (plus `MacFastPathPolicy` helpers and host-state isolation in
+    `NativeSessionLauncherStore.switchHost`):
+    - `MacAttentionInboxView` (`MacApp/Ops/`): reachable from `MacNativeHomeView` sidebar, `MenuBarExtra` (footer +
+      clickable Approvals/CI summary tiles), toolbar button, `Navigation → Attention Inbox…` (`⌘⇧I`),
+      `pocketagent://inbox` deep link, and `openAttentionInbox` web bridge (`BridgeCapabilities.macOSDefault().attentionInbox = true`).
+      Renders memory-only pending tool approvals (explicit **Allow / Deny** clicks + non-full-swipe actions, zero
+      timers, never auto-approving), browser-help handoffs, failed CI builds (**Send failure**, optional **Diff**,
+      **Open**), Knowledge Studio due reviews, and interactive `inbox/digest-*.md` checkboxes.
+    - `MacMissionControlView` (`MacApp/FastPath/`): reachable from sidebar, `MenuBarExtra`, `Navigation → Mission Control`
+      (`⌘⇧M`), and `#/agents` / `#/hub/agents` when Fast-Path is enabled (opens full-width inline via
+      `FastPathRouter.isShowingMissionControl`, or as a sheet when Fast-Path is OFF). Renders a 3-column Kanban board
+      (**Needs You** pinned leftmost with fail-closed, rendered-ID-bound inline Allow/Deny and partial-fetch / offline
+      Hub host warnings via `MacFastPathPolicy.effectiveMissionControlWarnings`, **Running** with display-only 1 s
+      elapsed timer and model badge, **Idle / Recent**), Stop/Interrupt/Detach confirmation dialog, 1-click
+      **Open / PTY / Diff / Files** actions (wiring into the docked `MacWorkspaceInspectorView` or WebView PTY), and
+      **Full Web** toggle.
+    - `MacNewSessionSheet` (`MacApp/FastPath/`): reachable from sidebar `+ New Session` / `+ New Chat`, project context
+      menus, Mission Control `+ New`, toolbar, `MenuBarExtra`, `File → New Session…` (`⌘⇧N`), and
+      `New Pocket Agent Chat…` (`⌘⌥N`). Supports coding sessions (with optional git worktree creation) and Pocket Agent
+      chats; enforces `skipPermissions == false` by default with explicit disclosure banner (resetting on agent, host,
+      or mode switch, and clearing host-scoped options on `switchHost` failure); queues optional initial prompts
+      strictly in memory via `NativeChatStore.queueInitialPromptForLaunch` when Fast-Path is enabled; and routes into
+      `MacNativeChatView` or `WKWebView` via `MacFastPathPolicy.resolveNewSessionDestination` (with PTY sessions
+      routing to WebView until M2's native terminal lands).
+    - `MacUsageView` (`MacApp/FastPath/`): concentric SwiftUI quota rings (`MacUsageRingGauge`) embedded in
+      `MacNativeHomeView`'s sidebar header plus an expandable detail `.popover` (`MacUsageDetailPopover`) showing
+      per-host/per-provider windows, live reset countdowns (display-only 30 s `TimelineView`), and spend/token
+      breakdown (ignoring unknown providers cleanly via `NativeUsageParser`).
+    - All stores, popovers, sheets, and pending shell presentations (`MacPendingShellPresentation`) remain strictly
+      memory-only and wipe/dismiss immediately on App Lock, logout, server switch, origin edit, or server deletion.
 - **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
     Stages sequential bounded truncation-tolerant AAC-in-CAF (`.caf`) segments (default 5-minute chunks, capped at

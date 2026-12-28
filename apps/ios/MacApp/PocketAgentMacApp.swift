@@ -97,6 +97,18 @@ struct PocketAgentMacApp: App {
             switch action {
             case .nativeCapture, .quickCapture:
                 quickCaptureController.show()
+            case .openInbox:
+                appState.openAttentionInboxInWindow()
+            case .openAgents:
+                if appState.fastPathRouter.isFastPathEnabled && hostID == nil {
+                    appState.openMissionControlInWindow()
+                } else {
+                    let ctx = DeepLinkContext(serverKind: appState.serverStore.activeProfile?.kind ?? .unknown)
+                    let resolved = DeepLinkRouter.resolve(action: action, context: ctx, hostID: hostID)
+                    if !resolved.hashRoute.isEmpty {
+                        appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
+                    }
+                }
             default:
                 let ctx = DeepLinkContext(serverKind: appState.serverStore.activeProfile?.kind ?? .unknown)
                 let resolved = DeepLinkRouter.resolve(action: action, context: ctx, hostID: hostID)
@@ -165,6 +177,24 @@ struct MacMenuCommands: Commands {
             .keyboardShortcut("n", modifiers: [.command])
             .disabled(appState.isLocked)
 
+            Divider()
+
+            Button("New Session…") {
+                wireWindowOpenerIfNeeded()
+                appState.openNewSessionInWindow(kind: .codingSession)
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("New Pocket Agent Chat…") {
+                wireWindowOpenerIfNeeded()
+                appState.openNewSessionInWindow(kind: .pocketAgent)
+            }
+            .keyboardShortcut("n", modifiers: [.command, .option])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Divider()
+
             Button("Quick Capture") {
                 appState.openQuickCaptureAction?()
             }
@@ -230,6 +260,20 @@ struct MacMenuCommands: Commands {
                 .disabled(appState.isLocked)
             }
 
+            Button("Attention Inbox…") {
+                wireWindowOpenerIfNeeded()
+                appState.openAttentionInboxInWindow()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Mission Control") {
+                wireWindowOpenerIfNeeded()
+                appState.openMissionControlInWindow()
+            }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
             Button("Agents & Approvals") {
                 let route = appState.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
                 appState.openRouteInWindow(route, preferNewWindow: false)
@@ -272,6 +316,20 @@ struct MacMenuCommands: Commands {
                 )
             )
             .disabled(appState.isLocked || !appState.keepAwakeManager.canEnable)
+        }
+    }
+
+    @MainActor
+    private func wireWindowOpenerIfNeeded() {
+        if appState.openWindowAction == nil {
+            let opener = openWindow
+            appState.openWindowAction = { request in
+                if let request {
+                    opener(id: WindowLaunchRequest.sceneID, value: request)
+                } else {
+                    opener(id: WindowLaunchRequest.sceneID)
+                }
+            }
         }
     }
 }

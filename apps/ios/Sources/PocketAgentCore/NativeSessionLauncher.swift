@@ -1831,7 +1831,24 @@ public final class NativeSessionLauncherStore: ObservableObject {
     public func switchHost(to hostID: String, profile: ServerProfile?) async {
         guard !isLocked, AppLockPolicy.allowsSessionLauncherNetworkActivity(isLocked: isLocked) else { return }
         selectedHostID = hostID
+        // Isolate host-scoped options immediately so a failed or slow fetch for the new
+        // host can never expose or submit the previous host's workspace, agent, or model.
+        workspaces = []
+        agents = []
+        pocketAgents = []
+        pocketModels = []
+        selectedAgentID = ""
+        selectedWorkspacePath = ""
+        selectedTransport = .structured
+        selectedModelValue = ""
+        selectedPocketAgentID = ""
+        selectedPocketModelID = ""
+        worktreeMode = .main
+        branchMode = .new
+        branchName = ""
         skipPermissions = false
+        partialWarnings = []
+        errorMessage = nil
         await loadOptions(profile: profile, hostID: hostID, knownHosts: hosts)
     }
 

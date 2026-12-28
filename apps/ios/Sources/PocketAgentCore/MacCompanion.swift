@@ -988,7 +988,7 @@ public extension BridgeCapabilities {
             offlineNotes: false,
             voiceMode: false,
             spokenCues: false,
-            attentionInbox: false,
+            attentionInbox: true,
             liveTextScanner: false,
             pipStatusMonitor: false,
             diffViewer: false,
@@ -1252,11 +1252,15 @@ public enum MacFastPathPolicy {
     public static func effectiveNativeWindowTitle(
         profileName: String?,
         selectedTarget: FastPathTargetSelection?,
-        isLocked: Bool
+        isLocked: Bool,
+        isShowingMissionControl: Bool = false
     ) -> WindowTitlePayload {
         guard !isLocked else { return .defaultTitle }
         let raw: WindowTitlePayload
-        if let selectedTarget {
+        if isShowingMissionControl {
+            let subtitle = (profileName?.isEmpty == false) ? profileName : nil
+            raw = WindowTitlePayload(title: "Mission Control", subtitle: subtitle)
+        } else if let selectedTarget {
             let subtitle: String?
             if let profileName, !profileName.isEmpty {
                 subtitle = "\(profileName) · \(selectedTarget.subtitle)"
@@ -1338,5 +1342,90 @@ public enum MacFastPathPolicy {
         case .authRequired: return "Sign In"
         case .fastPathDisabled: return "Web View"
         }
+    }
+
+    // MARK: - M1C Mission Control, Launcher & Usage Policy (PA-419)
+
+    /// Merges partial-fetch warnings from `NativeMissionControlStore` with deterministic
+    /// notices for any enabled Hub hosts that are currently offline (unless all enabled
+    /// hosts are already offline and covered by the store's summary warning).
+    public static func effectiveMissionControlWarnings(
+        storeWarnings: [String],
+        hosts: [FleetHostItem],
+        isHub: Bool
+    ) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        func appendUnique(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            result.append(trimmed)
+        }
+        for warning in storeWarnings {
+            appendUnique(warning)
+        }
+        guard isHub else { return result }
+        let enabledHosts = hosts.filter(\.enabled)
+        let offlineHosts = enabledHosts.filter { !$0.online }
+        // If every enabled host is offline, `NativeMissionControlClient` already emits
+        // an aggregate warning; only emit per-host offline notices for partial outages.
+        if !offlineHosts.isEmpty && offlineHosts.count == enabledHosts.count && result.isEmpty {
+            appendUnique("All Hub hosts are currently offline.")
+        } else if !offlineHosts.isEmpty && offlineHosts.count < enabledHosts.count {
+            let sortedLabels = offlineHosts
+                .map { host -> String in
+                    let trimmed = host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? host.id : trimmed
+                }
+                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            for label in sortedLabels {
+                let alreadyMentioned = result.contains {
+                    $0.localizedCaseInsensitiveContains(label)
+                }
+                if !alreadyMentioned {
+                    appendUnique("\(label): host is offline (not included in board).")
+                }
+            }
+        }
+        return result
+    }
+
+    /// Resolves where `MacShellWindowView` should route immediately after creating a
+    /// coding session or Pocket Agent chat in `MacNewSessionSheet`.
+    ///
+    /// When Native Fast-Path is disabled, routes directly to the pre-warmed `WKWebView`
+    /// so the newly created session is visible immediately rather than hidden behind WebView.
+    /// When Fast-Path is enabled, delegates to `NativeSessionLaunchResult.destination(useNativeTerminal:)`.
+    public static func resolveNewSessionDestination(
+        result: NativeSessionLaunchResult,
+        isFastPathEnabled: Bool,
+        useNativeTerminal: Bool
+    ) -> NativeSessionLaunchDestination {
+        guard isFastPathEnabled else {
+            return .webView(
+                hashRoute: result.hashRoute,
+                reason: result.isTerminal ? .terminal : .route
+            )
+        }
+        return result.destination(useNativeTerminal: useNativeTerminal)
+    }
+
+    /// True when `MacNewSessionSheet` can safely hand off an optional initial prompt
+    /// strictly in memory to `NativeChatStore.queueInitialPromptForLaunch` upon creation.
+    public static func canQueueInitialPromptOnLaunch(
+        isFastPathEnabled: Bool,
+        isLocked: Bool
+    ) -> Bool {
+        isFastPathEnabled && !isLocked && AppLockPolicy.allowsSessionLauncherPresentation(isLocked: isLocked)
+    }
+
+    /// True when the compact concentric Usage & Quota ring bar should render in `MacNativeHomeView`.
+    public static func shouldPresentUsageRings(
+        renderableCount: Int,
+        isLoading: Bool,
+        isLocked: Bool
+    ) -> Bool {
+        guard AppLockPolicy.allowsUsagePresentation(isLocked: isLocked) else { return false }
+        return renderableCount > 0 || isLoading
     }
 }

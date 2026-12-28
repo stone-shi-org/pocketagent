@@ -80,6 +80,15 @@ extension Notification.Name {
     static let pocketAgentMacOpenFullWebActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openFullWeb")
 }
 
+/// Deferred sheet or native surface presentation queued when a menu-bar, shortcut,
+/// or deep-link command opens a brand-new `MacShellWindowView` window (PA-419).
+/// Cleared immediately on App Lock, logout, server switch, or server deletion.
+enum MacPendingShellPresentation: Equatable, Sendable {
+    case attentionInbox(AttentionInboxSection?)
+    case missionControl
+    case newSession(NativeSessionLaunchKind)
+}
+
 /// Profile-scoped attention-inbox mutation event so Server A's window never
 /// receives refresh events triggered from Server B.
 struct MacScopedAttentionAction: Sendable {
@@ -226,6 +235,7 @@ public final class MacAppState: ObservableObject {
         var focusSequence: UInt64
         var onNavigate: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
         var onShowServerSwitcher: (@MainActor () -> Void)?
+        var onPresentShell: (@MainActor (MacPendingShellPresentation) -> Void)?
     }
 
     private let summaryClient: WidgetSummaryClient
@@ -238,6 +248,7 @@ public final class MacAppState: ObservableObject {
     private var shellWindowOrder: [UUID] = []
     private var focusClock: UInt64 = 0
     private var pendingServerSwitcherPresentation = false
+    private var pendingShellPresentation: MacPendingShellPresentation?
 
     public init() {
         // Zero paid entitlements: always use local Application Support fallback & app-private Keychain.
@@ -370,6 +381,7 @@ public final class MacAppState: ObservableObject {
         if locked {
             refreshGeneration &+= 1
             memoryWipeSequence &+= 1
+            pendingShellPresentation = nil
             isLocked = true
             isRefreshing = false
             fastPathRouter.setLocked(true)
@@ -613,6 +625,7 @@ public final class MacAppState: ObservableObject {
             }
             authLogoutSequence &+= 1
             memoryWipeSequence &+= 1
+            pendingShellPresentation = nil
         }
         guard let profile else { return }
         if authenticated {
@@ -660,6 +673,7 @@ public final class MacAppState: ObservableObject {
         if let previousID, previousID != id {
             refreshGeneration &+= 1
             memoryWipeSequence &+= 1
+            pendingShellPresentation = nil
             isAuthenticated = true
             keepAwakeManager.handleServerSwitched(from: previousID)
             diagnosticsHealthTracker.clearAll()
@@ -703,6 +717,7 @@ public final class MacAppState: ObservableObject {
             refreshGeneration &+= 1
             memoryWipeSequence &+= 1
             authLogoutSequence &+= 1
+            pendingShellPresentation = nil
             let remaining = serverStore.profiles
             if plan.revokeMTLSIdentity {
                 ClientIdentityStore.shared.handleServerOriginChanged(
@@ -762,6 +777,7 @@ public final class MacAppState: ObservableObject {
         refreshGeneration &+= 1
         authLogoutSequence &+= 1
         memoryWipeSequence &+= 1
+        pendingShellPresentation = nil
         if let oldOrigin {
             let stillUsed = serverStore.profiles.contains { $0.id != id && $0.origin == oldOrigin }
             if !stillUsed {
@@ -1034,7 +1050,8 @@ public final class MacAppState: ObservableObject {
         profileID: UUID?,
         isBreakout: Bool,
         onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
-        onShowServerSwitcher: @escaping @MainActor () -> Void
+        onShowServerSwitcher: @escaping @MainActor () -> Void,
+        onPresentShell: @escaping @MainActor (MacPendingShellPresentation) -> Void
     ) {
         pruneClosedShellWindows()
         let existingSeq = registeredShellWindows[id]?.focusSequence ?? 0
@@ -1056,7 +1073,8 @@ public final class MacAppState: ObservableObject {
             isBreakout: isBreakout,
             focusSequence: seq,
             onNavigate: onNavigate,
-            onShowServerSwitcher: onShowServerSwitcher
+            onShowServerSwitcher: onShowServerSwitcher,
+            onPresentShell: onPresentShell
         )
         if !shellWindowOrder.contains(id) {
             shellWindowOrder.append(id)
@@ -1088,6 +1106,16 @@ public final class MacAppState: ObservableObject {
         guard pendingServerSwitcherPresentation else { return false }
         pendingServerSwitcherPresentation = false
         return true
+    }
+
+    func consumePendingShellPresentation() -> MacPendingShellPresentation? {
+        guard !isLocked else {
+            pendingShellPresentation = nil
+            return nil
+        }
+        guard let next = pendingShellPresentation else { return nil }
+        pendingShellPresentation = nil
+        return next
     }
 
     private func pruneClosedShellWindows() {
@@ -1196,6 +1224,47 @@ public final class MacAppState: ObservableObject {
         guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: isLocked) else { return }
         openMainWindow()
         NotificationCenter.default.post(name: .pocketAgentMacOpenDiagnosticsActiveWindow, object: nil)
+    }
+
+    public func openAttentionInboxInWindow(section: AttentionInboxSection? = nil) {
+        guard !isLocked,
+              AppLockPolicy.allowsAttentionInboxPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.attentionInbox(section))
+    }
+
+    public func openMissionControlInWindow() {
+        guard !isLocked,
+              AppLockPolicy.allowsMissionControlPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.missionControl)
+    }
+
+    public func openNewSessionInWindow(kind: NativeSessionLaunchKind = .codingSession) {
+        guard !isLocked,
+              AppLockPolicy.allowsSessionLauncherPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.newSession(kind))
+    }
+
+    private func presentInMainShellWindow(_ presentation: MacPendingShellPresentation) {
+        guard !isLocked else { return }
+        guard let activeProfile = serverStore.activeProfile else {
+            openMainWindow()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let decision = MacWindowRoutingPolicy.selectWindowForMainFocus(
+            candidates: shellWindowCandidates(),
+            activeProfileID: activeProfile.id
+        )
+        if case .reuseWindow(let windowID) = decision,
+           let entry = registeredShellWindows[windowID],
+           let window = entry.window {
+            window.makeKeyAndOrderFront(nil)
+            markShellWindowFocused(id: windowID)
+            entry.onPresentShell?(presentation)
+            return
+        }
+        pendingShellPresentation = presentation
+        openNewWindow(url: activeProfile.url, isBreakout: false, profileID: activeProfile.id)
     }
 
     public func openNewWindow(url: URL? = nil, isBreakout: Bool = false, profileID: UUID? = nil) {

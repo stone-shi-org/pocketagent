@@ -180,6 +180,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
     let appState: MacAppState
     let onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
     let onShowServerSwitcher: @MainActor () -> Void
+    let onPresentShell: @MainActor (MacPendingShellPresentation) -> Void
     let onWindowAttached: @MainActor () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -190,6 +191,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             appState: appState,
             onNavigate: onNavigate,
             onShowServerSwitcher: onShowServerSwitcher,
+            onPresentShell: onPresentShell,
             onWindowAttached: onWindowAttached
         )
     }
@@ -208,6 +210,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             isBreakout: isBreakout,
             onNavigate: onNavigate,
             onShowServerSwitcher: onShowServerSwitcher,
+            onPresentShell: onPresentShell,
             onWindowAttached: onWindowAttached
         )
         if let window = nsView.window {
@@ -238,6 +241,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         let appState: MacAppState
         var onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
         var onShowServerSwitcher: @MainActor () -> Void
+        var onPresentShell: @MainActor (MacPendingShellPresentation) -> Void
         var onWindowAttached: @MainActor () -> Void
 
         private weak var attachedWindow: NSWindow?
@@ -250,6 +254,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             appState: MacAppState,
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
             onShowServerSwitcher: @escaping @MainActor () -> Void,
+            onPresentShell: @escaping @MainActor (MacPendingShellPresentation) -> Void,
             onWindowAttached: @escaping @MainActor () -> Void
         ) {
             self.windowID = windowID
@@ -258,6 +263,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             self.appState = appState
             self.onNavigate = onNavigate
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onPresentShell = onPresentShell
             self.onWindowAttached = onWindowAttached
         }
 
@@ -271,11 +277,13 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             isBreakout: Bool,
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
             onShowServerSwitcher: @escaping @MainActor () -> Void,
+            onPresentShell: @escaping @MainActor (MacPendingShellPresentation) -> Void,
             onWindowAttached: @escaping @MainActor () -> Void
         ) {
             self.isBreakout = isBreakout
             self.onNavigate = onNavigate
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onPresentShell = onPresentShell
             self.onWindowAttached = onWindowAttached
             let profileID = bridgeController.loadedProfileID
             if let window = attachedWindow {
@@ -285,7 +293,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
                     profileID: profileID,
                     isBreakout: isBreakout,
                     onNavigate: onNavigate,
-                    onShowServerSwitcher: onShowServerSwitcher
+                    onShowServerSwitcher: onShowServerSwitcher,
+                    onPresentShell: onPresentShell
                 )
             } else {
                 appState.updateShellWindow(id: windowID, profileID: profileID, isBreakout: isBreakout)
@@ -314,7 +323,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
                 profileID: profileID,
                 isBreakout: isBreakout,
                 onNavigate: onNavigate,
-                onShowServerSwitcher: onShowServerSwitcher
+                onShowServerSwitcher: onShowServerSwitcher,
+                onPresentShell: onPresentShell
             )
 
             let nc = NotificationCenter.default
@@ -377,6 +387,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
     let bridgeController: MacShellWindowBridgeController
     let onOpenNewWindow: (URL) -> Void
     let onShowServerSwitcher: () -> Void
+    let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
     let onToast: (NativeToastPayload) -> Void
     let onLoadError: (String?) -> Void
     let onDidFinishLoad: () -> Void
@@ -392,6 +403,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             bridgeController: bridgeController,
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
+            onOpenAttentionInbox: onOpenAttentionInbox,
             onToast: onToast,
             onLoadError: onLoadError,
             onDidFinishLoad: onDidFinishLoad,
@@ -437,6 +449,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         context.coordinator.updateCallbacks(
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
+            onOpenAttentionInbox: onOpenAttentionInbox,
             onToast: onToast,
             onLoadError: onLoadError,
             onDidFinishLoad: onDidFinishLoad,
@@ -468,6 +481,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         let bridgeController: MacShellWindowBridgeController
         var onOpenNewWindow: (URL) -> Void
         var onShowServerSwitcher: () -> Void
+        var onOpenAttentionInbox: (AttentionInboxSection?) -> Void
         var onToast: (NativeToastPayload) -> Void
         var onLoadError: (String?) -> Void
         var onDidFinishLoad: () -> Void
@@ -492,6 +506,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             bridgeController: MacShellWindowBridgeController,
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
+            onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
             onLoadError: @escaping (String?) -> Void,
             onDidFinishLoad: @escaping () -> Void,
@@ -510,6 +525,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             )
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onOpenAttentionInbox = onOpenAttentionInbox
             self.onToast = onToast
             self.onLoadError = onLoadError
             self.onDidFinishLoad = onDidFinishLoad
@@ -629,6 +645,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         func updateCallbacks(
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
+            onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
             onLoadError: @escaping (String?) -> Void,
             onDidFinishLoad: @escaping () -> Void,
@@ -636,6 +653,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         ) {
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onOpenAttentionInbox = onOpenAttentionInbox
             self.onToast = onToast
             self.onLoadError = onLoadError
             self.onDidFinishLoad = onDidFinishLoad
@@ -915,6 +933,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             case .showToast(let toast):
                 onToast(toast)
 
+            case .openAttentionInbox(let request):
+                onOpenAttentionInbox(request.section)
+
             case .setAudioActive,
                  .setTerminalFocused,
                  .openNativeInkSheet,
@@ -932,7 +953,6 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                  .syncOfflineNote,
                  .openVoiceMode,
                  .announceStatusCue,
-                 .openAttentionInbox,
                  .openLiveTextScanner,
                  .setPiPMonitor,
                  .syncPiPStatus,
@@ -1237,11 +1257,19 @@ public struct MacShellWindowView: View {
     @StateObject private var fastPathRouter: FastPathRouter
     @StateObject private var nativeHomeStore: NativeHomeStore
     @StateObject private var nativeChatStore: NativeChatStore
+    @StateObject private var missionControlStore: NativeMissionControlStore
+    @StateObject private var sessionLauncherStore: NativeSessionLauncherStore
+    @StateObject private var usageStore: NativeUsageStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
     @State private var showGlobalSearch = false
     @State private var showDiagnostics = false
+    @State private var showAttentionInbox = false
+    @State private var attentionInboxInitialSection: AttentionInboxSection?
+    @State private var showMissionControlSheet = false
+    @State private var newSessionRequest: MacNewSessionSheetRequest?
+    @State private var inspectedMissionCardURL: URL?
     @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
@@ -1268,9 +1296,24 @@ public struct MacShellWindowView: View {
         chat.setLocked(appState.isLocked)
         let netObserver = appState.networkObserver
         chat.configureNetworkOnlineProvider { netObserver.isOnline }
+        let mission = NativeMissionControlStore(
+            service: NativeMissionControlClient(cookieProvider: appState.cookieProvider)
+        )
+        mission.setLocked(appState.isLocked)
+        let launcher = NativeSessionLauncherStore(
+            service: NativeSessionLauncherClient(cookieProvider: appState.cookieProvider)
+        )
+        launcher.setLocked(appState.isLocked)
+        let usage = NativeUsageStore(
+            service: NativeUsageClient(cookieProvider: appState.cookieProvider)
+        )
+        usage.setLocked(appState.isLocked)
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
         _nativeChatStore = StateObject(wrappedValue: chat)
+        _missionControlStore = StateObject(wrappedValue: mission)
+        _sessionLauncherStore = StateObject(wrappedValue: launcher)
+        _usageStore = StateObject(wrappedValue: usage)
     }
 
     private var activeProfile: ServerProfile? {
@@ -1364,6 +1407,9 @@ public struct MacShellWindowView: View {
                                         onShowServerSwitcher: {
                                             showServerSwitcher = true
                                         },
+                                        onOpenAttentionInbox: { section in
+                                            presentAttentionInbox(section: section)
+                                        },
                                         onToast: { toast in
                                             showToast(toast)
                                         },
@@ -1390,6 +1436,8 @@ public struct MacShellWindowView: View {
                                         router: fastPathRouter,
                                         homeStore: nativeHomeStore,
                                         chatStore: nativeChatStore,
+                                        missionControlStore: missionControlStore,
+                                        usageStore: usageStore,
                                         bridgeController: bridgeController,
                                         profile: profile,
                                         isInspectorOpen: inspectorStore.isInspectorOpen,
@@ -1401,6 +1449,9 @@ public struct MacShellWindowView: View {
                                         },
                                         onOpenDiffViewer: { diffReq, target in
                                             openDiffInspector(diffReq, target: target, profile: profile)
+                                        },
+                                        onOpenMissionInspector: { card, tab in
+                                            openInspectorForMissionCard(card, tab: tab, profile: profile)
                                         },
                                         onOpenFilesInspector: {
                                             guard !appState.isLocked else { return }
@@ -1422,6 +1473,12 @@ public struct MacShellWindowView: View {
                                         onOpenGlobalSearch: {
                                             guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
                                             showGlobalSearch = true
+                                        },
+                                        onOpenAttentionInbox: { section in
+                                            presentAttentionInbox(section: section)
+                                        },
+                                        onOpenNewSession: { kind, hostID, prefillCwd in
+                                            presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: prefillCwd)
                                         },
                                         onToast: { toast in
                                             showToast(toast)
@@ -1587,6 +1644,52 @@ public struct MacShellWindowView: View {
                     }
 
                     Button {
+                        presentAttentionInbox(section: nil)
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: appState.attentionInboxStore.totalBadgeCount > 0 ? "tray.full.fill" : "tray.full")
+                                .foregroundStyle(
+                                    appState.attentionInboxStore.approvals.isEmpty ? Color.secondary : Color.red
+                                )
+                            if appState.attentionInboxStore.totalBadgeCount > 0 {
+                                Circle()
+                                    .fill(appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -1)
+                            }
+                        }
+                    }
+                    .help("Attention Inbox (⌘⇧I)")
+                    .accessibilityLabel("Attention Inbox")
+                    .accessibilityIdentifier("macShell.attentionInboxButton")
+
+                    Menu {
+                        Button {
+                            presentNewSessionSheet(
+                                kind: .codingSession,
+                                hostID: isShowingNativeFastPath ? nativeHomeStore.selectedHostID : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
+                                prefillCwd: nil
+                            )
+                        } label: {
+                            Label("New Coding Session…", systemImage: "terminal")
+                        }
+                        Button {
+                            presentNewSessionSheet(
+                                kind: .pocketAgent,
+                                hostID: isShowingNativeFastPath ? nativeHomeStore.selectedHostID : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
+                                prefillCwd: nil
+                            )
+                        } label: {
+                            Label("New Pocket Agent Chat…", systemImage: "sparkles")
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle")
+                    }
+                    .help("New Session or Pocket Agent Chat (⌘⇧N)")
+                    .accessibilityLabel("New Session")
+                    .accessibilityIdentifier("macShell.newSessionMenu")
+
+                    Button {
                         syncInspectorTargetURL(for: profile)
                         inspectorStore.toggleInspector(isLocked: appState.isLocked)
                     } label: {
@@ -1641,6 +1744,9 @@ public struct MacShellWindowView: View {
                 onShowServerSwitcher: {
                     showServerSwitcher = true
                 },
+                onPresentShell: { presentation in
+                    handlePendingShellPresentation(presentation)
+                },
                 onWindowAttached: {
                     syncFastPathBridgeAndTitle()
                 }
@@ -1658,6 +1764,9 @@ public struct MacShellWindowView: View {
             }
             if !appState.isLocked && appState.consumePendingServerSwitcherPresentation() {
                 showServerSwitcher = true
+            }
+            if !appState.isLocked, let pending = appState.consumePendingShellPresentation() {
+                handlePendingShellPresentation(pending)
             }
             inspectorStore.setLocked(appState.isLocked)
             configureFastPathCallbacks()
@@ -1718,6 +1827,127 @@ public struct MacShellWindowView: View {
                 }
             )
         }
+        .sheet(isPresented: $showAttentionInbox) {
+            MacAttentionInboxView(
+                appState: appState,
+                inboxStore: appState.attentionInboxStore,
+                profile: activeProfile,
+                activeHostID: isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
+                initialSection: attentionInboxInitialSection,
+                onOpenRoute: { hashRoute in
+                    if let profile = activeProfile {
+                        let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    }
+                },
+                onOpenDiffViewer: { diffReq in
+                    if let profile = activeProfile {
+                        openDiffInspector(diffReq, target: nil, profile: profile)
+                    }
+                },
+                onInboxWebEvent: { payload in
+                    handleInboxWebEvent(payload, profile: activeProfile)
+                },
+                onDismiss: {
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                }
+            )
+        }
+        .sheet(item: $newSessionRequest, onDismiss: {
+            sessionLauncherStore.clearAll()
+        }) { req in
+            if let profile = activeProfile {
+                MacNewSessionSheet(
+                    appState: appState,
+                    store: sessionLauncherStore,
+                    profile: profile,
+                    initialKind: req.initialKind,
+                    initialHostID: req.initialHostID,
+                    prefillCwd: req.prefillCwd,
+                    knownHosts: nativeHomeStore.hosts,
+                    canQueueInitialPrompt: MacFastPathPolicy.canQueueInitialPromptOnLaunch(
+                        isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+                        isLocked: appState.isLocked
+                    ),
+                    onCreated: { result in
+                        handleNewSessionCreated(result, profile: profile)
+                    },
+                    onOpenWebCompose: { hashRoute in
+                        newSessionRequest = nil
+                        sessionLauncherStore.clearAll()
+                        handoffToWebView(hashRoute: hashRoute, reason: .compose, profile: profile)
+                    },
+                    onOpenWorktreeManager: { hostID in
+                        newSessionRequest = nil
+                        sessionLauncherStore.clearAll()
+                        worktreeManagerInitialHostID = hostID
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(200))
+                            guard !appState.isLocked,
+                                  AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
+                            showWorktreeManager = true
+                        }
+                    },
+                    onDismiss: {
+                        newSessionRequest = nil
+                        sessionLauncherStore.clearAll()
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showMissionControlSheet, onDismiss: {
+            if !fastPathRouter.isShowingMissionControl {
+                missionControlStore.clearAll()
+            }
+        }) {
+            if let profile = activeProfile {
+                MacMissionControlView(
+                    appState: appState,
+                    missionStore: missionControlStore,
+                    bridgeController: bridgeController,
+                    profile: profile,
+                    knownHosts: nativeHomeStore.hosts,
+                    isPresentedAsSheet: true,
+                    useNativeTerminal: false,
+                    onBackToHome: {
+                        showMissionControlSheet = false
+                    },
+                    onOpenNativeTarget: { target in
+                        showMissionControlSheet = false
+                        fastPathRouter.selectNativeTarget(target)
+                    },
+                    onOpenWebRoute: { hashRoute, reason in
+                        showMissionControlSheet = false
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    },
+                    onOpenInspector: { card, tab in
+                        showMissionControlSheet = false
+                        openInspectorForMissionCard(card, tab: tab, profile: profile)
+                    },
+                    onOpenNewSession: { kind, hostID in
+                        showMissionControlSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(200))
+                            presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: nil)
+                        }
+                    },
+                    onApprovalResolved: { approvalID, hostID in
+                        handleInboxWebEvent(
+                            AttentionInboxWebEventPayload(
+                                kind: .approvalResolved,
+                                approvalId: approvalID,
+                                hostId: hostID
+                            ),
+                            profile: profile
+                        )
+                    }
+                )
+                .frame(minWidth: 880, idealWidth: 1080, minHeight: 540, idealHeight: 680)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
             if let profile = activeProfile {
@@ -1742,6 +1972,12 @@ public struct MacShellWindowView: View {
                 if online {
                     Task { @MainActor in
                         await nativeHomeStore.refresh(for: profile)
+                        if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                            await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                        }
+                        if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                            await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                        }
                     }
                 }
             } else {
@@ -1785,18 +2021,28 @@ public struct MacShellWindowView: View {
                 fastPathRouter.handleServerDeleted(remainingEmpty: appState.serverStore.profiles.isEmpty)
                 nativeHomeStore.handleServerDeleted()
                 nativeChatStore.handleServerDeleted()
+                missionControlStore.handleServerDeleted()
+                sessionLauncherStore.handleServerDeleted()
+                usageStore.handleServerDeleted()
             } else {
                 fastPathRouter.handleServerSwitched()
                 nativeHomeStore.handleServerSwitched()
                 nativeChatStore.handleServerSwitched()
+                missionControlStore.handleServerSwitched()
+                sessionLauncherStore.handleServerSwitched()
+                usageStore.handleServerSwitched()
             }
             syncFastPathBridgeAndTitle()
         }
         .onChange(of: activeProfile?.urlString) { _, _ in
             bridgeController.pendingNavigation = nil
             bridgeController.nativeTargetURL = nil
+            inspectedMissionCardURL = nil
             nativeHomeStore.handleServerSwitched()
             nativeChatStore.handleServerSwitched()
+            missionControlStore.handleServerSwitched()
+            sessionLauncherStore.handleServerSwitched()
+            usageStore.handleServerSwitched()
             syncFastPathBridgeAndTitle()
         }
         .onChange(of: appState.fastPathRouter.isFastPathEnabled) { _, enabled in
@@ -1805,7 +2051,10 @@ public struct MacShellWindowView: View {
                 nativeHomeStore.clearAll()
                 nativeChatStore.clearAll()
                 nativeChatStore.promptQueueStore.clearAll()
+                missionControlStore.clearAll()
+                usageStore.clearAll()
                 bridgeController.nativeTargetURL = nil
+                inspectedMissionCardURL = nil
             }
             syncFastPathBridgeAndTitle()
         }
@@ -1813,7 +2062,20 @@ public struct MacShellWindowView: View {
             syncFastPathBridgeAndTitle()
         }
         .onChange(of: fastPathRouter.selectedTarget) { _, _ in
+            inspectedMissionCardURL = nil
             syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: fastPathRouter.isShowingMissionControl) { _, showing in
+            if !showing {
+                inspectedMissionCardURL = nil
+            }
+            syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: inspectorStore.isInspectorOpen) { _, open in
+            if !open {
+                inspectedMissionCardURL = nil
+                syncFastPathBridgeAndTitle()
+            }
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
             dismissTransientOverlaysAndClearInspector()
@@ -1827,6 +2089,9 @@ public struct MacShellWindowView: View {
             }
             nativeHomeStore.setAuthenticated(true)
             nativeChatStore.setAuthenticated(true)
+            missionControlStore.setAuthenticated(true)
+            sessionLauncherStore.setAuthenticated(true)
+            usageStore.setAuthenticated(true)
             fastPathRouter.handleAuthenticatedChanged(true)
             syncFastPathBridgeAndTitle()
         }
@@ -1835,8 +2100,14 @@ public struct MacShellWindowView: View {
             bridgeController.pendingNavigation = nil
             bridgeController.nativeTargetURL = nil
             nativeHomeStore.clearAll()
+            missionControlStore.clearAll()
+            sessionLauncherStore.clearAll()
+            usageStore.clearAll()
             if appState.isLocked {
                 nativeChatStore.setLocked(true)
+                missionControlStore.setLocked(true)
+                sessionLauncherStore.setLocked(true)
+                usageStore.setLocked(true)
             } else {
                 nativeChatStore.clearAll()
                 nativeChatStore.promptQueueStore.clearAll()
@@ -1848,6 +2119,9 @@ public struct MacShellWindowView: View {
             fastPathRouter.setLocked(locked)
             nativeHomeStore.setLocked(locked)
             nativeChatStore.setLocked(locked)
+            missionControlStore.setLocked(locked)
+            sessionLauncherStore.setLocked(locked)
+            usageStore.setLocked(locked)
             if locked {
                 dismissTransientOverlaysAndClearInspector()
                 bridgeController.pendingNavigation = nil
@@ -1867,6 +2141,9 @@ public struct MacShellWindowView: View {
             nativeHomeStore.clearAll()
             nativeChatStore.clearAll()
             nativeChatStore.promptQueueStore.clearAll()
+            missionControlStore.clearAll()
+            sessionLauncherStore.clearAll()
+            usageStore.clearAll()
             bridgeController.nativeDiffAskAgentHandler = nil
             bridgeController.pendingNavigation = nil
         }
@@ -1920,6 +2197,15 @@ public struct MacShellWindowView: View {
         nativeChatStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
+        missionControlStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        sessionLauncherStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        usageStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
         bridgeController.nativeDiffAskAgentHandler = { payload in
             deliverAskAgentToNativeChat(payload)
         }
@@ -1942,8 +2228,12 @@ public struct MacShellWindowView: View {
     private func handleFastPathSignedOut(shouldReloadWeb: Bool, profile: ServerProfile?) {
         bridgeController.pendingNavigation = nil
         bridgeController.nativeTargetURL = nil
+        inspectedMissionCardURL = nil
         nativeHomeStore.setAuthenticated(false)
         nativeChatStore.setAuthenticated(false)
+        missionControlStore.setAuthenticated(false)
+        sessionLauncherStore.setAuthenticated(false)
+        usageStore.setAuthenticated(false)
         if fastPathRouter.isFastPathEnabled {
             fastPathRouter.handleUnauthorizedHandoff()
             if shouldReloadWeb && profile != nil {
@@ -1980,7 +2270,16 @@ public struct MacShellWindowView: View {
     ) {
         guard !appState.isLocked else { return }
         let normalized = DeepLinkRouter.normalizeHashRoute(payload.route) ?? payload.route
+        if normalized == "#/inbox" {
+            presentAttentionInbox(section: nil)
+            return
+        }
+        if fastPathRouter.isFastPathEnabled && (normalized == "#/agents" || normalized == "#/hub/agents") {
+            presentMissionControl()
+            return
+        }
         if fastPathRouter.isFastPathEnabled && (normalized == "#/" || normalized.isEmpty) {
+            fastPathRouter.closeMissionControl()
             fastPathRouter.returnToNativeHome()
             syncFastPathBridgeAndTitle()
             return
@@ -2026,11 +2325,17 @@ public struct MacShellWindowView: View {
         case .plannerChat:
             hashRoute = FastPathRouteBuilder.plannerChatHash(chatID: diffReq.sessionId, hostID: diffReq.hostId)
         }
-        bridgeController.isNativeFastPathActive = isShowingNativeFastPath
-        bridgeController.nativeTargetURL = DeepLinkRouter.buildURL(
+        let builtURL = DeepLinkRouter.buildURL(
             baseURLString: profile.urlString,
             hashOrPath: hashRoute
         )
+        bridgeController.isNativeFastPathActive = isShowingNativeFastPath
+        bridgeController.nativeTargetURL = builtURL
+        if fastPathRouter.isShowingMissionControl {
+            inspectedMissionCardURL = builtURL
+        } else if !isShowingNativeFastPath {
+            handoffToWebView(hashRoute: hashRoute, reason: .fullWebView, profile: profile)
+        }
         let tab: WorkspaceInspectorTab = diffReq.initialTab == .artifacts ? .artifacts : .diff
         inspectorStore.openInspector(tab: tab, isLocked: appState.isLocked)
     }
@@ -2064,11 +2369,16 @@ public struct MacShellWindowView: View {
             bridgeController.isNativeFastPathActive = showingNative
         }
         if let profile = activeProfile, showingNative {
-            let nextURL = fastPathRouter.selectedTarget.flatMap { target in
-                DeepLinkRouter.buildURL(
-                    baseURLString: profile.urlString,
-                    hashOrPath: target.fullWebHashRoute
-                )
+            let nextURL: URL?
+            if fastPathRouter.isShowingMissionControl, inspectorStore.isInspectorOpen, let inspectedMissionCardURL {
+                nextURL = inspectedMissionCardURL
+            } else {
+                nextURL = fastPathRouter.selectedTarget.flatMap { target in
+                    DeepLinkRouter.buildURL(
+                        baseURLString: profile.urlString,
+                        hashOrPath: target.fullWebHashRoute
+                    )
+                }
             }
             if bridgeController.nativeTargetURL != nextURL {
                 bridgeController.nativeTargetURL = nextURL
@@ -2077,7 +2387,8 @@ public struct MacShellWindowView: View {
                 let effective = MacFastPathPolicy.effectiveNativeWindowTitle(
                     profileName: profile.name,
                     selectedTarget: fastPathRouter.selectedTarget,
-                    isLocked: appState.isLocked
+                    isLocked: appState.isLocked,
+                    isShowingMissionControl: fastPathRouter.isShowingMissionControl
                 )
                 window.title = effective.title
                 window.subtitle = effective.subtitle ?? ""
@@ -2123,6 +2434,142 @@ public struct MacShellWindowView: View {
         }
     }
 
+    // MARK: - M1C Attention Inbox, Mission Control & New Session (PA-419)
+
+    private func handlePendingShellPresentation(_ presentation: MacPendingShellPresentation) {
+        guard !appState.isLocked else { return }
+        switch presentation {
+        case .attentionInbox(let section):
+            presentAttentionInbox(section: section)
+        case .missionControl:
+            presentMissionControl()
+        case .newSession(let kind):
+            let hostID = isShowingNativeFastPath
+                ? nativeHomeStore.selectedHostID
+                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+            presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: nil)
+        }
+    }
+
+    private func presentAttentionInbox(section: AttentionInboxSection?) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        attentionInboxInitialSection = section
+        showAttentionInbox = true
+    }
+
+    private func presentMissionControl() {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsMissionControlPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        if fastPathRouter.isFastPathEnabled {
+            fastPathRouter.openMissionControl()
+            syncFastPathBridgeAndTitle()
+        } else {
+            showMissionControlSheet = true
+        }
+    }
+
+    private func presentNewSessionSheet(
+        kind: NativeSessionLaunchKind,
+        hostID: String?,
+        prefillCwd: String?
+    ) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsSessionLauncherPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        newSessionRequest = MacNewSessionSheetRequest(
+            initialKind: kind,
+            initialHostID: hostID,
+            prefillCwd: prefillCwd
+        )
+    }
+
+    private func openInspectorForMissionCard(
+        _ card: MissionControlCard,
+        tab: WorkspaceInspectorTab,
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked else { return }
+        let targetURL = DeepLinkRouter.buildURL(
+            baseURLString: profile.urlString,
+            hashOrPath: card.fullWebHashRoute
+        )
+        inspectedMissionCardURL = targetURL
+        bridgeController.isNativeFastPathActive = isShowingNativeFastPath
+        bridgeController.nativeTargetURL = targetURL
+        if !fastPathRouter.isShowingMissionControl && !isShowingNativeFastPath {
+            let reason: WebViewHandoffReason = card.kind == .terminalSession ? .terminal : .fullWebView
+            handoffToWebView(hashRoute: card.fullWebHashRoute, reason: reason, profile: profile)
+        }
+        inspectorStore.openInspector(tab: tab, isLocked: appState.isLocked)
+    }
+
+    private func handleNewSessionCreated(
+        _ result: NativeSessionLaunchResult,
+        profile: ServerProfile
+    ) {
+        newSessionRequest = nil
+        sessionLauncherStore.clearAll()
+
+        let destination = MacFastPathPolicy.resolveNewSessionDestination(
+            result: result,
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            useNativeTerminal: false
+        )
+        switch destination {
+        case .nativeChat(let target, let initialPrompt):
+            if let initialPrompt, !initialPrompt.isEmpty {
+                nativeChatStore.queueInitialPromptForLaunch(
+                    initialPrompt,
+                    profileID: profile.id,
+                    targetID: target.id
+                )
+            }
+            fastPathRouter.selectNativeTarget(target)
+        case .nativeTerminal(let target):
+            fastPathRouter.selectNativeTarget(target)
+        case .webView(let hashRoute, let reason):
+            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+        }
+
+        Task { @MainActor in
+            await nativeHomeStore.refresh(for: profile)
+            if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+            }
+            await appState.refreshAll()
+        }
+    }
+
+    private func handleInboxWebEvent(
+        _ payload: AttentionInboxWebEventPayload,
+        profile: ServerProfile?
+    ) {
+        if let profile {
+            NotificationCenter.default.post(
+                name: .pocketAgentMacAttentionAction,
+                object: MacScopedAttentionAction(profileID: profile.id, payload: payload)
+            )
+            Task { @MainActor in
+                await appState.refreshAll()
+                if isShowingNativeFastPath {
+                    await nativeHomeStore.refresh(for: profile)
+                }
+                if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                    await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                }
+            }
+        }
+    }
+
     private func dismissTransientOverlaysAndClearInspector() {
         inspectorStore.clearTransientState()
         showServerSwitcher = false
@@ -2130,6 +2577,11 @@ public struct MacShellWindowView: View {
         worktreeManagerInitialHostID = nil
         showGlobalSearch = false
         showDiagnostics = false
+        showAttentionInbox = false
+        attentionInboxInitialSection = nil
+        showMissionControlSheet = false
+        newSessionRequest = nil
+        inspectedMissionCardURL = nil
         routeHandoffItem = nil
     }
 

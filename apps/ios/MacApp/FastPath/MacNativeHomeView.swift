@@ -23,6 +23,8 @@ public struct MacNativeHomeView: View {
     @ObservedObject var router: FastPathRouter
     @ObservedObject var homeStore: NativeHomeStore
     @ObservedObject var chatStore: NativeChatStore
+    @ObservedObject var missionControlStore: NativeMissionControlStore
+    @ObservedObject var usageStore: NativeUsageStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
 
     public let profile: ServerProfile
@@ -30,11 +32,14 @@ public struct MacNativeHomeView: View {
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void
+    public let onOpenMissionInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
     public let onOpenFilesInspector: () -> Void
     public let onToggleInspector: () -> Void
     public let onOpenWorktreeManager: (String?) -> Void
     public let onOpenServerSwitcher: () -> Void
     public let onOpenGlobalSearch: () -> Void
+    public let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
+    public let onOpenNewSession: (NativeSessionLaunchKind, String?, String?) -> Void
     public let onToast: (NativeToastPayload) -> Void
     public let onTurnCompleted: () -> Void
 
@@ -48,17 +53,22 @@ public struct MacNativeHomeView: View {
         router: FastPathRouter,
         homeStore: NativeHomeStore,
         chatStore: NativeChatStore,
+        missionControlStore: NativeMissionControlStore,
+        usageStore: NativeUsageStore,
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         isInspectorOpen: Bool,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void,
+        onOpenMissionInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
         onOpenFilesInspector: @escaping () -> Void,
         onToggleInspector: @escaping () -> Void,
         onOpenWorktreeManager: @escaping (String?) -> Void,
         onOpenServerSwitcher: @escaping () -> Void,
         onOpenGlobalSearch: @escaping () -> Void,
+        onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
+        onOpenNewSession: @escaping (NativeSessionLaunchKind, String?, String?) -> Void,
         onToast: @escaping (NativeToastPayload) -> Void,
         onTurnCompleted: @escaping () -> Void
     ) {
@@ -66,17 +76,22 @@ public struct MacNativeHomeView: View {
         self.router = router
         self.homeStore = homeStore
         self.chatStore = chatStore
+        self.missionControlStore = missionControlStore
+        self.usageStore = usageStore
         self.bridgeController = bridgeController
         self.profile = profile
         self.isInspectorOpen = isInspectorOpen
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenMissionInspector = onOpenMissionInspector
         self.onOpenFilesInspector = onOpenFilesInspector
         self.onToggleInspector = onToggleInspector
         self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenGlobalSearch = onOpenGlobalSearch
+        self.onOpenAttentionInbox = onOpenAttentionInbox
+        self.onOpenNewSession = onOpenNewSession
         self.onToast = onToast
         self.onTurnCompleted = onTurnCompleted
     }
@@ -91,14 +106,46 @@ public struct MacNativeHomeView: View {
     }
 
     public var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebarColumn
-                .navigationSplitViewColumnWidth(min: 250, ideal: 292, max: 390)
-        } detail: {
-            detailColumn
+        Group {
+            if router.isShowingMissionControl
+                && AppLockPolicy.allowsMissionControlPresentation(isLocked: appState.isLocked) {
+                MacMissionControlView(
+                    appState: appState,
+                    missionStore: missionControlStore,
+                    bridgeController: bridgeController,
+                    profile: profile,
+                    knownHosts: homeStore.hosts,
+                    isPresentedAsSheet: false,
+                    useNativeTerminal: false,
+                    onBackToHome: {
+                        router.closeMissionControl()
+                    },
+                    onOpenNativeTarget: { target in
+                        router.selectNativeTarget(target)
+                    },
+                    onOpenWebRoute: onOpenWebRoute,
+                    onOpenInspector: onOpenMissionInspector,
+                    onOpenNewSession: { kind, hostID in
+                        onOpenNewSession(kind, hostID, nil)
+                    },
+                    onApprovalResolved: { approvalID, _ in
+                        notifyApprovalResolved(approvalID)
+                        Task { @MainActor in
+                            await homeStore.refresh(for: profile)
+                        }
+                    }
+                )
+            } else {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebarColumn
+                        .navigationSplitViewColumnWidth(min: 256, ideal: 298, max: 396)
+                } detail: {
+                    detailColumn
+                }
+                .navigationSplitViewStyle(.balanced)
+                .accessibilityIdentifier("macNativeHome.splitView")
+            }
         }
-        .navigationSplitViewStyle(.balanced)
-        .accessibilityIdentifier("macNativeHome.splitView")
         .confirmationDialog(
             "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
             isPresented: Binding(
@@ -128,14 +175,22 @@ public struct MacNativeHomeView: View {
         .task(id: "\(profile.id.uuidString):\(profile.urlString)") {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appState.isLocked) else {
                 homeStore.clearAll()
+                usageStore.clearAll()
                 return
             }
             await homeStore.refresh(for: profile)
+            guard !Task.isCancelled, !appState.isLocked else { return }
+            if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReloadActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
             Task { @MainActor in
                 await homeStore.refresh(for: profile)
+                if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                    await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                }
             }
         }
         .onChange(of: appState.isLocked) { _, locked in
@@ -163,6 +218,7 @@ public struct MacNativeHomeView: View {
         VStack(spacing: 0) {
             List(selection: selectionBinding) {
                 sidebarHeaderSection
+                overviewSection
 
                 if let error = homeStore.errorMessage, !homeStore.requiresWebLogin {
                     Section {
@@ -261,10 +317,13 @@ public struct MacNativeHomeView: View {
                 }
             }
             .listStyle(.sidebar)
-            .refreshable {
-                guard !appState.isLocked else { return }
-                await homeStore.refresh(for: profile)
-            }
+                .refreshable {
+                    guard !appState.isLocked else { return }
+                    await homeStore.refresh(for: profile)
+                    if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                        await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                    }
+                }
             .searchable(
                 text: $homeStore.searchQuery,
                 placement: .sidebar,
@@ -302,6 +361,9 @@ public struct MacNativeHomeView: View {
                 Button {
                     Task { @MainActor in
                         await homeStore.refresh(for: profile)
+                        if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                            await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                        }
                     }
                 } label: {
                     if homeStore.isLoading {
@@ -329,6 +391,124 @@ public struct MacNativeHomeView: View {
                 .accessibilityLabel("Switch Server")
             }
             .padding(.vertical, 2)
+
+            HStack(spacing: 6) {
+                Button {
+                    onOpenNewSession(.codingSession, homeStore.selectedHostID, nil)
+                } label: {
+                    Label("New Session", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help("Start a new coding session (⌘⇧N)")
+                .accessibilityIdentifier("macNativeHome.newSessionButton")
+
+                Button {
+                    onOpenNewSession(.pocketAgent, homeStore.selectedHostID, nil)
+                } label: {
+                    Label("New Chat", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help("Start a new Pocket Agent chat (⌘⌥N)")
+                .accessibilityIdentifier("macNativeHome.newChatButton")
+            }
+            .padding(.top, 2)
+
+            MacUsageView(
+                appState: appState,
+                usageStore: usageStore,
+                profile: profile,
+                selectedHostID: homeStore.selectedHostID,
+                hostLabel: homeStore.selectedHostLabel,
+                knownHosts: homeStore.hosts,
+                observedSessionSpend: chatStore.observedSpendSummary
+            )
+            .padding(.top, 2)
+        }
+    }
+
+    private var overviewSection: some View {
+        let inboxCount = appState.attentionInboxStore.totalBadgeCount
+        let needsYouCount = homeStore.pendingApprovals.count
+        let runningCount = homeStore.sessions.filter { $0.isLive && $0.isBusy }.count
+            + homeStore.plannerChats.filter(\.isBusy).count
+        return Section("Overview") {
+            Button {
+                onOpenAttentionInbox(nil)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: inboxCount > 0 ? "tray.full.fill" : "tray.full")
+                        .font(.caption)
+                        .foregroundStyle(appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red)
+                        .frame(width: 14)
+                    Text("Attention Inbox")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    if inboxCount > 0 {
+                        Text("\(inboxCount)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(
+                                appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red,
+                                in: Capsule()
+                            )
+                    } else {
+                        Text("⌘⇧I")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .accessibilityIdentifier("macNativeHome.attentionInboxRow")
+
+            Button {
+                router.openMissionControl()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "rectangle.split.3x1")
+                        .font(.caption)
+                        .foregroundStyle(needsYouCount > 0 ? Color.orange : Color.accentColor)
+                        .frame(width: 14)
+                    Text("Mission Control")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    if needsYouCount > 0 {
+                        Text("\(needsYouCount) waiting")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange, in: Capsule())
+                    } else if runningCount > 0 {
+                        Text("\(runningCount) running")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    } else {
+                        Text("⌘⇧M")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .accessibilityIdentifier("macNativeHome.missionControlRow")
         }
     }
 
@@ -1128,6 +1308,11 @@ public struct MacNativeHomeView: View {
             .buttonStyle(.plain)
             .contextMenu {
                 Button {
+                    onOpenNewSession(.codingSession, project.hostID ?? homeStore.selectedHostID, project.cwd)
+                } label: {
+                    Label("New Coding Session…", systemImage: "plus.circle.fill")
+                }
+                Button {
                     onOpenWebRoute(project.composeHashRoute, .compose)
                 } label: {
                     Label("New Session in Full Web", systemImage: "plus.circle")
@@ -1315,32 +1500,39 @@ public struct MacNativeHomeView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    onOpenWebRoute(
-                        FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
-                        .fullWebView
-                    )
+                    onOpenNewSession(.codingSession, homeStore.selectedHostID, nil)
                 } label: {
-                    Label("Open Full Web", systemImage: "safari")
+                    Label("New Session", systemImage: "plus")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(appState.isLocked)
 
                 Button {
-                    appState.openCommandPaletteAction?()
+                    router.openMissionControl()
                 } label: {
-                    Label("Command Palette", systemImage: "command")
+                    Label("Mission Control", systemImage: "rectangle.split.3x1")
                 }
                 .buttonStyle(.bordered)
                 .disabled(appState.isLocked)
 
                 Button {
-                    Task { @MainActor in
-                        await homeStore.refresh(for: profile)
-                    }
+                    onOpenAttentionInbox(nil)
                 } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Label("Attention Inbox", systemImage: "tray.full")
                 }
                 .buttonStyle(.bordered)
-                .disabled(appState.isLocked || homeStore.isLoading)
+                .disabled(appState.isLocked)
+
+                Button {
+                    onOpenWebRoute(
+                        FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
+                        .fullWebView
+                    )
+                } label: {
+                    Label("Full Web", systemImage: "safari")
+                }
+                .buttonStyle(.bordered)
+                .disabled(appState.isLocked)
             }
         }
         .padding(32)
