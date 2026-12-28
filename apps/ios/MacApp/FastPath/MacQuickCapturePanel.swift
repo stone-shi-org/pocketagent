@@ -90,6 +90,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
     @Published var errorMessage: String?
 
     private let stagingStore: VoiceMemoStagingStore
+    private let audioLeaseID = UUID()
     private var recorder: AVAudioRecorder?
     private var activeRecordingID: UUID?
     private var activeRecordingURL: URL?
@@ -100,17 +101,37 @@ final class MacVoiceMemoRecorder: ObservableObject {
         self.stagingStore = stagingStore
     }
 
+    deinit {
+        let leaseID = audioLeaseID
+        Task { @MainActor in
+            MacAudioCoordinator.shared.releaseMicLease(for: leaseID)
+        }
+    }
+
     func startRecording() async {
         guard !isRecording else { return }
         errorMessage = nil
 
-        let granted = await Self.requestMicrophoneAccess()
+        let granted = await MacAudioCoordinator.requestMicrophonePermission()
         guard granted else {
             errorMessage = "Microphone access is required to record a voice memo."
             return
         }
 
-        discardRecording()
+        let leaseResult = MacAudioCoordinator.shared.acquireMicLease(
+            for: audioLeaseID,
+            owner: .voiceMemo
+        )
+        guard leaseResult.isAcquired else {
+            if case .busy(let owner) = leaseResult {
+                errorMessage = OnDeviceSpeechBlockReason.micBusy(owner).userMessage
+            } else {
+                errorMessage = "Microphone is currently in use."
+            }
+            return
+        }
+
+        discardRecording(releaseLease: false)
 
         do {
             let target = try stagingStore.prepareRecordingTarget()
@@ -125,6 +146,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
             avRecorder.isMeteringEnabled = true
             guard avRecorder.record() else {
                 stagingStore.cleanup(fileURL: target.fileURL)
+                MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
                 errorMessage = "Could not start microphone recording."
                 return
             }
@@ -153,6 +175,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
                 }
             }
         } catch {
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
             errorMessage = "Could not start recording: \(error.localizedDescription)"
         }
     }
@@ -163,6 +186,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
 
         guard isRecording, let avRecorder = recorder else {
             isRecording = false
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
             return
         }
         let duration = max(elapsedSeconds, avRecorder.currentTime)
@@ -170,6 +194,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
         self.recorder = nil
         self.isRecording = false
         self.normalizedLevel = 0
+        MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
 
         guard let id = activeRecordingID,
               let fileURL = activeRecordingURL,
@@ -205,12 +230,15 @@ final class MacVoiceMemoRecorder: ObservableObject {
         }
     }
 
-    func discardRecording() {
+    func discardRecording(releaseLease: Bool = true) {
         meterTask?.cancel()
         meterTask = nil
         if let avRecorder = recorder {
             avRecorder.stop()
             recorder = nil
+        }
+        if releaseLease {
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
         }
         if let activeURL = activeRecordingURL {
             stagingStore.cleanup(fileURL: activeURL)
@@ -225,23 +253,6 @@ final class MacVoiceMemoRecorder: ObservableObject {
         isRecording = false
         elapsedSeconds = 0
         normalizedLevel = 0
-    }
-
-    private nonisolated static func requestMicrophoneAccess() async -> Bool {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            return true
-        case .denied, .restricted:
-            return false
-        case .notDetermined:
-            return await withCheckedContinuation { continuation in
-                AVCaptureDevice.requestAccess(for: .audio) { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        @unknown default:
-            return false
-        }
     }
 }
 
@@ -270,12 +281,20 @@ final class MacSpeechDictationController: ObservableObject {
 
     var onTranscriptUpdate: ((String) -> Void)?
 
+    private let audioLeaseID = UUID()
     private var generation: UInt64 = 0
     #if canImport(Speech)
     private var audioEngine: AVAudioEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     #endif
+
+    deinit {
+        let leaseID = audioLeaseID
+        Task { @MainActor in
+            MacAudioCoordinator.shared.releaseMicLease(for: leaseID)
+        }
+    }
 
     func start(allowCloudFallback: Bool = false) async {
         guard !isListening else { return }
@@ -306,8 +325,21 @@ final class MacSpeechDictationController: ObservableObject {
             return
         }
 
+        let leaseResult = MacAudioCoordinator.shared.acquireMicLease(
+            for: audioLeaseID,
+            owner: .onDeviceDictation
+        )
+        guard leaseResult.isAcquired else {
+            if case .busy(let owner) = leaseResult {
+                errorMessage = OnDeviceSpeechBlockReason.micBusy(owner).userMessage
+            } else {
+                errorMessage = "Microphone is currently in use."
+            }
+            return
+        }
+
         do {
-            teardown()
+            teardown(releaseLease: false)
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.requiresOnDeviceRecognition = supportsOnDevice
@@ -340,7 +372,7 @@ final class MacSpeechDictationController: ObservableObject {
                 }
             }
         } catch {
-            teardown()
+            teardown(releaseLease: true)
             isListening = false
             errorMessage = "Could not start dictation: \(error.localizedDescription)"
         }
@@ -351,20 +383,20 @@ final class MacSpeechDictationController: ObservableObject {
 
     func stop() {
         generation &+= 1
-        teardown()
+        teardown(releaseLease: true)
         isListening = false
     }
 
     func cancel() {
         generation &+= 1
-        teardown()
+        teardown(releaseLease: true)
         isListening = false
         transcript = ""
         cloudDisclosureMessage = nil
         errorMessage = nil
     }
 
-    private func teardown() {
+    private func teardown(releaseLease: Bool) {
         #if canImport(Speech)
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
@@ -376,6 +408,9 @@ final class MacSpeechDictationController: ObservableObject {
             audioEngine = nil
         }
         #endif
+        if releaseLease {
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
+        }
     }
 
     #if canImport(Speech)

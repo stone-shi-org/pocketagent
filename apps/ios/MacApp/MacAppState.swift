@@ -86,6 +86,8 @@ extension Notification.Name {
     static let pocketAgentMacOfflineNotesResync = Notification.Name("com.shifamily.pocketagent.macos.offlineNotesResync")
     static let pocketAgentMacOpenImportTriageActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openImportTriage")
     static let pocketAgentMacOpenBrowserActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openBrowser")
+    static let pocketAgentMacOpenVoiceModeActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openVoiceMode")
+    static let pocketAgentMacOpenMeetingRecorderActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openMeetingRecorder")
 }
 
 /// Profile/vault-scoped notification payload posted when Quick Capture delivers a note
@@ -114,6 +116,8 @@ enum MacPendingShellPresentation: Equatable, Sendable {
     case importTriage(MacImportTriageRequest)
     case docWorkspaces(MacDocWorkspaceOpenRequest?)
     case sharedBrowser(NativeBrowserOpenRequest?, hostID: String?)
+    case voiceMode(MacVoiceModeOpenPayload)
+    case meetingRecorder(MacMeetingRecorderOpenRequest)
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -193,7 +197,11 @@ public final class MacAppState: ObservableObject {
     public let container: ResolvedAppGroupContainer
     public let queueStore: OfflineCaptureQueueStore
     public let hintsStore: SharedCaptureHintsStore
+    public let entityCacheStore: PocketAgentEntityCacheStore
     public let voiceMemoStagingStore: VoiceMemoStagingStore
+    public let audioCoordinator: MacAudioCoordinator
+    public let spokenCues: MacSpokenCueService
+    public let meetingRecorder: MacLongFormAudioRecorder
     /// Opt-in per-server Offline Notes LRU cache (strictly OFF by default, `0600`/`0700`
     /// POSIX permissions + `isExcludedFromBackup = true`, PA-423).
     public let offlineNotesCache: OfflineNotesCache
@@ -281,6 +289,7 @@ public final class MacAppState: ObservableObject {
     private let summaryClient: WidgetSummaryClient
     private let transport: HeadlessHTTPTransport
     private let session: URLSession
+    private var spokenCueEventDetector = MacSpokenCueEventDetector()
     nonisolated(unsafe) private var pollTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     private var refreshGeneration: UInt64 = 0
@@ -313,7 +322,16 @@ public final class MacAppState: ObservableObject {
         self.container = resolvedContainer
         self.queueStore = OfflineCaptureQueueStore(paths: resolvedContainer.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: resolvedContainer.paths)
+        self.entityCacheStore = PocketAgentEntityCacheStore(paths: resolvedContainer.paths)
         self.voiceMemoStagingStore = VoiceMemoStagingStore(paths: resolvedContainer.paths)
+        let audioCoord = MacAudioCoordinator.shared
+        let cues = MacSpokenCueService.shared
+        cues.setLocked(lockManager.isLocked)
+        cues.setAuthenticated(true)
+        let recorder = MacLongFormAudioRecorder.shared
+        self.audioCoordinator = audioCoord
+        self.spokenCues = cues
+        self.meetingRecorder = recorder
         let notesCache = OfflineNotesCache()
         let studyQueue = OfflineStudySyncQueue()
         let macOfflineStore = MacOfflineNotesStore(
@@ -380,6 +398,21 @@ public final class MacAppState: ObservableObject {
         macOfflineStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        audioCoord.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        cues.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        recorder.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        recorder.configure(
+            cookieProvider: provider,
+            hintsStore: self.hintsStore,
+            activeProfileProvider: { [weak self] in self?.serverStore.activeProfile }
+        )
 
         appLock.onLockStateChanged = { [weak self] locked in
             self?.handleLockStateChanged(locked)
@@ -476,6 +509,7 @@ public final class MacAppState: ObservableObject {
             fastPathRouter.setLocked(true)
             webCacheManager.cancelAllPrefetches()
             keepAwakeManager.setLocked(true)
+            spokenCues.setLocked(true)
             attentionInboxStore.setLocked(true)
             attentionInboxStore.clearAll()
             commandPaletteState.clearAll()
@@ -494,6 +528,7 @@ public final class MacAppState: ObservableObject {
             let needsResync = commandPaletteState.setLocked(false)
             offlineNotesStore.handleLockStateChanged(false, activeProfile: serverStore.activeProfile)
             keepAwakeManager.setLocked(false)
+            spokenCues.setLocked(false)
             if needsResync {
                 NotificationCenter.default.post(name: .pocketAgentMacCommandPaletteResync, object: nil)
             }
@@ -598,13 +633,17 @@ public final class MacAppState: ObservableObject {
                 return
             }
             hubHosts = fetchedHosts
+            announceBackgroundSpokenCueTransitions()
             await flushOfflineCaptures(for: profile)
             await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: isLocked)
+            await meetingRecorder.uploadAllPending(for: profile, isLocked: isLocked)
         } else if outcome.snapshot.reachability == .unauthenticated {
             if isAuthenticated {
                 isAuthenticated = false
                 authLogoutSequence &+= 1
             }
+            spokenCues.setAuthenticated(false)
+            spokenCueEventDetector.reset()
             hubHosts = []
             attentionInboxStore.setAuthenticated(false)
         }
@@ -727,6 +766,7 @@ public final class MacAppState: ObservableObject {
                 isAuthenticated = true
             }
             let expectedProfileID = profile.id
+            spokenCues.setAuthenticated(true)
             commandPaletteState.handleLogin(serverID: profile.id.uuidString)
             offlineNotesStore.handleLogin(for: profile)
             Task { @MainActor [weak self] in
@@ -740,7 +780,9 @@ public final class MacAppState: ObservableObject {
                 self.lastAuthenticatedProfileID = expectedProfileID
                 self.authLoginSequence &+= 1
                 await self.refreshCaptureHints(for: profile)
+                await self.refreshEntityCache(for: profile)
                 await self.offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: self.isLocked)
+                await self.meetingRecorder.uploadAllPending(for: profile, isLocked: self.isLocked)
                 await self.refreshAll()
             }
         } else {
@@ -751,6 +793,9 @@ public final class MacAppState: ObservableObject {
             if let origin = profile.origin {
                 keychain.delete(for: origin)
             }
+            spokenCues.setAuthenticated(false)
+            spokenCueEventDetector.reset()
+            entityCacheStore.clear(forProfileID: profile.id)
             keepAwakeManager.handleLogout(profileID: profile.id)
             diagnosticsHealthTracker.remove(for: profile.id)
             attentionInboxStore.setAuthenticated(false)
@@ -773,6 +818,9 @@ public final class MacAppState: ObservableObject {
             pendingShellPresentation = nil
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
+            spokenCues.handleServerSwitched()
+            spokenCueEventDetector.reset()
+            entityCacheStore.clear(forProfileID: previousID)
             keepAwakeManager.handleServerSwitched(from: previousID)
             diagnosticsHealthTracker.clearAll()
             commandPaletteState.handleServerSwitched(fromServerID: previousID.uuidString)
@@ -843,9 +891,13 @@ public final class MacAppState: ObservableObject {
                     previousOrigin: previous.origin,
                     reason: detachReason
                 )
+                meetingRecorder.handleServerOriginChanged(previous: previous, updated: updated)
             }
             if plan.clearReadOnlyCaches {
                 hintsStore.remove(forProfileID: id)
+                entityCacheStore.clear(forProfileID: id)
+                spokenCues.handleServerSwitched()
+                spokenCueEventDetector.reset()
                 offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
                 commandPaletteState.handleServerSwitched(fromServerID: id.uuidString)
                 attentionInboxStore.handleServerSwitched()
@@ -899,7 +951,11 @@ public final class MacAppState: ObservableObject {
             previousOrigin: profile.origin,
             reason: detachReason
         )
+        meetingRecorder.handleServerDeleted(profile)
         hintsStore.remove(forProfileID: id)
+        entityCacheStore.clear(forProfileID: id)
+        spokenCues.handleServerDeleted()
+        spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
         diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
@@ -1109,6 +1165,43 @@ public final class MacAppState: ObservableObject {
 
         hints.updatedAt = Date()
         try? hintsStore.save(hints)
+    }
+
+    public func refreshEntityCache(for profile: ServerProfile) async {
+        guard !isLocked else { return }
+        let targetID = profile.id
+        let refresher = PocketAgentEntityRefresher(
+            store: entityCacheStore,
+            transport: transport,
+            cookieProvider: cookieProvider,
+            lockChecker: MacAppLockRuntimeTracker.shared
+        )
+        _ = await refresher.refresh(
+            for: profile,
+            isStillActive: { !MacAppLockRuntimeTracker.shared.isLockedForHeadlessExecution() }
+        )
+        if serverStore.activeProfileID != targetID {
+            entityCacheStore.clear(forProfileID: targetID)
+        }
+    }
+
+    private func announceBackgroundSpokenCueTransitions() {
+        let approvals = attentionInboxStore.approvals.map { item in
+            (id: item.id, hostLabel: item.hostLabel)
+        }
+        let failedCIIDs = Set(attentionInboxStore.ciFailures.map(\.id))
+        let cues = spokenCueEventDetector.ingest(
+            approvals: approvals,
+            failedCIWatchIDs: failedCIIDs,
+            isAuthenticated: isAuthenticated
+        )
+        for request in cues {
+            spokenCues.announce(
+                request,
+                isLocked: isLocked,
+                isAuthenticated: isAuthenticated
+            )
+        }
     }
 
     // MARK: - Global Hotkey Configuration
@@ -1419,6 +1512,22 @@ public final class MacAppState: ObservableObject {
         guard !isLocked,
               AppLockPolicy.allowsNativeBrowserPresentation(isLocked: isLocked) else { return }
         presentInMainShellWindow(.sharedBrowser(request, hostID: hostID ?? request?.hostID))
+    }
+
+    public func openVoiceModeInWindow(
+        _ payload: MacVoiceModeOpenPayload = MacVoiceModeOpenPayload(triggerWebStart: true)
+    ) {
+        guard !isLocked,
+              AppLockPolicy.allowsVoiceModePresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.voiceMode(payload))
+    }
+
+    public func openMeetingRecorderInWindow(
+        _ request: MacMeetingRecorderOpenRequest = MacMeetingRecorderOpenRequest()
+    ) {
+        guard !isLocked,
+              AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.meetingRecorder(request))
     }
 
     private func presentInMainShellWindow(_ presentation: MacPendingShellPresentation) {

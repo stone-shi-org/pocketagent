@@ -104,6 +104,18 @@ struct PocketAgentMacApp: App {
                 quickCaptureController.show()
             case .openInbox:
                 appState.openAttentionInboxInWindow()
+            case .voiceMode, .voiceAssist:
+                let profile = appState.serverStore.activeProfile
+                let hostLabel = hostID.flatMap { hid in
+                    appState.hubHosts.first(where: { $0.id == hid })?.label
+                } ?? profile?.name
+                appState.openVoiceModeInWindow(MacVoiceModeOpenPayload(
+                    mode: nil,
+                    hostLabel: hostLabel,
+                    triggerWebStart: true
+                ))
+            case .meetingRecorder:
+                appState.openMeetingRecorderInWindow(MacMeetingRecorderOpenRequest(hostID: hostID))
             case .openDailyNote:
                 let profile = appState.serverStore.activeProfile
                 let hints = profile.flatMap { appState.hintsStore.load(forProfileID: $0.id) }
@@ -353,6 +365,20 @@ struct MacMenuCommands: Commands {
                 appState.openSharedBrowserInWindow()
             }
             .keyboardShortcut("b", modifiers: [.command, .option])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Voice Mode…") {
+                wireWindowOpenerIfNeeded()
+                appState.openVoiceModeInWindow()
+            }
+            .keyboardShortcut("v", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Meeting Recorder…") {
+                wireWindowOpenerIfNeeded()
+                appState.openMeetingRecorderInWindow()
+            }
+            .keyboardShortcut("r", modifiers: [.command, .option])
             .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
             Button("Agents & Approvals") {

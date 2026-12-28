@@ -1460,6 +1460,27 @@ public struct MacNativeChatView: View {
                 .accessibilityLabel(dictation.isListening ? "Stop dictation" : "Dictate")
                 .accessibilityIdentifier("macNativeChat.dictateButton")
 
+                Button {
+                    guard !appState.isLocked else { return }
+                    if dictation.isListening {
+                        dictation.stop()
+                    }
+                    appState.openVoiceModeInWindow(MacVoiceModeOpenPayload(
+                        mode: nil,
+                        hostLabel: profile.name,
+                        triggerWebStart: true
+                    ))
+                } label: {
+                    Image(systemName: "waveform")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(appState.audioCoordinator.hasActiveWebVoiceLease ? .green : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .disabled(appState.isLocked)
+                .help("Open Voice Mode (⌘⇧V)")
+                .accessibilityLabel("Open Voice Mode")
+                .accessibilityIdentifier("macNativeChat.voiceModeButton")
+
                 if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
                     Button {
                         Task { @MainActor in

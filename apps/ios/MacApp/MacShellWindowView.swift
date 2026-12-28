@@ -129,8 +129,10 @@ public final class MacShellWindowBridgeController: ObservableObject {
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
     var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
     var nativeDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
+    var dispatchChromeActionHandler: (@MainActor (NativeChromeActionPayload) -> Bool)?
     var reloadHandler: (@MainActor () -> Void)?
     var pendingNavigation: PendingWebNavigation?
+    var pendingChromeAction: NativeChromeActionPayload?
 
     public init() {}
 
@@ -165,6 +167,16 @@ public final class MacShellWindowBridgeController: ObservableObject {
 
     public func reloadWebView() {
         reloadHandler?()
+    }
+
+    @discardableResult
+    public func dispatchChromeAction(_ action: NativeChromeActionPayload) -> Bool {
+        if let dispatchChromeActionHandler, dispatchChromeActionHandler(action) {
+            pendingChromeAction = nil
+            return true
+        }
+        pendingChromeAction = action
+        return false
     }
 }
 
@@ -385,6 +397,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
     let initialURL: URL
     let appState: MacAppState
     let bridgeController: MacShellWindowBridgeController
+    let voiceModeStore: MacVoiceModeStore
     let onOpenNewWindow: (URL) -> Void
     let onShowServerSwitcher: () -> Void
     let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
@@ -402,6 +415,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             profile: profile,
             appState: appState,
             bridgeController: bridgeController,
+            voiceModeStore: voiceModeStore,
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
             onOpenAttentionInbox: onOpenAttentionInbox,
@@ -482,6 +496,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         var profile: ServerProfile
         let appState: MacAppState
         let bridgeController: MacShellWindowBridgeController
+        let voiceModeStore: MacVoiceModeStore
         var onOpenNewWindow: (URL) -> Void
         var onShowServerSwitcher: () -> Void
         var onOpenAttentionInbox: (AttentionInboxSection?) -> Void
@@ -509,6 +524,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             profile: ServerProfile,
             appState: MacAppState,
             bridgeController: MacShellWindowBridgeController,
+            voiceModeStore: MacVoiceModeStore,
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
             onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
@@ -524,6 +540,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.profile = profile
             self.appState = appState
             self.bridgeController = bridgeController
+            self.voiceModeStore = voiceModeStore
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
             self.titleState = WindowTitleStateMachine(
                 isLocked: appState.isLocked,
@@ -560,10 +577,32 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 self.dispatchEvent(name: "pocketagent:native-diff-ask-agent", payload: payload)
                 return true
             }
+            bridgeController.dispatchChromeActionHandler = { [weak self] action in
+                guard let self,
+                      self.hasFinishedInitialLoad,
+                      let webView = self.webView,
+                      let originGuard = self.originGuard,
+                      originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
+                    return false
+                }
+                self.dispatchEvent(name: "pocketagent:native-chrome-action", payload: action)
+                return true
+            }
             bridgeController.reloadHandler = { [weak self] in
                 guard let self, !self.appState.isLocked, let webView = self.webView else { return }
                 self.onLoadError(nil)
                 webView.reload()
+            }
+            voiceModeStore.onNowPlayingChanged = { [weak self] snapshot in
+                guard let self else { return }
+                MacAudioCoordinator.shared.updateNowPlaying(snapshot, for: self.shellWindowID)
+            }
+            MacAudioCoordinator.shared.registerRemoteCommandHandler(for: shellWindowID) { [weak self] command in
+                guard let self,
+                      let action = self.voiceModeStore.actionForRemoteCommand(command) else {
+                    return
+                }
+                self.dispatchEvent(name: "pocketagent:native-chrome-action", payload: action)
             }
         }
 
@@ -604,8 +643,13 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             webView?.cancelActiveDrop()
             cancelActiveQuickLook(notifyReason: .dismissed)
             appState.keepAwakeManager.releaseWebOwner(shellWindowID)
+            MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+            MacAudioCoordinator.shared.unregisterRemoteCommandHandler(for: shellWindowID)
+            voiceModeStore.applyAudioLease(false)
+            voiceModeStore.onNowPlayingChanged = nil
             bridgeController.navigateHandler = nil
             bridgeController.dispatchDiffAskAgentHandler = nil
+            bridgeController.dispatchChromeActionHandler = nil
             bridgeController.reloadHandler = nil
             bridgeController.currentURL = nil
             if !bridgeController.isNativeFastPathActive {
@@ -680,6 +724,8 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             webView.cancelActiveDrop()
             cancelActiveQuickLook(notifyReason: .dismissed)
             appState.keepAwakeManager.releaseWebOwner(shellWindowID)
+            MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+            voiceModeStore.handleServerSwitched()
             applyWindowTitle(titleState.resetForServerSwitch())
             webView.window?.appearance = nil
             webView.underPageBackgroundColor = .windowBackgroundColor
@@ -959,12 +1005,30 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     pendingNetworkChangePayload = nil
                     webView?.cancelActiveDrop()
                     cancelActiveQuickLook(notifyReason: .dismissed)
+                    MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+                    voiceModeStore.handleLogout()
                 }
                 appState.handleAuthenticationChanged(authenticated, for: profile)
                 onAuthenticationChanged(authenticated)
 
             case .notify(let payload):
                 MacLocalNotificationManager.shared.post(payload)
+                switch payload.kind {
+                case .approval:
+                    appState.spokenCues.announce(
+                        SpokenCueRequest(kind: .approvalNeeded),
+                        isLocked: appState.isLocked,
+                        isAuthenticated: appState.isAuthenticated
+                    )
+                case .turnComplete:
+                    appState.spokenCues.announce(
+                        SpokenCueRequest(kind: .agentFinished),
+                        isLocked: appState.isLocked,
+                        isAuthenticated: appState.isAuthenticated
+                    )
+                case .idle, .info:
+                    break
+                }
 
             case .showToast(let toast):
                 onToast(toast)
@@ -981,8 +1045,51 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             case .syncOfflineNote(let request):
                 appState.receiveOfflineNote(request, for: profile)
 
-            case .setAudioActive,
-                 .setTerminalFocused,
+            case .setAudioActive(let active):
+                let result = MacAudioCoordinator.shared.setWebVoiceActive(active, for: shellWindowID)
+                if active && !result.isAcquired {
+                    voiceModeStore.applyAudioLease(false)
+                    if case .busy(let owner) = result {
+                        onToast(NativeToastPayload(
+                            kind: .info,
+                            message: OnDeviceSpeechBlockReason.micBusy(owner).userMessage
+                        ))
+                    }
+                } else {
+                    voiceModeStore.applyAudioLease(active)
+                }
+
+            case .syncNavState(let payload):
+                voiceModeStore.syncPendingApprovalsCount(payload.pendingApprovals)
+
+            case .showApprovalBanner(let payload):
+                voiceModeStore.notePendingApprovalArrived()
+                let hostLabel = resolveCachedHostLabel(hostID: payload.hostId)
+                appState.spokenCues.announce(
+                    SpokenCueRequest(kind: .approvalNeeded, hostLabel: hostLabel),
+                    isLocked: appState.isLocked,
+                    isAuthenticated: appState.isAuthenticated
+                )
+
+            case .dismissApprovalBanner:
+                break
+
+            case .syncVoiceState(let payload):
+                voiceModeStore.applyVoiceState(payload)
+
+            case .openVoiceMode(let request):
+                guard !appState.isLocked else { return }
+                let fallbackHost = request.hostLabel ?? profile.name
+                _ = voiceModeStore.openVoiceMode(mode: request.mode, hostLabel: fallbackHost)
+
+            case .announceStatusCue(let request):
+                appState.spokenCues.announce(
+                    request,
+                    isLocked: appState.isLocked,
+                    isAuthenticated: appState.isAuthenticated
+                )
+
+            case .setTerminalFocused,
                  .openNativeInkSheet,
                  .syncLiveActivity,
                  .endLiveActivity,
@@ -990,12 +1097,6 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                  .syncSpotlightItems,
                  .haptic,
                  .setSwipeBackEnabled,
-                 .syncNavState,
-                 .showApprovalBanner,
-                 .dismissApprovalBanner,
-                 .syncVoiceState,
-                 .openVoiceMode,
-                 .announceStatusCue,
                  .openLiveTextScanner,
                  .setPiPMonitor,
                  .syncPiPStatus,
@@ -1003,6 +1104,18 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 // iOS-specific or not advertised on macOS capabilities; safely ignored.
                 break
             }
+        }
+
+        private func resolveCachedHostLabel(hostID: String?) -> String? {
+            guard let hostID, !hostID.isEmpty else { return nil }
+            if let hubRow = appState.hubHosts.first(where: { $0.id == hostID }) {
+                return SpokenCuePolicy.validateHostLabel(hubRow.label)
+            }
+            if let hints = appState.hintsStore.load(forProfileID: profile.id),
+               let matched = hints.hosts.first(where: { $0.id == hostID }) {
+                return SpokenCuePolicy.validateHostLabel(matched.label)
+            }
+            return nil
         }
 
         private func handleOpenQuickLook(_ request: QuickLookRequest) {
@@ -1127,6 +1240,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     fallbackURL: pending.fallbackURL,
                     expectedProfileID: pending.expectedProfileID
                 )
+            }
+            if !appState.isLocked, let pendingAction = bridgeController.pendingChromeAction {
+                bridgeController.pendingChromeAction = nil
+                dispatchEvent(name: "pocketagent:native-chrome-action", payload: pendingAction)
             }
             let currentProfile = self.profile
             let currentOriginGuard = self.originGuard
@@ -1347,6 +1464,7 @@ public struct MacShellWindowView: View {
     @StateObject private var importTriageStore: NativeImportTriageStore
     @StateObject private var docWorkspacesStore: NativeDocWorkspacesStore
     @StateObject private var nativeBrowserStore: NativeBrowserStore
+    @StateObject private var voiceModeStore: MacVoiceModeStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
@@ -1366,6 +1484,7 @@ public struct MacShellWindowView: View {
     @State private var importTriageRequest: MacImportTriageRequest?
     @State private var docWorkspacesSheetRequest: MacDocWorkspaceOpenRequest?
     @State private var browserSheetPresentation: MacBrowserSheetPresentation?
+    @State private var meetingRecorderRequest: MacMeetingRecorderOpenRequest?
     @State private var inspectedMissionCardURL: URL?
     @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
@@ -1455,6 +1574,10 @@ public struct MacShellWindowView: View {
             service: NativeBrowserClient(cookieProvider: appState.cookieProvider)
         )
         browser.setLocked(appState.isLocked)
+        let voiceStore = MacVoiceModeStore(
+            isLocked: appState.isLocked,
+            keepAwakeManager: appState.keepAwakeManager
+        )
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
         _nativeChatStore = StateObject(wrappedValue: chat)
@@ -1473,6 +1596,7 @@ public struct MacShellWindowView: View {
         _importTriageStore = StateObject(wrappedValue: importTriage)
         _docWorkspacesStore = StateObject(wrappedValue: docWorkspaces)
         _nativeBrowserStore = StateObject(wrappedValue: browser)
+        _voiceModeStore = StateObject(wrappedValue: voiceStore)
     }
 
     private var activeProfile: ServerProfile? {
@@ -1526,8 +1650,10 @@ public struct MacShellWindowView: View {
     public var body: some View {
         applyLifecycleHandlers(
             to: applyNotificationObservers(
-                to: applyM2CSheets(
-                    to: applyM2BSheets(to: rootShellBody)
+                to: applyM2DSheets(
+                    to: applyM2CSheets(
+                        to: applyM2BSheets(to: rootShellBody)
+                    )
                 )
             )
         )
@@ -1566,6 +1692,7 @@ public struct MacShellWindowView: View {
                                         initialURL: url,
                                         appState: appState,
                                         bridgeController: bridgeController,
+                                        voiceModeStore: voiceModeStore,
                                         onOpenNewWindow: { newURL in
                                             let req = WindowLaunchRequest(
                                                 profileID: profile.id,
@@ -1639,6 +1766,16 @@ public struct MacShellWindowView: View {
                                         },
                                         onOpenBrowserPicker: { hostID in
                                             presentSharedBrowser(nil, hostIDOverride: hostID)
+                                        },
+                                        onOpenVoiceMode: {
+                                            presentVoiceMode(MacVoiceModeOpenPayload(
+                                                mode: nil,
+                                                hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
+                                                triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                                            ))
+                                        },
+                                        onOpenMeetingRecorder: { hostID in
+                                            presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
                                         },
                                         onOpenOpsConsole: { tab, hostID in
                                             presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
@@ -1818,18 +1955,113 @@ public struct MacShellWindowView: View {
                 .background(.regularMaterial)
             }
 
-            if let toast = activeToast {
-                HStack(spacing: 6) {
-                    Image(systemName: toastIcon(toast.kind))
-                    Text(toast.message)
-                        .font(.caption.weight(.medium))
+            if !appState.isLocked {
+                VStack(spacing: 8) {
+                    if voiceModeStore.isVoiceHUDVisible {
+                        MacVoiceHUDView(
+                            voice: voiceModeStore.voiceHUD.voice,
+                            isLocked: appState.isLocked,
+                            onToggleMute: {
+                                guard let action = voiceModeStore.actionForHUDToggleMute() else { return }
+                                _ = bridgeController.dispatchChromeAction(action)
+                            },
+                            onStop: {
+                                guard let action = voiceModeStore.actionForHUDStop() else { return }
+                                _ = bridgeController.dispatchChromeAction(action)
+                            },
+                            onExpand: {
+                                presentVoiceMode(MacVoiceModeOpenPayload(
+                                    mode: voiceModeStore.voiceHUD.voice.mode,
+                                    hostLabel: activeProfile?.name,
+                                    triggerWebStart: false
+                                ))
+                            }
+                        )
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    if (appState.meetingRecorder.isRecording || appState.meetingRecorder.isPaused)
+                        && meetingRecorderRequest == nil {
+                        Button {
+                            presentMeetingRecorder(MacMeetingRecorderOpenRequest())
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(appState.meetingRecorder.isRecording ? Color.red : Color.orange)
+                                    .frame(width: 8, height: 8)
+                                Text(appState.meetingRecorder.isRecording ? "Meeting" : "Paused")
+                                    .font(.caption.weight(.semibold))
+                                Text(appState.meetingRecorder.formattedElapsedTotal)
+                                    .font(.caption.monospacedDigit())
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
+                            )
+                            .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .accessibilityIdentifier("macShell.activeMeetingPill")
+                    }
+
+                    if let toast = activeToast {
+                        HStack(spacing: 6) {
+                            Image(systemName: toastIcon(toast.kind))
+                            Text(toast.message)
+                                .font(.caption.weight(.medium))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(radius: 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
-                .shadow(radius: 6)
                 .padding(.top, 14)
-                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            if voiceModeStore.isVoiceModePresented {
+                MacVoiceModeView(
+                    state: voiceModeStore.voiceMode,
+                    onPrimaryTap: {
+                        guard let action = voiceModeStore.actionForPrimaryTap() else { return }
+                        if !fastPathRouter.shouldMountWebView {
+                            fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: activeProfile != nil)
+                        }
+                        _ = bridgeController.dispatchChromeAction(action)
+                    },
+                    onToggleMute: {
+                        guard let action = voiceModeStore.actionForToggleMute() else { return }
+                        _ = bridgeController.dispatchChromeAction(action)
+                    },
+                    onEnd: {
+                        if let action = voiceModeStore.endVoiceModeSession() {
+                            _ = bridgeController.dispatchChromeAction(action)
+                        } else {
+                            voiceModeStore.dismissVoiceMode()
+                        }
+                    },
+                    onMinimize: {
+                        voiceModeStore.dismissVoiceMode()
+                    },
+                    onOpenApprovals: {
+                        voiceModeStore.dismissVoiceMode()
+                        presentAttentionInbox(section: .approvals)
+                    },
+                    onOpenWebVoice: {
+                        voiceModeStore.dismissVoiceMode()
+                        if let profile = activeProfile {
+                            let route = FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                            handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+                        }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(20)
             }
             }
             .opacity(appState.isLocked ? 0 : 1)
@@ -1936,6 +2168,55 @@ public struct MacShellWindowView: View {
                     .help("Shared Browser (⌘⌥B)")
                     .accessibilityLabel("Shared Browser")
                     .accessibilityIdentifier("macShell.browserButton")
+
+                    Menu {
+                        Button {
+                            presentVoiceMode(MacVoiceModeOpenPayload(
+                                mode: voiceModeStore.voiceHUD.voice.mode,
+                                hostLabel: profile.name,
+                                triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                            ))
+                        } label: {
+                            Label("Voice Mode…", systemImage: "waveform.circle")
+                        }
+                        Button {
+                            let hostID = isShowingNativeFastPath
+                                ? nativeHomeStore.selectedHostID
+                                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                            presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
+                        } label: {
+                            Label(
+                                appState.meetingRecorder.isRecording
+                                    ? "Meeting Recorder (\(appState.meetingRecorder.formattedElapsedTotal))…"
+                                    : "Meeting Recorder…",
+                                systemImage: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic"
+                            )
+                        }
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform")
+                                .foregroundStyle(
+                                    appState.meetingRecorder.isRecording
+                                        ? Color.red
+                                        : (appState.audioCoordinator.hasActiveWebVoiceLease ? Color.green : Color.secondary)
+                                )
+                            if appState.meetingRecorder.isRecording
+                                || appState.meetingRecorder.isPaused
+                                || appState.audioCoordinator.hasActiveWebVoiceLease {
+                                Circle()
+                                    .fill(
+                                        appState.meetingRecorder.isRecording
+                                            ? Color.red
+                                            : (appState.meetingRecorder.isPaused ? Color.orange : Color.green)
+                                    )
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -1)
+                            }
+                        }
+                    }
+                    .help("Voice Mode (⌘⇧V) & Meeting Recorder (⌘⌥R)")
+                    .accessibilityLabel("Voice and Meeting Recorder")
+                    .accessibilityIdentifier("macShell.voiceMenu")
 
                     Menu {
                         Button {
@@ -2636,6 +2917,22 @@ public struct MacShellWindowView: View {
     }
 
     @ViewBuilder
+    private func applyM2DSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $meetingRecorderRequest) { req in
+                MacMeetingRecorderView(
+                    appState: appState,
+                    recorder: appState.meetingRecorder,
+                    profile: activeProfile,
+                    request: req,
+                    onDismiss: {
+                        meetingRecorderRequest = nil
+                    }
+                )
+            }
+    }
+
+    @ViewBuilder
     private func applyNotificationObservers<Content: View>(to content: Content) -> some View {
         content
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
@@ -2738,6 +3035,23 @@ public struct MacShellWindowView: View {
                       AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
                 presentSharedBrowser(nil)
             }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenVoiceModeActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile,
+                      AppLockPolicy.allowsVoiceModePresentation(isLocked: appState.isLocked) else { return }
+                presentVoiceMode(MacVoiceModeOpenPayload(
+                    mode: voiceModeStore.voiceHUD.voice.mode,
+                    hostLabel: profile.name,
+                    triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                ))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenMeetingRecorderActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appState.isLocked) else { return }
+                let hostID = isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
+            }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacQuickCaptureCommitted)) { note in
                 handleQuickCaptureCommittedNotification(note)
             }
@@ -2805,8 +3119,12 @@ public struct MacShellWindowView: View {
             }
             .onDisappear {
                 clearAllWindowStores()
+                voiceModeStore.teardown()
+                MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+                MacAudioCoordinator.shared.unregisterRemoteCommandHandler(for: shellWindowID)
                 bridgeController.nativeDiffAskAgentHandler = nil
                 bridgeController.pendingNavigation = nil
+                bridgeController.pendingChromeAction = nil
             }
     }
 
@@ -2999,6 +3317,12 @@ public struct MacShellWindowView: View {
         importTriageStore.clearAll()
         docWorkspacesStore.clearAll()
         nativeBrowserStore.disconnectAndWipe()
+        if appState.isLocked {
+            voiceModeStore.setLocked(true)
+        } else {
+            MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+            voiceModeStore.handleLogout()
+        }
     }
 
     private func setAllWindowStoresLocked(_ locked: Bool) {
@@ -3019,6 +3343,7 @@ public struct MacShellWindowView: View {
         importTriageStore.setLocked(locked)
         docWorkspacesStore.setLocked(locked)
         nativeBrowserStore.setLocked(locked)
+        voiceModeStore.setLocked(locked)
     }
 
     private func setAllWindowStoresAuthenticated(_ authenticated: Bool) {
@@ -3059,6 +3384,8 @@ public struct MacShellWindowView: View {
         importTriageStore.handleServerSwitched()
         docWorkspacesStore.handleServerSwitched()
         nativeBrowserStore.handleServerSwitched()
+        MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+        voiceModeStore.handleServerSwitched()
     }
 
     private func handleAllWindowStoresServerDeleted() {
@@ -3079,6 +3406,8 @@ public struct MacShellWindowView: View {
         importTriageStore.handleServerDeleted()
         docWorkspacesStore.handleServerDeleted()
         nativeBrowserStore.handleServerDeleted()
+        MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+        voiceModeStore.handleServerDeleted()
     }
 
     // MARK: - Native Fast-Path Coordination
@@ -3203,6 +3532,8 @@ public struct MacShellWindowView: View {
         docWorkspacesStore.setAuthenticated(false)
         nativeBrowserStore.setAuthenticated(false)
         browserSheetPresentation = nil
+        MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+        voiceModeStore.handleLogout()
         if fastPathRouter.isFastPathEnabled {
             fastPathRouter.handleUnauthorizedHandoff()
             if shouldReloadWeb && profile != nil {
@@ -3760,7 +4091,43 @@ public struct MacShellWindowView: View {
             presentDocWorkspaces(request)
         case .sharedBrowser(let request, let hostID):
             presentSharedBrowser(request, hostIDOverride: hostID)
+        case .voiceMode(let payload):
+            presentVoiceMode(payload)
+        case .meetingRecorder(let request):
+            presentMeetingRecorder(request)
         }
+    }
+
+    private func presentVoiceMode(_ payload: MacVoiceModeOpenPayload) {
+        guard let profile = activeProfile,
+              AppLockPolicy.allowsVoiceModePresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        dismissTransientOverlaysAndClearInspector()
+        let hostLabel = payload.hostLabel ?? profile.name
+        let opened = voiceModeStore.openVoiceMode(
+            mode: payload.mode ?? voiceModeStore.voiceHUD.voice.mode,
+            hostLabel: hostLabel
+        )
+        guard opened else { return }
+        voiceModeStore.syncPendingApprovalsCount(appState.attentionInboxStore.approvals.count)
+        if !fastPathRouter.shouldMountWebView {
+            fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: true)
+        }
+        if payload.triggerWebStart && !voiceModeStore.voiceHUD.voice.active {
+            if let action = voiceModeStore.actionForPrimaryTap() {
+                _ = bridgeController.dispatchChromeAction(action)
+            }
+        }
+    }
+
+    private func presentMeetingRecorder(_ request: MacMeetingRecorderOpenRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        meetingRecorderRequest = request
     }
 
     private func presentSharedBrowser(
@@ -3961,6 +4328,8 @@ public struct MacShellWindowView: View {
         docWorkspacesSheetRequest = nil
         browserSheetPresentation = nil
         nativeBrowserStore.disconnectAndWipe()
+        meetingRecorderRequest = nil
+        bridgeController.pendingChromeAction = nil
         inspectedMissionCardURL = nil
         routeHandoffItem = nil
     }

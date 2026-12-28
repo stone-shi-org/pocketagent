@@ -53,6 +53,8 @@ private struct MacGeneralPreferencesTab: View {
     @ObservedObject private var appLock: MacAppLockManager
     @ObservedObject private var keepAwake: MacKeepAwakeManager
     @ObservedObject private var offlineNotes: MacOfflineNotesStore
+    @ObservedObject private var spokenCues: MacSpokenCueService
+    @ObservedObject private var audioCoordinator: MacAudioCoordinator
     @State private var cacheNotice: String?
     @State private var showDiagnostics = false
 
@@ -62,6 +64,8 @@ private struct MacGeneralPreferencesTab: View {
         self._appLock = ObservedObject(wrappedValue: appState.appLock)
         self._keepAwake = ObservedObject(wrappedValue: appState.keepAwakeManager)
         self._offlineNotes = ObservedObject(wrappedValue: appState.offlineNotesStore)
+        self._spokenCues = ObservedObject(wrappedValue: appState.spokenCues)
+        self._audioCoordinator = ObservedObject(wrappedValue: appState.audioCoordinator)
     }
 
     var body: some View {
@@ -201,6 +205,55 @@ private struct MacGeneralPreferencesTab: View {
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            }
+
+            Section("Voice & Headphones") {
+                Toggle(
+                    "Announce Status on Headphones",
+                    isOn: Binding(
+                        get: { spokenCues.isEnabled },
+                        set: { spokenCues.setEnabled($0) }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.spokenCuesToggle")
+
+                if spokenCues.isEnabled {
+                    Toggle(
+                        "Allow Announcements While App Locked",
+                        isOn: Binding(
+                            get: { spokenCues.allowWhileLocked },
+                            set: { spokenCues.setAllowWhileLocked($0) }
+                        )
+                    )
+                    .disabled(appState.isLocked)
+                    .accessibilityIdentifier("preferences.spokenCuesLockedToggle")
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: audioCoordinator.hasHeadphoneOutput ? "headphones" : "speaker.wave.2")
+                        .foregroundStyle(audioCoordinator.hasHeadphoneOutput ? .green : .secondary)
+                    Text(audioCoordinator.outputRouteSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if spokenCues.isEnabled {
+                        Button("Test Cue") {
+                            _ = spokenCues.speakTestCue(isLocked: appState.isLocked)
+                        }
+                        .controlSize(.small)
+                        .disabled(
+                            appState.isLocked
+                                || !audioCoordinator.hasHeadphoneOutput
+                                || audioCoordinator.isAudioActive
+                        )
+                        .accessibilityIdentifier("preferences.spokenCuesTestButton")
+                    }
+                }
+
+                Text("Off by default. Speaks strictly generic status cues (\"Agent finished\", \"Approval needed\", \"Build failed\", \"Build passed\") with an optional sanitized host label only when wired or Bluetooth headphones are connected and no voice or recording lease is active. Never reads prompts, commands, diffs, file paths, secrets, or note text.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Offline Notes & Knowledge Studio") {

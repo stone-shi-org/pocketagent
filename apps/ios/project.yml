@@ -387,10 +387,12 @@ targets:
       - sdk: AppKit.framework
       - sdk: AVFoundation.framework
       - sdk: Carbon.framework
+      - sdk: CoreAudio.framework
       - sdk: CoreGraphics.framework
       - sdk: CoreImage.framework
       - sdk: CoreText.framework
       - sdk: LocalAuthentication.framework
+      - sdk: MediaPlayer.framework
       - sdk: Network.framework
       - sdk: QuartzCore.framework
       - sdk: QuickLook.framework

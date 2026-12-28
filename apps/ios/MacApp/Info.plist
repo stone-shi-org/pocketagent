@@ -38,7 +38,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PocketAgent searches your local network to discover nearby PocketAgent servers and Hubs during setup.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>PocketAgent uses the microphone for Quick Capture voice memos, dictation, and voice sessions on your configured server.</string>
+	<string>PocketAgent uses the microphone for Voice Mode, crash-safe Meeting Recorder, Quick Capture voice memos, and on-device dictation on your configured server.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>PocketAgent uses on-device speech recognition for Quick Capture dictation.</string>
 	<key>NSUserActivityTypes</key>

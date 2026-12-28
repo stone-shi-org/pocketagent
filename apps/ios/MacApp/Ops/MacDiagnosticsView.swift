@@ -299,6 +299,24 @@ public struct MacDiagnosticsView: View {
                         }
                         row("Native Drop", "Enabled")
                         row("Command Palette", "Enabled")
+                        row(
+                            "Audio Output",
+                            appState.audioCoordinator.hasHeadphoneOutput ? "Headphones" : "Non-Headphone"
+                        )
+                        row(
+                            "Active Mic Lease",
+                            appState.audioCoordinator.activeMicOwner?.displayName ?? "None"
+                        )
+                        row(
+                            "Spoken Cues",
+                            appState.spokenCues.isEnabled
+                                ? (appState.spokenCues.allowWhileLocked ? "On (Incl. Locked)" : "On (Unlocked Only)")
+                                : "Off"
+                        )
+                        row(
+                            "Pending Meetings",
+                            "\(appState.meetingRecorder.pendingUploadCount(forProfileID: activeProfile?.id))"
+                        )
                     }
 
                     Section {

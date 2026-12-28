@@ -88,6 +88,10 @@ public struct MacMenuBarView: View {
                             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
                     }
 
+                    if appState.meetingRecorder.isRecording || appState.meetingRecorder.isPaused {
+                        activeMeetingBanner
+                    }
+
                     if !appState.attentionInboxStore.browserHelps.isEmpty {
                         browserHelpsSection
                     }
@@ -540,6 +544,43 @@ public struct MacMenuBarView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Active Meeting Recording Banner
+
+    private var activeMeetingBanner: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(appState.meetingRecorder.isRecording ? Color.red : Color.orange)
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(
+                    appState.meetingRecorder.isRecording
+                        ? "Recording Meeting · \(appState.meetingRecorder.formattedElapsedTotal)"
+                        : "Meeting Paused · \(appState.meetingRecorder.formattedElapsedTotal)"
+                )
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                if let title = appState.meetingRecorder.activeSession?.title {
+                    Text(title)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            Button("Open") {
+                wireWindowOpener()
+                appState.openMeetingRecorderInWindow()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(
+            (appState.meetingRecorder.isRecording ? Color.red : Color.orange).opacity(0.10),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+    }
+
     // MARK: - Pending Offline Captures
 
     private var offlineCapturesBanner: some View {
@@ -643,6 +684,25 @@ public struct MacMenuBarView: View {
             menuRow(title: "Shared Browser…", systemImage: "globe", shortcut: "⌘⌥B") {
                 wireWindowOpener()
                 appState.openSharedBrowserInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Voice Mode…", systemImage: "waveform.circle", shortcut: "⌘⇧V") {
+                wireWindowOpener()
+                appState.openVoiceModeInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            let pendingMeetings = appState.meetingRecorder.pendingUploadCount(
+                forProfileID: appState.serverStore.activeProfileID
+            )
+            menuRow(
+                title: pendingMeetings > 0 ? "Meeting Recorder (\(pendingMeetings) pending)…" : "Meeting Recorder…",
+                systemImage: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic",
+                shortcut: "⌘⌥R"
+            ) {
+                wireWindowOpener()
+                appState.openMeetingRecorderInWindow()
             }
             .disabled(appState.serverStore.activeProfile == nil)
 

@@ -7,6 +7,32 @@ import LocalAuthentication
 import PocketAgentCore
 import SwiftUI
 
+/// Thread-safe mirror of `MacAppLockManager.isLocked` so background async pipelines
+/// (such as `MeetingRecorderUploader`) can dynamically re-check App Lock before every
+/// audio chunk transcode, upload, Notes ingest part, and optional follow-up prompt (PA-425).
+public final class MacAppLockRuntimeTracker: HeadlessAppLockChecker, @unchecked Sendable {
+    public static let shared = MacAppLockRuntimeTracker()
+
+    private let lock = NSLock()
+    private var lockedState: Bool
+
+    public init(initialLocked: Bool = UserDefaults.standard.bool(forKey: MacAppLockManager.enabledDefaultsKey)) {
+        self.lockedState = initialLocked
+    }
+
+    public func setLocked(_ locked: Bool) {
+        lock.lock()
+        lockedState = locked
+        lock.unlock()
+    }
+
+    public func isLockedForHeadlessExecution() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return lockedState
+    }
+}
+
 /// Optional Touch ID / macOS account password App Lock manager backed by `LAContext`
 /// and `AppLockPolicy` (PA-417).
 ///
@@ -59,6 +85,7 @@ public final class MacAppLockManager: ObservableObject {
         let enabled = defaults.bool(forKey: Self.enabledDefaultsKey)
         self.isEnabled = enabled
         self.isLocked = enabled
+        MacAppLockRuntimeTracker.shared.setLocked(enabled)
         self.idleTimeout = preferencesStore.loadIdleTimeout(from: defaults)
         self.lockOnDisplaySleep = preferencesStore.loadLockOnDisplaySleep(from: defaults)
         refreshAvailability()
@@ -131,6 +158,7 @@ public final class MacAppLockManager: ObservableObject {
         lastErrorMessage = nil
         let wasLocked = isLocked
         isLocked = true
+        MacAppLockRuntimeTracker.shared.setLocked(true)
         idleMonitorTask?.cancel()
         idleMonitorTask = nil
         if !wasLocked {
@@ -165,6 +193,7 @@ public final class MacAppLockManager: ObservableObject {
             )
             if success, activeContext === context, isLocked {
                 isLocked = false
+                MacAppLockRuntimeTracker.shared.setLocked(false)
                 lastErrorMessage = nil
                 restartIdleMonitorIfNeeded()
                 emitLockStateChanged(false)
@@ -237,6 +266,7 @@ public final class MacAppLockManager: ObservableObject {
             if nextState.isEnabled != isEnabled {
                 isEnabled = nextState.isEnabled
                 isLocked = nextState.isLocked
+                MacAppLockRuntimeTracker.shared.setLocked(nextState.isLocked)
                 defaults.set(nextState.isEnabled, forKey: Self.enabledDefaultsKey)
                 restartIdleMonitorIfNeeded()
                 return true

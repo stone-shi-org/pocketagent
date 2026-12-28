@@ -40,6 +40,8 @@ public struct MacNativeHomeView: View {
     public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
     public let onOpenBrowser: (NativeBrowserOpenRequest) -> Void
     public let onOpenBrowserPicker: (String?) -> Void
+    public let onOpenVoiceMode: () -> Void
+    public let onOpenMeetingRecorder: (String?) -> Void
     public let onOpenOpsConsole: (MacOpsConsoleTab, String?) -> Void
     public let onOpenMissionInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
     public let onOpenFilesInspector: () -> Void
@@ -84,6 +86,8 @@ public struct MacNativeHomeView: View {
         onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void,
         onOpenBrowser: @escaping (NativeBrowserOpenRequest) -> Void,
         onOpenBrowserPicker: @escaping (String?) -> Void,
+        onOpenVoiceMode: @escaping () -> Void,
+        onOpenMeetingRecorder: @escaping (String?) -> Void,
         onOpenOpsConsole: @escaping (MacOpsConsoleTab, String?) -> Void,
         onOpenMissionInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
         onOpenFilesInspector: @escaping () -> Void,
@@ -121,6 +125,8 @@ public struct MacNativeHomeView: View {
         self.onOpenFileBrowser = onOpenFileBrowser
         self.onOpenBrowser = onOpenBrowser
         self.onOpenBrowserPicker = onOpenBrowserPicker
+        self.onOpenVoiceMode = onOpenVoiceMode
+        self.onOpenMeetingRecorder = onOpenMeetingRecorder
         self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenMissionInspector = onOpenMissionInspector
         self.onOpenFilesInspector = onOpenFilesInspector
@@ -686,6 +692,87 @@ public struct MacNativeHomeView: View {
             .buttonStyle(.plain)
             .disabled(appState.isLocked)
             .accessibilityIdentifier("macNativeHome.sharedBrowsersRow")
+
+            Button {
+                guard AppLockPolicy.allowsVoiceModePresentation(isLocked: appState.isLocked) else { return }
+                onOpenVoiceMode()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.circle")
+                        .font(.caption)
+                        .foregroundStyle(appState.audioCoordinator.hasActiveWebVoiceLease ? Color.green : Color.accentColor)
+                        .frame(width: 14)
+                    Text("Voice Mode")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    if appState.audioCoordinator.hasActiveWebVoiceLease {
+                        Text("Live")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.green, in: Capsule())
+                    } else {
+                        Text("⌘⇧V")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .accessibilityIdentifier("macNativeHome.voiceModeRow")
+
+            let pendingMeetingsCount = appState.meetingRecorder.pendingUploadCount(forProfileID: profile.id)
+            Button {
+                guard AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appState.isLocked) else { return }
+                onOpenMeetingRecorder(homeStore.selectedHostID)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic")
+                        .font(.caption)
+                        .foregroundStyle(
+                            appState.meetingRecorder.isRecording
+                                ? Color.red
+                                : (appState.meetingRecorder.isPaused ? Color.orange : Color.accentColor)
+                        )
+                        .frame(width: 14)
+                    Text("Meeting Recorder")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    if appState.meetingRecorder.isRecording {
+                        Text(appState.meetingRecorder.formattedElapsedTotal)
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.red, in: Capsule())
+                    } else if appState.meetingRecorder.isPaused {
+                        Text("Paused")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange, in: Capsule())
+                    } else if pendingMeetingsCount > 0 {
+                        Text("\(pendingMeetingsCount) pending")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    } else {
+                        Text("⌘⌥R")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .accessibilityIdentifier("macNativeHome.meetingRecorderRow")
 
             if !effectiveVaults.isEmpty || !appState.attentionInboxStore.dueReviews.isEmpty {
                 let dueCount = appState.attentionInboxStore.dueReviews.count
