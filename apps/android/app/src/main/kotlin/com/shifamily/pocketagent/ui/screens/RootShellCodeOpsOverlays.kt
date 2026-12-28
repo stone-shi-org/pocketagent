@@ -1372,6 +1372,7 @@ internal fun RootShellSecondaryOverlays(
                         if (services.codeOpsState.activePdfAnnotatorRequest?.requestId == pdfReq.requestId) {
                             services.codeOpsState.activePdfAnnotatorRequest = null
                             services.codeOpsState.activePdfAnnotatorFromBridge = false
+                            services.codeOpsState.pendingPdfReplacementRequest = null
                         }
                         if (fromBridge) {
                             controller.dispatchNativePdfAnnotatorResult(payload)

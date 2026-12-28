@@ -76,6 +76,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -229,6 +230,7 @@ fun NativePdfAnnotatorScreen(
     var pendingOverwriteConflictPage by remember(request.requestId) { mutableStateOf<Int?>(null) }
     var pendingDiscardExit by remember(request.requestId) { mutableStateOf<PendingExitAction?>(null) }
     var isFlushingForExit by remember(request.requestId) { mutableStateOf(false) }
+    val latestPendingReplacement by rememberUpdatedState(pendingReplacementRequest)
 
     val listState = rememberLazyListState()
 
@@ -309,10 +311,14 @@ fun NativePdfAnnotatorScreen(
             if (didFinish || isLocked) return@launch
             val finalState = store.currentState
             if (flushed && finalState.dirtyPages.isEmpty() && finalState.conflict == null) {
+                // If an OpenPdfAnnotator deep link arrived while the exit flush was running,
+                // honor it right after close instead of dropping or leaking it onto a future session.
+                val effectiveReplacement = replacementReq
+                    ?: if (fullWebHash == null) latestPendingReplacement else null
                 finishOnce(
                     buildClosePayload(finalState),
                     afterCloseFullWebHash = fullWebHash,
-                    afterCloseReplacement = replacementReq,
+                    afterCloseReplacement = effectiveReplacement,
                 )
             } else {
                 onHaptic(NativeHapticStyle.WARNING)

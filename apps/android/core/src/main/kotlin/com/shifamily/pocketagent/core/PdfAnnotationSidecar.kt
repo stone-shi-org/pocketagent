@@ -810,9 +810,13 @@ object PdfAnnotationConflictMerger {
         val merged = LinkedHashMap<String, Entry>()
 
         // Note Sidecar v1 stores one whole-annotation updatedAt (no per-stroke timestamps or
-        // wire tombstones), so a newer remote save touching another stroke stamps every surviving
-        // stroke with the newer file timestamp. Local explicit erases must therefore win over
-        // remote strokes with the same ID instead of letting file-level updatedAt resurrect them.
+        // wire tombstones), so:
+        // 1. A newer remote save touching another stroke stamps every surviving stroke with the
+        //    newer file timestamp — local explicit erases must therefore win over remote strokes
+        //    with the same ID instead of letting file-level updatedAt resurrect them.
+        // 2. Because wire tombstones do not exist in Note Sidecar v1, merging a dirty local page
+        //    against another device's deletion of an individual stroke can restore that stroke
+        //    (whereas Ink Notebook v2 persists per-stroke tombstones on the wire).
         val localLiveIds = local.strokes.mapTo(HashSet(local.strokes.size)) { it.id }
         val localErasedIds = if (isNoteSidecar) {
             local.tombstones
@@ -2489,12 +2493,16 @@ class PdfAnnotationStore(
                     )
                     val updatedPages = _state.value.pages.toMutableMap()
                     updatedPages[pageNumber] = merged
+                    resetPageHistoryBaselineLocked(pageNumber, merged)
                     bumpPageRevisionLocked(pageNumber)
+                    val activePage = _state.value.activePageNumber
                     _state.value = _state.value.copy(
                         pages = updatedPages,
                         dirtyPages = _state.value.dirtyPages + pageNumber,
                         mutationRevision = globalMutationRevision,
                         conflict = null,
+                        canUndoActivePage = hasHistoryDepthLocked(activePage),
+                        canRedoActivePage = historyByPage[activePage]?.canRedo == true,
                     )
                 }
             }
@@ -2557,21 +2565,18 @@ class PdfAnnotationStore(
                     val remotePage = remoteFetch.page
                     val updatedPages = _state.value.pages.toMutableMap()
                     updatedPages[pageNumber] = remotePage
-                    val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
-                        maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
-                    )
-                    stack.resetBaseline(listOf(remotePage.strokes to remotePage.tombstones))
-                    historyByPage[pageNumber] = stack
+                    resetPageHistoryBaselineLocked(pageNumber, remotePage)
                     knownPersistedStrokeIdsByPage[pageNumber] = remotePage.strokes.mapTo(LinkedHashSet()) { it.id }
                     bumpPageRevisionLocked(pageNumber)
+                    val activePage = _state.value.activePageNumber
                     _state.value = _state.value.copy(
                         pages = updatedPages,
                         dirtyPages = _state.value.dirtyPages - pageNumber,
                         conflict = null,
                         statusMessage = "Reloaded server annotations for page $pageNumber",
                         errorMessage = null,
-                        canUndoActivePage = if (_state.value.activePageNumber == pageNumber) false else _state.value.canUndoActivePage,
-                        canRedoActivePage = if (_state.value.activePageNumber == pageNumber) false else _state.value.canRedoActivePage,
+                        canUndoActivePage = hasHistoryDepthLocked(activePage),
+                        canRedoActivePage = historyByPage[activePage]?.canRedo == true,
                     )
                 }
 
@@ -2640,18 +2645,23 @@ class PdfAnnotationStore(
                 synchronized(stateLock) {
                     if (gen != stateGeneration || isLocked) return PdfAnnotationSaveOutcome.DeniedWhileLocked
                     val latestLocal = _state.value.pages[pageNumber] ?: localPage
-                    val updatedPages = _state.value.pages.toMutableMap()
-                    updatedPages[pageNumber] = latestLocal.copy(
+                    val kept = latestLocal.copy(
                         baseVersion = remoteFetch.page.baseVersion,
                         sidecarAnnotationId = remoteFetch.page.sidecarAnnotationId,
                         preservedExtras = remoteFetch.page.preservedExtras,
                     )
+                    val updatedPages = _state.value.pages.toMutableMap()
+                    updatedPages[pageNumber] = kept
+                    resetPageHistoryBaselineLocked(pageNumber, kept)
                     bumpPageRevisionLocked(pageNumber)
+                    val activePage = _state.value.activePageNumber
                     _state.value = _state.value.copy(
                         pages = updatedPages,
                         dirtyPages = _state.value.dirtyPages + pageNumber,
                         mutationRevision = globalMutationRevision,
                         conflict = null,
+                        canUndoActivePage = hasHistoryDepthLocked(activePage),
+                        canRedoActivePage = historyByPage[activePage]?.canRedo == true,
                     )
                 }
             }
@@ -2721,34 +2731,36 @@ class PdfAnnotationStore(
                 when (primaryStrategy) {
                     PrimaryConflictStrategy.MERGE -> {
                         for (s in remoteForPage.strokes) persistedSet.add(s.id)
-                        updatedPages[pNum] = PdfAnnotationConflictMerger.mergePages(
+                        val merged = PdfAnnotationConflictMerger.mergePages(
                             local = existingLocal,
                             remote = remoteForPage,
                             isNoteSidecar = true,
                         )
+                        updatedPages[pNum] = merged
+                        // Rebase undo history onto the merged page so Undo cannot restore pre-merge
+                        // snapshots and delete/tombstone freshly merged remote strokes.
+                        resetPageHistoryBaselineLocked(pNum, merged)
                         nextDirty.add(pNum)
                         bumpPageRevisionLocked(pNum)
                     }
 
                     PrimaryConflictStrategy.RELOAD -> {
                         updatedPages[pNum] = remoteForPage
-                        val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
-                            maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
-                        )
-                        stack.resetBaseline(listOf(remoteForPage.strokes to remoteForPage.tombstones))
-                        historyByPage[pNum] = stack
+                        resetPageHistoryBaselineLocked(pNum, remoteForPage)
                         knownPersistedStrokeIdsByPage[pNum] = remoteForPage.strokes.mapTo(LinkedHashSet()) { it.id }
                         nextDirty.remove(pNum)
                         bumpPageRevisionLocked(pNum)
                     }
 
                     PrimaryConflictStrategy.KEEP_MINE -> {
-                        updatedPages[pNum] = existingLocal.copy(
+                        val kept = existingLocal.copy(
                             baseVersion = decoded.version,
                             // Remote is authoritative: if remote deleted the annotation, clear stale ID so save POSTs.
                             sidecarAnnotationId = remoteForPage.sidecarAnnotationId,
                             preservedExtras = remoteForPage.preservedExtras,
                         )
+                        updatedPages[pNum] = kept
+                        resetPageHistoryBaselineLocked(pNum, kept)
                         nextDirty.add(pNum)
                         bumpPageRevisionLocked(pNum)
                     }
@@ -2756,21 +2768,20 @@ class PdfAnnotationStore(
             } else if (pNum !in cur.dirtyPages) {
                 // Clean sibling page: adopt remote strokes, authoritative annotation ID, and reset history baseline.
                 updatedPages[pNum] = remoteForPage
-                val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
-                    maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
-                )
-                stack.resetBaseline(listOf(remoteForPage.strokes to remoteForPage.tombstones))
-                historyByPage[pNum] = stack
+                resetPageHistoryBaselineLocked(pNum, remoteForPage)
                 knownPersistedStrokeIdsByPage[pNum] = remoteForPage.strokes.mapTo(LinkedHashSet()) { it.id }
             } else {
                 // Other dirty sibling page: merge local + remote strokes & adopt authoritative annotation ID
                 // so saving against the advanced shared sidecarVersion preserves remote ink and avoids duplicate POSTs.
+                // Rebase undo history onto the merged result so Undo never removes merged remote ink.
                 for (s in remoteForPage.strokes) persistedSet.add(s.id)
-                updatedPages[pNum] = PdfAnnotationConflictMerger.mergePages(
+                val mergedSibling = PdfAnnotationConflictMerger.mergePages(
                     local = existingLocal,
                     remote = remoteForPage,
                     isNoteSidecar = true,
                 )
+                updatedPages[pNum] = mergedSibling
+                resetPageHistoryBaselineLocked(pNum, mergedSibling)
                 nextDirty.add(pNum)
                 bumpPageRevisionLocked(pNum)
             }
@@ -2863,6 +2874,17 @@ class PdfAnnotationStore(
             }
         }
         return byId.values.sortedBy { it.id }
+    }
+
+    private fun resetPageHistoryBaselineLocked(
+        pageNumber: Int,
+        page: PdfPageAnnotationData,
+    ) {
+        val stack = NativeInkHistoryStack<Pair<List<PdfVectorStroke>, List<PdfStrokeTombstone>>>(
+            maxSteps = PdfAnnotationLimits.MAX_UNDO_STEPS,
+        )
+        stack.resetBaseline(listOf(page.strokes to page.tombstones))
+        historyByPage[pageNumber] = stack
     }
 
     private fun isGenerationLive(gen: Long): Boolean = synchronized(stateLock) {

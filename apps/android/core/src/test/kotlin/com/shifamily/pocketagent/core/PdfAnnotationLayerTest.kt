@@ -1712,6 +1712,189 @@ class PdfAnnotationLayerTest {
         assertEquals("Registry defaultOnUnauthorized must fire on 401 in secondary windows", 1, unauthCalls.get())
     }
 
+    // ---- 8. Review Round 3 Regression Tests (Undo/Redo after Merge & Save rebase) ----
+
+    @Test
+    fun undoAndRedoAfterMergeAndSavePreserveRemoteStrokesAcrossConflictedPageDirtySiblingAndInkNotebook() = runBlocking {
+        val profile = ServerProfile(id = "srv-1", name = "Lab", urlString = "https://pa.example.com", createdAtEpochMs = 1_700_000_000_000L)
+
+        // ---- Part 1: Note Sidecar mode (conflicted page 1 + dirty sibling page 2) ----
+        data class SidecarPageRec(val id: String, val targetRef: String, var strokeIds: List<String>)
+        val sidecarAnns = linkedMapOf(
+            "ann_1" to SidecarPageRec("ann_1", "pdf:papers/m.pdf#page=1", listOf("orig1")),
+            "ann_2" to SidecarPageRec("ann_2", "pdf:papers/m.pdf#page=2", listOf("orig2")),
+        )
+        var sidecarVer = "sha256_init_0001"
+        var verNum = 1
+
+        val sidecarTransport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequest): HttpResponse = when {
+                request.method == "GET" && request.url.contains("/annotations?") -> {
+                    val listJson = sidecarAnns.values.joinToString(",") { ann ->
+                        val strokesJson = ann.strokeIds.joinToString(",") { sid ->
+                            """{"id":"$sid","tool":"pen","color":"#0b0b0d","width":3,"opacity":1,"points":[[0.3,0.3,0.5]]}"""
+                        }
+                        """{"id":"${ann.id}","kind":"ink","anchorType":"block","targetRef":"${ann.targetRef}","createdAt":"2026-12-28T19:00:00.000Z","updatedAt":"2026-12-28T19:01:00.000Z","inkData":{"version":1,"mode":"prose_overlay","refWidth":612,"refHeight":792,"updatedAt":"2026-12-28T19:01:00.000Z","strokes":[$strokesJson]}}"""
+                    }
+                    HttpResponse(200, """{"path":"papers/m.md","version":"$sidecarVer","state":"ok","annotations":[$listJson]}""".toByteArray())
+                }
+
+                request.method == "PATCH" && request.url.contains("/annotations/") -> {
+                    val annId = request.url.substringAfter("/annotations/").substringBefore("?")
+                    val bodyObj = Json.parseToJsonElement(request.body!!.toString(Charsets.UTF_8)).jsonObject
+                    val reqBase = bodyObj["baseVersion"]!!.jsonPrimitive.content
+                    if (reqBase != sidecarVer) {
+                        HttpResponse(409, """{"error":{"code":"version_conflict","message":"Conflict","currentVersion":"$sidecarVer"}}""".toByteArray())
+                    } else {
+                        val rec = sidecarAnns[annId]!!
+                        rec.strokeIds = bodyObj["inkData"]!!.jsonObject["strokes"]!!.jsonArray.map {
+                            it.jsonObject["id"]!!.jsonPrimitive.content
+                        }
+                        sidecarVer = "sha256_ver_000${++verNum}"
+                        HttpResponse(200, """{"annotation":{"id":"$annId"},"version":"$sidecarVer"}""".toByteArray())
+                    }
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val scStore = PdfAnnotationStore(
+            service = PdfAnnotationClient(sidecarTransport) { "pocketagent_sid=ok" },
+            initialLocked = false,
+        )
+        assertTrue(
+            scStore.openSession(
+                profile,
+                PdfAnnotatorOpenRequest("r3_sc", "v1", "papers/m.pdf", notePath = "papers/m.md"),
+                listOf(PdfPageMetrics(1, 612.0, 792.0), PdfPageMetrics(2, 612.0, 792.0)),
+            ),
+        )
+
+        // Draw locally on BOTH page 1 and page 2 before remote modifies BOTH pages!
+        assertTrue(scStore.addStroke(1, sampleStroke("local1", 0.2, 0.2)))
+        assertTrue(scStore.addStroke(2, sampleStroke("local2", 0.2, 0.2)))
+        assertTrue(scStore.currentState.canUndoActivePage)
+
+        // Remote device adds remote1 to page 1 and remote2 to page 2
+        sidecarAnns["ann_1"]!!.strokeIds = listOf("orig1", "remote1")
+        sidecarAnns["ann_2"]!!.strokeIds = listOf("orig2", "remote2")
+        sidecarVer = "sha256_remote_0002"
+
+        // Save page 1 -> 409 -> Merge & Save
+        assertTrue(scStore.savePage(profile, 1) is PdfAnnotationSaveOutcome.VersionConflict)
+        assertTrue(scStore.resolveConflictMergeAndSave(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("orig1", "local1", "remote1"), sidecarAnns["ann_1"]!!.strokeIds.toSet())
+
+        // Conflicted Page 1: history MUST be rebased onto merged state (immediate undo is no-op, remote1 survives!)
+        assertFalse("canUndoActivePage must be false immediately after merge rebase", scStore.currentState.canUndoActivePage)
+        assertFalse("undo(1) must not revert across merge boundary", scStore.undo(1))
+        assertEquals(setOf("orig1", "local1", "remote1"), scStore.currentState.pages[1]!!.strokes.map { it.id }.toSet())
+
+        // Post-merge draw -> Undo -> Save -> Redo -> Save on Page 1: remote1 MUST survive every step on server!
+        assertTrue(scStore.addStroke(1, sampleStroke("after1", 0.8, 0.8)))
+        assertTrue(scStore.currentState.canUndoActivePage)
+        assertTrue(scStore.undo(1))
+        assertFalse(scStore.undo(1))
+        assertTrue(scStore.savePage(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("orig1", "local1", "remote1"), sidecarAnns["ann_1"]!!.strokeIds.toSet())
+        assertTrue(scStore.redo(1))
+        assertTrue(scStore.savePage(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("orig1", "local1", "remote1", "after1"), sidecarAnns["ann_1"]!!.strokeIds.toSet())
+
+        // Dirty Sibling Page 2: history MUST ALSO be rebased onto merged [orig2, local2, remote2]!
+        scStore.setActivePage(2)
+        assertFalse("canUndoActivePage on dirty sibling page 2 must be false after merge rebase", scStore.currentState.canUndoActivePage)
+        assertFalse("undo(2) must not revert across sibling merge boundary", scStore.undo(2))
+        assertEquals(setOf("orig2", "local2", "remote2"), scStore.currentState.pages[2]!!.strokes.map { it.id }.toSet())
+
+        // Post-merge draw -> Undo -> Save -> Redo -> Save on dirty sibling Page 2: remote2 MUST survive on server!
+        assertTrue(scStore.addStroke(2, sampleStroke("after2", 0.7, 0.7)))
+        assertTrue(scStore.undo(2))
+        assertFalse(scStore.undo(2))
+        assertTrue(scStore.savePage(profile, 2) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("orig2", "local2", "remote2"), sidecarAnns["ann_2"]!!.strokeIds.toSet())
+        assertTrue(scStore.redo(2))
+        assertTrue(scStore.savePage(profile, 2) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("orig2", "local2", "remote2", "after2"), sidecarAnns["ann_2"]!!.strokeIds.toSet())
+
+        // ---- Part 2: Ink Notebook v2 mode ----
+        var nbVer = "nb_ver_0001"
+        var nbStrokes = listOf(sampleStroke("nb_orig", 0.1, 0.1, updatedAt = "2026-12-28T19:00:00.000Z"))
+        var nbSeq = 1
+
+        val nbService = object : PdfAnnotationService {
+            override suspend fun downloadPdfBytes(profile: ServerProfile, vaultId: String, pdfPath: String, hostId: String?) = "%PDF-1.4\n".toByteArray()
+            override suspend fun resolveOrCreateCompanionNotebook(profile: ServerProfile, vaultId: String, pdfPath: String, hostId: String?) = "papers/nb.ink.md"
+            override suspend fun loadNotebookManifest(profile: ServerProfile, vaultId: String, notebookPath: String, hostId: String?) =
+                InkNotebookPdfManifest(notebookPath, "papers/nb.pdf", 1, 612.0, 792.0)
+            override suspend fun listNotebookWrittenPages(profile: ServerProfile, vaultId: String, notebookPath: String, hostId: String?) = setOf(1)
+            override suspend fun readNotebookPage(
+                profile: ServerProfile,
+                vaultId: String,
+                notebookPath: String,
+                pageNumber: Int,
+                fallbackWidthPt: Double,
+                fallbackHeightPt: Double,
+                hostId: String?,
+            ) = PdfPageAnnotationData(
+                pageNumber = pageNumber,
+                widthPt = fallbackWidthPt,
+                heightPt = fallbackHeightPt,
+                strokes = nbStrokes,
+                baseVersion = nbVer,
+            )
+
+            override suspend fun saveNotebookPage(
+                profile: ServerProfile,
+                vaultId: String,
+                notebookPath: String,
+                pageData: PdfPageAnnotationData,
+                baseVersion: String?,
+                hostId: String?,
+            ): PdfAnnotationSaveOutcome {
+                if (baseVersion != nbVer) {
+                    return PdfAnnotationSaveOutcome.VersionConflict(pageData.pageNumber, nbVer, "Conflict")
+                }
+                nbStrokes = pageData.strokes
+                nbVer = "nb_ver_000${++nbSeq}"
+                return PdfAnnotationSaveOutcome.Saved(pageData.pageNumber, nbVer)
+            }
+
+            override suspend fun listNoteSidecarAnnotations(profile: ServerProfile, vaultId: String, notePath: String, pdfPath: String, hostId: String?) =
+                PdfAnnotationSidecarCodec.DecodedNoteSidecar(notePath, null, PdfSidecarState.OK, null, emptyMap())
+
+            override suspend fun saveNoteSidecarPage(profile: ServerProfile, vaultId: String, notePath: String, pdfPath: String, pageData: PdfPageAnnotationData, baseVersion: String?, hostId: String?) =
+                PdfAnnotationSaveOutcome.Saved(pageData.pageNumber, "v1", null)
+        }
+
+        val nbStore = PdfAnnotationStore(service = nbService, initialLocked = false)
+        assertTrue(nbStore.openSession(profile, PdfAnnotatorOpenRequest("r3_nb", "v1", "papers/nb.pdf"), listOf(PdfPageMetrics(1, 612.0, 792.0))))
+        assertTrue(nbStore.addStroke(1, sampleStroke("nb_local", 0.3, 0.3, updatedAt = "2026-12-28T19:01:00.000Z")))
+
+        // Remote adds nb_remote concurrently
+        nbStrokes = nbStrokes + sampleStroke("nb_remote", 0.6, 0.6, updatedAt = "2026-12-28T19:02:00.000Z")
+        nbVer = "nb_ver_remote"
+
+        assertTrue(nbStore.savePage(profile, 1) is PdfAnnotationSaveOutcome.VersionConflict)
+        assertTrue(nbStore.resolveConflictMergeAndSave(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("nb_orig", "nb_local", "nb_remote"), nbStrokes.map { it.id }.toSet())
+
+        // Undo immediately after merge MUST be a no-op (canUndoActivePage == false)
+        assertFalse("Ink Notebook canUndoActivePage must be false after merge rebase", nbStore.currentState.canUndoActivePage)
+        assertFalse("Ink Notebook undo(1) must not delete nb_remote", nbStore.undo(1))
+
+        // Post-merge draw -> Undo -> Save -> Redo -> Save: nb_remote survives on server!
+        assertTrue(nbStore.addStroke(1, sampleStroke("nb_after", 0.85, 0.85, updatedAt = "2026-12-28T19:03:00.000Z")))
+        assertTrue(nbStore.undo(1))
+        assertFalse(nbStore.undo(1))
+        assertTrue(nbStore.savePage(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("nb_orig", "nb_local", "nb_remote"), nbStrokes.map { it.id }.toSet())
+        assertTrue(nbStore.redo(1))
+        assertTrue(nbStore.savePage(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(setOf("nb_orig", "nb_local", "nb_remote", "nb_after"), nbStrokes.map { it.id }.toSet())
+    }
+
     private fun sampleStroke(
         id: String,
         normX: Double,

@@ -2326,9 +2326,16 @@ export default function InkNotebookView({
       try {
         // Flush any pending web ink edits before opening the native annotator so the
         // native layer reads fresh server state and post-close reload never clobbers edits.
-        // Abort the handoff if the web flush fails or prior web saves are in error state.
+        // Abort the handoff with a visible message if the web flush fails or prior saves errored.
         const queue = saveQueueRef.current;
         if (saveStateRef.current === 'error' && !queue?.hasPendingWork()) {
+          setSaveError(
+            'Could not open Native PDF Ink because recent web edits failed to save. Retry saving or reload first.',
+          );
+          nativeBridge.showToast({
+            kind: 'info',
+            message: 'Save web edits before opening Native PDF Ink.',
+          });
           return;
         }
         const errorsBefore = saveErrorCountRef.current;
@@ -2339,6 +2346,13 @@ export default function InkNotebookView({
           saveStateRef.current === 'error' ||
           queue?.hasPendingWork()
         ) {
+          setSaveError(
+            'Could not open Native PDF Ink because pending web edits failed to save. Retry saving or reload first.',
+          );
+          nativeBridge.showToast({
+            kind: 'info',
+            message: 'Pending web edits failed to save; stayed in web view.',
+          });
           return;
         }
         const result = await nativeBridge.openPdfAnnotator({
