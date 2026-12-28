@@ -742,6 +742,501 @@ class NativeFleetAdminTest {
         assertEquals("pocketagent_hub_sid=abc", seen.last().headers["Cookie"])
     }
 
+    // ---- 9. Round 1 Rework Regression Tests ----
+
+    @Test
+    fun decodeHostsFromHubDecodesRealServerRunningAndNeedYouShape() = runTest {
+        // Real server shape from `packages/protocol/src/hub-registry.ts` (HubHostListResponse)
+        val realHubHostsJson = """
+            {
+              "hosts": [
+                {
+                  "id": "prod-linux",
+                  "label": "Prod Linux",
+                  "baseUrl": "https://prod-linux.internal:8443",
+                  "enabled": true,
+                  "isDefault": true,
+                  "boundAt": 1700000000000,
+                  "credentialPrefix": "pa_live_ab",
+                  "backendHostId": "host-uuid-1",
+                  "identityChanged": false,
+                  "status": {
+                    "online": true,
+                    "version": "1.8.0",
+                    "protocol": { "min": 21, "max": 22 },
+                    "lastCheckedAt": 1700000500000,
+                    "error": null
+                  },
+                  "capabilities": {
+                    "status": "ok",
+                    "card": {
+                      "schemaVersion": 1,
+                      "hostId": "host-uuid-1",
+                      "platform": "linux",
+                      "arch": "x64",
+                      "serverVersion": "1.8.0"
+                    },
+                    "fetchedAt": 1700000500000
+                  }
+                },
+                {
+                  "id": "mac-studio",
+                  "label": "Mac Studio",
+                  "baseUrl": "https://mac-studio.internal:8443",
+                  "enabled": true,
+                  "isDefault": false,
+                  "boundAt": 1700000000000,
+                  "credentialPrefix": "pa_live_cd",
+                  "backendHostId": "host-uuid-2",
+                  "identityChanged": false,
+                  "status": {
+                    "online": true,
+                    "version": "1.7.0",
+                    "protocol": { "min": 21, "max": 21 },
+                    "lastCheckedAt": 1700000500000,
+                    "error": null
+                  },
+                  "capabilities": {
+                    "status": "unavailable",
+                    "fetchedAt": 1700000500000
+                  }
+                },
+                {
+                  "id": "offline-box",
+                  "label": "Offline Box",
+                  "baseUrl": "https://offline.internal:8443",
+                  "enabled": true,
+                  "isDefault": false,
+                  "boundAt": 1700000000000,
+                  "credentialPrefix": "pa_live_ef",
+                  "backendHostId": "host-uuid-3",
+                  "identityChanged": false,
+                  "status": {
+                    "online": false,
+                    "version": null,
+                    "protocol": null,
+                    "lastCheckedAt": 1700000500000,
+                    "error": "ECONNREFUSED"
+                  },
+                  "capabilities": null
+                }
+              ],
+              "latestRelease": "1.8.0"
+            }
+        """.trimIndent()
+
+        // Real server shape from `packages/protocol/src/agent-summary.ts` (HubAgentSummaryResponse)
+        val realHubSummaryJson = """
+            {
+              "totals": {
+                "needYou": 3,
+                "running": 5,
+                "unread": 2,
+                "idle": 1,
+                "queued": 0,
+                "byKind": {
+                  "coding": { "needYou": 2, "running": 4, "unread": 1, "idle": 1, "queued": 0 },
+                  "pocket": { "needYou": 1, "running": 1, "unread": 1, "idle": 0, "queued": 0 }
+                }
+              },
+              "hosts": [
+                {
+                  "hostId": "prod-linux",
+                  "label": "Prod Linux",
+                  "online": true,
+                  "platform": "linux",
+                  "status": "ok",
+                  "summary": {
+                    "needYou": 3,
+                    "running": 5,
+                    "unread": 2,
+                    "idle": 1,
+                    "queued": 0,
+                    "byKind": {
+                      "coding": { "needYou": 2, "running": 4, "unread": 1, "idle": 1, "queued": 0 },
+                      "pocket": { "needYou": 1, "running": 1, "unread": 1, "idle": 0, "queued": 0 }
+                    },
+                    "computedAt": 1700000500123
+                  },
+                  "fetchedAt": 1700000500125
+                },
+                {
+                  "hostId": "mac-studio",
+                  "label": "Mac Studio",
+                  "online": true,
+                  "platform": "darwin",
+                  "status": "unavailable",
+                  "fetchedAt": 1700000500125
+                },
+                {
+                  "hostId": "offline-box",
+                  "label": "Offline Box",
+                  "online": false,
+                  "platform": null,
+                  "status": "unreachable",
+                  "fetchedAt": null
+                }
+              ],
+              "computedAt": 1700000500130
+            }
+        """.trimIndent()
+
+        val hosts = NativeFleetAdminDecoder.decodeHostsFromHub(
+            hostsJson = realHubHostsJson,
+            summaryJson = realHubSummaryJson,
+            clientProtocolVersion = 21,
+        )
+        assertEquals(3, hosts.size)
+
+        val prod = hosts[0]
+        assertEquals("prod-linux", prod.id)
+        assertEquals(5, prod.runningSessions)
+        assertEquals(3, prod.pendingApprovalsCount)
+        assertEquals("linux", prod.platform)
+        assertEquals("x64", prod.arch)
+        assertEquals(FleetHostVersionStatus.OK, prod.versionStatus)
+
+        // Unavailable summary entry must keep runningSessions = null (never falsely 0) and still read platform.
+        val mac = hosts[1]
+        assertEquals("mac-studio", mac.id)
+        assertNull(mac.runningSessions)
+        assertEquals(0, mac.pendingApprovalsCount)
+        assertEquals("darwin", mac.platform)
+        assertNull(mac.arch)
+        assertEquals(FleetHostVersionStatus.BEHIND, mac.versionStatus)
+
+        // Unreachable host has no counts.
+        val offline = hosts[2]
+        assertEquals("offline-box", offline.id)
+        assertNull(offline.runningSessions)
+        assertEquals(0, offline.pendingApprovalsCount)
+        assertNull(offline.platform)
+
+        // Tolerant fallback: legacy `runningCount` / `waitingApprovalCount` still decode if present.
+        val legacySummaryJson = """
+            {
+              "hosts": [
+                {
+                  "hostId": "prod-linux",
+                  "summary": { "runningCount": 2, "waitingApprovalCount": 1 }
+                }
+              ]
+            }
+        """.trimIndent()
+        val legacyDecoded = NativeFleetAdminDecoder.decodeHostsFromHub(
+            hostsJson = realHubHostsJson,
+            summaryJson = legacySummaryJson,
+            clientProtocolVersion = 21,
+        )
+        assertEquals(2, legacyDecoded[0].runningSessions)
+        assertEquals(1, legacyDecoded[0].pendingApprovalsCount)
+
+        // End-to-end via NativeFleetAdminClient.fetchFleetHosts.
+        val transport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse = when {
+                request.url.endsWith("/api/hub/hosts") ->
+                    HttpResponse(200, realHubHostsJson.toByteArray(Charsets.UTF_8))
+                request.url.endsWith("/api/hub/agents/summary") ->
+                    HttpResponse(200, realHubSummaryJson.toByteArray(Charsets.UTF_8))
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int = 200
+        }
+        val client = NativeFleetAdminClient(
+            transport = transport,
+            cookieHeaderProvider = { "pocketagent_hub_sid=ok" },
+        )
+        val fetched = client.fetchFleetHosts(hubProfile)
+        assertEquals(5, fetched.first { it.id == "prod-linux" }.runningSessions)
+        assertEquals(3, fetched.first { it.id == "prod-linux" }.pendingApprovalsCount)
+        assertNull(fetched.first { it.id == "mac-studio" }.runningSessions)
+    }
+
+    @Test
+    fun deviceApprovalBindsDecisionToBiometricPromptCode() = runTest {
+        val secondPending = samplePending.copy(userCode = "WXYZ-6789")
+        var activePending = samplePending
+        val approveCalls = AtomicInteger(0)
+        val denyCalls = AtomicInteger(0)
+
+        val service = object : NativeDeviceApprovalService {
+            override suspend fun lookupDevice(profile: ServerProfile, userCode: String): DeviceAuthPendingRequestDto =
+                activePending
+
+            override suspend fun approveDevice(
+                profile: ServerProfile,
+                confirmation: DeviceApprovalConfirmationToken,
+            ): DeviceAuthApproveResponseDto {
+                approveCalls.incrementAndGet()
+                return DeviceAuthApproveResponseDto(true, activePending.userAgent, activePending.ip, 1000L, 9000L)
+            }
+
+            override suspend fun denyDevice(
+                profile: ServerProfile,
+                confirmation: DeviceApprovalConfirmationToken,
+            ): DeviceAuthDenyResponseDto {
+                denyCalls.incrementAndGet()
+                return DeviceAuthDenyResponseDto(true)
+            }
+
+            override suspend fun fetchActiveSessions(profile: ServerProfile): List<AuthSessionSummaryDto> = emptyList()
+
+            override suspend fun revokeSession(profile: ServerProfile, sessionPublicId: String): RevokeAuthSessionResponseDto =
+                RevokeAuthSessionResponseDto(true, false)
+        }
+
+        // Pure gate rejects mismatched or incomplete expectedUserCode.
+        val mismatchGate = DeviceApprovalConfirmationGate.verify(
+            request = secondPending,
+            decision = DeviceApprovalDecision.APPROVE,
+            isLocked = false,
+            explicitHumanAction = true,
+            biometricAuthenticated = true,
+            nowMs = 1_700_000_010_000L,
+            expectedUserCode = "ABCD-2345",
+        )
+        assertTrue(mismatchGate.exceptionOrNull() is NativeDeviceApprovalError.CodeMismatch)
+
+        val incompleteGate = DeviceApprovalConfirmationGate.verify(
+            request = samplePending,
+            decision = DeviceApprovalDecision.DENY,
+            isLocked = false,
+            explicitHumanAction = true,
+            biometricAuthenticated = true,
+            nowMs = 1_700_000_010_000L,
+            expectedUserCode = "ABCD",
+        )
+        assertTrue(incompleteGate.exceptionOrNull() is NativeDeviceApprovalError.CodeMismatch)
+
+        // Normalized matching expectedUserCode succeeds.
+        val matchedGate = DeviceApprovalConfirmationGate.verify(
+            request = samplePending,
+            decision = DeviceApprovalDecision.APPROVE,
+            isLocked = false,
+            explicitHumanAction = true,
+            biometricAuthenticated = true,
+            nowMs = 1_700_000_010_000L,
+            expectedUserCode = "ab cd 2345",
+        )
+        assertTrue(matchedGate.isSuccess)
+        assertEquals("ABCD-2345", matchedGate.getOrThrow().userCode)
+
+        // Store-level: if pendingRequest swaps between prompt start and completion, approve & deny fail closed.
+        val store = NativeDeviceApprovalStore(service = service, clockMs = { 1_700_000_010_000L })
+        activePending = secondPending
+        store.lookup(standaloneProfile, "WXYZ-6789")
+        assertEquals("WXYZ-6789", store.currentState.pendingRequest?.userCode)
+
+        assertFalse(
+            store.approvePending(
+                profile = standaloneProfile,
+                explicitHumanAction = true,
+                biometricAuthenticated = true,
+                expectedUserCode = "ABCD-2345",
+            ),
+        )
+        assertEquals(0, approveCalls.get())
+        assertEquals(NativeDeviceApprovalError.CodeMismatch.userMessage, store.currentState.errorMessage)
+
+        assertFalse(
+            store.denyPending(
+                profile = standaloneProfile,
+                explicitHumanAction = true,
+                biometricAuthenticated = true,
+                expectedUserCode = "ABCD-2345",
+            ),
+        )
+        assertEquals(0, denyCalls.get())
+        assertEquals(NativeDeviceApprovalError.CodeMismatch.userMessage, store.currentState.errorMessage)
+
+        // Matching expectedUserCode proceeds.
+        assertTrue(
+            store.denyPending(
+                profile = standaloneProfile,
+                explicitHumanAction = true,
+                biometricAuthenticated = true,
+                expectedUserCode = "WXYZ-6789",
+            ),
+        )
+        assertEquals(1, denyCalls.get())
+    }
+
+    @Test
+    fun refreshDrainStateReturnsFreshDtoForConfirmTimeForceDerivation() = runTest {
+        var currentDrain = FleetDrainStateDto(restartSupported = true, blockers = emptyList())
+        val service = FakeFleetAdminService(
+            onFetchDrain = { _, _ -> currentDrain },
+        )
+        val store = NativeFleetAdminStore(service = service)
+        store.selectHost("node-1")
+
+        // Initial fetch has 0 blockers -> force = false
+        val first = store.refreshDrainState(hubProfile, "node-1")
+        assertNotNull(first)
+        assertEquals(0, first!!.blockers.size)
+        assertEquals(first, store.currentState.activeDrainState)
+
+        // New active blocker starts before confirm -> fresh fetch returns updated blocker so force becomes true
+        val blocker = FleetDrainBlockerDto(
+            kind = FleetDrainBlockerKind.SESSION,
+            id = "sess-42",
+            title = "Refactor auth",
+            reason = FleetDrainBlockerReason.MID_TURN,
+        )
+        currentDrain = FleetDrainStateDto(restartSupported = true, blockers = listOf(blocker))
+        val second = store.refreshDrainState(hubProfile, "node-1")
+        assertNotNull(second)
+        assertEquals(1, second!!.blockers.size)
+        assertEquals("sess-42", second.blockers.single().id)
+        assertEquals(second, store.currentState.activeDrainState)
+
+        // Locked store refuses fresh drain fetch and returns null
+        store.setLocked(true)
+        assertNull(store.refreshDrainState(hubProfile, "node-1"))
+    }
+
+    @Test
+    fun installStreamSurfacesTerminalStatusWhenLogExceedsByteCapOrEndsEarly() = runTest {
+        // Case 1: Stream hits the live-log byte cap before emitting `install_finished`.
+        val capEvents = CopyOnWriteArrayList<AgentInstallProgressEvent>()
+        val overCapTransport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse =
+                HttpResponse(200, """{"agents":[]}""".toByteArray())
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int {
+                val lines = listOf(
+                    """data: {"kind":"install_started","id":"claude","action":"update","source":"https://claude.ai/install.sh","attached":false}""",
+                    """data: {"kind":"install_log","seq":1,"text":"${"A".repeat(120)}"}""",
+                    """data: {"kind":"install_log","seq":2,"text":"${"B".repeat(120)}"}""",
+                    """data: {"kind":"install_log","seq":3,"text":"${"C".repeat(120)}"}""",
+                )
+                for (line in lines) {
+                    if (!onLine(line)) break
+                }
+                return 200
+            }
+        }
+        val cappedClient = NativeFleetAdminClient(
+            transport = overCapTransport,
+            cookieHeaderProvider = { "pocketagent_hub_sid=ok" },
+            maxInstallSseBytes = 320,
+        )
+        cappedClient.installOrUpdateAgentCli(
+            profile = hubProfile,
+            hostId = "node-1",
+            cliId = InstallableAgentCliId.CLAUDE,
+            action = AgentInstallAction.UPDATE,
+        ) { capEvents.add(it) }
+
+        val capFinished = capEvents.filterIsInstance<AgentInstallProgressEvent.Finished>().lastOrNull()
+        assertNotNull("Expected terminal Finished event when log exceeds cap", capFinished)
+        assertFalse(capFinished!!.ok)
+        assertTrue(capFinished.error!!.contains("2 MiB"))
+        assertTrue(capEvents.filterIsInstance<AgentInstallProgressEvent.Log>().any { it.truncated })
+
+        // Verify store state also transitions cleanly out of running with truncated + error status.
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val store = NativeFleetAdminStore(
+            service = cappedClient,
+            scope = kotlinx.coroutines.CoroutineScope(dispatcher),
+        )
+        store.selectHost("node-1")
+        store.startAgentCliInstallOrUpdate(
+            profile = hubProfile,
+            hostId = "node-1",
+            cliId = InstallableAgentCliId.CLAUDE,
+            action = AgentInstallAction.UPDATE,
+        )
+        advanceUntilIdle()
+        val jobState = store.currentState.activeInstallJob
+        assertNotNull(jobState)
+        assertFalse(jobState!!.isRunning)
+        assertEquals(false, jobState.finishedOk)
+        assertTrue(jobState.truncated)
+        assertTrue(jobState.errorMessage!!.contains("2 MiB"))
+
+        // Case 2: Small stream disconnects early well below cap without `install_finished`.
+        val earlyEvents = CopyOnWriteArrayList<AgentInstallProgressEvent>()
+        val earlyDisconnectTransport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse =
+                HttpResponse(200, """{"agents":[]}""".toByteArray())
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int {
+                onLine("""data: {"kind":"install_started","id":"codex","action":"install","source":"npm","attached":false}""")
+                onLine("""data: {"kind":"install_log","seq":1,"text":"downloading"}""")
+                return 200
+            }
+        }
+        val earlyClient = NativeFleetAdminClient(
+            transport = earlyDisconnectTransport,
+            cookieHeaderProvider = { "pocketagent_hub_sid=ok" },
+            maxInstallSseBytes = 4096,
+        )
+        earlyClient.installOrUpdateAgentCli(
+            profile = hubProfile,
+            hostId = "node-1",
+            cliId = InstallableAgentCliId.CODEX,
+            action = AgentInstallAction.INSTALL,
+        ) { earlyEvents.add(it) }
+
+        val earlyFinished = earlyEvents.filterIsInstance<AgentInstallProgressEvent.Finished>().single()
+        assertFalse(earlyFinished.ok)
+        val earlyError = earlyFinished.error.orEmpty()
+        assertTrue(earlyError.contains("ended before reporting completion"))
+        assertFalse(earlyError.contains("2 MiB"))
+
+        // Case 3: Transport itself stops right before maxBytes (simulating OkHttp streamSse cutoff).
+        val transportCutoffEvents = CopyOnWriteArrayList<AgentInstallProgressEvent>()
+        val transportCutoffTransport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse =
+                HttpResponse(200, """{"agents":[]}""".toByteArray())
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int {
+                val line1 = """data: {"kind":"install_started","id":"agy","action":"update","source":"npm","attached":false}"""
+                val line2 = """data: {"kind":"install_log","seq":1,"text":"${"X".repeat(190)}"}"""
+                onLine(line1)
+                onLine(line2)
+                // Total ~325 bytes vs cap 340 bytes (remaining 15 <= margin 34): transport stops without delivering line3.
+                return 200
+            }
+        }
+        val cutoffClient = NativeFleetAdminClient(
+            transport = transportCutoffTransport,
+            cookieHeaderProvider = { "pocketagent_hub_sid=ok" },
+            maxInstallSseBytes = 340,
+        )
+        cutoffClient.installOrUpdateAgentCli(
+            profile = hubProfile,
+            hostId = "node-1",
+            cliId = InstallableAgentCliId.AGY,
+            action = AgentInstallAction.UPDATE,
+        ) { transportCutoffEvents.add(it) }
+        val cutoffFinished = transportCutoffEvents.filterIsInstance<AgentInstallProgressEvent.Finished>().single()
+        assertFalse(cutoffFinished.ok)
+        assertTrue(cutoffFinished.error!!.contains("2 MiB"))
+    }
+
     private class FakeFleetAdminService(
         private val onFetchHosts: suspend (ServerProfile) -> List<FleetAdminHostSummary> = { emptyList() },
         private val onFetchDrain: suspend (ServerProfile, String?) -> FleetDrainStateDto = { _, _ -> FleetDrainStateDto(true) },

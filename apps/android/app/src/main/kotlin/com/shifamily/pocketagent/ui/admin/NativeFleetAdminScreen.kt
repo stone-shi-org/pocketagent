@@ -104,14 +104,19 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 private data class RestartTargetContext(
+    val requestId: String = UUID.randomUUID().toString(),
     val hostId: String?,
     val hostLabel: String,
     val colorBadge: HostColorBadgeInfo?,
     val runningSessions: Int?,
     val blockers: List<FleetDrainBlockerDto>,
     val force: Boolean,
+    val restartSupported: Boolean? = null,
+    val isCheckingFreshDrain: Boolean = false,
+    val freshDrainError: String? = null,
 )
 
 /**
@@ -511,15 +516,40 @@ fun NativeFleetAdminScreen(
                             }
                         },
                         onRequestRestart = { host, drainState, colorBadge ->
-                            val blockers = drainState?.blockers.orEmpty()
-                            restartStep1Target = RestartTargetContext(
+                            val initialBlockers = drainState?.blockers.orEmpty()
+                            val target = RestartTargetContext(
                                 hostId = host.hubHostId,
                                 hostLabel = host.label,
                                 colorBadge = colorBadge,
                                 runningSessions = host.safeRunningSessions,
-                                blockers = blockers,
-                                force = blockers.isNotEmpty(),
+                                blockers = initialBlockers,
+                                force = initialBlockers.isNotEmpty(),
+                                restartSupported = drainState?.restartSupported,
+                                isCheckingFreshDrain = true,
                             )
+                            restartStep1Target = target
+                            coroutineScope.launch {
+                                val fresh = adminStore.refreshDrainState(profile, host.hubHostId)
+                                val current = restartStep1Target
+                                if (current != null && current.requestId == target.requestId && !isLocked) {
+                                    restartStep1Target = if (fresh != null) {
+                                        current.copy(
+                                            blockers = fresh.blockers,
+                                            force = fresh.isBlocked,
+                                            restartSupported = fresh.restartSupported,
+                                            isCheckingFreshDrain = false,
+                                            freshDrainError = null,
+                                        )
+                                    } else {
+                                        current.copy(
+                                            blockers = emptyList(),
+                                            force = false,
+                                            isCheckingFreshDrain = false,
+                                            freshDrainError = "Could not verify live drain state; clean drain (force: false) will be attempted.",
+                                        )
+                                    }
+                                }
+                            }
                         },
                         onInspectHost = { host ->
                             adminStore.selectHost(host.hubHostId)
@@ -630,7 +660,30 @@ fun NativeFleetAdminScreen(
                             color = if (sessions > 0) PocketColors.Warn else PocketColors.Text,
                         )
                     }
-                    if (step1.blockers.isNotEmpty()) {
+                    if (step1.isCheckingFreshDrain) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = PocketColors.Accent,
+                            )
+                            Text(
+                                text = "Checking live drain state…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                            )
+                        }
+                    } else if (step1.restartSupported == false) {
+                        Text(
+                            text = "Supervisor restart is not enabled on ${step1.hostLabel}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Danger,
+                        )
+                    } else if (step1.blockers.isNotEmpty()) {
                         Text(
                             text = "${step1.blockers.size} in-flight turn${if (step1.blockers.size == 1) "" else "s"} will be interrupted (force: true):",
                             style = MaterialTheme.typography.bodySmall,
@@ -646,27 +699,42 @@ fun NativeFleetAdminScreen(
                         }
                     } else {
                         Text(
-                            text = "No mid-turn blockers detected. The server will perform a clean drain (force: false) and exit with a non-zero code so its supervisor restarts it.",
+                            text = step1.freshDrainError
+                                ?: "No mid-turn blockers detected. The server will perform a clean drain (force: false) and exit with a non-zero code so its supervisor restarts it.",
                             style = MaterialTheme.typography.bodySmall,
+                            color = if (step1.freshDrainError != null) PocketColors.Warn else PocketColors.TextDim,
+                        )
+                    }
+                    if (!step1.isCheckingFreshDrain && step1.restartSupported != false) {
+                        Text(
+                            text = "PocketAgent never downloads or replaces its own code. Only { force: ${step1.force} } is sent to POST /api/admin/restart.",
+                            style = MaterialTheme.typography.labelSmall,
                             color = PocketColors.TextDim,
                         )
                     }
-                    Text(
-                        text = "PocketAgent never downloads or replaces its own code. Only { force: ${step1.force} } is sent to POST /api/admin/restart.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
-                    )
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val next = step1
+                        val freshDrain = adminStore.currentState.drainStateByHostKey[
+                            NativeFleetAdminStore.hostCacheKey(step1.hostId),
+                        ]
+                        val next = if (freshDrain != null && step1.freshDrainError == null) {
+                            step1.copy(
+                                blockers = freshDrain.blockers,
+                                force = freshDrain.isBlocked,
+                                restartSupported = freshDrain.restartSupported,
+                            )
+                        } else {
+                            step1
+                        }
                         restartStep1Target = null
-                        if (!isLocked) {
+                        if (!isLocked && next.restartSupported != false) {
                             restartStep2Target = next
                         }
                     },
+                    enabled = !step1.isCheckingFreshDrain && step1.restartSupported != false,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = PocketColors.Danger,
                         contentColor = Color.White,

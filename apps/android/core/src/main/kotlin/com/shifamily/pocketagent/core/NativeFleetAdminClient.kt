@@ -1376,6 +1376,18 @@ object NativeFleetAdminDecoder {
     )
 
     @Serializable
+    private data class HubHostCapabilityCardWire(
+        val platform: String? = null,
+        val arch: String? = null,
+    )
+
+    @Serializable
+    private data class HubHostCapabilitiesWire(
+        val status: String? = null,
+        val card: HubHostCapabilityCardWire? = null,
+    )
+
+    @Serializable
     private data class HubHostEntryWire(
         val id: String,
         val label: String,
@@ -1384,6 +1396,7 @@ object NativeFleetAdminDecoder {
         val isDefault: Boolean = false,
         val identityChanged: Boolean? = null,
         val status: HubHostStatusWire,
+        val capabilities: HubHostCapabilitiesWire? = null,
     )
 
     @Serializable
@@ -1399,11 +1412,17 @@ object NativeFleetAdminDecoder {
         @Serializable
         data class HostSummaryWire(
             val hostId: String,
+            val status: String? = null,
+            val platform: String? = null,
             val summary: InnerSummary? = null,
         )
 
         @Serializable
         data class InnerSummary(
+            // Canonical `AgentStatusSummary` fields (`packages/protocol/src/agent-summary.ts`).
+            val running: Int? = null,
+            val needYou: Int? = null,
+            // Tolerant legacy aliases kept for backward compatibility.
             val runningCount: Int? = null,
             val waitingApprovalCount: Int? = null,
         )
@@ -1422,11 +1441,15 @@ object NativeFleetAdminDecoder {
 
         val runningByHost = HashMap<String, Int>()
         val approvalsByHost = HashMap<String, Int>()
+        val platformByHost = HashMap<String, String>()
         if (summaryJson != null) {
             val summary = runCatching { json.decodeFromString<HubSummaryWire>(summaryJson) }.getOrNull()
             summary?.hosts?.forEach { entry ->
-                entry.summary?.runningCount?.let { runningByHost[entry.hostId] = it }
-                entry.summary?.waitingApprovalCount?.let { approvalsByHost[entry.hostId] = it }
+                entry.platform?.trim()?.takeIf { it.isNotEmpty() }?.let { platformByHost[entry.hostId] = it }
+                if (entry.status != null && entry.status != "ok") return@forEach
+                val inner = entry.summary ?: return@forEach
+                (inner.running ?: inner.runningCount)?.let { runningByHost[entry.hostId] = it }
+                (inner.needYou ?: inner.waitingApprovalCount)?.let { approvalsByHost[entry.hostId] = it }
             }
         }
 
@@ -1443,6 +1466,7 @@ object NativeFleetAdminDecoder {
                 latestVersion = latestVersion,
             )
             val versionStatus = FleetHostVersionStatus.resolve(compat, drift)
+            val capCard = entry.capabilities?.takeIf { it.status == "ok" }?.card
             FleetAdminHostSummary(
                 id = entry.id,
                 hubHostId = entry.id,
@@ -1458,8 +1482,8 @@ object NativeFleetAdminDecoder {
                 error = entry.status.error,
                 runningSessions = runningByHost[entry.id],
                 pendingApprovalsCount = approvalsByHost[entry.id] ?: 0,
-                platform = null,
-                arch = null,
+                platform = capCard?.platform?.trim()?.ifEmpty { null } ?: platformByHost[entry.id],
+                arch = capCard?.arch?.trim()?.ifEmpty { null },
                 identityChanged = entry.identityChanged ?: false,
                 compatibility = compat,
                 drift = drift,
@@ -1906,6 +1930,7 @@ class NativeFleetAdminClient(
     private val sseTransport: HeadlessHttpTransport = transport,
     private val cookieHeaderProvider: (Origin) -> String?,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val maxInstallSseBytes: Int = MAX_INSTALL_SSE_BYTES,
 ) : NativeFleetAdminService {
 
     private val json = Json {
@@ -2125,19 +2150,28 @@ class NativeFleetAdminClient(
         val parserLock = Any()
         val parser = AgentInstallSseParser()
         var finished = false
+        var receivedBytes = 0L
+        var logLimitExceeded = false
         val statusCode = try {
             sseTransport.streamSse(
                 request = req,
                 originGuard = originGuard,
-                maxBytes = MAX_INSTALL_SSE_BYTES,
+                maxBytes = maxInstallSseBytes,
             ) { line ->
+                val lineBytes = line.toByteArray(Charsets.UTF_8).size + 1L
                 val (event, shouldContinue) = synchronized(parserLock) {
+                    receivedBytes += lineBytes
                     val ev = parser.feedLine(line)
-                    if (ev is AgentInstallProgressEvent.Finished) {
-                        finished = true
-                        ev to false
-                    } else {
-                        ev to !finished
+                    when {
+                        ev is AgentInstallProgressEvent.Finished -> {
+                            finished = true
+                            ev to false
+                        }
+                        receivedBytes >= maxInstallSseBytes -> {
+                            logLimitExceeded = true
+                            ev to false
+                        }
+                        else -> ev to !finished
                     }
                 }
                 if (event != null) onEvent(event)
@@ -2156,7 +2190,13 @@ class NativeFleetAdminClient(
             throw NativeFleetAdminError.NetworkError(ZeroSecretRedactor.redact(err.message.orEmpty()))
         }
 
-        val trailing = synchronized(parserLock) { parser.flush() }
+        val trailing = synchronized(parserLock) {
+            val ev = parser.flush()
+            if (ev is AgentInstallProgressEvent.Finished) {
+                finished = true
+            }
+            ev
+        }
         if (trailing != null) onEvent(trailing)
 
         if (statusCode !in 200..299) {
@@ -2168,6 +2208,39 @@ class NativeFleetAdminClient(
                 else -> throw NativeFleetAdminError.ServerError(
                     statusCode = statusCode,
                     detail = "Agent ${action.displayLabel.lowercase(Locale.US)} failed (HTTP $statusCode).",
+                )
+            }
+        }
+
+        val (wasFinished, hitCap) = synchronized(parserLock) {
+            val remaining = maxInstallSseBytes.toLong() - receivedBytes
+            val margin = min(LOG_LIMIT_DETECTION_MARGIN_BYTES, max(1L, maxInstallSseBytes.toLong() / 10L))
+            val likelyTruncatedByTransport = receivedBytes > 0L && remaining <= margin
+            finished to (logLimitExceeded || likelyTruncatedByTransport)
+        }
+        if (!wasFinished) {
+            if (hitCap) {
+                onEvent(
+                    AgentInstallProgressEvent.Log(
+                        seq = 0,
+                        text = "[live output truncated at 2 MiB stream cap]",
+                        truncated = true,
+                    ),
+                )
+                onEvent(
+                    AgentInstallProgressEvent.Finished(
+                        ok = false,
+                        error = "Install log exceeded the 2 MiB live-stream cap. Refreshed host CLI status — check the CLI row to confirm completion.",
+                        setupState = AgentCliSetupState.UNKNOWN,
+                    ),
+                )
+            } else {
+                onEvent(
+                    AgentInstallProgressEvent.Finished(
+                        ok = false,
+                        error = "Install stream ended before reporting completion. Refreshed host CLI status.",
+                        setupState = AgentCliSetupState.UNKNOWN,
+                    ),
                 )
             }
         }
@@ -2391,6 +2464,7 @@ class NativeFleetAdminClient(
 
     companion object {
         const val MAX_INSTALL_SSE_BYTES: Int = 2 * 1024 * 1024
+        private const val LOG_LIMIT_DETECTION_MARGIN_BYTES: Long = 16L * 1024L
     }
 }
 
@@ -2645,21 +2719,21 @@ class NativeFleetAdminStore(
         }
     }
 
-    suspend fun refreshDrainState(profile: ServerProfile?, hostId: String?) {
+    suspend fun refreshDrainState(profile: ServerProfile?, hostId: String?): FleetDrainStateDto? {
         val (opGen, effectiveHostId, targetKey) = synchronized(lock) {
             if (!AppLockPolicy.allowsFleetAdminNetworkActivity(isLocked = isLocked) || profile == null) {
-                return
+                return null
             }
-            if (requiresHostSelection(profile, hostId)) return
+            if (requiresHostSelection(profile, hostId)) return null
             val eff = if (profile.kind == ServerKind.HUB) hostId?.trim()?.ifEmpty { null } else null
             _state.value = _state.value.copy(isLoadingDrainState = true)
             Triple(generation, eff, hostCacheKey(eff))
         }
 
-        try {
+        return try {
             val stateDto = service.fetchDrainState(profile = profile!!, hostId = effectiveHostId)
             synchronized(lock) {
-                if (generation != opGen || isLocked) return
+                if (generation != opGen || isLocked) return null
                 val cur = _state.value
                 val nextDrain = cur.drainStateByHostKey.toMutableMap().apply { put(targetKey, stateDto) }
                 val nextHosts = cur.hosts.map { h ->
@@ -2671,6 +2745,7 @@ class NativeFleetAdminStore(
                     isLoadingDrainState = false,
                 )
             }
+            stateDto
         } catch (err: CancellationException) {
             synchronized(lock) {
                 if (generation == opGen) {
@@ -2682,7 +2757,7 @@ class NativeFleetAdminStore(
             val msg = (err as? NativeFleetAdminError)?.userMessage
                 ?: ZeroSecretRedactor.redact(err.message.orEmpty()).ifBlank { "Could not load drain state." }
             synchronized(lock) {
-                if (generation != opGen || isLocked) return
+                if (generation != opGen || isLocked) return null
                 val cur = _state.value
                 _state.value = cur.copy(
                     isLoadingDrainState = false,
@@ -2690,6 +2765,7 @@ class NativeFleetAdminStore(
                     requiresWebLogin = err is NativeFleetAdminError.SignedOut,
                 )
             }
+            null
         }
     }
 
@@ -2982,9 +3058,17 @@ class NativeFleetAdminStore(
                     if (generation != opGen || isLocked) return@launch
                     val cur = _state.value
                     val existing = cur.installJobsByHostKey[targetKey]
-                    if (existing != null && existing.isRunning) {
+                    if (existing != null && (existing.isRunning || existing.finishedOk == null)) {
                         val nextJobs = cur.installJobsByHostKey.toMutableMap().apply {
-                            put(targetKey, existing.copy(isRunning = false))
+                            put(
+                                targetKey,
+                                existing.copy(
+                                    isRunning = false,
+                                    finishedOk = existing.finishedOk ?: false,
+                                    errorMessage = existing.errorMessage
+                                        ?: "Install stream ended before reporting completion.",
+                                ),
+                            )
                         }
                         _state.value = cur.copy(installJobsByHostKey = nextJobs)
                     }

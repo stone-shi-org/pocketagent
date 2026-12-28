@@ -212,6 +212,9 @@ sealed class NativeDeviceApprovalError(val userMessage: String) : IOException(us
     data object InvalidCodeFormat :
         NativeDeviceApprovalError("Enter the 8-character XXXX-XXXX verification code shown on the other device.")
 
+    data object CodeMismatch :
+        NativeDeviceApprovalError("The pending device code changed while confirming. Review the code again before approving or denying.")
+
     data class InvalidOrExpiredCode(val detail: String = "") :
         NativeDeviceApprovalError(detail.ifBlank { "Invalid or expired device code." })
 
@@ -269,6 +272,7 @@ object DeviceApprovalConfirmationGate {
         explicitHumanAction: Boolean,
         biometricAuthenticated: Boolean,
         nowMs: Long = System.currentTimeMillis(),
+        expectedUserCode: String? = null,
     ): Result<DeviceApprovalConfirmationToken> {
         if (!AppLockPolicy.allowsDeviceApprovalAction(isLocked = isLocked)) {
             return Result.failure(NativeDeviceApprovalError.AppLocked)
@@ -285,6 +289,12 @@ object DeviceApprovalConfirmationGate {
         val formatted = DeviceApprovalCodeFormatter.format(request.userCode)
         if (!DeviceApprovalCodeFormatter.isComplete(formatted)) {
             return Result.failure(NativeDeviceApprovalError.InvalidCodeFormat)
+        }
+        if (expectedUserCode != null) {
+            val expectedFormatted = DeviceApprovalCodeFormatter.format(expectedUserCode)
+            if (!DeviceApprovalCodeFormatter.isComplete(expectedFormatted) || expectedFormatted != formatted) {
+                return Result.failure(NativeDeviceApprovalError.CodeMismatch)
+            }
         }
         return Result.success(
             DeviceApprovalConfirmationToken(
@@ -753,6 +763,7 @@ class NativeDeviceApprovalStore(
         explicitHumanAction: Boolean,
         biometricAuthenticated: Boolean,
         nowMs: Long = clockMs(),
+        expectedUserCode: String? = null,
     ): Boolean {
         val (opGen, confirmation, targetProfile) = synchronized(lock) {
             val request = _state.value.pendingRequest
@@ -771,6 +782,7 @@ class NativeDeviceApprovalStore(
                 explicitHumanAction = explicitHumanAction,
                 biometricAuthenticated = biometricAuthenticated,
                 nowMs = nowMs,
+                expectedUserCode = expectedUserCode,
             )
             val token = gate.getOrElse { err ->
                 val msg = (err as? NativeDeviceApprovalError)?.userMessage ?: err.message.orEmpty()
@@ -832,6 +844,7 @@ class NativeDeviceApprovalStore(
         explicitHumanAction: Boolean,
         biometricAuthenticated: Boolean,
         nowMs: Long = clockMs(),
+        expectedUserCode: String? = null,
     ): Boolean {
         val (opGen, confirmation, targetProfile) = synchronized(lock) {
             val request = _state.value.pendingRequest
@@ -850,6 +863,7 @@ class NativeDeviceApprovalStore(
                 explicitHumanAction = explicitHumanAction,
                 biometricAuthenticated = biometricAuthenticated,
                 nowMs = nowMs,
+                expectedUserCode = expectedUserCode,
             )
             val token = gate.getOrElse { err ->
                 val msg = (err as? NativeDeviceApprovalError)?.userMessage ?: err.message.orEmpty()

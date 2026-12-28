@@ -113,6 +113,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
+private data class PendingBiometricDecision(
+    val decision: DeviceApprovalDecision,
+    val userCode: String,
+)
+
 /**
  * Native PA-224 Pending Device Approval & Active Login Sessions screen (PA-415, mirroring iOS PA-403).
  *
@@ -148,7 +153,7 @@ fun NativeDeviceApprovalScreen(
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var isAuthenticatingBiometric by remember { mutableStateOf(false) }
     var biometricErrorMessage by remember { mutableStateOf<String?>(null) }
-    var pendingBiometricDecision by remember { mutableStateOf<DeviceApprovalDecision?>(null) }
+    var pendingBiometricDecision by remember { mutableStateOf<PendingBiometricDecision?>(null) }
     var sessionPendingRevoke by remember { mutableStateOf<AuthSessionSummaryDto?>(null) }
 
     val authGeneration = remember { AtomicLong(0L) }
@@ -285,9 +290,10 @@ fun NativeDeviceApprovalScreen(
         }
     }
 
-    fun performBiometricDecision(decision: DeviceApprovalDecision) {
+    fun performBiometricDecision(decision: DeviceApprovalDecision, expectedUserCode: String) {
         if (isLocked || isAuthenticatingBiometric) return
         val req = approvalStore.currentState.pendingRequest ?: return
+        if (req.userCode != expectedUserCode) return
         coroutineScope.launch {
             val title = if (decision == DeviceApprovalDecision.APPROVE) {
                 "Approve Device Sign-In"
@@ -295,9 +301,9 @@ fun NativeDeviceApprovalScreen(
                 "Deny Device Sign-In"
             }
             val subtitle = if (decision == DeviceApprovalDecision.APPROVE) {
-                "Confirm to approve ${req.deviceLabel} (${req.userCode}) on this $scopeLabel."
+                "Confirm to approve ${req.deviceLabel} ($expectedUserCode) on this $scopeLabel."
             } else {
-                "Confirm to deny ${req.deviceLabel} (${req.userCode})."
+                "Confirm to deny ${req.deviceLabel} ($expectedUserCode)."
             }
             val authenticated = authenticateDeviceOwner(title = title, subtitle = subtitle)
             if (!authenticated || isLocked) return@launch
@@ -307,12 +313,14 @@ fun NativeDeviceApprovalScreen(
                     explicitHumanAction = true,
                     biometricAuthenticated = true,
                     nowMs = System.currentTimeMillis(),
+                    expectedUserCode = expectedUserCode,
                 )
                 DeviceApprovalDecision.DENY -> approvalStore.denyPending(
                     profile = profile,
                     explicitHumanAction = true,
                     biometricAuthenticated = true,
                     nowMs = System.currentTimeMillis(),
+                    expectedUserCode = expectedUserCode,
                 )
             }
             onHaptic(if (succeeded) NativeHapticStyle.SUCCESS else NativeHapticStyle.ERROR)
@@ -522,11 +530,17 @@ fun NativeDeviceApprovalScreen(
                                     isLocked = isLocked,
                                     onApproveClick = {
                                         biometricErrorMessage = null
-                                        pendingBiometricDecision = DeviceApprovalDecision.APPROVE
+                                        pendingBiometricDecision = PendingBiometricDecision(
+                                            decision = DeviceApprovalDecision.APPROVE,
+                                            userCode = pending.userCode,
+                                        )
                                     },
                                     onDenyClick = {
                                         biometricErrorMessage = null
-                                        pendingBiometricDecision = DeviceApprovalDecision.DENY
+                                        pendingBiometricDecision = PendingBiometricDecision(
+                                            decision = DeviceApprovalDecision.DENY,
+                                            userCode = pending.userCode,
+                                        )
                                     },
                                     onCancelClick = {
                                         biometricErrorMessage = null
@@ -630,10 +644,14 @@ fun NativeDeviceApprovalScreen(
     }
 
     // Explicit human confirmation dialog before triggering BiometricPrompt for Approve / Deny
-    val decision = pendingBiometricDecision
+    val pendingDecision = pendingBiometricDecision
     val currentPending = uiState.pendingRequest
-    if (decision != null && currentPending != null && !isLocked) {
-        val isApprove = decision == DeviceApprovalDecision.APPROVE
+    if (pendingDecision != null &&
+        currentPending != null &&
+        currentPending.userCode == pendingDecision.userCode &&
+        !isLocked
+    ) {
+        val isApprove = pendingDecision.decision == DeviceApprovalDecision.APPROVE
         AlertDialog(
             onDismissRequest = { pendingBiometricDecision = null },
             containerColor = PocketColors.Background,
@@ -665,7 +683,10 @@ fun NativeDeviceApprovalScreen(
                 Button(
                     onClick = {
                         pendingBiometricDecision = null
-                        performBiometricDecision(decision)
+                        performBiometricDecision(
+                            decision = pendingDecision.decision,
+                            expectedUserCode = pendingDecision.userCode,
+                        )
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isApprove) PocketColors.Ok else PocketColors.Danger,
@@ -677,9 +698,9 @@ fun NativeDeviceApprovalScreen(
                 ) {
                     Text(
                         text = if (isApprove) {
-                            "Confirm & Approve (${currentPending.userCode})"
+                            "Confirm & Approve (${pendingDecision.userCode})"
                         } else {
-                            "Confirm & Deny (${currentPending.userCode})"
+                            "Confirm & Deny (${pendingDecision.userCode})"
                         },
                     )
                 }
