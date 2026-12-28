@@ -519,12 +519,20 @@ final class MacQuickCaptureViewModel: ObservableObject {
     func prepareForPresentation(
         prefillHostID: String? = nil,
         prefillVaultID: String? = nil,
-        prefillDestination: CaptureDestination? = nil
+        prefillDestination: CaptureDestination? = nil,
+        prefillText: String? = nil,
+        prefillURL: String? = nil
     ) {
         errorMessage = nil
         statusBanner = nil
         loadCachedHints()
         applyPrefill(hostID: prefillHostID, vaultID: prefillVaultID, destination: prefillDestination)
+        if let prefillURL, !prefillURL.isEmpty {
+            urlText = prefillURL
+        }
+        if let prefillText, !prefillText.isEmpty {
+            noteText = prefillText
+        }
         Task { @MainActor in
             if let profile = appState.serverStore.activeProfile {
                 await appState.refreshCaptureHints(for: profile)
@@ -886,7 +894,9 @@ public final class MacQuickCapturePanelController {
     public func show(
         prefillHostID: String? = nil,
         prefillVaultID: String? = nil,
-        prefillDestination: CaptureDestination? = nil
+        prefillDestination: CaptureDestination? = nil,
+        prefillText: String? = nil,
+        prefillURL: String? = nil
     ) {
         guard !appState.isLocked else {
             dismiss()
@@ -896,7 +906,9 @@ public final class MacQuickCapturePanelController {
         viewModel.prepareForPresentation(
             prefillHostID: prefillHostID,
             prefillVaultID: prefillVaultID,
-            prefillDestination: prefillDestination
+            prefillDestination: prefillDestination,
+            prefillText: prefillText,
+            prefillURL: prefillURL
         )
         centerPanelUpperThird(panel)
         panel.makeKeyAndOrderFront(nil)

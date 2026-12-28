@@ -202,6 +202,14 @@ public final class MacAppState: ObservableObject {
     public let audioCoordinator: MacAudioCoordinator
     public let spokenCues: MacSpokenCueService
     public let meetingRecorder: MacLongFormAudioRecorder
+    /// Opt-in on-device CoreSpotlight index manager (default OFF, opaque SHA-256 IDs, PA-426).
+    public let spotlightManager: MacSpotlightIndexManager
+    /// Opt-in Apple Handoff Continuity manager (default OFF, generic titles, `OriginGuard`, PA-426).
+    public let handoffManager: HandoffManager
+    /// Opt-in floating compact `NSPanel` status pill (default OFF, generic counts only, PA-426).
+    public let floatingMonitor: MacFloatingMiniMonitorController
+    /// Opt-in macOS 26+ Apple Intelligence on-device summarizer (default OFF, memory-only, PA-426).
+    public let summaryManager: MacOnDeviceSummaryManager
     /// Opt-in per-server Offline Notes LRU cache (strictly OFF by default, `0600`/`0700`
     /// POSIX permissions + `isExcludedFromBackup = true`, PA-423).
     public let offlineNotesCache: OfflineNotesCache
@@ -268,6 +276,8 @@ public final class MacAppState: ObservableObject {
     public var openQuickCaptureAction: (() -> Void)?
     /// Injected from `PocketAgentMacApp` to present Quick Capture pre-targeted to a vault/host (PA-422).
     public var openQuickCaptureForVaultAction: ((String?, String?, CaptureDestination?) -> Void)?
+    /// Injected from `PocketAgentMacApp` to present Quick Capture pre-filled from macOS Services (PA-426).
+    public var openQuickCaptureWithSelectionAction: ((MacServicesCapturePayload) -> Void)?
     /// Injected from `PocketAgentMacApp` to present the floating Command Palette `NSPanel`.
     public var openCommandPaletteAction: (() -> Void)?
     /// Injected from `PocketAgentMacApp` to immediately dismiss and wipe floating panels on lock.
@@ -290,6 +300,10 @@ public final class MacAppState: ObservableObject {
     private let transport: HeadlessHTTPTransport
     private let session: URLSession
     private var spokenCueEventDetector = MacSpokenCueEventDetector()
+    private var lastEntityCacheRefreshAt: Date?
+    private var lastEntityCacheProfileID: UUID?
+    private weak var lastHandledUserActivity: NSUserActivity?
+    private var lastHandledUserActivityAt: Date?
     nonisolated(unsafe) private var pollTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     private var refreshGeneration: UInt64 = 0
@@ -329,9 +343,17 @@ public final class MacAppState: ObservableObject {
         cues.setLocked(lockManager.isLocked)
         cues.setAuthenticated(true)
         let recorder = MacLongFormAudioRecorder.shared
+        let spotlight = MacSpotlightIndexManager.shared
+        let handoff = HandoffManager.shared
+        let monitor = MacFloatingMiniMonitorController.shared
+        let summary = MacOnDeviceSummaryManager.shared
         self.audioCoordinator = audioCoord
         self.spokenCues = cues
         self.meetingRecorder = recorder
+        self.spotlightManager = spotlight
+        self.handoffManager = handoff
+        self.floatingMonitor = monitor
+        self.summaryManager = summary
         let notesCache = OfflineNotesCache()
         let studyQueue = OfflineStudySyncQueue()
         let macOfflineStore = MacOfflineNotesStore(
@@ -378,6 +400,14 @@ public final class MacAppState: ObservableObject {
         cacheManager.configureSharedCache()
         refreshCaptureCounts()
         macOfflineStore.handleLockStateChanged(lockManager.isLocked, activeProfile: self.serverStore.activeProfile)
+        spotlight.setLocked(lockManager.isLocked, profiles: self.serverStore.profiles)
+        spotlight.syncServerProfiles(self.serverStore.profiles)
+        handoff.setLocked(lockManager.isLocked)
+        handoff.setConnected(netObserver.isOnline)
+        handoff.setAuthenticated(self.serverStore.activeProfile != nil)
+        monitor.setLocked(lockManager.isLocked)
+        monitor.setAuthenticated(self.serverStore.activeProfile != nil)
+        summary.setLocked(lockManager.isLocked)
 
         // Mirror sub-store changes so menu-bar, menu commands, and settings views stay live.
         serverStore.objectWillChange
@@ -407,6 +437,41 @@ public final class MacAppState: ObservableObject {
         recorder.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        spotlight.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        handoff.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        monitor.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        summary.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: MacPendingIntentRouter.headlessCaptureCompletedNotification)
+            .sink { [weak self] _ in
+                self?.refreshCaptureCounts()
+            }
+            .store(in: &cancellables)
+
+        monitor.onActivateTone = { [weak self] tone in
+            guard let self, !self.isLocked else { return }
+            switch tone {
+            case .approval:
+                self.openAttentionInboxInWindow(section: .approvals)
+            case .failed:
+                self.openAttentionInboxInWindow(section: .ci)
+            case .running, .passed:
+                if self.fastPathRouter.isFastPathEnabled {
+                    self.openMissionControlInWindow()
+                } else {
+                    let route = self.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
+                    self.openRouteInWindow(route, preferNewWindow: false)
+                }
+            }
+        }
 
         recorder.configure(
             cookieProvider: provider,
@@ -418,8 +483,9 @@ public final class MacAppState: ObservableObject {
             self?.handleLockStateChanged(locked)
         }
 
-        netObserver.onConnectivityChanged = { [weak wakeManager] online in
+        netObserver.onConnectivityChanged = { [weak wakeManager, weak handoff] online in
             wakeManager?.setNetworkConnected(online)
+            handoff?.setConnected(online)
         }
         NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)
             .sink { [weak self] _ in
@@ -510,6 +576,10 @@ public final class MacAppState: ObservableObject {
             webCacheManager.cancelAllPrefetches()
             keepAwakeManager.setLocked(true)
             spokenCues.setLocked(true)
+            spotlightManager.setLocked(true, profiles: serverStore.profiles)
+            handoffManager.setLocked(true)
+            floatingMonitor.setLocked(true)
+            summaryManager.setLocked(true)
             attentionInboxStore.setLocked(true)
             attentionInboxStore.clearAll()
             commandPaletteState.clearAll()
@@ -529,6 +599,11 @@ public final class MacAppState: ObservableObject {
             offlineNotesStore.handleLockStateChanged(false, activeProfile: serverStore.activeProfile)
             keepAwakeManager.setLocked(false)
             spokenCues.setLocked(false)
+            spotlightManager.setLocked(false, profiles: serverStore.profiles)
+            handoffManager.setLocked(false)
+            floatingMonitor.setLocked(false)
+            summaryManager.setLocked(false)
+            summaryManager.refreshAvailability()
             if needsResync {
                 NotificationCenter.default.post(name: .pocketAgentMacCommandPaletteResync, object: nil)
             }
@@ -625,6 +700,9 @@ public final class MacAppState: ObservableObject {
                 lastAuthenticatedProfileID = profile.id
                 authLoginSequence &+= 1
             }
+            handoffManager.setConnected(true)
+            handoffManager.setAuthenticated(true)
+            floatingMonitor.setAuthenticated(true)
             async let hostsTask: [MacMenuBarHostRow] = fetchHubHostRows(for: profile)
             async let inboxTask: Void = attentionInboxStore.refresh(for: profile)
             let fetchedHosts = await hostsTask
@@ -633,10 +711,19 @@ public final class MacAppState: ObservableObject {
                 return
             }
             hubHosts = fetchedHosts
+            floatingMonitor.applySummary(
+                snapshot: outcome.snapshot,
+                livePendingApprovals: attentionInboxStore.approvals.count,
+                liveFailedCI: attentionInboxStore.ciFailures.count
+            )
             announceBackgroundSpokenCueTransitions()
+            await refreshEntityCacheIfStale(for: profile)
             await flushOfflineCaptures(for: profile)
             await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: isLocked)
             await meetingRecorder.uploadAllPending(for: profile, isLocked: isLocked)
+        } else if outcome.snapshot.reachability == .offline {
+            handoffManager.setConnected(false)
+            floatingMonitor.applySummary(snapshot: outcome.snapshot)
         } else if outcome.snapshot.reachability == .unauthenticated {
             if isAuthenticated {
                 isAuthenticated = false
@@ -644,6 +731,12 @@ public final class MacAppState: ObservableObject {
             }
             spokenCues.setAuthenticated(false)
             spokenCueEventDetector.reset()
+            entityCacheStore.clear(forProfileID: profile.id)
+            spotlightManager.handleLogout(for: profile)
+            handoffManager.setAuthenticated(false)
+            floatingMonitor.setAuthenticated(false)
+            summaryManager.clearAll()
+            lastEntityCacheRefreshAt = nil
             hubHosts = []
             attentionInboxStore.setAuthenticated(false)
         }
@@ -767,6 +860,9 @@ public final class MacAppState: ObservableObject {
             }
             let expectedProfileID = profile.id
             spokenCues.setAuthenticated(true)
+            spotlightManager.handleLogin(for: profile, isLocked: isLocked)
+            handoffManager.setAuthenticated(true)
+            floatingMonitor.setAuthenticated(true)
             commandPaletteState.handleLogin(serverID: profile.id.uuidString)
             offlineNotesStore.handleLogin(for: profile)
             Task { @MainActor [weak self] in
@@ -796,6 +892,11 @@ public final class MacAppState: ObservableObject {
             spokenCues.setAuthenticated(false)
             spokenCueEventDetector.reset()
             entityCacheStore.clear(forProfileID: profile.id)
+            spotlightManager.handleLogout(for: profile)
+            handoffManager.setAuthenticated(false)
+            floatingMonitor.setAuthenticated(false)
+            summaryManager.clearAll()
+            lastEntityCacheRefreshAt = nil
             keepAwakeManager.handleLogout(profileID: profile.id)
             diagnosticsHealthTracker.remove(for: profile.id)
             attentionInboxStore.setAuthenticated(false)
@@ -821,6 +922,11 @@ public final class MacAppState: ObservableObject {
             spokenCues.handleServerSwitched()
             spokenCueEventDetector.reset()
             entityCacheStore.clear(forProfileID: previousID)
+            spotlightManager.handleServerSwitched(from: previousID)
+            handoffManager.handleServerSwitched()
+            floatingMonitor.resetOnServerSwitchOrDelete()
+            summaryManager.clearAll()
+            lastEntityCacheRefreshAt = nil
             keepAwakeManager.handleServerSwitched(from: previousID)
             diagnosticsHealthTracker.clearAll()
             commandPaletteState.handleServerSwitched(fromServerID: previousID.uuidString)
@@ -896,6 +1002,11 @@ public final class MacAppState: ObservableObject {
             if plan.clearReadOnlyCaches {
                 hintsStore.remove(forProfileID: id)
                 entityCacheStore.clear(forProfileID: id)
+                spotlightManager.handleServerOriginChanged(previous: previous)
+                handoffManager.handleServerSwitched()
+                floatingMonitor.resetOnServerSwitchOrDelete()
+                summaryManager.clearAll()
+                lastEntityCacheRefreshAt = nil
                 spokenCues.handleServerSwitched()
                 spokenCueEventDetector.reset()
                 offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
@@ -918,6 +1029,8 @@ public final class MacAppState: ObservableObject {
             Task { @MainActor [weak self] in
                 await self?.refreshAll()
             }
+        } else {
+            spotlightManager.syncServerProfiles(serverStore.profiles)
         }
         return updated
     }
@@ -954,6 +1067,11 @@ public final class MacAppState: ObservableObject {
         meetingRecorder.handleServerDeleted(profile)
         hintsStore.remove(forProfileID: id)
         entityCacheStore.clear(forProfileID: id)
+        spotlightManager.handleServerDeleted(profile)
+        handoffManager.handleServerDeleted(profile)
+        floatingMonitor.resetOnServerSwitchOrDelete()
+        summaryManager.clearAll()
+        lastEntityCacheRefreshAt = nil
         spokenCues.handleServerDeleted()
         spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
@@ -1176,13 +1294,200 @@ public final class MacAppState: ObservableObject {
             cookieProvider: cookieProvider,
             lockChecker: MacAppLockRuntimeTracker.shared
         )
-        _ = await refresher.refresh(
+        let snapshot = await refresher.refresh(
             for: profile,
             isStillActive: { !MacAppLockRuntimeTracker.shared.isLockedForHeadlessExecution() }
         )
         if serverStore.activeProfileID != targetID {
             entityCacheStore.clear(forProfileID: targetID)
+        } else if snapshot != nil {
+            lastEntityCacheRefreshAt = Date()
+            lastEntityCacheProfileID = targetID
         }
+    }
+
+    public func refreshEntityCacheIfStale(for profile: ServerProfile, maxAgeSeconds: TimeInterval = 120) async {
+        guard !isLocked else { return }
+        if lastEntityCacheProfileID == profile.id,
+           let last = lastEntityCacheRefreshAt,
+           Date().timeIntervalSince(last) < maxAgeSeconds {
+            return
+        }
+        await refreshEntityCache(for: profile)
+    }
+
+    // MARK: - Opt-In System Integrations (CoreSpotlight, Handoff, Floating Mini-Monitor, On-Device Summaries)
+
+    public func setSpotlightEnabled(_ enabled: Bool) {
+        guard !isLocked || !enabled else { return }
+        spotlightManager.setEnabled(enabled, profiles: serverStore.profiles, isLocked: isLocked)
+    }
+
+    public func wipeSpotlightIndex() {
+        spotlightManager.wipeAll(extraProfiles: serverStore.profiles)
+    }
+
+    public func setHandoffEnabled(_ enabled: Bool) {
+        guard !isLocked || !enabled else { return }
+        handoffManager.setEnabled(enabled)
+    }
+
+    public func setFloatingMonitorEnabled(_ enabled: Bool) {
+        guard !isLocked || !enabled else { return }
+        floatingMonitor.setFeatureEnabled(enabled, isLocked: isLocked)
+    }
+
+    public func setOnDeviceSummaryEnabled(_ enabled: Bool) {
+        guard !isLocked || !enabled else { return }
+        summaryManager.setEnabled(enabled, isLocked: isLocked)
+    }
+
+    public func updateHandoffRoute(profile: ServerProfile?, currentURL: URL?) {
+        guard !isLocked, isAuthenticated, networkObserver.isOnline else {
+            handoffManager.invalidate()
+            return
+        }
+        handoffManager.updateRoute(profile: profile, currentURL: currentURL)
+    }
+
+    /// Central entry point for incoming CoreSpotlight, Handoff, and window-launch
+    /// `NSUserActivity` handoffs (invoked from `NSApplicationDelegate` and SwiftUI
+    /// `.onContinueUserActivity`, with short-window deduplication).
+    @discardableResult
+    public func handleContinueUserActivity(_ activity: NSUserActivity) -> Bool {
+        let now = Date()
+        if lastHandledUserActivity === activity,
+           let prev = lastHandledUserActivityAt,
+           now.timeIntervalSince(prev) < 1.5 {
+            return true
+        }
+        lastHandledUserActivity = activity
+        lastHandledUserActivityAt = now
+
+        if activity.activityType == HandoffConstants.activityType {
+            guard case .success(let target) = DeepLinkRouter.parseHandoffActivity(
+                activity,
+                savedProfiles: serverStore.profiles
+            ) else {
+                return false
+            }
+            switch deferredUnlockBuffer.enqueue(.handoffActivity(target), isLocked: isLocked) {
+            case .allow:
+                applyHandoffTarget(target)
+            case .deferUntilUnlocked:
+                openMainWindow()
+            case .deny:
+                break
+            }
+            return true
+        }
+
+        if activity.activityType == SpotlightConstants.searchableItemActionType {
+            guard let target = DeepLinkRouter.parseSpotlightActivity(activity) else {
+                return false
+            }
+            switch deferredUnlockBuffer.enqueue(.spotlightActivity(target), isLocked: isLocked) {
+            case .allow:
+                applySpotlightTarget(target)
+            case .deferUntilUnlocked:
+                openMainWindow()
+            case .deny:
+                break
+            }
+            return true
+        }
+
+        if activity.activityType == WindowLaunchRequest.activityType,
+           let req = WindowLaunchRequest.from(userActivity: activity) {
+            switch deferredUnlockBuffer.enqueue(.userActivity(req), isLocked: isLocked) {
+            case .allow:
+                openMainWindow(request: req)
+            case .deferUntilUnlocked:
+                openMainWindow()
+            case .deny:
+                break
+            }
+            return true
+        }
+
+        return false
+    }
+
+    /// Re-validates a Handoff target against saved `ServerStore` profiles via `OriginGuard`
+    /// (protection against edits/deletions while locked) and opens its route cleanly.
+    public func applyHandoffTarget(_ target: HandoffActivityTarget) {
+        guard !isLocked else { return }
+        guard let matching = serverStore.profiles.first(where: { profile in
+            profile.id == target.serverProfileID
+                && OriginGuard(allowedURLString: profile.urlString)?
+                    .isSameOriginNavigation(url: target.webpageURL) == true
+        }) else {
+            return
+        }
+        if matching.id != serverStore.activeProfileID {
+            selectServer(id: matching.id)
+        }
+        let ctx = DeepLinkContext(serverKind: matching.kind)
+        guard let resolved = DeepLinkRouter.resolve(handoffTarget: target, context: ctx) else {
+            openMainWindow()
+            return
+        }
+        applyResolvedHashRoute(
+            resolved.resolvedRoute.hashRoute,
+            preferNewWindow: resolved.resolvedRoute.prefersNewWindowOnIPad,
+            for: matching
+        )
+    }
+
+    /// Re-validates a CoreSpotlight target against saved `ServerStore` profiles and opens its route.
+    public func applySpotlightTarget(_ target: SpotlightActivityTarget) {
+        guard !isLocked else { return }
+        guard let matching = serverStore.profiles.first(where: {
+            $0.id.uuidString.lowercased() == target.serverID.lowercased()
+        }) else {
+            return
+        }
+        if matching.id != serverStore.activeProfileID {
+            selectServer(id: matching.id)
+        }
+        let ctx = DeepLinkContext(serverKind: matching.kind)
+        guard let resolved = DeepLinkRouter.resolve(spotlightTarget: target, context: ctx) else {
+            openMainWindow()
+            return
+        }
+        applyResolvedHashRoute(
+            resolved.resolvedRoute.hashRoute,
+            preferNewWindow: resolved.resolvedRoute.prefersNewWindowOnIPad,
+            for: matching
+        )
+    }
+
+    private func applyResolvedHashRoute(
+        _ hashRoute: String,
+        preferNewWindow: Bool,
+        for profile: ServerProfile
+    ) {
+        guard !isLocked else { return }
+        if hashRoute.isEmpty || hashRoute == "#/" {
+            openMainWindow()
+            return
+        }
+        if fastPathRouter.isFastPathEnabled,
+           let parsedNote = MacNotesPolicy.parseNotesHashRoute(hashRoute),
+           parsedNote.canOpenNatively {
+            openNotesInWindow(MacNotesOpenRequest(
+                vaultID: parsedNote.vaultID,
+                hostID: parsedNote.hostID,
+                notePath: parsedNote.notePath
+            ))
+            return
+        }
+        if fastPathRouter.isFastPathEnabled,
+           let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(hashRoute) {
+            openSharedBrowserInWindow(parsedBrowser.openRequest, hostID: parsedBrowser.hostID)
+            return
+        }
+        openRouteInWindow(hashRoute, preferNewWindow: preferNewWindow, forProfile: profile)
     }
 
     private func announceBackgroundSpokenCueTransitions() {
@@ -1307,6 +1612,9 @@ public final class MacAppState: ObservableObject {
     func unregisterShellWindow(id: UUID) {
         registeredShellWindows.removeValue(forKey: id)
         shellWindowOrder.removeAll { $0 == id }
+        if registeredShellWindows.isEmpty {
+            handoffManager.invalidate()
+        }
     }
 
     func consumePendingServerSwitcherPresentation() -> Bool {

@@ -5,37 +5,6 @@ import PocketAgentCore
 @preconcurrency import QuickLook
 @preconcurrency import QuickLookUI
 
-/// AppKit application delegate adaptor enabling responder-chain `QLPreviewPanel`
-/// ownership (`QLPreviewPanelController`) from any SwiftUI macOS window or sheet,
-/// plus synchronous cleanup of staged preview temp files on app termination (`PA-421`).
-final class PocketAgentMacAppDelegate: NSObject, NSApplicationDelegate {
-    func applicationWillTerminate(_ notification: Notification) {
-        MacQuickLookPresenter.shared.cancelAndDismissAll(reason: nil)
-    }
-
-    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        MainActor.assumeIsolated {
-            MacQuickLookPresenter.shared.acceptsPreviewPanelControl()
-        }
-    }
-
-    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            if let panel {
-                MacQuickLookPresenter.shared.beginPreviewPanelControl(panel)
-            }
-        }
-    }
-
-    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            if let panel {
-                MacQuickLookPresenter.shared.endPreviewPanelControl(panel)
-            }
-        }
-    }
-}
-
 /// Handle representing an active macOS Quick Look download or `QLPreviewPanel` preview,
 /// allowing immediate cancellation, dismissal, and per-preview temp directory cleanup.
 @MainActor

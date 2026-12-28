@@ -55,8 +55,10 @@ public struct MacNativeTerminalView: View {
     @State private var focusRequestToken: Int = 0
     @State private var scrollToBottomToken: Int = 0
     @State private var clearScrollbackToken: Int = 0
+    @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
     @State private var showMacroEditor: Bool = false
     @State private var showTokensPopover: Bool = false
+    @State private var showOnDeviceSummary: Bool = false
     @State private var confirmingStop: Bool = false
 
     private let fontPrefStore = NativeTerminalFontPreferenceStore()
@@ -225,6 +227,14 @@ public struct MacNativeTerminalView: View {
                 focusRequestToken &+= 1
             }
         }
+        .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
+            summaryManager.clearAll()
+        }) {
+            MacOnDeviceSummarySheet(appState: appState, manager: summaryManager) {
+                showOnDeviceSummary = false
+                summaryManager.clearAll()
+            }
+        }
         .confirmationDialog(
             "Stop terminal \"\(terminalStore.title)\"?",
             isPresented: $confirmingStop,
@@ -372,6 +382,30 @@ public struct MacNativeTerminalView: View {
                             showTokensPopover = false
                         }
                     )
+                }
+
+                if summaryManager.shouldShowAction(isLocked: appState.isLocked) {
+                    toolbarPill(
+                        title: "Summarize",
+                        systemImage: "sparkles",
+                        isActive: showOnDeviceSummary,
+                        tint: MacTerminalTheme.accent,
+                        help: "Summarize recent terminal log strictly on-device (Apple Intelligence)",
+                        identifier: "macNativeTerminal.summarizeButton"
+                    ) {
+                        guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
+                        let recent = terminalStore.engine.exportRecentPlainText(maxLines: 500, maxChars: 64 * 1024)
+                        if summaryManager.summarize(
+                            rawText: recent,
+                            kind: .terminalErrorLog,
+                            sourceTitle: terminalStore.title,
+                            isLocked: appState.isLocked
+                        ) {
+                            showOnDeviceSummary = true
+                        } else if let msg = summaryManager.errorMessage {
+                            onToast(NativeToastPayload(kind: .info, message: msg))
+                        }
+                    }
                 }
 
                 if let diffReq = diffViewerRequest {
@@ -645,6 +679,8 @@ public struct MacNativeTerminalView: View {
         confirmingStop = false
         showMacroEditor = false
         showTokensPopover = false
+        showOnDeviceSummary = false
+        summaryManager.clearAll()
     }
 }
 

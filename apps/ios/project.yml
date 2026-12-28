@@ -384,12 +384,14 @@ targets:
         buildPhase: resources
     dependencies:
       - target: PocketAgentCoreMac
+      - sdk: AppIntents.framework
       - sdk: AppKit.framework
       - sdk: AVFoundation.framework
       - sdk: Carbon.framework
       - sdk: CoreAudio.framework
       - sdk: CoreGraphics.framework
       - sdk: CoreImage.framework
+      - sdk: CoreSpotlight.framework
       - sdk: CoreText.framework
       - sdk: LocalAuthentication.framework
       - sdk: MediaPlayer.framework

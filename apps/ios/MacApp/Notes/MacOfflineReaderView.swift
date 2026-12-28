@@ -24,6 +24,7 @@ public struct MacOfflineReaderView: View {
 
     @ObservedObject var appState: MacAppState
     @ObservedObject var notesStore: MacOfflineNotesStore
+    @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
 
     public let profile: ServerProfile?
     public let onOpenInWebView: ((String) -> Void)?
@@ -36,6 +37,7 @@ public struct MacOfflineReaderView: View {
     @State private var quickNoteDraft: String = ""
     @State private var quickNoteStatus: String?
     @State private var checkedChecklistLines: [String: Set<Int>] = [:]
+    @State private var showOnDeviceSummary: Bool = false
 
     public init(
         appState: MacAppState,
@@ -139,6 +141,14 @@ public struct MacOfflineReaderView: View {
                 clearTransientState()
             }
         }
+        .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
+            summaryManager.clearAll()
+        }) {
+            MacOnDeviceSummarySheet(appState: appState, manager: summaryManager) {
+                showOnDeviceSummary = false
+                summaryManager.clearAll()
+            }
+        }
     }
 
     private func clearTransientState() {
@@ -147,6 +157,8 @@ public struct MacOfflineReaderView: View {
         quickNoteDraft = ""
         quickNoteStatus = nil
         checkedChecklistLines.removeAll()
+        showOnDeviceSummary = false
+        summaryManager.clearAll()
     }
 
     // MARK: - Header Bar
@@ -420,6 +432,27 @@ public struct MacOfflineReaderView: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .accessibilityIdentifier("macOfflineReader.studyNoteButton")
+                        }
+
+                        if summaryManager.shouldShowAction(isLocked: appState.isLocked),
+                           note.markdown.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
+                            Button {
+                                guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
+                                if summaryManager.summarize(
+                                    rawText: note.markdown,
+                                    kind: .voiceNote,
+                                    sourceTitle: note.title,
+                                    isLocked: appState.isLocked
+                                ) {
+                                    showOnDeviceSummary = true
+                                }
+                            } label: {
+                                Label("Summarize", systemImage: "sparkles")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("macOfflineReader.summarizeButton")
                         }
 
                         if let onOpenInWebView {

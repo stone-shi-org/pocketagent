@@ -12,6 +12,7 @@ import SwiftUI
 struct PocketAgentMacApp: App {
     @NSApplicationDelegateAdaptor(PocketAgentMacAppDelegate.self) private var appDelegate
     @StateObject private var appState: MacAppState
+    @ObservedObject private var pendingIntentRouter = MacPendingIntentRouter.shared
     private let quickCaptureController: MacQuickCapturePanelController
     private let commandPaletteController: MacCommandPalettePanelController
 
@@ -19,6 +20,15 @@ struct PocketAgentMacApp: App {
         let state = MacAppState()
         let qc = MacQuickCapturePanelController(appState: state)
         let cp = MacCommandPalettePanelController(appState: state)
+        MacAppDelegateCoordinator.shared.appState = state
+        MacAppDelegateCoordinator.shared.onOpenQuickCaptureWithSelection = { [weak state] payload in
+            guard state?.isLocked != true else { return }
+            qc.show(
+                prefillDestination: payload.suggestedDestination,
+                prefillText: payload.text,
+                prefillURL: payload.urlString
+            )
+        }
         state.openQuickCaptureAction = { [weak state] in
             guard state?.isLocked != true else { return }
             qc.toggle()
@@ -26,6 +36,14 @@ struct PocketAgentMacApp: App {
         state.openQuickCaptureForVaultAction = { [weak state] hostID, vaultID, destination in
             guard state?.isLocked != true else { return }
             qc.show(prefillHostID: hostID, prefillVaultID: vaultID, prefillDestination: destination)
+        }
+        state.openQuickCaptureWithSelectionAction = { [weak state] payload in
+            guard state?.isLocked != true else { return }
+            qc.show(
+                prefillDestination: payload.suggestedDestination,
+                prefillText: payload.text,
+                prefillURL: payload.urlString
+            )
         }
         state.openCommandPaletteAction = { [weak state] in
             guard state?.isLocked != true else { return }
@@ -42,8 +60,10 @@ struct PocketAgentMacApp: App {
                 PocketAgentMacApp.dispatchDeepLink(link, appState: state, quickCaptureController: qc)
             case .userActivity(let req):
                 state.openMainWindow(request: req)
-            case .spotlightActivity, .handoffActivity:
-                state.openMainWindow()
+            case .spotlightActivity(let target):
+                state.applySpotlightTarget(target)
+            case .handoffActivity(let target):
+                state.applyHandoffTarget(target)
             }
         }
         _appState = StateObject(wrappedValue: state)
@@ -56,6 +76,17 @@ struct PocketAgentMacApp: App {
             MacShellWindowView(appState: appState, launchRequest: request)
                 .onOpenURL { url in
                     handleIncomingURL(url)
+                }
+                .onContinueUserActivity(SpotlightConstants.searchableItemActionType) { activity in
+                    _ = appState.handleContinueUserActivity(activity)
+                }
+                .onContinueUserActivity(HandoffConstants.activityType) { activity in
+                    _ = appState.handleContinueUserActivity(activity)
+                }
+                .onReceive(pendingIntentRouter.$pending) { incoming in
+                    guard let link = incoming else { return }
+                    _ = pendingIntentRouter.consume()
+                    handleParsedDeepLink(link)
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -79,6 +110,10 @@ struct PocketAgentMacApp: App {
 
     private func handleIncomingURL(_ url: URL) {
         guard let parsed = PocketAgentDeepLink.parse(url) else { return }
+        handleParsedDeepLink(parsed)
+    }
+
+    private func handleParsedDeepLink(_ parsed: PocketAgentDeepLink) {
         let action = appState.deferredUnlockBuffer.enqueue(.deepLink(parsed), isLocked: appState.isLocked)
         switch action {
         case .allow:
@@ -444,6 +479,17 @@ struct MacMenuCommands: Commands {
                 )
             )
             .disabled(appState.isLocked || !appState.keepAwakeManager.canEnable)
+
+            if appState.floatingMonitor.isFeatureEnabled {
+                Toggle(
+                    "Floating Mini-Monitor",
+                    isOn: Binding(
+                        get: { appState.floatingMonitor.isPanelVisible },
+                        set: { _ = appState.floatingMonitor.setPanelPinned($0) }
+                    )
+                )
+                .disabled(appState.isLocked || (!appState.floatingMonitor.canShowPanel && !appState.floatingMonitor.isPanelVisible))
+            }
         }
     }
 

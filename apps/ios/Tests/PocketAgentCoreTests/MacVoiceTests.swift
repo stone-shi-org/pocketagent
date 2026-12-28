@@ -519,6 +519,8 @@ final class MacVoiceTests: XCTestCase {
         XCTAssertTrue(caps.offlineNotes)
         XCTAssertTrue(caps.diffViewer)
         XCTAssertTrue(caps.quickLook)
+        XCTAssertTrue(caps.spotlight)
+        XCTAssertTrue(caps.pipStatusMonitor)
 
         // Paid / iOS-only features remain strictly disabled on macOS.
         XCTAssertFalse(caps.apns)
@@ -527,8 +529,6 @@ final class MacVoiceTests: XCTestCase {
         XCTAssertFalse(caps.documentScanner)
         XCTAssertFalse(caps.liveTextScanner)
         XCTAssertFalse(caps.haptics)
-        XCTAssertFalse(caps.spotlight)
-        XCTAssertFalse(caps.pipStatusMonitor)
         XCTAssertFalse(caps.terminalControls)
     }
 

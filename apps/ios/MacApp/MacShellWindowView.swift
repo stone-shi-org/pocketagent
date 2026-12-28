@@ -855,6 +855,22 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     )
                 }
             })
+
+            observers.append(nc.addObserver(
+                forName: MacSpotlightIndexManager.resyncRequestedNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let rawReason = note.userInfo?[MacSpotlightIndexManager.resyncReasonUserInfoKey] as? String
+                let reason = rawReason.flatMap(SpotlightResyncReason.init(rawValue:)) ?? .enabled
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked, self.appState.spotlightManager.isEnabled else { return }
+                    self.dispatchEvent(
+                        name: "pocketagent:native-spotlight-resync",
+                        payload: SpotlightResyncEventPayload(reason: reason)
+                    )
+                }
+            })
         }
 
         func canAcceptDrop() -> Bool {
@@ -1061,6 +1077,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
             case .syncNavState(let payload):
                 voiceModeStore.syncPendingApprovalsCount(payload.pendingApprovals)
+                appState.floatingMonitor.applyNavCounts(
+                    runningAgents: payload.runningAgents,
+                    pendingApprovals: payload.pendingApprovals
+                )
 
             case .showApprovalBanner(let payload):
                 voiceModeStore.notePendingApprovalArrived()
@@ -1089,17 +1109,31 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     isAuthenticated: appState.isAuthenticated
                 )
 
+            case .syncSpotlightItems(let request):
+                if lockAction == .deferUntilUnlocked {
+                    appState.spotlightManager.deferWebItems(request, for: profile)
+                } else {
+                    appState.spotlightManager.syncWebItems(
+                        request,
+                        for: profile,
+                        isLocked: appState.isLocked
+                    )
+                }
+
+            case .setPiPMonitor(let active):
+                _ = appState.floatingMonitor.setPanelPinned(active)
+
+            case .syncPiPStatus(let payload):
+                appState.floatingMonitor.applyStatus(payload)
+
             case .setTerminalFocused,
                  .openNativeInkSheet,
                  .syncLiveActivity,
                  .endLiveActivity,
                  .openDocumentScanner,
-                 .syncSpotlightItems,
                  .haptic,
                  .setSwipeBackEnabled,
                  .openLiveTextScanner,
-                 .setPiPMonitor,
-                 .syncPiPStatus,
                  .setTerminalTrackpadMode:
                 // iOS-specific or not advertised on macOS capabilities; safely ignored.
                 break
@@ -1648,11 +1682,13 @@ public struct MacShellWindowView: View {
     }
 
     public var body: some View {
-        applyLifecycleHandlers(
-            to: applyNotificationObservers(
-                to: applyM2DSheets(
-                    to: applyM2CSheets(
-                        to: applyM2BSheets(to: rootShellBody)
+        applyM2ELifecycleHandlers(
+            to: applyLifecycleHandlers(
+                to: applyNotificationObservers(
+                    to: applyM2DSheets(
+                        to: applyM2CSheets(
+                            to: applyM2BSheets(to: rootShellBody)
+                        )
                     )
                 )
             )
@@ -3128,6 +3164,33 @@ public struct MacShellWindowView: View {
             }
     }
 
+    @ViewBuilder
+    private func applyM2ELifecycleHandlers<Content: View>(to content: Content) -> some View {
+        content
+            .onChange(of: bridgeController.currentURL) { _, _ in
+                syncHandoffForKeyWindow()
+            }
+            .onChange(of: bridgeController.nativeTargetURL) { _, _ in
+                syncHandoffForKeyWindow()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+                if let win = note.object as? NSWindow, win === bridgeController.attachedWindow {
+                    syncHandoffForKeyWindow()
+                }
+            }
+            .onChange(of: nativeHomeStore.projects.count) { _, _ in
+                syncNativeSpotlightItemsIfNeeded()
+            }
+            .onChange(of: nativeHomeStore.vaults.count) { _, _ in
+                syncNativeSpotlightItemsIfNeeded()
+            }
+            .onChange(of: appState.spotlightManager.isEnabled) { _, enabled in
+                if enabled {
+                    syncNativeSpotlightItemsIfNeeded()
+                }
+            }
+    }
+
     private func handleWindowNetworkDidChange() {
         let online = appState.networkObserver.isOnline
         if let profile = activeProfile, !appState.isLocked, flashcardStudyRequest != nil {
@@ -3809,6 +3872,7 @@ public struct MacShellWindowView: View {
                 bridgeController.nativeTargetURL = nil
             }
         }
+        syncHandoffForKeyWindow()
     }
 
     private func syncFastPathBridgeAndTitle() {
@@ -3880,6 +3944,44 @@ public struct MacShellWindowView: View {
                 bridgeController.nativeTargetURL = nil
             }
         }
+        syncHandoffForKeyWindow()
+    }
+
+    private func syncHandoffForKeyWindow() {
+        guard bridgeController.isKeyWindow else { return }
+        guard !appState.isLocked, appState.isAuthenticated, let profile = activeProfile else {
+            appState.updateHandoffRoute(profile: nil, currentURL: nil)
+            return
+        }
+        let resolvedURL: URL?
+        if isShowingNativeFastPath {
+            if let nativeURL = bridgeController.nativeTargetURL {
+                resolvedURL = nativeURL
+            } else if fastPathRouter.isShowingMissionControl {
+                let hash = profile.kind == .hub ? "#/hub/agents" : "#/agents"
+                resolvedURL = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hash)
+            } else {
+                let hash = FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                resolvedURL = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hash)
+            }
+        } else {
+            resolvedURL = bridgeController.currentURL ?? profile.url
+        }
+        appState.updateHandoffRoute(profile: profile, currentURL: resolvedURL)
+    }
+
+    private func syncNativeSpotlightItemsIfNeeded() {
+        guard isShowingNativeFastPath,
+              let profile = activeProfile,
+              !nativeHomeStore.projects.isEmpty || !nativeHomeStore.vaults.isEmpty else {
+            return
+        }
+        appState.spotlightManager.syncNativeHomeItems(
+            profile: profile,
+            projects: nativeHomeStore.projects,
+            vaults: nativeHomeStore.vaults,
+            isLocked: appState.isLocked
+        )
     }
 
     /// Pre-fills the native chat composer (or inserts a sanitized non-executing bracketed

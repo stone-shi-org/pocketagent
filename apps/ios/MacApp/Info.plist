@@ -45,6 +45,26 @@
 	<array>
 		<string>com.shifamily.pocketagent.view-route</string>
 	</array>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Send to PocketAgent (Quick Capture)</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>captureSelectionToPocketAgent</string>
+			<key>NSPortName</key>
+			<string>PocketAgent</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.utf8-plain-text</string>
+				<string>public.url</string>
+				<string>NSStringPboardType</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

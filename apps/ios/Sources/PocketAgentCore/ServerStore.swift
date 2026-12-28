@@ -321,6 +321,38 @@ public protocol ServerProfileCleanupHandling: AnyObject {
 /// Manages the ordered list of saved PocketAgent servers and the active selection.
 @MainActor
 public final class ServerStore: ObservableObject {
+    public nonisolated static let defaultPersistenceKey = "com.shifamily.pocketagent.servers.v1"
+
+    /// Thread-safe, non-UI reader for headless background callers (such as in-app macOS
+    /// and iOS `AppIntents` / `EntityQuery` lookups) that need the persisted server list
+    /// without instantiating an `@MainActor` `ServerStore` or booting `WKWebView`.
+    public nonisolated static func loadPersistedState(
+        defaults: UserDefaults = .standard,
+        key: String = ServerStore.defaultPersistenceKey
+    ) -> (profiles: [ServerProfile], activeProfile: ServerProfile?) {
+        guard let data = defaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(PersistedServerState.self, from: data),
+              !decoded.profiles.isEmpty else {
+            return ([], nil)
+        }
+        let active: ServerProfile?
+        if let activeID = decoded.activeProfileID,
+           let matched = decoded.profiles.first(where: { $0.id == activeID }) {
+            active = matched
+        } else {
+            active = decoded.profiles.first
+        }
+        return (decoded.profiles, active)
+    }
+
+    /// Convenience helper returning the currently active persisted `ServerProfile`.
+    public nonisolated static func loadPersistedActiveProfile(
+        defaults: UserDefaults = .standard,
+        key: String = ServerStore.defaultPersistenceKey
+    ) -> ServerProfile? {
+        loadPersistedState(defaults: defaults, key: key).activeProfile
+    }
+
     @Published public private(set) var profiles: [ServerProfile]
     @Published public private(set) var activeProfileID: UUID?
     /// Optional cleanup handler invoked automatically by `applyMergedProfiles(_:)`

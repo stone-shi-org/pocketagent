@@ -782,6 +782,17 @@ public struct MacMenuBarView: View {
             }
             .disabled(!appState.keepAwakeManager.canEnable)
 
+            if appState.floatingMonitor.isFeatureEnabled
+                && (appState.floatingMonitor.canShowPanel || appState.floatingMonitor.isPanelVisible) {
+                menuRow(
+                    title: appState.floatingMonitor.isPanelVisible ? "Hide Floating Mini-Monitor" : "Show Floating Mini-Monitor",
+                    systemImage: appState.floatingMonitor.isPanelVisible ? "pip.exit" : "pip.enter",
+                    shortcut: nil
+                ) {
+                    appState.floatingMonitor.togglePanel()
+                }
+            }
+
             menuRow(title: "Diagnostics…", systemImage: "stethoscope", shortcut: nil) {
                 wireWindowOpener()
                 appState.openDiagnosticsInWindow()

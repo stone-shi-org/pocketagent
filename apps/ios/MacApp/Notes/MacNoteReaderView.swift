@@ -643,6 +643,7 @@ public struct MacNoteReaderView: View {
     @ObservedObject var editorStore: NativeNoteEditorStore
     @ObservedObject var annotationsStore: NativeAnnotationsStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
+    @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
     @StateObject private var dictation = MacSpeechDictationController()
     @StateObject private var voiceRecorder: MacVoiceMemoRecorder
 
@@ -658,6 +659,7 @@ public struct MacNoteReaderView: View {
     @State private var showAnnotationsPanel: Bool = false
     @State private var dictationBaseText: String = ""
     @State private var pendingQuickEditDocument: NativeNoteDocument?
+    @State private var showOnDeviceSummary: Bool = false
 
     public init(
         appState: MacAppState,
@@ -768,6 +770,14 @@ public struct MacNoteReaderView: View {
                 )
             }
         }
+        .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
+            summaryManager.clearAll()
+        }) {
+            MacOnDeviceSummarySheet(appState: appState, manager: summaryManager) {
+                showOnDeviceSummary = false
+                summaryManager.clearAll()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacGoBackActiveWindow)) { _ in
             guard bridgeController.isKeyWindow,
                   !appState.isLocked,
@@ -841,6 +851,8 @@ public struct MacNoteReaderView: View {
         dictationBaseText = ""
         pendingQuickEditDocument = nil
         showAnnotationsPanel = false
+        showOnDeviceSummary = false
+        summaryManager.clearAll()
     }
 
     // MARK: - Reader Layout
@@ -1019,6 +1031,28 @@ public struct MacNoteReaderView: View {
             }
 
             Spacer(minLength: 4)
+
+            if summaryManager.shouldShowAction(isLocked: appState.isLocked),
+               doc.content.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
+                Button {
+                    guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
+                    if summaryManager.summarize(
+                        rawText: doc.content,
+                        kind: .voiceNote,
+                        sourceTitle: doc.title,
+                        isLocked: appState.isLocked
+                    ) {
+                        showOnDeviceSummary = true
+                    }
+                } label: {
+                    Label("Summarize", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Summarize this note strictly on-device (Apple Intelligence)")
+                .accessibilityIdentifier("macNotes.summarizeButton")
+            }
 
             if let onStartFlashcardStudy {
                 Button {

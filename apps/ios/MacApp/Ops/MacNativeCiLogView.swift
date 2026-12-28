@@ -18,6 +18,7 @@ import SwiftUI
 public struct MacNativeCiLogView: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject var logStore: NativeCiLogStore
+    @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
 
     public let profile: ServerProfile?
     public let request: CiLogViewerRequest
@@ -30,6 +31,7 @@ public struct MacNativeCiLogView: View {
     @State private var wrapLines = false
     @State private var copiedFeedback: String?
     @State private var feedbackTask: Task<Void, Never>?
+    @State private var showOnDeviceSummary = false
 
     private let consoleBg = Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0)
     private let consoleGutterBg = Color(red: 0x11 / 255.0, green: 0x15 / 255.0, blue: 0x1D / 255.0)
@@ -135,6 +137,14 @@ public struct MacNativeCiLogView: View {
         .onDisappear {
             resetLocalState()
             logStore.clearAll()
+        }
+        .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
+            summaryManager.clearAll()
+        }) {
+            MacOnDeviceSummarySheet(appState: appState, manager: summaryManager) {
+                showOnDeviceSummary = false
+                summaryManager.clearAll()
+            }
         }
     }
 
@@ -304,6 +314,30 @@ public struct MacNativeCiLogView: View {
             .accessibilityLabel(wrapLines ? "Disable line wrap" : "Wrap long lines")
 
             Spacer(minLength: 4)
+
+            if summaryManager.shouldShowAction(isLocked: appState.isLocked),
+               let output = logStore.response?.logs,
+               output.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
+                Button {
+                    guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
+                    if summaryManager.summarize(
+                        rawText: output,
+                        kind: .terminalErrorLog,
+                        sourceTitle: effectiveBuildKey,
+                        isLocked: appState.isLocked
+                    ) {
+                        showOnDeviceSummary = true
+                    }
+                } label: {
+                    Label("Summarize", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help("Summarize CI build log strictly on-device (Apple Intelligence)")
+                .accessibilityIdentifier("macCiLog.summarizeButton")
+            }
 
             Button {
                 copyExcerpt(aroundLine: highlightedLineNumber)
@@ -582,6 +616,8 @@ public struct MacNativeCiLogView: View {
         highlightedLineNumber = nil
         scrollTargetLine = nil
         copiedFeedback = nil
+        showOnDeviceSummary = false
+        summaryManager.clearAll()
     }
 
     private func cleanupAndDismiss() {

@@ -317,6 +317,37 @@ public struct MacDiagnosticsView: View {
                             "Pending Meetings",
                             "\(appState.meetingRecorder.pendingUploadCount(forProfileID: activeProfile?.id))"
                         )
+                        row(
+                            "CoreSpotlight",
+                            appState.spotlightManager.isEnabled
+                                ? "On (\(appState.spotlightManager.indexedDomainCount) domains)"
+                                : "Off"
+                        )
+                        row(
+                            "Handoff",
+                            appState.handoffManager.isEnabled
+                                ? (appState.handoffManager.publishedPayload != nil ? "On (Advertising)" : "On (Idle)")
+                                : "Off"
+                        )
+                        row(
+                            "Floating Mini-Monitor",
+                            appState.floatingMonitor.isFeatureEnabled
+                                ? (appState.floatingMonitor.isPanelVisible ? "On (Visible)" : "On (Idle)")
+                                : "Off"
+                        )
+                        row(
+                            "On-Device Summaries",
+                            appState.summaryManager.availabilitySummaryText
+                        )
+                        if let activeID = activeProfile?.id,
+                           let entitySnap = appState.entityCacheStore.load(forProfileID: activeID) {
+                            row(
+                                "Shortcuts Entities",
+                                "\(entitySnap.hosts.count) hosts · \(entitySnap.bots.count) bots · \(entitySnap.vaults.count) vaults"
+                            )
+                        } else {
+                            row("Shortcuts Entities", "0 cached")
+                        }
                     }
 
                     Section {

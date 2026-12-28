@@ -24,6 +24,11 @@ public struct MacPreferencesView: View {
                         Label("Shortcuts", systemImage: "keyboard")
                     }
 
+                MacIntegrationsPreferencesTab(appState: appState)
+                    .tabItem {
+                        Label("Integrations", systemImage: "puzzlepiece.extension")
+                    }
+
                 MacServersPreferencesTab(appState: appState)
                     .tabItem {
                         Label("Servers", systemImage: "server.rack")
@@ -42,7 +47,7 @@ public struct MacPreferencesView: View {
                 MacLockScreenView(appLock: appState.appLock, compact: true)
             }
         }
-        .frame(width: 580, height: 480)
+        .frame(width: 620, height: 520)
         .padding(12)
     }
 }
@@ -548,6 +553,218 @@ private struct MacServersPreferencesTab: View {
         }
         .onChange(of: appState.isLocked) { _, locked in
             if locked { editingProfile = nil }
+        }
+    }
+}
+
+private struct MacIntegrationsPreferencesTab: View {
+    @ObservedObject var appState: MacAppState
+    @ObservedObject private var spotlight: MacSpotlightIndexManager
+    @ObservedObject private var handoff: HandoffManager
+    @ObservedObject private var floatingMonitor: MacFloatingMiniMonitorController
+    @ObservedObject private var summaryManager: MacOnDeviceSummaryManager
+    @State private var statusNotice: String?
+    @State private var isRefreshingEntities = false
+
+    init(appState: MacAppState) {
+        self.appState = appState
+        self._spotlight = ObservedObject(wrappedValue: appState.spotlightManager)
+        self._handoff = ObservedObject(wrappedValue: appState.handoffManager)
+        self._floatingMonitor = ObservedObject(wrappedValue: appState.floatingMonitor)
+        self._summaryManager = ObservedObject(wrappedValue: appState.summaryManager)
+    }
+
+    private var entityCountsText: String {
+        guard let activeID = appState.serverStore.activeProfileID,
+              let snapshot = appState.entityCacheStore.load(forProfileID: activeID) else {
+            return "No cached Shortcuts pickers yet"
+        }
+        return "\(snapshot.hosts.count) host\(snapshot.hosts.count == 1 ? "" : "s") · \(snapshot.bots.count) agent\(snapshot.bots.count == 1 ? "" : "s") · \(snapshot.vaults.count) vault\(snapshot.vaults.count == 1 ? "" : "s")"
+    }
+
+    var body: some View {
+        Form {
+            Section("On-Device CoreSpotlight Search") {
+                Toggle(
+                    "Index Titles in On-Device Spotlight",
+                    isOn: Binding(
+                        get: { spotlight.isEnabled },
+                        set: { enabled in
+                            appState.setSpotlightEnabled(enabled)
+                            statusNotice = enabled
+                                ? "CoreSpotlight enabled for non-sensitive titles only."
+                                : "CoreSpotlight disabled — all indexed domains wiped."
+                        }
+                    )
+                )
+                .disabled(appState.isLocked || !MacSpotlightIndexManager.isSupportedOnCurrentDevice)
+                .accessibilityIdentifier("preferences.spotlightToggle")
+
+                HStack {
+                    Text(
+                        spotlight.isEnabled
+                            ? "Active (\(spotlight.indexedDomainCount) server domain\(spotlight.indexedDomainCount == 1 ? "" : "s"))"
+                            : "Off"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Wipe Spotlight Index", role: .destructive) {
+                        appState.wipeSpotlightIndex()
+                        statusNotice = "Wiped all PocketAgent entries from Spotlight."
+                    }
+                    .controlSize(.small)
+                    .disabled(appState.isLocked)
+                    .accessibilityIdentifier("preferences.spotlightWipeButton")
+                }
+
+                Text("Off by default. Indexes strictly non-sensitive titles and opaque SHA-256 hash routes under com.shifamily.pocketagent.server.<serverId> — never note bodies, transcripts, prompts, terminal output, or secrets. Defers while App Lock is active and wipes immediately on logout, server deletion, or turning off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Handoff (Continuity)") {
+                Toggle(
+                    "Enable Handoff Between iPhone, iPad & Mac",
+                    isOn: Binding(
+                        get: { handoff.isEnabled },
+                        set: { enabled in
+                            appState.setHandoffEnabled(enabled)
+                            statusNotice = enabled
+                                ? "Handoff Continuity enabled."
+                                : "Handoff disabled and current activity invalidated."
+                        }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.handoffToggle")
+
+                Text(
+                    handoff.isEnabled
+                        ? (handoff.publishedPayload != nil ? "Advertising generic view route via Continuity." : "Enabled — idle until viewing a connected server route.")
+                        : "Off"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                Text("Off by default. Advertises generic titles and same-origin SPA routes (com.shifamily.pocketagent.view-route) validated via OriginGuard against saved servers. Invalidated immediately on App Lock, logout, disconnect, or server switch.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Floating Mini-Monitor (PiP Status Pill)") {
+                Toggle(
+                    "Enable Floating Mini-Monitor",
+                    isOn: Binding(
+                        get: { floatingMonitor.isFeatureEnabled },
+                        set: { enabled in
+                            appState.setFloatingMonitorEnabled(enabled)
+                            statusNotice = enabled
+                                ? "Floating Mini-Monitor enabled (shows only while agents, approvals, or CI are active)."
+                                : "Floating Mini-Monitor disabled and torn down."
+                        }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.floatingMonitorToggle")
+
+                if floatingMonitor.isFeatureEnabled {
+                    HStack {
+                        Text(
+                            floatingMonitor.isPanelVisible
+                                ? "Showing generic status counts above full-screen apps."
+                                : (floatingMonitor.canShowPanel ? "Ready — click Show to float status pill." : "Idle — pill stays hidden until agents, approvals, or CI are active.")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(floatingMonitor.isPanelVisible ? "Hide" : "Show") {
+                            floatingMonitor.togglePanel()
+                        }
+                        .controlSize(.small)
+                        .disabled(appState.isLocked || (!floatingMonitor.canShowPanel && !floatingMonitor.isPanelVisible))
+                        .accessibilityIdentifier("preferences.floatingMonitorShowHideButton")
+                    }
+                }
+
+                Text("Off by default. Always-on-top compact status pill showing strictly generic counts and elapsed durations — never commands, prompts, diffs, or titles. Torn down automatically when idle, locked, or logged out.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("On-Device AI Summaries (macOS 26)") {
+                if summaryManager.shouldShowSettingsToggle {
+                    Toggle(
+                        "Enable On-Device Summaries (Apple Intelligence)",
+                        isOn: Binding(
+                            get: { summaryManager.isEnabled },
+                            set: { enabled in
+                                appState.setOnDeviceSummaryEnabled(enabled)
+                                statusNotice = enabled
+                                    ? "On-device Apple Intelligence summaries enabled."
+                                    : "On-device summaries disabled and memory cleared."
+                            }
+                        )
+                    )
+                    .disabled(appState.isLocked)
+                    .accessibilityIdentifier("preferences.onDeviceSummaryToggle")
+                } else {
+                    LabeledContent("Availability") {
+                        Text(summaryManager.availabilitySummaryText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text("Off by default. Summarizes terminal logs, Git diffs, and notes strictly on-device on macOS 26+ with Apple Intelligence. Held in memory only, gated by App Lock, and read-only — never sends prompts or executes actions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Shortcuts, Services & Dock Menu") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("In-App Shortcuts & Siri Pickers")
+                            .font(.subheadline.weight(.medium))
+                        Text(entityCountsText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        guard let profile = appState.serverStore.activeProfile, !appState.isLocked else { return }
+                        isRefreshingEntities = true
+                        Task { @MainActor in
+                            await appState.refreshEntityCache(for: profile)
+                            isRefreshingEntities = false
+                            statusNotice = "Refreshed non-sensitive Host, Pocket Agent, and Vault pickers."
+                        }
+                    } label: {
+                        if isRefreshingEntities {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Refresh Pickers")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(appState.isLocked || appState.serverStore.activeProfile == nil || isRefreshingEntities)
+                    .accessibilityIdentifier("preferences.refreshEntityPickersButton")
+                }
+
+                Text("In-app AppIntents (Capture to PocketAgent, Check Status, Ask PocketAgent) work in free ad-hoc builds with zero paid entitlements, refuse cross-origin redirects and locked/signed-out states, and never auto-approve. Select text in any app and choose Services → Send to PocketAgent (Quick Capture), or right-click the Dock icon for Quick Capture, Attention Inbox, New Window, and Voice Mode.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let statusNotice {
+                    Text(statusNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            summaryManager.refreshAvailability()
         }
     }
 }

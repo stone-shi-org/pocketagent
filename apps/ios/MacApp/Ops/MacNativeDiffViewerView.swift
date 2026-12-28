@@ -25,6 +25,7 @@ public struct MacNativeDiffViewerView: View {
 
     @ObservedObject var appState: MacAppState
     @ObservedObject var diffStore: MacDiffViewerStore
+    @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
 
     public let profile: ServerProfile?
     public let request: DiffViewerOpenRequest
@@ -43,6 +44,7 @@ public struct MacNativeDiffViewerView: View {
     @State private var loadingArtifactName: String?
     @State private var askAgentFeedback: AskAgentFeedback?
     @State private var activeQuickLookHandle: MacQuickLookPresentationHandle?
+    @State private var showOnDeviceSummary = false
 
     public init(
         appState: MacAppState,
@@ -136,6 +138,14 @@ public struct MacNativeDiffViewerView: View {
             resetLocalState()
             diffStore.clearAll()
         }
+        .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
+            summaryManager.clearAll()
+        }) {
+            MacOnDeviceSummarySheet(appState: appState, manager: summaryManager) {
+                showOnDeviceSummary = false
+                summaryManager.clearAll()
+            }
+        }
     }
 
     // MARK: - Header
@@ -194,6 +204,30 @@ public struct MacNativeDiffViewerView: View {
             }
 
             Spacer(minLength: 8)
+
+            if effectiveTab == .diff,
+               !diffStore.document.files.isEmpty,
+               summaryManager.shouldShowAction(isLocked: appState.isLocked) {
+                Button {
+                    guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
+                    let formatted = OnDeviceSummaryPolicy.formatGitDiffForSummary(document: diffStore.document)
+                    if summaryManager.summarize(
+                        rawText: formatted,
+                        kind: .gitDiff,
+                        sourceTitle: diffStore.cwd.isEmpty ? "Git Diff" : (diffStore.cwd as NSString).lastPathComponent,
+                        isLocked: appState.isLocked
+                    ) {
+                        showOnDeviceSummary = true
+                    }
+                } label: {
+                    Label("Summarize Diff", systemImage: "sparkles")
+                        .font(.caption.weight(.medium))
+                }
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help("Summarize Git diff strictly on-device (Apple Intelligence)")
+                .accessibilityIdentifier("macDiffViewer.summarizeButton")
+            }
 
             if request.kind == .session, let onOpenFileBrowser {
                 Button {
@@ -1157,6 +1191,8 @@ public struct MacNativeDiffViewerView: View {
         quickLookError = nil
         loadingArtifactName = nil
         askAgentFeedback = nil
+        showOnDeviceSummary = false
+        summaryManager.clearAll()
     }
 
     private func cleanupAndDismiss() {

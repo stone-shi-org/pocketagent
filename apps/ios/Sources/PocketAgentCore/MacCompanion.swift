@@ -979,7 +979,7 @@ public extension BridgeCapabilities {
             pencilKit: false,
             liveActivities: false,
             documentScanner: false,
-            spotlight: false,
+            spotlight: true,
             haptics: false,
             nativeChrome: true,
             quickLook: true,
@@ -990,7 +990,7 @@ public extension BridgeCapabilities {
             spokenCues: true,
             attentionInbox: true,
             liveTextScanner: false,
-            pipStatusMonitor: false,
+            pipStatusMonitor: true,
             diffViewer: true,
             terminalControls: false
         )
