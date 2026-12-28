@@ -790,6 +790,8 @@ export interface NativePdfInkPageResult {
   readonly heightPt: number;
   readonly rotationDegrees: number;
   readonly truncated: boolean;
+  /** `false` when remote seed loading failed; merge strokes additively without deleting unseen IDs. */
+  readonly seedComplete?: boolean;
   readonly strokes: readonly NativePdfInkStroke[];
   readonly deletedStrokeIds: readonly string[];
 }

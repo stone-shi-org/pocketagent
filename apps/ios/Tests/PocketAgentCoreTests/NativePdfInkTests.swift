@@ -470,4 +470,93 @@ final class NativePdfInkTests: XCTestCase {
         let decoded = try JSONDecoder().decode(NativePdfInkResultPayload.self, from: Data(json.utf8))
         XCTAssertEqual(decoded, done)
     }
+
+    // MARK: - Single-Shot Dismissal Gate & Per-Page Seed Safety (Review Round 1 Fixes)
+
+    func testCompletionGateBeginFinishPreventsUnexpectedDismissFromSwallowingSave() {
+        // Normal Save / Highlight->Annotate: beginFinish() runs before UIKit dismissal.
+        var gate = NativePdfInkCompletionGate()
+        gate.beginFinish()
+        XCTAssertTrue(gate.isFinishing)
+        // viewDidDisappear fires during animated dismissal -> must be ignored.
+        XCTAssertFalse(gate.claimUnexpectedDismiss())
+        XCTAssertFalse(gate.hasDelivered)
+        // Dismiss completion delivers the real result exactly once.
+        XCTAssertTrue(gate.claimDelivery())
+        XCTAssertTrue(gate.hasDelivered)
+        XCTAssertFalse(gate.claimDelivery())
+
+        // Unexpected system dismissal without beginFinish() fires once.
+        var unexpectedGate = NativePdfInkCompletionGate()
+        XCTAssertTrue(unexpectedGate.claimUnexpectedDismiss())
+        XCTAssertFalse(unexpectedGate.claimUnexpectedDismiss())
+        XCTAssertFalse(unexpectedGate.claimDelivery())
+    }
+
+    func testPageSeedTrackerBlocksLoadingAndInvalidAndNeverTreatsFailedFetchAsEmpty() throws {
+        // Existing remote notebook with only page 1 inline-seeded.
+        var tracker = PdfPageSeedTracker(hasRemoteNotebook: true, inlineSeededPages: [1])
+        XCTAssertEqual(tracker.state(for: 1), .seeded)
+        XCTAssertTrue(tracker.allowsDrawing(on: 1))
+        XCTAssertTrue(tracker.isSeedComplete(for: 1))
+        XCTAssertFalse(tracker.needsRemoteFetch(for: 1))
+
+        // Page 2 is unseeded -> blocked until remote fetch settles.
+        XCTAssertEqual(tracker.state(for: 2), .loading)
+        XCTAssertFalse(tracker.allowsDrawing(on: 2))
+        XCTAssertFalse(tracker.isSeedComplete(for: 2))
+        XCTAssertTrue(tracker.needsRemoteFetch(for: 2))
+
+        tracker.markLoading(2)
+        XCTAssertFalse(tracker.needsRemoteFetch(for: 2))
+        tracker.markSucceeded(2)
+        XCTAssertEqual(tracker.state(for: 2), .seeded)
+        XCTAssertTrue(tracker.allowsDrawing(on: 2))
+        XCTAssertTrue(tracker.isSeedComplete(for: 2))
+
+        // Page 3 fetch fails -> additive-only drawing allowed, seedComplete MUST be false.
+        tracker.markLoading(3)
+        tracker.markFailed(3)
+        XCTAssertEqual(tracker.state(for: 3), .failed)
+        XCTAssertTrue(tracker.allowsDrawing(on: 3))
+        XCTAssertFalse(tracker.isSeedComplete(for: 3))
+
+        // Page 4 is invalid on disk -> drawing remains blocked so corrupt JSON is never overwritten.
+        tracker.markLoading(4)
+        tracker.markInvalid(4)
+        XCTAssertEqual(tracker.state(for: 4), .invalid)
+        XCTAssertFalse(tracker.allowsDrawing(on: 4))
+        XCTAssertFalse(tracker.isSeedComplete(for: 4))
+
+        // Brand-new standalone PDF (no companion notebook yet) allows immediate drawing everywhere.
+        let standalone = PdfPageSeedTracker(hasRemoteNotebook: false)
+        XCTAssertEqual(standalone.state(for: 5), .seeded)
+        XCTAssertTrue(standalone.allowsDrawing(on: 5))
+        XCTAssertTrue(standalone.isSeedComplete(for: 5))
+        XCTAssertFalse(standalone.needsRemoteFetch(for: 5))
+
+        // Encoding with `seedComplete: false` suppresses `deletedStrokeIds` so unseen strokes survive.
+        let geom = PdfPageGeometry(cropBox: NativeInkRect(x: 0, y: 0, width: 612, height: 792))
+        let seed = NativePdfInkStroke(
+            id: "01JEXISTING000000000000099",
+            createdAt: "2026-12-27T10:00:00.000Z",
+            updatedAt: "2026-12-27T10:00:00.000Z",
+            points: [NativePdfInkPoint(x: 0.2, y: 0.2, xPt: 122.4, yPt: 158.4)]
+        )
+        let unseededResult = PdfInkVectorCodec.encodePage(
+            page: 3,
+            rawStrokes: [],
+            geometry: geom,
+            initialSeeds: [seed],
+            seedComplete: false
+        )
+        XCTAssertFalse(unseededResult.seedComplete)
+        XCTAssertEqual(unseededResult.deletedStrokeIds, [])
+
+        // Backward-compatible decoding when `seedComplete` is omitted defaults to `true`.
+        let legacyJSON = #"{"page":1,"widthPt":612,"heightPt":792,"rotationDegrees":0,"truncated":false,"strokes":[],"deletedStrokeIds":["s1"]}"#
+        let decodedLegacy = try JSONDecoder().decode(NativePdfInkPageResult.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decodedLegacy.seedComplete)
+        XCTAssertEqual(decodedLegacy.deletedStrokeIds, ["s1"])
+    }
 }

@@ -243,15 +243,6 @@ public enum BridgeMessage: Equatable, Sendable {
         case .openNativePdfInk: return .openNativePdfInk
         case .syncLiveActivity: return .syncLiveActivity
         case .endLiveActivity: return .endLiveActivity
-        case .openNativePdfInk:
-            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
-                  let rawDict = rawObj as? [String: Any] else {
-                throw BridgeMessageError.invalidJSON
-            }
-            return .openNativePdfInk(
-                try NativePdfInkRequestValidator.decode(from: rawDict, originGuard: originGuard)
-            )
-
         case .openDocumentScanner: return .openDocumentScanner
         case .syncSpotlightItems: return .syncSpotlightItems
         case .haptic: return .haptic

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 
 /// Hard safety caps for PA-355 native `PDFView` + `PencilKit` annotation layer
 /// and Apple Pencil Pro gesture handoff.
@@ -517,6 +520,11 @@ public struct NativePdfInkPageResult: Codable, Equatable, Hashable, Sendable {
     public let heightPt: Double
     public let rotationDegrees: Int
     public let truncated: Bool
+    /// `true` when this page's existing server strokes were successfully loaded (or the page
+    /// belongs to a brand-new notebook without remote seeds), so `deletedStrokeIds` is authoritative.
+    /// `false` when remote seed loading failed/was skipped — consumers must merge strokes additively
+    /// by ID and never treat omitted IDs as deletions.
+    public let seedComplete: Bool
     public let strokes: [NativePdfInkStroke]
     public let deletedStrokeIds: [String]
 
@@ -526,6 +534,7 @@ public struct NativePdfInkPageResult: Codable, Equatable, Hashable, Sendable {
         heightPt: Double,
         rotationDegrees: Int = 0,
         truncated: Bool = false,
+        seedComplete: Bool = true,
         strokes: [NativePdfInkStroke],
         deletedStrokeIds: [String] = []
     ) {
@@ -534,8 +543,35 @@ public struct NativePdfInkPageResult: Codable, Equatable, Hashable, Sendable {
         self.heightPt = heightPt
         self.rotationDegrees = PdfPageGeometry.normalizeRotation(rotationDegrees)
         self.truncated = truncated
+        self.seedComplete = seedComplete
         self.strokes = strokes
-        self.deletedStrokeIds = deletedStrokeIds
+        self.deletedStrokeIds = seedComplete ? deletedStrokeIds : []
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case page
+        case widthPt
+        case heightPt
+        case rotationDegrees
+        case truncated
+        case seedComplete
+        case strokes
+        case deletedStrokeIds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.page = try container.decode(Int.self, forKey: .page)
+        self.widthPt = try container.decode(Double.self, forKey: .widthPt)
+        self.heightPt = try container.decode(Double.self, forKey: .heightPt)
+        let rawRotation = try container.decodeIfPresent(Int.self, forKey: .rotationDegrees) ?? 0
+        self.rotationDegrees = PdfPageGeometry.normalizeRotation(rawRotation)
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        let decodedSeedComplete = try container.decodeIfPresent(Bool.self, forKey: .seedComplete) ?? true
+        self.seedComplete = decodedSeedComplete
+        self.strokes = try container.decode([NativePdfInkStroke].self, forKey: .strokes)
+        let decodedDeleted = try container.decodeIfPresent([String].self, forKey: .deletedStrokeIds) ?? []
+        self.deletedStrokeIds = decodedSeedComplete ? decodedDeleted : []
     }
 }
 
@@ -604,6 +640,7 @@ public enum PdfInkVectorCodec {
         rawStrokes: [NativeInkRawStroke],
         geometry: PdfPageGeometry,
         initialSeeds: [NativePdfInkStroke] = [],
+        seedComplete: Bool = true,
         idFactory: () -> String = { "pk_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())" },
         nowIso: String = NativeInkNormalizer.formatISO8601(Date()),
         maxStrokes: Int = PdfInkLimits.maxStrokesPerPage,
@@ -685,9 +722,9 @@ public enum PdfInkVectorCodec {
             }
         }
 
-        let deletedIDs = initialSeeds
-            .map(\.id)
-            .filter { !matchedSeedIDs.contains($0) }
+        let deletedIDs: [String] = seedComplete
+            ? initialSeeds.map(\.id).filter { !matchedSeedIDs.contains($0) }
+            : []
 
         return NativePdfInkPageResult(
             page: page,
@@ -695,6 +732,7 @@ public enum PdfInkVectorCodec {
             heightPt: NativeInkNormalizer.round(dispSize.height, places: 2),
             rotationDegrees: geometry.rotationDegrees,
             truncated: normalizedPayload.truncated,
+            seedComplete: seedComplete,
             strokes: exported,
             deletedStrokeIds: deletedIDs
         )
@@ -1145,6 +1183,110 @@ public enum PdfSqueezePaletteLayout {
     }
 }
 
+/// Tracks per-page seed loading state so `NativePdfInkView` never treats an in-flight
+/// or failed remote seed fetch as an empty page that deletes existing server strokes.
+public enum PdfPageSeedState: Equatable, Hashable, Sendable {
+    /// No remote fetch needed or remote fetch succeeded (`state == "ok"`).
+    case seeded
+    /// Remote seed fetch is currently in flight; drawing is temporarily paused on this page.
+    case loading
+    /// Remote seed fetch failed (network/HTTP/redirect error). Drawing may proceed in
+    /// additive-only merge mode (`seedComplete == false`, never emitting deletions).
+    case failed
+    /// Server reported `state == "invalid"` for this page's JSON; drawing is blocked so
+    /// the corrupt file is never overwritten.
+    case invalid
+}
+
+/// Pure, Foundation-only coordinator of per-page seed states across a PDF session.
+public struct PdfPageSeedTracker: Equatable, Sendable {
+    public let hasRemoteNotebook: Bool
+    private var states: [Int: PdfPageSeedState] = [:]
+
+    public init(hasRemoteNotebook: Bool, inlineSeededPages: Set<Int> = []) {
+        self.hasRemoteNotebook = hasRemoteNotebook
+        for page in inlineSeededPages where page >= 1 {
+            states[page] = .seeded
+        }
+    }
+
+    public func state(for page: Int) -> PdfPageSeedState {
+        if let existing = states[page] {
+            return existing
+        }
+        return hasRemoteNotebook ? .loading : .seeded
+    }
+
+    public func needsRemoteFetch(for page: Int) -> Bool {
+        guard hasRemoteNotebook else { return false }
+        return states[page] == nil
+    }
+
+    public func allowsDrawing(on page: Int) -> Bool {
+        switch state(for: page) {
+        case .seeded, .failed:
+            return true
+        case .loading, .invalid:
+            return false
+        }
+    }
+
+    public func isSeedComplete(for page: Int) -> Bool {
+        state(for: page) == .seeded
+    }
+
+    public mutating func markLoading(_ page: Int) {
+        guard hasRemoteNotebook, states[page] == nil else { return }
+        states[page] = .loading
+    }
+
+    public mutating func markSucceeded(_ page: Int) {
+        states[page] = .seeded
+    }
+
+    public mutating func markFailed(_ page: Int) {
+        if states[page] != .seeded {
+            states[page] = .failed
+        }
+    }
+
+    public mutating func markInvalid(_ page: Int) {
+        states[page] = .invalid
+    }
+
+    public mutating func reset() {
+        states.removeAll()
+    }
+}
+
+/// Pure single-shot completion gate mirroring `NativeInkSheetView`'s `CompletionBox`.
+/// Marking `beginFinish()` before UIKit dismissal guarantees `viewDidDisappear`'s
+/// unexpected-dismiss hook cannot pre-empt and discard a real save/action payload.
+public struct NativePdfInkCompletionGate: Equatable, Sendable {
+    public private(set) var isFinishing: Bool = false
+    public private(set) var hasDelivered: Bool = false
+
+    public init() {}
+
+    public mutating func beginFinish() {
+        isFinishing = true
+    }
+
+    public mutating func claimDelivery() -> Bool {
+        isFinishing = true
+        guard !hasDelivered else { return false }
+        hasDelivered = true
+        return true
+    }
+
+    public mutating func claimUnexpectedDismiss() -> Bool {
+        guard !isFinishing, !hasDelivered else { return false }
+        isFinishing = true
+        hasDelivered = true
+        return true
+    }
+}
+
 // MARK: - Bridge Request / Result Contracts & Strict Validator
 
 /// Validated `openNativePdfInk` bridge request payload sent from JS to Swift.
@@ -1253,6 +1395,28 @@ public struct NativePdfInkResultPayload: Codable, Equatable, Sendable {
     public let exportDurationMs: Double?
     public let createdAt: String?
 
+    public init(
+        requestId: String,
+        status: String,
+        reason: NativePdfInkCancelReason?,
+        currentPage: Int?,
+        pageCount: Int?,
+        pages: [NativePdfInkPageResult],
+        action: NativePdfInkActionPayload?,
+        exportDurationMs: Double?,
+        createdAt: String?
+    ) {
+        self.requestId = requestId
+        self.status = status
+        self.reason = reason
+        self.currentPage = currentPage
+        self.pageCount = pageCount
+        self.pages = pages
+        self.action = action
+        self.exportDurationMs = exportDurationMs
+        self.createdAt = createdAt
+    }
+
     public static func cancelled(
         requestId: String,
         reason: NativePdfInkCancelReason
@@ -1346,8 +1510,8 @@ public enum NativePdfInkRequestValidator {
 
         let initialPage: Int
         if let rawPage = rawDict["initialPage"], !(rawPage is NSNull) {
-            guard let num = rawPage as? NSNumber,
-                  CFGetTypeID(num) != CFBooleanGetTypeID() else {
+            guard !Self.isJSONBoolean(rawPage),
+                  let num = rawPage as? NSNumber else {
                 throw BridgeMessageError.invalidField("initialPage")
             }
             let d = num.doubleValue
@@ -1372,11 +1536,10 @@ public enum NativePdfInkRequestValidator {
 
         let allowAnnotations: Bool
         if let rawAllow = rawDict["allowAnnotations"], !(rawAllow is NSNull) {
-            guard let num = rawAllow as? NSNumber,
-                  CFGetTypeID(num) == CFBooleanGetTypeID() else {
+            guard let parsedBool = Self.decodeStrictBool(rawAllow) else {
                 throw BridgeMessageError.invalidField("allowAnnotations")
             }
-            allowAnnotations = num.boolValue
+            allowAnnotations = parsedBool
         } else {
             allowAnnotations = true
         }
@@ -1419,6 +1582,29 @@ public enum NativePdfInkRequestValidator {
             notePath: notePath,
             pages: pages
         )
+    }
+
+    private static func isJSONBoolean(_ raw: Any) -> Bool {
+        #if canImport(CoreFoundation)
+        if let num = raw as? NSNumber {
+            return CFGetTypeID(num) == CFBooleanGetTypeID()
+        }
+        return false
+        #else
+        return raw is Bool
+        #endif
+    }
+
+    private static func decodeStrictBool(_ raw: Any) -> Bool? {
+        #if canImport(CoreFoundation)
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return num.boolValue
+        #else
+        return raw as? Bool
+        #endif
     }
 
     private static func decodeOptionalOpaqueID(_ raw: Any?, field: String) throws -> String? {

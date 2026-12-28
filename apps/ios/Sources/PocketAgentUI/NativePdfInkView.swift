@@ -88,49 +88,21 @@ public enum NativePdfInkPresenter {
         let staging = PdfInkTempStaging()
         _ = staging.pruneStaleDirectories()
 
-        var didFinish = false
-        var fetchTask: Task<Void, Never>?
-        weak var presentedHost: UIViewController?
-        weak var activeController: NativePdfInkDocumentController?
-        var stagedDirectoryURL: URL?
-
-        func cleanupStagedFile() {
-            if let dir = stagedDirectoryURL {
-                staging.cleanup(directoryURL: dir)
-                stagedDirectoryURL = nil
-            }
-        }
-
-        func completeOnce(_ payload: NativePdfInkResultPayload) {
-            guard !didFinish else { return }
-            didFinish = true
-            activeController?.wipeAllInMemoryState()
-            cleanupStagedFile()
-            onComplete(payload)
-        }
+        let box = PdfInkSessionBox(
+            requestId: request.requestId,
+            staging: staging,
+            onComplete: onComplete
+        )
 
         let handle = NativePdfInkPresentationHandle { reason in
-            fetchTask?.cancel()
-            fetchTask = nil
-            activeController?.handleAppLockEngaged()
-            activeController?.wipeAllInMemoryState()
-            if let host = presentedHost {
-                presentedHost = nil
-                host.dismiss(animated: false)
-            }
-            cleanupStagedFile()
-            if let reason {
-                completeOnce(.cancelled(requestId: request.requestId, reason: reason))
-            } else {
-                didFinish = true
-            }
+            box.cancelAndDismiss(notifyReason: reason)
         }
 
-        fetchTask = Task { @MainActor [weak presenter] in
+        box.fetchTask = Task { @MainActor [weak presenter] in
             let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-            guard !Task.isCancelled, !didFinish else { return }
+            guard !Task.isCancelled, !box.isCompletedOrFinishing else { return }
             guard AppLockPolicy.allowsNativePdfInkDownload(isLocked: isLockedProvider()) else {
-                completeOnce(.cancelled(requestId: request.requestId, reason: .locked))
+                box.fire(.cancelled(requestId: request.requestId, reason: .locked))
                 return
             }
 
@@ -141,9 +113,9 @@ public enum NativePdfInkPresenter {
                 cookieHeader: cookieHeader
             )
 
-            guard !Task.isCancelled, !didFinish else { return }
+            guard !Task.isCancelled, !box.isCompletedOrFinishing else { return }
             guard AppLockPolicy.allowsNativePdfInkPresentation(isLocked: isLockedProvider()) else {
-                completeOnce(.cancelled(requestId: request.requestId, reason: .locked))
+                box.fire(.cancelled(requestId: request.requestId, reason: .locked))
                 return
             }
 
@@ -152,7 +124,7 @@ public enum NativePdfInkPresenter {
             case .success(let data):
                 pdfData = data
             case .failure(let reason):
-                completeOnce(.cancelled(requestId: request.requestId, reason: reason))
+                box.fire(.cancelled(requestId: request.requestId, reason: reason))
                 return
             }
 
@@ -162,20 +134,20 @@ public enum NativePdfInkPresenter {
                 let rawName = "\(baseTitle).pdf"
                 staged = try staging.stage(pdfData: pdfData, filename: rawName)
             } catch PdfInkStagingError.tooLarge {
-                completeOnce(.cancelled(requestId: request.requestId, reason: .tooLarge))
+                box.fire(.cancelled(requestId: request.requestId, reason: .tooLarge))
                 return
             } catch PdfInkStagingError.invalidPdfHeader {
-                completeOnce(.cancelled(requestId: request.requestId, reason: .invalidPdf))
+                box.fire(.cancelled(requestId: request.requestId, reason: .invalidPdf))
                 return
             } catch {
-                completeOnce(.cancelled(requestId: request.requestId, reason: .failed))
+                box.fire(.cancelled(requestId: request.requestId, reason: .failed))
                 return
             }
-            stagedDirectoryURL = staged.directoryURL
+            box.stagedDirectoryURL = staged.directoryURL
 
             guard let pdfDocument = PDFDocument(url: staged.fileURL),
                   pdfDocument.pageCount > 0 else {
-                completeOnce(.cancelled(requestId: request.requestId, reason: .invalidPdf))
+                box.fire(.cancelled(requestId: request.requestId, reason: .invalidPdf))
                 return
             }
 
@@ -183,7 +155,7 @@ public enum NativePdfInkPresenter {
                   presenter.presentedViewController == nil,
                   AppLockPolicy.allowsNativePdfInkPresentation(isLocked: isLockedProvider()) else {
                 let reason: NativePdfInkCancelReason = isLockedProvider() ? .locked : .busy
-                completeOnce(.cancelled(requestId: request.requestId, reason: reason))
+                box.fire(.cancelled(requestId: request.requestId, reason: reason))
                 return
             }
 
@@ -194,41 +166,25 @@ public enum NativePdfInkPresenter {
                 cookieHeader: cookieHeader,
                 isLockedProvider: isLockedProvider
             )
-            activeController = docController
-
-            let finish: @MainActor (NativePdfInkResultPayload) -> Void = { payload in
-                docController.wipeAllInMemoryState()
-                cleanupStagedFile()
-                if let host = presentedHost, host.presentingViewController != nil, !host.isBeingDismissed {
-                    presentedHost = nil
-                    host.dismiss(animated: true) {
-                        Task { @MainActor in
-                            completeOnce(payload)
-                        }
-                    }
-                } else {
-                    presentedHost = nil
-                    completeOnce(payload)
-                }
-            }
+            box.activeController = docController
 
             let view = NativePdfInkView(
                 controller: docController,
-                onComplete: { payload in finish(payload) },
+                onComplete: { payload in
+                    box.finishAndDismiss(payload)
+                },
                 onCancel: { reason in
-                    finish(.cancelled(requestId: request.requestId, reason: reason))
+                    box.finishAndDismiss(.cancelled(requestId: request.requestId, reason: reason))
                 }
             )
 
             let host = NativePdfInkHostingController(
                 rootView: view,
                 onLockDismiss: {
-                    docController.handleAppLockEngaged()
-                    docController.wipeAllInMemoryState()
-                    cleanupStagedFile()
+                    box.prepareForLockDismissal()
                 },
                 onUnexpectedDismiss: {
-                    completeOnce(.cancelled(requestId: request.requestId, reason: .dismissed))
+                    box.fireIfNotFinishing(.cancelled(requestId: request.requestId, reason: .dismissed))
                 }
             )
             host.modalPresentationStyle = .fullScreen
@@ -236,7 +192,7 @@ public enum NativePdfInkPresenter {
             host.isModalInPresentation = true
             host.overrideUserInterfaceStyle = .light
             host.view.backgroundColor = .white
-            presentedHost = host
+            box.presentedHost = host
 
             presenter.present(host, animated: true)
         }
@@ -290,6 +246,7 @@ public enum NativePdfInkPresenter {
         private var failureReason: NativePdfInkCancelReason?
         private var continuation: CheckedContinuation<PdfDownloadOutcome, Never>?
         private var session: URLSession?
+        private var isCancelled = false
 
         init(originGuard: OriginGuard, maxBytes: Int) {
             self.originGuard = originGuard
@@ -306,12 +263,25 @@ public enum NativePdfInkPresenter {
             let task = urlSession.dataTask(with: request)
             return await withTaskCancellationHandler {
                 await withCheckedContinuation { cont in
-                    lock.withLock {
+                    let shouldStart = lock.withLock { () -> Bool in
+                        if self.isCancelled {
+                            self.session = nil
+                            return false
+                        }
                         self.continuation = cont
+                        return true
                     }
-                    task.resume()
+                    if shouldStart {
+                        task.resume()
+                    } else {
+                        urlSession.invalidateAndCancel()
+                        cont.resume(returning: .failure(.dismissed))
+                    }
                 }
             } onCancel: {
+                lock.withLock {
+                    self.isCancelled = true
+                }
                 task.cancel()
             }
         }
@@ -468,6 +438,127 @@ public enum NativePdfInkPresenter {
 
 #if canImport(PDFKit) && canImport(PencilKit)
 
+/// Single-shot lifecycle coordinator mirroring `NativeInkSheetView`'s `CompletionBox`.
+///
+/// Guarantees:
+/// - Marks `gate.beginFinish()` *before* UIKit dismissal so `viewDidDisappear`'s
+///   `onUnexpectedDismiss` hook cannot race ahead and discard a real save/action result.
+/// - Always dismisses via `host.presentingViewController?.dismiss(...)` so any child sheet
+///   presented on top of `host` (e.g., `HighlightAnnotateConfirmSheet`) and `host` itself
+///   are dismissed atomically together rather than leaving `host` stuck on screen.
+/// - Deletes staged temporary PDF files and wipes in-memory stroke state immediately.
+@MainActor
+private final class PdfInkSessionBox {
+    private let requestId: String
+    private let staging: PdfInkTempStaging
+    private var onComplete: (@MainActor (NativePdfInkResultPayload) -> Void)?
+    private var gate = NativePdfInkCompletionGate()
+    var fetchTask: Task<Void, Never>?
+    weak var presentedHost: UIViewController?
+    weak var activeController: NativePdfInkDocumentController?
+    var stagedDirectoryURL: URL?
+
+    init(
+        requestId: String,
+        staging: PdfInkTempStaging,
+        onComplete: @escaping @MainActor (NativePdfInkResultPayload) -> Void
+    ) {
+        self.requestId = requestId
+        self.staging = staging
+        self.onComplete = onComplete
+    }
+
+    var isCompletedOrFinishing: Bool {
+        gate.isFinishing || gate.hasDelivered || onComplete == nil
+    }
+
+    func cleanupStagedFile() {
+        if let dir = stagedDirectoryURL {
+            staging.cleanup(directoryURL: dir)
+            stagedDirectoryURL = nil
+        }
+    }
+
+    func prepareForLockDismissal() {
+        gate.beginFinish()
+        fetchTask?.cancel()
+        fetchTask = nil
+        activeController?.handleAppLockEngaged()
+        activeController?.wipeAllInMemoryState()
+        cleanupStagedFile()
+    }
+
+    func fire(_ payload: NativePdfInkResultPayload) {
+        activeController?.wipeAllInMemoryState()
+        cleanupStagedFile()
+        guard gate.claimDelivery(), let handler = onComplete else { return }
+        onComplete = nil
+        handler(payload)
+    }
+
+    func fireIfNotFinishing(_ payload: NativePdfInkResultPayload) {
+        guard gate.claimUnexpectedDismiss() else { return }
+        activeController?.wipeAllInMemoryState()
+        cleanupStagedFile()
+        guard let handler = onComplete else { return }
+        onComplete = nil
+        handler(payload)
+    }
+
+    func finishAndDismiss(_ payload: NativePdfInkResultPayload, animated: Bool = true) {
+        guard !gate.isFinishing else { return }
+        gate.beginFinish()
+        fetchTask?.cancel()
+        fetchTask = nil
+        // Immediately wipe raw stroke arrays, in-flight fetches, and staged temp PDF without
+        // toggling SwiftUI's child `.sheet` binding before `presenting.dismiss` initiates.
+        activeController?.wipeSensitiveDataBeforeDismiss()
+        cleanupStagedFile()
+
+        let host = presentedHost
+        presentedHost = nil
+
+        if let presenting = host?.presentingViewController, !(host?.isBeingDismissed ?? true) {
+            presenting.dismiss(animated: animated) {
+                Task { @MainActor in
+                    self.fire(payload)
+                }
+            }
+        } else if let host, host.presentingViewController != nil, !host.isBeingDismissed {
+            host.dismiss(animated: animated) {
+                Task { @MainActor in
+                    self.fire(payload)
+                }
+            }
+        } else {
+            fire(payload)
+        }
+    }
+
+    func cancelAndDismiss(notifyReason: NativePdfInkCancelReason?) {
+        gate.beginFinish()
+        fetchTask?.cancel()
+        fetchTask = nil
+        let host = presentedHost
+        presentedHost = nil
+        if let presenting = host?.presentingViewController, !(host?.isBeingDismissed ?? true) {
+            presenting.dismiss(animated: false)
+        } else if let host, host.presentingViewController != nil {
+            host.dismiss(animated: false)
+        }
+        activeController?.handleAppLockEngaged()
+        activeController?.wipeAllInMemoryState()
+        cleanupStagedFile()
+
+        if let notifyReason {
+            fire(.cancelled(requestId: requestId, reason: notifyReason))
+        } else {
+            _ = gate.claimDelivery()
+            onComplete = nil
+        }
+    }
+}
+
 @MainActor
 private final class NativePdfInkHostingController<Content: View>: UIHostingController<Content>, LockDismissibleModal {
     private let onLockDismiss: @MainActor () -> Void
@@ -528,7 +619,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
     @Published public private(set) var statusBanner: String?
     @Published public private(set) var pendingHighlightDraft: HighlightAnnotationDraft?
 
-    public struct HighlightAnnotationDraft: Equatable, Identifiable {
+    public struct HighlightAnnotationDraft: Equatable, Identifiable, Sendable {
         public let id = UUID()
         public let page: Int
         public let selectedText: String
@@ -547,11 +638,11 @@ public final class NativePdfInkDocumentController: ObservableObject {
     var previousInkingPKTool: PKTool
 
     private var gestureMachine: PencilProGestureStateMachine
+    private var seedTracker: PdfPageSeedTracker
     private var initialSeedsByPage: [Int: [NativePdfInkStroke]] = [:]
     private var drawingsByPage: [Int: PKDrawing] = [:]
     private var dirtyPages: Set<Int> = []
     private var overlayCanvasesByPage: [Int: PKCanvasView] = [:]
-    private var fetchedRemotePages: Set<Int> = []
     private var inFlightRemoteTasks: [Int: Task<Void, Never>] = [:]
     private var latestStrokeBoundsByPage: [Int: NativeInkRect] = [:]
     private var suppressDrawingDidChangePages: Set<Int> = []
@@ -583,10 +674,17 @@ public final class NativePdfInkDocumentController: ObservableObject {
         self.previousInkingPKTool = penTool
         self.gestureMachine = PencilProGestureStateMachine(activeTool: .pen, isToolPickerVisible: true)
 
+        let hasRemoteNotebook =
+            (request.vaultId?.isEmpty == false) && (request.notebookPath?.isEmpty == false)
+        var inlinePages = Set<Int>()
         for seed in request.pages {
             initialSeedsByPage[seed.page] = seed.strokes
-            fetchedRemotePages.insert(seed.page)
+            inlinePages.insert(seed.page)
         }
+        self.seedTracker = PdfPageSeedTracker(
+            hasRemoteNotebook: hasRemoteNotebook,
+            inlineSeededPages: inlinePages
+        )
         recomputeMetrics()
     }
 
@@ -643,6 +741,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
         canvas.maximumZoomScale = 1.0
         canvas.drawingPolicy = uiDrawingPolicy(drawingPolicy)
         canvas.tool = currentPKTool
+        canvas.isUserInteractionEnabled = seedTracker.allowsDrawing(on: pageNum)
         canvas.accessibilityIdentifier = "nativePdfInk.pageCanvas.\(pageNum)"
         canvas.accessibilityLabel = "Page \(pageNum) PencilKit overlay"
 
@@ -658,7 +757,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
         if let picker = toolPicker {
             picker.addObserver(canvas)
         }
-        maybeFetchRemotePageSeeds(pageNumber: pageNum, page: page)
+        maybeFetchRemotePageSeeds(pageNumber: pageNum)
         return canvas
     }
 
@@ -667,10 +766,11 @@ public final class NativePdfInkDocumentController: ObservableObject {
         overlayCanvasesByPage[pageNum] = overlay
         overlay.drawingPolicy = uiDrawingPolicy(drawingPolicy)
         overlay.tool = currentPKTool
+        overlay.isUserInteractionEnabled = seedTracker.allowsDrawing(on: pageNum)
         if pageNum == currentPage {
             activateToolPicker(on: overlay)
         }
-        maybeFetchRemotePageSeeds(pageNumber: pageNum, page: page)
+        maybeFetchRemotePageSeeds(pageNumber: pageNum)
     }
 
     func willEndDisplayingOverlay(_ overlay: PKCanvasView, for page: PDFPage) {
@@ -688,6 +788,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
         if currentPage != nextPage {
             currentPage = nextPage
         }
+        refreshStatusBannerForCurrentPage()
         if let canvas = overlayCanvasesByPage[nextPage] {
             activateToolPicker(on: canvas)
             refreshUndoRedoState(for: canvas)
@@ -699,9 +800,28 @@ public final class NativePdfInkDocumentController: ObservableObject {
         guard let pdfView, let page = document.page(at: clamped - 1) else { return }
         pdfView.go(to: page)
         currentPage = clamped
+        refreshStatusBannerForCurrentPage()
         if let canvas = overlayCanvasesByPage[clamped] {
             activateToolPicker(on: canvas)
             refreshUndoRedoState(for: canvas)
+        }
+    }
+
+    private func refreshStatusBannerForCurrentPage() {
+        switch seedTracker.state(for: currentPage) {
+        case .loading:
+            statusBanner = "Loading existing ink for page \(currentPage)…"
+        case .invalid:
+            statusBanner = "Page \(currentPage) ink file is invalid on server and cannot be edited."
+        case .failed:
+            statusBanner = "Could not load existing ink for page \(currentPage); new strokes will merge without deleting existing ink."
+        case .seeded:
+            if let banner = statusBanner,
+               banner.hasPrefix("Loading existing ink for page ")
+                || banner.hasPrefix("Page ")
+                || banner.hasPrefix("Could not load existing ink for page ") {
+                statusBanner = nil
+            }
         }
     }
 
@@ -718,6 +838,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
             return
         }
         guard !suppressDrawingDidChangePages.contains(pageNum) else { return }
+        guard seedTracker.allowsDrawing(on: pageNum) else { return }
 
         let drawing = canvas.drawing
         drawingsByPage[pageNum] = drawing
@@ -751,7 +872,15 @@ public final class NativePdfInkDocumentController: ObservableObject {
     }
 
     func handleToolPickerSelectionDidChange(_ picker: PKToolPicker) {
-        let selected = picker.selectedTool
+        var selected = picker.selectedTool
+        if let eraser = selected as? PKEraserTool, eraser.eraserType != .vector {
+            // PocketAgent's cross-platform vector schema does not store PencilKit bitmap
+            // clipping masks; restrict erasing to the whole-stroke vector eraser so erased
+            // strokes stay erased after save and round-trip sync.
+            let vectorEraser = PKEraserTool(.vector)
+            selected = vectorEraser
+            picker.selectedTool = vectorEraser
+        }
         currentPKTool = selected
         if let inking = selected as? PKInkingTool {
             previousInkingPKTool = inking
@@ -1003,18 +1132,21 @@ public final class NativePdfInkDocumentController: ObservableObject {
         exportedPages.reserveCapacity(pagesToExport.count)
 
         for pageNum in pagesToExport {
-            guard let pdfPage = document.page(at: pageNum - 1) else { continue }
+            guard seedTracker.allowsDrawing(on: pageNum),
+                  let pdfPage = document.page(at: pageNum - 1) else { continue }
             let canvasSize = overlayCanvasesByPage[pageNum]?.bounds.size
             let geometry = pageGeometry(for: pdfPage, canvasSize: canvasSize)
             let drawing = drawingsByPage[pageNum] ?? PKDrawing()
             let rawStrokes = extractRawStrokes(from: drawing)
             let initialSeeds = initialSeedsByPage[pageNum] ?? []
+            let pageSeedComplete = seedTracker.isSeedComplete(for: pageNum)
 
             let pageResult = PdfInkVectorCodec.encodePage(
                 page: pageNum,
                 rawStrokes: rawStrokes,
                 geometry: geometry,
                 initialSeeds: initialSeeds,
+                seedComplete: pageSeedComplete,
                 nowIso: nowIso
             )
             exportedPages.append(pageResult)
@@ -1035,9 +1167,10 @@ public final class NativePdfInkDocumentController: ObservableObject {
         )
     }
 
-    /// Immediately clears every in-memory `PKDrawing`, overlay canvas, undo history,
-    /// seeded stroke array, and in-flight network task.
-    public func wipeAllInMemoryState() {
+    /// Wipes raw stroke arrays, in-flight network fetches, and overlay drawings before
+    /// dismissing the presenting controller without mutating `@Published pendingHighlightDraft`
+    /// (so SwiftUI does not trigger a competing child-sheet dismissal animation).
+    public func wipeSensitiveDataBeforeDismiss() {
         for task in inFlightRemoteTasks.values {
             task.cancel()
         }
@@ -1050,15 +1183,22 @@ public final class NativePdfInkDocumentController: ObservableObject {
             canvas.resignFirstResponder()
         }
         overlayCanvasesByPage.removeAll()
-        pdfView?.document = nil
         drawingsByPage.removeAll()
         initialSeedsByPage.removeAll()
         dirtyPages.removeAll()
         latestStrokeBoundsByPage.removeAll()
-        fetchedRemotePages.removeAll()
-        pendingHighlightDraft = nil
+        seedTracker.reset()
         isPaletteVisible = false
         paletteAnchor = nil
+    }
+
+    /// Immediately clears every in-memory `PKDrawing`, overlay canvas, undo history,
+    /// seeded stroke array, PDF document reference, and in-flight network task.
+    public func wipeAllInMemoryState() {
+        wipeSensitiveDataBeforeDismiss()
+        pdfView?.document = nil
+        pendingHighlightDraft = nil
+        statusBanner = nil
         dirtyPageCount = 0
         totalStrokeCount = 0
         canUndo = false
@@ -1222,16 +1362,19 @@ public final class NativePdfInkDocumentController: ObservableObject {
         return nil
     }
 
-    private func maybeFetchRemotePageSeeds(pageNumber: Int, page: PDFPage) {
-        guard !fetchedRemotePages.contains(pageNumber),
+    private func maybeFetchRemotePageSeeds(pageNumber: Int) {
+        guard seedTracker.needsRemoteFetch(for: pageNumber),
               inFlightRemoteTasks[pageNumber] == nil,
-              !dirtyPages.contains(pageNumber),
               !isLockedProvider(),
               let vaultId = request.vaultId, !vaultId.isEmpty,
               let notebookPath = request.notebookPath, !notebookPath.isEmpty else {
             return
         }
-        fetchedRemotePages.insert(pageNumber)
+        seedTracker.markLoading(pageNumber)
+        overlayCanvasesByPage[pageNumber]?.isUserInteractionEnabled = false
+        if pageNumber == currentPage {
+            statusBanner = "Loading existing ink for page \(pageNumber)…"
+        }
 
         let hostPrefix: String
         if let hostId = request.hostId, !hostId.isEmpty,
@@ -1242,6 +1385,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
         }
         guard let encVault = vaultId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               var comps = URLComponents(string: "\(originGuard.allowedOrigin.serialized)\(hostPrefix)/api/notes/vaults/\(encVault)/notebooks/page") else {
+            markRemotePageSeedFailed(pageNumber: pageNumber)
             return
         }
         comps.queryItems = [
@@ -1249,6 +1393,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
             URLQueryItem(name: "page", value: String(pageNumber)),
         ]
         guard let url = comps.url, originGuard.isSameOriginNavigation(url: url) else {
+            markRemotePageSeedFailed(pageNumber: pageNumber)
             return
         }
 
@@ -1274,29 +1419,73 @@ public final class NativePdfInkDocumentController: ObservableObject {
             defer { session.finishTasksAndInvalidate() }
 
             guard let (data, response) = try? await session.data(for: req),
-                  !delegate.didBlockCrossOriginRedirect,
+                  !Task.isCancelled,
+                  !self.isLockedProvider() else {
+                if !Task.isCancelled && !self.isLockedProvider() {
+                    self.markRemotePageSeedFailed(pageNumber: pageNumber)
+                }
+                return
+            }
+
+            guard !delegate.didBlockCrossOriginRedirect,
                   let http = response as? HTTPURLResponse,
                   let finalURL = http.url,
                   originGuardRef.isSameOriginNavigation(url: finalURL),
                   (200...299).contains(http.statusCode),
-                  !Task.isCancelled,
-                  !self.isLockedProvider(),
-                  !self.dirtyPages.contains(pageNumber),
                   let page = self.document.page(at: pageNumber - 1) else {
+                self.markRemotePageSeedFailed(pageNumber: pageNumber)
                 return
             }
 
-            let decodedSeeds = Self.decodeRemoteNotebookPageStrokes(data: data)
-            guard !decodedSeeds.isEmpty else { return }
-            self.initialSeedsByPage[pageNumber] = decodedSeeds
-            let geom = self.pageGeometry(for: page, canvasSize: self.overlayCanvasesByPage[pageNumber]?.bounds.size)
-            let built = self.buildPKDrawing(from: decodedSeeds, geometry: geom)
-            self.drawingsByPage[pageNumber] = built
-            if let canvas = self.overlayCanvasesByPage[pageNumber] {
-                self.setDrawingSilently(built, on: canvas, pageNum: pageNumber)
+            switch Self.decodeRemoteNotebookPage(data: data) {
+            case .ok(let decodedSeeds):
+                self.seedTracker.markSucceeded(pageNumber)
+                self.initialSeedsByPage[pageNumber] = decodedSeeds
+                if !decodedSeeds.isEmpty {
+                    let geom = self.pageGeometry(for: page, canvasSize: self.overlayCanvasesByPage[pageNumber]?.bounds.size)
+                    let built = self.buildPKDrawing(from: decodedSeeds, geometry: geom)
+                    self.drawingsByPage[pageNumber] = built
+                    if let canvas = self.overlayCanvasesByPage[pageNumber] {
+                        self.setDrawingSilently(built, on: canvas, pageNum: pageNumber)
+                    }
+                }
+                if let canvas = self.overlayCanvasesByPage[pageNumber] {
+                    canvas.isUserInteractionEnabled = true
+                    if pageNumber == self.currentPage {
+                        self.activateToolPicker(on: canvas)
+                    }
+                }
+                if self.statusBanner == "Loading existing ink for page \(pageNumber)…" {
+                    self.statusBanner = nil
+                }
+                self.recomputeMetrics()
+
+            case .invalid(let message):
+                self.seedTracker.markInvalid(pageNumber)
+                self.overlayCanvasesByPage[pageNumber]?.isUserInteractionEnabled = false
+                self.statusBanner = message ?? "Page \(pageNumber) ink file is invalid on server and cannot be edited."
+
+            case .failed:
+                self.markRemotePageSeedFailed(pageNumber: pageNumber)
             }
-            self.recomputeMetrics()
         }
+    }
+
+    private func markRemotePageSeedFailed(pageNumber: Int) {
+        seedTracker.markFailed(pageNumber)
+        if let canvas = overlayCanvasesByPage[pageNumber] {
+            canvas.isUserInteractionEnabled = true
+            if pageNumber == currentPage {
+                activateToolPicker(on: canvas)
+            }
+        }
+        statusBanner = "Could not load existing ink for page \(pageNumber); new strokes will merge without deleting existing ink."
+    }
+
+    private enum RemoteNotebookPageOutcome {
+        case ok([NativePdfInkStroke])
+        case invalid(String?)
+        case failed
     }
 
     private struct RemoteNotebookPageResponse: Decodable {
@@ -1317,19 +1506,27 @@ public final class NativePdfInkDocumentController: ObservableObject {
         }
         let exists: Bool
         let state: String
+        let error: String?
         let data: PageData?
     }
 
-    private static func decodeRemoteNotebookPageStrokes(data: Data) -> [NativePdfInkStroke] {
-        guard let decoded = try? JSONDecoder().decode(RemoteNotebookPageResponse.self, from: data),
-              decoded.exists,
-              decoded.state == "ok",
+    private static func decodeRemoteNotebookPage(data: Data) -> RemoteNotebookPageOutcome {
+        guard let decoded = try? JSONDecoder().decode(RemoteNotebookPageResponse.self, from: data) else {
+            return .failed
+        }
+        if decoded.state == "invalid" {
+            return .invalid(decoded.error)
+        }
+        guard decoded.state == "ok" else {
+            return .failed
+        }
+        guard decoded.exists,
               let pageData = decoded.data,
               pageData.widthPt > 0,
               pageData.heightPt > 0 else {
-            return []
+            return .ok([])
         }
-        return pageData.strokes.compactMap { s in
+        let strokes: [NativePdfInkStroke] = pageData.strokes.compactMap { s in
             let pts: [NativePdfInkPoint] = s.points.compactMap { tuple in
                 guard tuple.count >= 2, tuple[0].isFinite, tuple[1].isFinite else { return nil }
                 let xPt = tuple[0]
@@ -1365,6 +1562,7 @@ public final class NativePdfInkDocumentController: ObservableObject {
                 points: pts
             )
         }
+        return .ok(strokes)
     }
 
     private func buildPKDrawing(from seeds: [NativePdfInkStroke], geometry: PdfPageGeometry) -> PKDrawing {
@@ -1408,9 +1606,8 @@ public final class NativePdfInkDocumentController: ObservableObject {
             let inkTypeName = Self.inkTypeIdentifier(stroke.ink.inkType)
             let path = stroke.path
             let transform = stroke.transform
-            var points: [NativeInkRawPoint] = []
-            points.reserveCapacity(path.count)
-            for point in path {
+
+            func appendRawPoint(_ point: PKStrokePoint, into points: inout [NativeInkRawPoint]) {
                 let transformed = point.location.applying(transform)
                 let width = max(Double(point.size.width), Double(point.size.height))
                 points.append(NativeInkRawPoint(
@@ -1424,15 +1621,46 @@ public final class NativePdfInkDocumentController: ObservableObject {
                     timeOffsetSec: point.timeOffset
                 ))
             }
-            result.append(NativeInkRawStroke(
-                inkType: inkTypeName,
-                red: r,
-                green: g,
-                blue: b,
-                alpha: a,
-                creationDate: path.creationDate,
-                points: points
-            ))
+
+            // Although the tool picker is restricted to the vector (object) eraser, also
+            // respect `stroke.mask` / `stroke.maskedPathRanges` as defense-in-depth so
+            // any pixel-erased segments are never resurrected on save.
+            if stroke.mask != nil {
+                let visibleRanges = stroke.maskedPathRanges
+                for range in visibleRanges {
+                    var points: [NativeInkRawPoint] = []
+                    let slice = path.interpolatedPoints(in: range, by: .parametricStep(1.0))
+                    for point in slice {
+                        appendRawPoint(point, into: &points)
+                    }
+                    guard !points.isEmpty else { continue }
+                    result.append(NativeInkRawStroke(
+                        inkType: inkTypeName,
+                        red: r,
+                        green: g,
+                        blue: b,
+                        alpha: a,
+                        creationDate: path.creationDate,
+                        points: points
+                    ))
+                }
+            } else {
+                var points: [NativeInkRawPoint] = []
+                points.reserveCapacity(path.count)
+                for point in path {
+                    appendRawPoint(point, into: &points)
+                }
+                guard !points.isEmpty else { continue }
+                result.append(NativeInkRawStroke(
+                    inkType: inkTypeName,
+                    red: r,
+                    green: g,
+                    blue: b,
+                    alpha: a,
+                    creationDate: path.creationDate,
+                    points: points
+                ))
+            }
         }
         return result
     }
@@ -1927,7 +2155,25 @@ private struct NativePdfInkCanvasView: UIViewRepresentable {
         pdfView.pageOverlayViewProvider = context.coordinator
         pdfView.accessibilityIdentifier = "nativePdfInk.pdfView"
 
-        let picker = PKToolPicker()
+        // Restrict the tool picker to the whole-stroke vector eraser (on iPadOS 18+ via
+        // `PKToolPicker(toolItems:)`, and enforced on iPadOS 17.x inside
+        // `handleToolPickerSelectionDidChange`) so erased strokes map cleanly to
+        // deterministic cross-platform vector tombstones.
+        let picker: PKToolPicker
+        if #available(iOS 18.0, *) {
+            let defaultPenColor = UIColor(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0, alpha: 1.0)
+            let defaultMarkerColor = UIColor(red: 0xFD / 255.0, green: 0xE0 / 255.0, blue: 0x47 / 255.0, alpha: 0.45)
+            picker = PKToolPicker(toolItems: [
+                PKToolPickerInkingItem(type: .pen, color: defaultPenColor, width: 3.0),
+                PKToolPickerInkingItem(type: .marker, color: defaultMarkerColor, width: 18.0),
+                PKToolPickerInkingItem(type: .pencil),
+                PKToolPickerEraserItem(type: .vector),
+                PKToolPickerLassoItem(),
+                PKToolPickerRulerItem(),
+            ])
+        } else {
+            picker = PKToolPicker()
+        }
         picker.selectedTool = controller.currentPKTool
         picker.addObserver(context.coordinator)
         context.coordinator.toolPicker = picker
@@ -2029,6 +2275,11 @@ private struct NativePdfInkCanvasView: UIViewRepresentable {
         }
 
         func toolPickerSelectedToolDidChange(_ toolPicker: PKToolPicker) {
+            controller.handleToolPickerSelectionDidChange(toolPicker)
+        }
+
+        @available(iOS 18.0, *)
+        func toolPickerSelectedToolItemDidChange(_ toolPicker: PKToolPicker) {
             controller.handleToolPickerSelectionDidChange(toolPicker)
         }
 

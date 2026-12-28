@@ -42,6 +42,7 @@ import {
   type InkRecognizedGroupDto,
   type ManagePaperNotebookPagesAction,
   type ManagePdfNotebookPagesAction,
+  type NoteAnnotation,
   type NotebookDailyCrossLinksResponse,
   type NoteSearchHit,
   type PlannerTemplateLink,
@@ -113,11 +114,12 @@ import {
   nativeInkResultToPngFile,
 } from '../notes/native-ink.js';
 import {
+  applyNativePdfPagesToNotebookState,
   buildNativePdfAskAiPrompt,
   describeNativePdfInkCancelReason,
   inkNotebookPageToNativePdfSeed,
   nativePdfCropToPngFile,
-  reconcileNativePdfPageToNotebookStrokes,
+  parsePdfPageTargetRef,
   saveNativePdfResultToAnnotations,
 } from '../notes/native-pdf-ink.js';
 import { createPdfLinkResolutionCache, type PdfLinkResolutionCache } from '../notes/pdf-links.js';
@@ -304,6 +306,34 @@ export default function InkNotebookView({
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved');
   const [saveError, setSaveError] = useState<string | null>(null);
   const saveQueueRef = useRef<InkPageSaveQueue | null>(null);
+
+  // PA-355: Non-destructive `.annotations/` entries (e.g. Apple Pencil Pro Highlight -> Annotate)
+  const [pdfAnnotations, setPdfAnnotations] = useState<NoteAnnotation[]>([]);
+  const [annotationsSidecarState, setAnnotationsSidecarState] = useState<'ok' | 'invalid'>('ok');
+  const [annotationsSidecarError, setAnnotationsSidecarError] = useState<string | null>(null);
+  const [annotationsPanelOpen, setAnnotationsPanelOpen] = useState(false);
+
+  const loadNotebookAnnotations = useCallback(
+    async (signal?: AbortSignal): Promise<void> => {
+      if (typeof api.listNoteAnnotations !== 'function') return;
+      try {
+        const res = await api.listNoteAnnotations(vaultId, path, signal);
+        if (signal?.aborted) return;
+        setAnnotationsSidecarState(res.state);
+        setAnnotationsSidecarError(res.state === 'invalid' ? (res.error ?? 'Invalid annotations file') : null);
+        setPdfAnnotations(res.annotations.filter((a) => a.deleted !== true && a.kind !== 'ink'));
+      } catch {
+        // Non-fatal: keep previously loaded annotations.
+      }
+    },
+    [api, vaultId, path],
+  );
+
+  useEffect(() => {
+    const ac = new AbortController();
+    void loadNotebookAnnotations(ac.signal);
+    return () => ac.abort();
+  }, [loadNotebookAnnotations]);
 
   // Tool & palette state (phone starts in 'hand' view mode; desktop starts in 'pen' or 'hand')
   const [tool, setTool] = useState<NotebookTool>(() => (isDesktop ? 'pen' : 'hand'));
@@ -690,11 +720,19 @@ export default function InkNotebookView({
   // Live reload via vault SSE bus (`file_changed` / `file_deleted` on `*.ink/*.json`)
 
   const loadPageFromServer = useCallback(
-    async (pageNumber: number, force = false, explicitPageKey?: string): Promise<void> => {
+    async (
+      pageNumber: number,
+      force = false,
+      explicitPageKey?: string,
+    ): Promise<PageStateEntry | null> => {
       const storageKey = explicitPageKey ?? resolveStorageKey(pageNumber);
       const nonNumericKey = isPlanner || isPaper ? storageKey : undefined;
-      if (!force && (loadingPagesRef.current.has(storageKey) || pagesStateRef.current.get(storageKey)?.loaded)) {
-        return;
+      const existingLoaded = pagesStateRef.current.get(storageKey);
+      if (!force && existingLoaded?.loaded) {
+        return existingLoaded;
+      }
+      if (!force && loadingPagesRef.current.has(storageKey)) {
+        return null;
       }
       loadingPagesRef.current.add(storageKey);
       try {
@@ -719,46 +757,57 @@ export default function InkNotebookView({
             return next;
           });
         }
+        const prevEntry = pagesStateRef.current.get(storageKey);
+        let nextEntry: PageStateEntry;
+        if (res.state === 'invalid') {
+          nextEntry = {
+            strokes: prevEntry?.strokes ?? [],
+            stickers: prevEntry?.stickers ?? [],
+            textBoxes: prevEntry?.textBoxes ?? [],
+            tombstones: prevEntry?.tombstones ?? [],
+            stickerTombstones: prevEntry?.stickerTombstones ?? [],
+            textBoxTombstones: prevEntry?.textBoxTombstones ?? [],
+            loaded: true,
+            invalidError: res.error ?? 'Invalid JSON',
+          };
+        } else if (res.exists && res.data) {
+          nextEntry = {
+            strokes: res.data.strokes,
+            stickers: res.data.stickers ?? [],
+            textBoxes: res.data.textBoxes ?? [],
+            tombstones: res.data.tombstones ?? [],
+            stickerTombstones: res.data.stickerTombstones ?? [],
+            textBoxTombstones: res.data.textBoxTombstones ?? [],
+            loaded: true,
+            invalidError: null,
+          };
+        } else {
+          nextEntry = {
+            strokes: [],
+            stickers: [],
+            textBoxes: [],
+            tombstones: [],
+            stickerTombstones: [],
+            textBoxTombstones: [],
+            loaded: true,
+            invalidError: null,
+          };
+        }
+        // Synchronously update `pagesStateRef.current` before returning so async callers
+        // awaiting `loadPageFromServer` immediately see the fresh page fields (stickers,
+        // textBoxes, tombstones, invalidError) before React flushes the next render.
+        const syncedMap = new Map(pagesStateRef.current);
+        syncedMap.set(storageKey, nextEntry);
+        pagesStateRef.current = syncedMap;
         setPagesState((prev) => {
           const next = new Map(prev);
-          if (res.state === 'invalid') {
-            next.set(storageKey, {
-              strokes: prev.get(storageKey)?.strokes ?? [],
-              stickers: prev.get(storageKey)?.stickers ?? [],
-              textBoxes: prev.get(storageKey)?.textBoxes ?? [],
-              tombstones: prev.get(storageKey)?.tombstones ?? [],
-              stickerTombstones: prev.get(storageKey)?.stickerTombstones ?? [],
-              textBoxTombstones: prev.get(storageKey)?.textBoxTombstones ?? [],
-              loaded: true,
-              invalidError: res.error ?? 'Invalid JSON',
-            });
-          } else if (res.exists && res.data) {
-            next.set(storageKey, {
-              strokes: res.data.strokes,
-              stickers: res.data.stickers ?? [],
-              textBoxes: res.data.textBoxes ?? [],
-              tombstones: res.data.tombstones ?? [],
-              stickerTombstones: res.data.stickerTombstones ?? [],
-              textBoxTombstones: res.data.textBoxTombstones ?? [],
-              loaded: true,
-              invalidError: null,
-            });
-          } else {
-            next.set(storageKey, {
-              strokes: [],
-              stickers: [],
-              textBoxes: [],
-              tombstones: [],
-              stickerTombstones: [],
-              textBoxTombstones: [],
-              loaded: true,
-              invalidError: null,
-            });
-          }
+          next.set(storageKey, nextEntry);
           return next;
         });
+        return nextEntry;
       } catch {
-        // Transient network failure; keep local state.
+        // Transient network failure; keep local state and signal failure to callers.
+        return null;
       } finally {
         loadingPagesRef.current.delete(storageKey);
       }
@@ -1704,9 +1753,16 @@ export default function InkNotebookView({
       nextStrokes: InkNotebookStroke[],
       nextTombstones: InkNotebookStrokeTombstone[],
       explicitKey?: string,
+      baseEntryOverride?: PageStateEntry,
     ) => {
       const storageKey = explicitKey ?? resolveStorageKey(pageNumber);
-      const prevEntry = pagesStateRef.current.get(storageKey);
+      const prevEntry = baseEntryOverride ?? pagesStateRef.current.get(storageKey);
+      if (prevEntry?.invalidError) {
+        setSaveError(
+          `Page ${storageKey} ink file is invalid (${prevEntry.invalidError}); refusing to overwrite.`,
+        );
+        return;
+      }
       const curStickers = prevEntry?.stickers ?? [];
       const curTextBoxes = prevEntry?.textBoxes ?? [];
       const curStickerTombstones = prevEntry?.stickerTombstones ?? [];
@@ -1736,18 +1792,22 @@ export default function InkNotebookView({
       });
       setUndoRedoState(hState);
 
+      const nextEntry: PageStateEntry = {
+        strokes: nextStrokes,
+        stickers: curStickers,
+        textBoxes: curTextBoxes,
+        tombstones: nextTombstones,
+        stickerTombstones: curStickerTombstones,
+        textBoxTombstones: curTextBoxTombstones,
+        loaded: true,
+        invalidError: null,
+      };
+      const syncedMap = new Map(pagesStateRef.current);
+      syncedMap.set(storageKey, nextEntry);
+      pagesStateRef.current = syncedMap;
       setPagesState((prev) => {
         const next = new Map(prev);
-        next.set(storageKey, {
-          strokes: nextStrokes,
-          stickers: curStickers,
-          textBoxes: curTextBoxes,
-          tombstones: nextTombstones,
-          stickerTombstones: curStickerTombstones,
-          textBoxTombstones: curTextBoxTombstones,
-          loaded: true,
-          invalidError: null,
-        });
+        next.set(storageKey, nextEntry);
         return next;
       });
       persistPage(
@@ -2288,20 +2348,32 @@ export default function InkNotebookView({
       const storageKey = resolveStorageKey(targetPage);
       const nonNumericKey = isPlanner || isPaper ? storageKey : undefined;
       const hasFile = nonNumericKey ? writtenPageKeys.has(storageKey) : writtenPages.has(targetPage);
-      if (hasFile && !pagesStateRef.current.get(storageKey)?.loaded) {
-        await loadPageFromServer(targetPage, true, storageKey);
+      let curEntry = pagesStateRef.current.get(storageKey);
+      if (hasFile && !curEntry?.loaded) {
+        const loaded = await loadPageFromServer(targetPage, true, storageKey);
+        if (!loaded) {
+          setSaveError(`Could not load page ${storageKey} before inserting strokes.`);
+          return;
+        }
+        curEntry = loaded;
+      }
+      if (curEntry?.invalidError) {
+        setSaveError(
+          `Page ${storageKey} ink file is invalid (${curEntry.invalidError}); refusing to overwrite.`,
+        );
+        return;
       }
       const [widthPt, heightPt] = pageSizeForNotebookPage(background, nonNumericKey ?? targetPage);
       const imported = convertNativeInkStrokesToPageStrokes(result.vector, widthPt, heightPt, {
         idFactory: generateUlid,
       });
       if (imported.length === 0) return;
-      const curEntry = pagesStateRef.current.get(storageKey);
       handleCommitPageMutation(
         targetPage,
         [...(curEntry?.strokes ?? []), ...imported],
         curEntry?.tombstones ?? [],
         storageKey,
+        curEntry,
       );
       setNativeInkPreview(null);
     },
@@ -2329,13 +2401,23 @@ export default function InkNotebookView({
 
     void (async () => {
       try {
-        if (writtenPages.has(currentPage) && !pagesStateRef.current.get(String(currentPage))?.loaded) {
-          await loadPageFromServer(currentPage, true);
+        const seedMap = new Map(pagesStateRef.current);
+        const curKey = String(currentPage);
+        if (writtenPages.has(currentPage) && !seedMap.get(curKey)?.loaded) {
+          const loaded = await loadPageFromServer(currentPage, true);
+          if (loaded) seedMap.set(curKey, loaded);
         }
         const seeds = [];
-        for (const [key, entry] of pagesStateRef.current.entries()) {
+        for (const [key, entry] of seedMap.entries()) {
           const pNum = Number(key);
-          if (!Number.isInteger(pNum) || pNum < 1 || entry.strokes.length === 0) continue;
+          if (
+            !Number.isInteger(pNum) ||
+            pNum < 1 ||
+            entry.invalidError ||
+            entry.strokes.length === 0
+          ) {
+            continue;
+          }
           const [wPt, hPt] = pageSizeForNotebookPage(background, pNum);
           seeds.push(inkNotebookPageToNativePdfSeed(pNum, wPt, hPt, entry.strokes));
         }
@@ -2361,23 +2443,22 @@ export default function InkNotebookView({
           return;
         }
 
-        for (const pageResult of result.pages) {
-          const pNum = pageResult.page;
-          const storageKey = String(pNum);
-          if (writtenPages.has(pNum) && !pagesStateRef.current.get(storageKey)?.loaded) {
-            await loadPageFromServer(pNum, true);
-          }
-          const curEntry = pagesStateRef.current.get(storageKey);
-          const [wPt, hPt] = pageSizeForNotebookPage(background, pNum);
-          const reconciled = reconcileNativePdfPageToNotebookStrokes(
-            pageResult,
-            curEntry?.strokes ?? [],
-            curEntry?.tombstones ?? [],
-            wPt,
-            hPt,
-            { idFactory: generateUlid },
+        const { skippedPages } = await applyNativePdfPagesToNotebookState({
+          pages: result.pages,
+          writtenPages,
+          getCachedEntry: (storageKey) => pagesStateRef.current.get(storageKey),
+          loadPage: (pNum) => loadPageFromServer(pNum, true),
+          getPageSize: (pNum) => pageSizeForNotebookPage(background, pNum),
+          commitPage: (pNum, strokes, tombstones, storageKey, baseEntry) => {
+            handleCommitPageMutation(pNum, strokes, tombstones, storageKey, baseEntry);
+          },
+          idFactory: generateUlid,
+        });
+
+        if (skippedPages.length > 0) {
+          setSaveError(
+            `Skipped saving ${skippedPages.length} ${skippedPages.length === 1 ? 'page' : 'pages'}: ${skippedPages.map((s) => `Page ${s.page} (${s.reason})`).join('; ')}`,
           );
-          handleCommitPageMutation(pNum, reconciled.strokes, reconciled.tombstones, storageKey);
         }
 
         if (result.currentPage >= 1 && result.currentPage !== currentPage) {
@@ -2387,11 +2468,24 @@ export default function InkNotebookView({
         if (result.action) {
           const act = result.action;
           if (act.kind === 'highlight-annotate') {
-            await saveNativePdfResultToAnnotations(api, {
+            const saved = await saveNativePdfResultToAnnotations(api, {
               vaultId,
               notePath: path,
               highlightAction: act,
             });
+            if (saved.savedAnnotations.length > 0) {
+              setPdfAnnotations((prev) => {
+                const byId = new Map(prev.map((a) => [a.id, a]));
+                for (const ann of saved.savedAnnotations) {
+                  if (ann.deleted !== true && ann.kind !== 'ink') {
+                    byId.set(ann.id, ann);
+                  }
+                }
+                return [...byId.values()];
+              });
+              setAnnotationsPanelOpen(true);
+            }
+            void loadNotebookAnnotations();
             nativeBridge.showToast({
               kind: 'success',
               message: `Saved annotation on page ${act.page}`,
@@ -2421,6 +2515,7 @@ export default function InkNotebookView({
     currentPage,
     handleCommitPageMutation,
     hubHostId,
+    loadNotebookAnnotations,
     loadPageFromServer,
     nativeInkBusy,
     nativePdfInkAvailable,
@@ -2928,6 +3023,22 @@ export default function InkNotebookView({
             ? 'Save error'
             : `${totalWrittenCount}p saved`}
       </span>
+
+      {(pdfAnnotations.length > 0 || annotationsSidecarState === 'invalid') && (
+        <>
+          <span className="ink-nb-status-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className={`ink-nb-status-view-btn${annotationsPanelOpen ? ' active' : ''}`}
+            aria-pressed={annotationsPanelOpen}
+            title="Show saved PDF highlights and remarks"
+            data-testid="ink-nb-annotations-toggle"
+            onClick={() => setAnnotationsPanelOpen((v) => !v)}
+          >
+            Annotations ({pdfAnnotations.length})
+          </button>
+        </>
+      )}
     </div>
   );
 
@@ -3659,6 +3770,16 @@ export default function InkNotebookView({
           onToggleShapeSnap={() => setShapeSnapEnabled((v) => !v)}
           extraActions={nativeInkExtraActions}
         />
+
+        {annotationsPanelOpen && (
+          <InkNotebookAnnotationsPanel
+            annotations={pdfAnnotations}
+            sidecarState={annotationsSidecarState}
+            sidecarError={annotationsSidecarError}
+            onJumpToPage={(pageNum) => scrollToPage(pageNum, { fromPage: currentPage })}
+            onClose={() => setAnnotationsPanelOpen(false)}
+          />
+        )}
       </div>
 
       {/* Bottom status bar controls: portal into NotesVaultPage .notes-status-bar-left when available */}
@@ -4141,3 +4262,93 @@ export default function InkNotebookView({
 
 // Re-export helper for tests needing an empty page state factory
 export { createEmptyNotebookPage };
+
+export interface InkNotebookAnnotationsPanelProps {
+  annotations: readonly NoteAnnotation[];
+  sidecarState: 'ok' | 'invalid';
+  sidecarError: string | null;
+  onJumpToPage: (pageNumber: number) => void;
+  onClose: () => void;
+}
+
+/**
+ * PA-355: Non-destructive `.annotations/` panel embedded inside `InkNotebookView`
+ * so Highlight → Annotate entries created via Apple Pencil Pro (both text-selected
+ * and region-only highlights) are immediately visible with one-click `Page N` jumps.
+ */
+export function InkNotebookAnnotationsPanel({
+  annotations,
+  sidecarState,
+  sidecarError,
+  onJumpToPage,
+  onClose,
+}: InkNotebookAnnotationsPanelProps): JSX.Element {
+  return (
+    <aside
+      className="ink-nb-annotations-panel"
+      aria-label="PDF annotations"
+      data-testid="ink-nb-annotations-panel"
+    >
+      <div className="ink-nb-annotations-header">
+        <strong>Annotations ({annotations.length})</strong>
+        <button
+          type="button"
+          className="ink-nb-status-btn"
+          aria-label="Close annotations panel"
+          onClick={onClose}
+        >
+          <Icon name="close" size={13} />
+        </button>
+      </div>
+      {sidecarState === 'invalid' && (
+        <div className="ink-nb-annotations-error" role="alert">
+          Annotations file is invalid and read-only
+          {sidecarError ? `: ${sidecarError}` : '.'}
+        </div>
+      )}
+      <div className="ink-nb-annotations-list">
+        {annotations.length === 0 ? (
+          <div className="ink-nb-annotations-empty">No saved highlights or remarks yet.</div>
+        ) : (
+          annotations.map((ann) => {
+            const pageNum = parsePdfPageTargetRef(ann.targetRef);
+            return (
+              <div
+                key={ann.id}
+                className="ink-nb-annotation-item"
+                data-testid={`ink-nb-annotation-item-${ann.id}`}
+                data-annotation-color={ann.color}
+              >
+                <div className="ink-nb-annotation-meta">
+                  <span
+                    className={`ink-nb-annotation-dot color-${ann.color}`}
+                    aria-hidden="true"
+                  />
+                  {pageNum !== null ? (
+                    <button
+                      type="button"
+                      className="ink-nb-annotation-page-btn"
+                      onClick={() => onJumpToPage(pageNum)}
+                    >
+                      Page {pageNum}
+                    </button>
+                  ) : (
+                    <span className="ink-nb-annotation-title">
+                      {ann.title || 'Annotation'}
+                    </span>
+                  )}
+                </div>
+                <blockquote className="ink-nb-annotation-quote">
+                  {ann.quote.exact}
+                </blockquote>
+                {ann.body.trim().length > 0 && (
+                  <p className="ink-nb-annotation-body">{ann.body}</p>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}

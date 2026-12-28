@@ -1979,6 +1979,7 @@ final class BridgeMessageTests: XCTestCase {
             frame: mainFrame,
             originGuard: originGuard
         )
+        XCTAssertEqual(decoded.kind, .openNativePdfInk)
         XCTAssertEqual(
             decoded,
             .openNativePdfInk(NativePdfInkRequest(

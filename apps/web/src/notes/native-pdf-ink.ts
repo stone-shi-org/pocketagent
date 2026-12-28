@@ -2,11 +2,16 @@ import {
   ANNOTATION_COLORS,
   INK_PAGE_COORD_MAX_PT,
   INK_PAGE_COORD_MIN_PT,
+  INK_PAGE_SCHEMA_VERSION,
+  MAX_ANNOTATION_BODY_CHARS,
+  MAX_ANNOTATION_QUOTE_EXACT_CHARS,
   MAX_INK_PAGE_POINTS_PER_STROKE,
   MAX_INK_PAGE_STROKES,
   MAX_INK_STROKES,
+  buildNewInkNotebookPaths,
   generateUlid,
   type CreateNoteAnnotationRequest,
+  type InkNotebookPageData,
   type InkNotebookPoint,
   type InkNotebookStroke,
   type InkNotebookStrokeTombstone,
@@ -24,6 +29,7 @@ import type {
   NativePdfInkPageSeed,
   NativePdfInkStroke,
 } from '../native-bridge.js';
+import { InkPageSaveQueue, type InkPageSaveQueueApi } from './ink-page-save-queue.js';
 import {
   decodeNativeInkBase64,
   formatNativeInkFilename,
@@ -139,7 +145,12 @@ export interface ReconcileNativePdfPageOptions {
  * Maps one exported `NativePdfInkPageResult` directly onto `targetWidthPt × targetHeightPt`
  * (using exact normalized `[0, 1]` alignment so strokes land in identical page positions in
  * desktop Chrome `InkNotebookView` across page rotations and zoom scales) and merges
- * tombstones for erased strokes.
+ * by stroke ID:
+ * - Existing strokes whose IDs are NOT in `deletedStrokeIds` are ALWAYS preserved (so
+ *   unseeded pages, failed remote seed fetches, or concurrent edits on another device
+ *   never lose existing ink).
+ * - Only IDs explicitly listed in `deletedStrokeIds` (and only when `seedComplete !== false`)
+ *   are removed and recorded as tombstones.
  */
 export function reconcileNativePdfPageToNotebookStrokes(
   pageResult: NativePdfInkPageResult,
@@ -168,8 +179,9 @@ export function reconcileNativePdfPageToNotebookStrokes(
     existingById.set(s.id, s);
   }
 
-  const nextStrokes: InkNotebookStroke[] = [];
-  const seenIds = new Set<string>();
+  const incomingById = new Map<string, InkNotebookStroke>();
+  const incomingOrder: InkNotebookStroke[] = [];
+  const seenIncomingIds = new Set<string>();
 
   for (const stroke of pageResult.strokes.slice(0, MAX_INK_PAGE_STROKES)) {
     const points: InkNotebookPoint[] = [];
@@ -188,10 +200,10 @@ export function reconcileNativePdfPageToNotebookStrokes(
     if (points.length === 0) continue;
 
     let id = sanitizeStrokeId(stroke.id, idFactory);
-    if (seenIds.has(id)) {
+    if (seenIncomingIds.has(id)) {
       id = sanitizeStrokeId(`pk_${idFactory()}`, idFactory);
     }
-    seenIds.add(id);
+    seenIncomingIds.add(id);
 
     const prior = existingById.get(id);
     const createdAt =
@@ -203,7 +215,7 @@ export function reconcileNativePdfPageToNotebookStrokes(
     const widthPt = round(clamp(stroke.widthPt > 0 ? stroke.widthPt : 2, 0.5, 256), 2);
     const opacity = round(clamp(stroke.opacity > 0 ? stroke.opacity : 1, 0.05, 1), 3);
 
-    nextStrokes.push({
+    const converted: InkNotebookStroke = {
       id,
       tool,
       color,
@@ -212,27 +224,281 @@ export function reconcileNativePdfPageToNotebookStrokes(
       createdAt,
       updatedAt,
       points,
-    });
+    };
+    incomingById.set(id, converted);
+    incomingOrder.push(converted);
   }
 
-  const deletedSet = new Set<string>(pageResult.deletedStrokeIds ?? []);
+  const allowDeletions = pageResult.seedComplete !== false;
+  const deletedSet = new Set<string>(allowDeletions ? (pageResult.deletedStrokeIds ?? []) : []);
+
+  const mergedStrokes: InkNotebookStroke[] = [];
+  const emittedIds = new Set<string>();
+
+  for (const existing of existingStrokes) {
+    if (emittedIds.has(existing.id)) continue;
+    const updated = incomingById.get(existing.id);
+    if (updated) {
+      mergedStrokes.push(updated);
+      emittedIds.add(existing.id);
+    } else if (!deletedSet.has(existing.id)) {
+      // Preserve existing strokes not explicitly deleted (guards unseeded pages,
+      // failed remote seed fetches, and concurrent strokes from other devices).
+      mergedStrokes.push(existing);
+      emittedIds.add(existing.id);
+    }
+  }
+
+  for (const stroke of incomingOrder) {
+    if (emittedIds.has(stroke.id)) continue;
+    if (mergedStrokes.length >= MAX_INK_PAGE_STROKES) break;
+    mergedStrokes.push(stroke);
+    emittedIds.add(stroke.id);
+  }
+
   const tombstoneById = new Map<string, InkNotebookStrokeTombstone>();
   for (const t of existingTombstones) {
-    if (!seenIds.has(t.id)) {
+    if (!emittedIds.has(t.id)) {
       tombstoneById.set(t.id, t);
     }
   }
   for (const deletedId of deletedSet) {
-    if (seenIds.has(deletedId)) continue;
+    if (emittedIds.has(deletedId)) continue;
     const cleanId = deletedId.trim();
     if (!cleanId || !STROKE_ID_RE.test(cleanId)) continue;
     tombstoneById.set(cleanId, { id: cleanId, deletedAt: nowIso });
   }
 
   return {
-    strokes: nextStrokes,
+    strokes: mergedStrokes.slice(0, MAX_INK_PAGE_STROKES),
     tombstones: [...tombstoneById.values()],
   };
+}
+
+/**
+ * Derives the normalized companion `.ink.md` path for a standalone vault PDF using
+ * the exact same `buildNewInkNotebookPaths` rules as the server (`ink-notebooks.ts`),
+ * so filenames containing repeated spaces, `:`, `?`, Windows reserved names, or >120 chars
+ * always resolve to the same companion notebook across sessions.
+ */
+export function resolveStandalonePdfCompanionPaths(pdfRelPath: string): {
+  cleanPdfPath: string;
+  dir: string;
+  title: string;
+  notebookPath: string;
+} {
+  const cleanPdfPath = pdfRelPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const lastSlash = cleanPdfPath.lastIndexOf('/');
+  const dir = lastSlash >= 0 ? cleanPdfPath.slice(0, lastSlash) : '';
+  const baseName = lastSlash >= 0 ? cleanPdfPath.slice(lastSlash + 1) : cleanPdfPath;
+  const rawStem = baseName.replace(/\.pdf$/i, '') || 'PDF';
+  const planned = buildNewInkNotebookPaths(dir, rawStem);
+  return {
+    cleanPdfPath,
+    dir,
+    title: planned.title,
+    notebookPath: planned.notebookPath,
+  };
+}
+
+export interface SaveNativePdfPagesResult {
+  savedPages: number[];
+  failedPages: Array<{ page: number; error: string }>;
+}
+
+/**
+ * Persists exported native PDF ink pages to an ink notebook through the existing
+ * `InkPageSaveQueue` (giving every page deterministic 409 conflict merge-and-retry),
+ * preserving all existing page fields (`stickers`, `textBoxes`, `tombstones`,
+ * `stickerTombstones`, `textBoxTombstones`), refusing to overwrite `state === 'invalid'`
+ * pages, and reporting partial failures honestly without abandoning remaining pages.
+ */
+export async function saveNativePdfPagesToNotebook(
+  api: InkPageSaveQueueApi,
+  opts: {
+    vaultId: string;
+    notebookPath: string;
+    pages: readonly NativePdfInkPageResult[];
+    idFactory?: () => string;
+    nowIso?: string;
+  },
+): Promise<SaveNativePdfPagesResult> {
+  const savedPages: number[] = [];
+  const failedPages: Array<{ page: number; error: string }> = [];
+  if (opts.pages.length === 0) {
+    return { savedPages, failedPages };
+  }
+
+  const idFactory = opts.idFactory ?? generateUlid;
+  const queue = new InkPageSaveQueue({
+    api,
+    vaultId: opts.vaultId,
+    notebookPath: opts.notebookPath,
+    debounceMs: 0,
+    callbacks: {
+      onSaveSuccess: (page) => {
+        if (!savedPages.includes(page)) savedPages.push(page);
+      },
+      onSaveError: (page, err) => {
+        failedPages.push({
+          page,
+          error: err instanceof Error ? err.message : `Failed to save page ${page}.`,
+        });
+      },
+    },
+  });
+
+  try {
+    for (const pageResult of opts.pages) {
+      let existingPage;
+      try {
+        existingPage = await api.readInkNotebookPage(
+          opts.vaultId,
+          opts.notebookPath,
+          pageResult.page,
+        );
+      } catch (err) {
+        failedPages.push({
+          page: pageResult.page,
+          error:
+            err instanceof Error
+              ? err.message
+              : `Could not load page ${pageResult.page} before saving.`,
+        });
+        continue;
+      }
+
+      if (existingPage.state === 'invalid') {
+        failedPages.push({
+          page: pageResult.page,
+          error: existingPage.error || `Page ${pageResult.page} ink file is invalid.`,
+        });
+        continue;
+      }
+
+      queue.setKnownVersion(pageResult.page, existingPage.version);
+      const existingData = existingPage.data;
+      const targetW = existingData?.widthPt ?? pageResult.widthPt;
+      const targetH = existingData?.heightPt ?? pageResult.heightPt;
+      const reconciled = reconcileNativePdfPageToNotebookStrokes(
+        pageResult,
+        existingData?.strokes ?? [],
+        existingData?.tombstones ?? [],
+        targetW,
+        targetH,
+        { idFactory, nowIso: opts.nowIso },
+      );
+
+      const nextData: InkNotebookPageData = {
+        version: INK_PAGE_SCHEMA_VERSION,
+        page: pageResult.page,
+        widthPt: targetW,
+        heightPt: targetH,
+        strokes: reconciled.strokes,
+        ...(reconciled.tombstones.length > 0 ? { tombstones: reconciled.tombstones } : {}),
+        ...(existingData?.stickers?.length ? { stickers: existingData.stickers } : {}),
+        ...(existingData?.textBoxes?.length ? { textBoxes: existingData.textBoxes } : {}),
+        ...(existingData?.stickerTombstones?.length
+          ? { stickerTombstones: existingData.stickerTombstones }
+          : {}),
+        ...(existingData?.textBoxTombstones?.length
+          ? { textBoxTombstones: existingData.textBoxTombstones }
+          : {}),
+        updatedAt: opts.nowIso ?? new Date().toISOString(),
+      };
+      queue.enqueueSave(pageResult.page, nextData);
+    }
+
+    queue.flushAll();
+    await queue.waitForIdle();
+  } finally {
+    queue.dispose();
+  }
+
+  return { savedPages, failedPages };
+}
+
+export interface NotebookPageCacheEntry {
+  strokes: InkNotebookStroke[];
+  stickers: NonNullable<InkNotebookPageData['stickers']>;
+  textBoxes: NonNullable<InkNotebookPageData['textBoxes']>;
+  tombstones: InkNotebookStrokeTombstone[];
+  stickerTombstones: InkNotebookStrokeTombstone[];
+  textBoxTombstones: InkNotebookStrokeTombstone[];
+  loaded: boolean;
+  invalidError: string | null;
+}
+
+export interface ApplyNativePdfPagesToNotebookStateResult {
+  committedPages: number[];
+  skippedPages: Array<{ page: number; reason: string }>;
+}
+
+/**
+ * Applies exported native PDF pages into `InkNotebookView`'s page state without
+ * relying on a React re-render between `loadPage` and `commitPage`:
+ * - Uses the `NotebookPageCacheEntry` returned directly by `loadPage` so existing
+ *   `stickers`, `textBoxes`, `tombstones`, `stickerTombstones`, and `textBoxTombstones`
+ *   are preserved even on previously unloaded pages.
+ * - Aborts saving any page whose server load failed (`null`) or returned `invalidError`.
+ */
+export async function applyNativePdfPagesToNotebookState(opts: {
+  pages: readonly NativePdfInkPageResult[];
+  writtenPages: ReadonlySet<number>;
+  getCachedEntry: (storageKey: string) => NotebookPageCacheEntry | undefined;
+  loadPage: (pageNumber: number) => Promise<NotebookPageCacheEntry | null>;
+  getPageSize: (pageNumber: number) => [number, number];
+  commitPage: (
+    pageNumber: number,
+    strokes: InkNotebookStroke[],
+    tombstones: InkNotebookStrokeTombstone[],
+    storageKey: string,
+    baseEntry: NotebookPageCacheEntry | undefined,
+  ) => void;
+  idFactory?: () => string;
+  nowIso?: string;
+}): Promise<ApplyNativePdfPagesToNotebookStateResult> {
+  const committedPages: number[] = [];
+  const skippedPages: Array<{ page: number; reason: string }> = [];
+  const idFactory = opts.idFactory ?? generateUlid;
+
+  for (const pageResult of opts.pages) {
+    const pNum = pageResult.page;
+    const storageKey = String(pNum);
+    let curEntry = opts.getCachedEntry(storageKey);
+    if (opts.writtenPages.has(pNum) && !curEntry?.loaded) {
+      const loaded = await opts.loadPage(pNum);
+      if (!loaded) {
+        skippedPages.push({
+          page: pNum,
+          reason: 'could not load latest page from server',
+        });
+        continue;
+      }
+      curEntry = loaded;
+    }
+    if (curEntry?.invalidError) {
+      skippedPages.push({
+        page: pNum,
+        reason: curEntry.invalidError,
+      });
+      continue;
+    }
+
+    const [wPt, hPt] = opts.getPageSize(pNum);
+    const reconciled = reconcileNativePdfPageToNotebookStrokes(
+      pageResult,
+      curEntry?.strokes ?? [],
+      curEntry?.tombstones ?? [],
+      wPt,
+      hPt,
+      { idFactory, nowIso: opts.nowIso },
+    );
+    opts.commitPage(pNum, reconciled.strokes, reconciled.tombstones, storageKey, curEntry);
+    committedPages.push(pNum);
+  }
+
+  return { committedPages, skippedPages };
 }
 
 /**
@@ -396,6 +662,68 @@ function normalizeAnnotationColor(raw: string | null | undefined): NoteAnnotatio
 }
 
 /**
+ * Builds a schema-valid `CreateNoteAnnotationRequest` for Apple Pencil Pro
+ * **Highlight → Annotate** actions (including region-only highlights where no
+ * PDF text was selected).
+ *
+ * PocketAgent's `.annotations/` validator (`normalizeCreateNoteAnnotationInput`
+ * in `@pocketagent/protocol`) requires `anchorType: 'text'` and a non-whitespace
+ * `quote.exact` (1..4000 chars) for `'highlight'` and `'remark'` annotations,
+ * while preserving `targetRef: "pdf-page:<N>"` for page linking.
+ */
+export function buildNativePdfHighlightAnnotationRequest(opts: {
+  notePath: string;
+  baseVersion: string | null;
+  action: NativePdfInkActionPayload;
+}): CreateNoteAnnotationRequest {
+  const act = opts.action;
+  const page = Number.isInteger(act.page) && act.page >= 1 ? act.page : 1;
+  const trimmedSelected = (act.selectedText ?? '').trim();
+  let quoteExact: string;
+  if (trimmedSelected.length > 0) {
+    quoteExact = trimmedSelected.slice(0, MAX_ANNOTATION_QUOTE_EXACT_CHARS);
+  } else if (
+    act.regionNorm &&
+    Number.isFinite(act.regionNorm.x) &&
+    Number.isFinite(act.regionNorm.y) &&
+    Number.isFinite(act.regionNorm.width) &&
+    Number.isFinite(act.regionNorm.height)
+  ) {
+    const xPct = Math.round(clamp(act.regionNorm.x, 0, 1) * 100);
+    const yPct = Math.round(clamp(act.regionNorm.y, 0, 1) * 100);
+    const wPct = Math.max(1, Math.round(clamp(act.regionNorm.width, 0, 1) * 100));
+    const hPct = Math.max(1, Math.round(clamp(act.regionNorm.height, 0, 1) * 100));
+    quoteExact = `Page ${page} region (${xPct}%, ${yPct}% · ${wPct}%×${hPct}%)`;
+  } else {
+    quoteExact = `Page ${page} highlighted region`;
+  }
+  const remark = (act.remark ?? '').trim().slice(0, MAX_ANNOTATION_BODY_CHARS);
+  const kind: 'highlight' | 'remark' = remark.length > 0 ? 'remark' : 'highlight';
+  const targetRef = pdfPageTargetRef(page);
+  const color = normalizeAnnotationColor(act.color);
+
+  return {
+    path: opts.notePath,
+    baseVersion: opts.baseVersion,
+    kind,
+    anchorType: 'text',
+    targetRef,
+    color,
+    displayMode: 'popover',
+    title: `Page ${page}`,
+    body: remark,
+    quote: {
+      exact: quoteExact,
+      prefix: '',
+      suffix: '',
+    },
+    startOffset: 0,
+    endOffset: quoteExact.length,
+    source: 'user',
+  };
+}
+
+/**
  * Saves non-destructive `.annotations/` entries (Apple Pencil Pro Highlight → Annotate
  * highlights/remarks and optional per-page `pdf-page:<N>` ink overlays) with strict
  * `baseVersion` optimistic concurrency + 409 refetch-and-retry, refusing to overwrite
@@ -479,12 +807,6 @@ export async function saveNativePdfResultToAnnotations(
 
   if (opts.highlightAction && opts.highlightAction.kind === 'highlight-annotate') {
     const act = opts.highlightAction;
-    const excerpt = (act.selectedText ?? '').trim().slice(0, 4_000);
-    const remark = (act.remark ?? '').trim().slice(0, 20_000);
-    const kind: 'highlight' | 'remark' = remark.length > 0 ? 'remark' : 'highlight';
-    const targetRef = pdfPageTargetRef(act.page);
-    const color = normalizeAnnotationColor(act.color);
-
     const { result } = await runAnnotationMutationWithRetry({
       getVersion: () => currentVersion,
       refetch: async () => {
@@ -494,25 +816,14 @@ export async function saveNativePdfResultToAnnotations(
         return fresh;
       },
       mutate: (baseVersion) =>
-        api.createNoteAnnotation(opts.vaultId, {
-          path: opts.notePath,
-          baseVersion,
-          kind,
-          anchorType: 'block',
-          targetRef,
-          color,
-          displayMode: 'popover',
-          title: `Page ${act.page}`,
-          body: remark,
-          quote: {
-            exact: excerpt,
-            prefix: '',
-            suffix: '',
-          },
-          startOffset: 0,
-          endOffset: 0,
-          source: 'user',
-        }),
+        api.createNoteAnnotation(
+          opts.vaultId,
+          buildNativePdfHighlightAnnotationRequest({
+            notePath: opts.notePath,
+            baseVersion,
+            action: act,
+          }),
+        ),
     });
     currentVersion = result.version;
     savedAnnotations.push(result.annotation);

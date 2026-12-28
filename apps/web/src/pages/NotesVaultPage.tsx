@@ -2,7 +2,6 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { lazyWithRetry } from '../lazy-with-retry.js';
 import {
   CALENDAR_VIRTUAL_PATH,
-  INK_PAGE_SCHEMA_VERSION,
   KNOWLEDGE_HUB_VIRTUAL_PATH,
   chatDotState,
   createNewCanvasContent,
@@ -23,7 +22,6 @@ import {
   type DocFilePreviewResponse,
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
-  type InkNotebookPageData,
   type LearningNoteContext,
   type NotebookDailyCrossLinksResponse,
   type NotebookPagePromptContext,
@@ -329,8 +327,10 @@ import { toNoteSelectionAnchor, type NoteSelectionAnchor } from '../components/a
 import {
   buildNativePdfAskAiPrompt,
   describeNativePdfInkCancelReason,
+  inkNotebookPageToNativePdfSeed,
   nativePdfCropToPngFile,
-  reconcileNativePdfPageToNotebookStrokes,
+  resolveStandalonePdfCompanionPaths,
+  saveNativePdfPagesToNotebook,
   saveNativePdfResultToAnnotations,
 } from '../notes/native-pdf-ink.js';
 import {
@@ -5849,135 +5849,174 @@ export function NotesVaultPage({
   const handleOpenPdfNativeInk = useCallback(
     (relPath: string) => {
       if (!nativeBridge.capabilities.pdfInk) return;
-      const cleanPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-      const lastSlash = cleanPath.lastIndexOf('/');
-      const dir = lastSlash >= 0 ? cleanPath.slice(0, lastSlash) : '';
-      const baseName = lastSlash >= 0 ? cleanPath.slice(lastSlash + 1) : cleanPath;
-      const stem = baseName.replace(/\.pdf$/i, '') || 'PDF';
-      const companionNotebookPath = dir ? `${dir}/${stem}.ink.md` : `${stem}.ink.md`;
+      const companion = resolveStandalonePdfCompanionPaths(relPath);
       const existingCompanion = entries.some(
-        (e) => !e.isDir && e.path.toLowerCase() === companionNotebookPath.toLowerCase(),
+        (e) => !e.isDir && e.path.toLowerCase() === companion.notebookPath.toLowerCase(),
       );
-      const pdfUrl = api.docWorkspaceFileDownloadUrl(vaultId, cleanPath, true);
+      const pdfUrl = api.docWorkspaceFileDownloadUrl(vaultId, companion.cleanPdfPath, true);
 
-      void nativeBridge
-        .openNativePdfInk({
-          pdfUrl,
-          title: stem,
-          initialPage: 1,
-          drawingPolicy: 'pencilOnly',
-          allowAnnotations: true,
-          vaultId,
-          ...(hubHostId ? { hostId: hubHostId } : {}),
-          ...(existingCompanion
-            ? { notebookPath: companionNotebookPath, notePath: companionNotebookPath }
-            : {}),
-        })
-        .then(async (result) => {
+      void (async () => {
+        try {
+          // Pre-seed page 1 best-effort when a companion notebook already exists so
+          // page 1 displays existing strokes immediately without waiting for remote fetch.
+          let inlineSeeds;
+          if (existingCompanion) {
+            try {
+              const p1 = await api.readInkNotebookPage(vaultId, companion.notebookPath, 1);
+              if (p1.state === 'ok' && p1.exists && p1.data && p1.data.strokes.length > 0) {
+                inlineSeeds = [
+                  inkNotebookPageToNativePdfSeed(
+                    1,
+                    p1.data.widthPt,
+                    p1.data.heightPt,
+                    p1.data.strokes,
+                  ),
+                ];
+              }
+            } catch {
+              // Non-fatal: NativePdfInkView will fetch page seeds lazily and merge safely.
+            }
+          }
+
+          const result = await nativeBridge.openNativePdfInk({
+            pdfUrl,
+            title: companion.title,
+            initialPage: 1,
+            drawingPolicy: 'pencilOnly',
+            allowAnnotations: true,
+            vaultId,
+            ...(hubHostId ? { hostId: hubHostId } : {}),
+            ...(existingCompanion
+              ? { notebookPath: companion.notebookPath, notePath: companion.notebookPath }
+              : {}),
+            ...(inlineSeeds ? { pages: inlineSeeds } : {}),
+          });
+
           if (result.status !== 'done') {
             const msg = describeNativePdfInkCancelReason(result.reason);
             if (msg) setNoteError(msg);
             return;
           }
+
           const needsSidecar =
             result.pages.length > 0 || result.action?.kind === 'highlight-annotate';
-          let notebookPath = existingCompanion ? companionNotebookPath : null;
+          let notebookPath = existingCompanion ? companion.notebookPath : null;
           if (needsSidecar && !notebookPath) {
             try {
               const created = await api.createInkNotebookFromPdf(vaultId, {
                 kind: 'pdf',
-                name: stem,
-                ...(dir ? { dir } : {}),
-                existingPdfPath: cleanPath,
+                name: companion.title,
+                ...(companion.dir ? { dir: companion.dir } : {}),
+                existingPdfPath: companion.cleanPdfPath,
               });
               notebookPath = created.notebook.path;
               scheduleTreeRefresh();
             } catch (err) {
-              onApiError(err);
-              setNoteError(
-                err instanceof Error
-                  ? err.message
-                  : 'Could not create non-destructive ink sidecar for PDF.',
-              );
-              return;
+              // If the companion notebook already exists on disk (e.g., stale file tree or
+              // created concurrently on another device), reuse its canonical path instead of
+              // dropping the session's ink.
+              if (
+                err instanceof ApiError &&
+                (err.status === 409 || /already exists/i.test(err.message))
+              ) {
+                notebookPath = companion.notebookPath;
+                scheduleTreeRefresh();
+              } else {
+                onApiError(err);
+                setNoteError(
+                  err instanceof Error
+                    ? err.message
+                    : 'Could not create non-destructive ink sidecar for PDF.',
+                );
+                return;
+              }
             }
           }
+
+          let savedPageCount = 0;
+          const failureMessages: string[] = [];
 
           if (notebookPath && result.pages.length > 0) {
-            for (const pageResult of result.pages) {
-              const existingPage = await api.readInkNotebookPage(
-                vaultId,
-                notebookPath,
-                pageResult.page,
-              );
-              if (existingPage.state === 'invalid') {
-                setNoteError(existingPage.error || `Page ${pageResult.page} ink file is invalid.`);
-                continue;
-              }
-              const targetW = existingPage.data?.widthPt ?? pageResult.widthPt;
-              const targetH = existingPage.data?.heightPt ?? pageResult.heightPt;
-              const reconciled = reconcileNativePdfPageToNotebookStrokes(
-                pageResult,
-                existingPage.data?.strokes ?? [],
-                existingPage.data?.tombstones ?? [],
-                targetW,
-                targetH,
-                { idFactory: generateUlid },
-              );
-              const nextData: InkNotebookPageData = {
-                version: INK_PAGE_SCHEMA_VERSION,
-                page: pageResult.page,
-                widthPt: targetW,
-                heightPt: targetH,
-                strokes: reconciled.strokes,
-                ...(reconciled.tombstones.length > 0 ? { tombstones: reconciled.tombstones } : {}),
-                ...(existingPage.data?.stickers?.length ? { stickers: existingPage.data.stickers } : {}),
-                ...(existingPage.data?.textBoxes?.length ? { textBoxes: existingPage.data.textBoxes } : {}),
-                updatedAt: new Date().toISOString(),
-              };
-              await api.saveInkNotebookPage(vaultId, {
-                path: notebookPath,
-                page: pageResult.page,
-                baseVersion: existingPage.version,
-                data: nextData,
-              });
+            const saveRes = await saveNativePdfPagesToNotebook(api, {
+              vaultId,
+              notebookPath,
+              pages: result.pages,
+              idFactory: generateUlid,
+            });
+            savedPageCount = saveRes.savedPages.length;
+            for (const f of saveRes.failedPages) {
+              failureMessages.push(`Page ${f.page}: ${f.error}`);
             }
           }
 
+          let highlightSaved = false;
           if (notebookPath && result.action?.kind === 'highlight-annotate') {
-            await saveNativePdfResultToAnnotations(api, {
-              vaultId,
-              notePath: notebookPath,
-              highlightAction: result.action,
-            });
+            try {
+              await saveNativePdfResultToAnnotations(api, {
+                vaultId,
+                notePath: notebookPath,
+                highlightAction: result.action,
+              });
+              highlightSaved = true;
+            } catch (err) {
+              onApiError(err);
+              failureMessages.push(
+                err instanceof Error
+                  ? `Annotation: ${err.message}`
+                  : 'Annotation: failed to save highlight.',
+              );
+            }
           }
 
-          if (result.pages.length > 0 || result.action?.kind === 'highlight-annotate') {
+          if (failureMessages.length > 0) {
+            const summary = failureMessages.join('; ');
+            setNoteError(summary);
+            nativeBridge.haptic('error');
+            const totalAttempted =
+              result.pages.length + (result.action?.kind === 'highlight-annotate' ? 1 : 0);
+            const totalSucceeded = savedPageCount + (highlightSaved ? 1 : 0);
+            if (totalSucceeded > 0) {
+              nativeBridge.showToast({
+                kind: 'info',
+                message: `Saved ${totalSucceeded} of ${totalAttempted} PDF items (${failureMessages.length} failed)`,
+              });
+            }
+          } else if (savedPageCount > 0 || highlightSaved) {
+            const detail =
+              savedPageCount > 0
+                ? `${savedPageCount} ${savedPageCount === 1 ? 'page' : 'pages'}`
+                : `page ${result.action?.page ?? 1} highlight`;
             nativeBridge.showToast({
               kind: 'success',
-              message: `Saved PDF annotations (${result.pages.length} ${result.pages.length === 1 ? 'page' : 'pages'})`,
+              message: `Saved PDF annotations (${detail})`,
             });
           }
 
           if (result.action?.kind === 'ask-ai-region') {
-            const cropFile = nativePdfCropToPngFile(result.action, stem);
+            const cropFile = nativePdfCropToPngFile(result.action, companion.title);
             if (cropFile) {
-              handleAskAiWithImage(cropFile, buildNativePdfAskAiPrompt(result.action, stem));
+              handleAskAiWithImage(
+                cropFile,
+                buildNativePdfAskAiPrompt(result.action, companion.title),
+              );
             }
-          } else if (result.action?.kind === 'fast-translate' && result.action.selectedText?.trim()) {
+          } else if (
+            result.action?.kind === 'fast-translate' &&
+            result.action.selectedText?.trim()
+          ) {
             setTranslateRequest({
               text: result.action.selectedText.trim(),
               context: {
-                articleTitle: stem,
+                articleTitle: companion.title,
                 sectionHeading: `Page ${result.action.page}`,
               },
             });
           }
-        })
-        .catch((err) => {
+        } catch (err) {
           onApiError(err);
           setNoteError(err instanceof Error ? err.message : 'Failed to save PDF annotations.');
-        });
+        }
+      })();
     },
     [
       api,
