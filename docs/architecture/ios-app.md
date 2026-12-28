@@ -693,6 +693,44 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       `MacAttentionInboxView` CI rows (`Logs` + `Ops Console`), `MacMenuBarView` (`Logs` + `Ops Console…`), and `⌘⌥O`.
     - Strictly memory-only caches wipe immediately on dismiss, App Lock, logout, `memoryWipeSequence`, server switch,
       origin edit, or deletion, with all privileged actions denied while locked.
+  - **M2A Native Notes Browser, Markdown Reader, Quick-Editor & Annotations (PA-422):** Mirrors iOS Batch 7D (PA-396)
+    and Batch 8D (PA-402) inside `apps/ios/MacApp/Notes/` with zero new backend endpoints, zero paid entitlements
+    (`ENABLE_APP_SANDBOX: NO`), and `Package.swift` / `PocketAgentUI` untouched:
+    - `MacNotesPolicy.swift` (`PocketAgentCore`, Foundation-only): `MacNotesOpenRequest`, `MacNotesEditorLayoutMode`,
+      `MacAnnotationKindFilter`, `MacParsedNotesRoute`, and pure helpers (hash-route parsing rejecting `.obsidian/`,
+      `.git/`, `.annotations/`, `.worktrees/`, `.pocketagent-notes/`, and `..` traversal while deferring `?date=today`,
+      breakouts, `.ink`, `.excalidraw`, `.canvas`, `.pdf`, and images to WebView; quick-edit eligibility; dirty-draft
+      switch guard; read-only `OfflineNotesCache` vault synthesis strictly when M2B's opt-in toggle is enabled; default
+      vault resolution; **Ask Vault AI** chat matching; anchor-passage extraction; Quick Capture refresh matching).
+      `PocketAgentDeepLink.parse` also accepts `pocketagent://note` and `pocketagent://notes` (query or path form,
+      strictly validated against `.obsidian/` and traversal) mapping onto existing `.openRoute` (deferred while locked,
+      no enum-case change).
+    - `MacNotesBrowserView.swift`: collapsible folder tree rail, instant local + debounced online vault search reusing
+      `NativeNotesBrowserStore` / `NativeNotesClient`, read-only `OfflineNotesCache` fallback when M2B's opt-in cache is
+      enabled (M2A never enables caching), and top **Resume / Discard** banner whenever a dirty draft or parked HTTP 409
+      conflict is held on another note, vault, or Hub host.
+    - `MacNoteReaderView.swift`: shared `MacNoteMarkdownView` (GFM pipe tables, dark `#0b0e13` syntax-tinted code cards
+      reusing `CodeReaderSyntaxHighlighter` with 1-click Copy, foldable Obsidian callouts, clickable `[[wikilinks]]` /
+      `#tags`, and live `- [ ]` checkbox toggling with `baseVersion` HTTP 409 conflict reload), wikilink history back
+      (`⌘[`), **Quick Edit** (`⌘E`), **Annotations** toggle (`⌘⇧A`), zero-secret Route Handoff QR, **Quick Append** bar
+      (text, on-device dictation via `MacSpeechDictationController`, voice memo via `MacVoiceMemoRecorder`, plus vault-
+      scoped Quick Capture handoff), and 1-click Full Web / Ink / Excalidraw handoff menu.
+    - `MacNoteEditorView.swift`: native AppKit `NSTextView` (`MacMarkdownNSTextView`, TextKit 1) with CJK IME safety
+      (`hasMarkedText()` via `NativeMarkdownIMESyncPolicy`), in-place `NSTextStorage` syntax tinting preserving native
+      undo/redo, formatting toolbar + shortcuts (`⌘1`–`⌘3`, `⌘B`, `⌘I`, `⌘E`, `⌥⌘C`, `⌘⇧X`, `⌘L`, `⌘S`, `⌘⇧P`), live
+      `[[wikilink]]` autocomplete, optional side-by-side live preview (`HSplitView`), on-device dictation with explicit
+      cloud disclosure, `baseVersion`-checked saves with parked HTTP 409 side-by-side comparison sheet (**Reload Server**
+      vs explicit **Overwrite with Mine**), and strict `.obsidian/` no-write enforcement.
+    - `MacNoteAnnotationsPanel.swift`: collapsible side/inline panel reusing `NativeAnnotationsStore` /
+      `NativeAnnotationsClient` (Highlights, Remarks, Callouts, kind filters, Add/Edit/Delete with confirmation, fail-
+      closed read-only banner for `.invalid` sidecars, and 1-click **Ask Vault AI** pre-fill — never auto-sending).
+    - Wired into `MacNativeHomeView`'s Notes Vaults section (with sidebar dirty-draft Resume/Discard banner preserved
+      across vault/host switches), `MacShellWindowView` (in-place when Fast-Path is enabled, full-size sheet when off,
+      plus toolbar button and Quick Capture commit refresh), `MacMenuCommands` (`⌘⇧B`), `MacMenuBarView`, and
+      `pocketagent://note` / `pocketagent://notes` / `pocketagent://daily-note` deep links (deferred while locked).
+      Strictly memory-only unless M2B's opt-in cache is enabled; all stores wipe immediately on App Lock, logout,
+      `memoryWipeSequence`, server switch, origin edit, server deletion, or sheet/window close (and `MacAppState` wipes
+      `offlineNotesCache.wipeServer` on logout, origin edit, and server delete).
 - **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
     Stages sequential bounded truncation-tolerant AAC-in-CAF (`.caf`) segments (default 5-minute chunks, capped at

@@ -1322,6 +1322,9 @@ public struct MacShellWindowView: View {
     @StateObject private var fileBrowserStore: NativeFileBrowserStore
     @StateObject private var ciLogStore: NativeCiLogStore
     @StateObject private var opsConsoleStore: NativeOpsConsoleStore
+    @StateObject private var notesBrowserStore: NativeNotesBrowserStore
+    @StateObject private var noteEditorStore: NativeNoteEditorStore
+    @StateObject private var noteAnnotationsStore: NativeAnnotationsStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
@@ -1335,6 +1338,7 @@ public struct MacShellWindowView: View {
     @State private var fileBrowserRequest: FileBrowserOpenRequest?
     @State private var ciLogViewerRequest: CiLogViewerRequest?
     @State private var opsConsoleRequest: MacOpsConsoleRequest?
+    @State private var notesBrowserSheetRequest: MacNotesOpenRequest?
     @State private var inspectedMissionCardURL: URL?
     @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
@@ -1392,6 +1396,19 @@ public struct MacShellWindowView: View {
         ciLogs.setLocked(appState.isLocked)
         let opsConsole = NativeOpsConsoleStore(service: opsClient)
         opsConsole.setLocked(appState.isLocked)
+        let notesBrowser = NativeNotesBrowserStore(
+            service: NativeNotesClient(cookieProvider: appState.cookieProvider),
+            offlineCache: appState.offlineNotesCache
+        )
+        notesBrowser.setLocked(appState.isLocked)
+        let noteEditor = NativeNoteEditorStore(
+            service: NativeNoteEditorClient(cookieProvider: appState.cookieProvider)
+        )
+        noteEditor.setLocked(appState.isLocked)
+        let noteAnnotations = NativeAnnotationsStore(
+            service: NativeAnnotationsClient(cookieProvider: appState.cookieProvider)
+        )
+        noteAnnotations.setLocked(appState.isLocked)
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
         _nativeChatStore = StateObject(wrappedValue: chat)
@@ -1403,6 +1420,9 @@ public struct MacShellWindowView: View {
         _fileBrowserStore = StateObject(wrappedValue: fileBrowser)
         _ciLogStore = StateObject(wrappedValue: ciLogs)
         _opsConsoleStore = StateObject(wrappedValue: opsConsole)
+        _notesBrowserStore = StateObject(wrappedValue: notesBrowser)
+        _noteEditorStore = StateObject(wrappedValue: noteEditor)
+        _noteAnnotationsStore = StateObject(wrappedValue: noteAnnotations)
     }
 
     private var activeProfile: ServerProfile? {
@@ -1531,6 +1551,9 @@ public struct MacShellWindowView: View {
                                         terminalStore: nativeTerminalStore,
                                         missionControlStore: missionControlStore,
                                         usageStore: usageStore,
+                                        notesStore: notesBrowserStore,
+                                        noteEditorStore: noteEditorStore,
+                                        annotationsStore: noteAnnotationsStore,
                                         bridgeController: bridgeController,
                                         profile: profile,
                                         isInspectorOpen: inspectorStore.isInspectorOpen,
@@ -1581,6 +1604,22 @@ public struct MacShellWindowView: View {
                                         },
                                         onOpenNewSession: { kind, hostID, prefillCwd in
                                             presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: prefillCwd)
+                                        },
+                                        onAskVaultAI: { vaultID, promptText, hostID in
+                                            handleAskVaultAI(
+                                                vaultID: vaultID,
+                                                promptText: promptText,
+                                                hostID: hostID,
+                                                profile: profile
+                                            )
+                                        },
+                                        onShareRouteQR: { payload, serverName, badge in
+                                            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                                            routeHandoffItem = MacRouteHandoffSheetItem(
+                                                payload: payload,
+                                                serverName: serverName,
+                                                colorBadge: badge
+                                            )
                                         },
                                         onToast: { toast in
                                             showToast(toast)
@@ -1784,6 +1823,16 @@ public struct MacShellWindowView: View {
                     .help("Ops Console — Cron, Webhooks & CI (⌘⌥O)")
                     .accessibilityLabel("Ops Console")
                     .accessibilityIdentifier("macShell.opsConsoleButton")
+
+                    Button {
+                        presentNotes(MacNotesOpenRequest())
+                    } label: {
+                        Image(systemName: "book.closed")
+                            .foregroundStyle(.secondary)
+                    }
+                    .help("Notes (⌘⇧B)")
+                    .accessibilityLabel("Notes")
+                    .accessibilityIdentifier("macShell.notesButton")
 
                     Menu {
                         Button {
@@ -2211,6 +2260,71 @@ public struct MacShellWindowView: View {
                 }
             )
         }
+        .sheet(item: $notesBrowserSheetRequest, onDismiss: {
+            if !fastPathRouter.isFastPathEnabled || fastPathRouter.selectedTarget?.isNotesVault != true {
+                notesBrowserStore.clearAll()
+                noteEditorStore.clearAll()
+                noteAnnotationsStore.clearAll()
+            }
+        }) { req in
+            if let profile = activeProfile, let vaultID = req.vaultID {
+                MacNotesBrowserView(
+                    appState: appState,
+                    notesStore: notesBrowserStore,
+                    editorStore: noteEditorStore,
+                    annotationsStore: noteAnnotationsStore,
+                    bridgeController: bridgeController,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: req.vaultName ?? vaultID,
+                    hostID: req.hostID,
+                    initialNotePath: req.notePath,
+                    isPresentedAsSheet: true,
+                    onOpenFullWebView: { hashRoute in
+                        notesBrowserSheetRequest = nil
+                        handoffToWebView(hashRoute: hashRoute, reason: .notes, profile: profile)
+                    },
+                    onOpenInNewWindow: { hashRoute in
+                        openRouteInNewWindow(hashRoute, profile: profile)
+                    },
+                    onAskVaultAI: { targetVaultID, promptText, targetHostID in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            handleAskVaultAI(
+                                vaultID: targetVaultID,
+                                promptText: promptText,
+                                hostID: targetHostID,
+                                profile: profile
+                            )
+                        }
+                    },
+                    onShareRouteQR: { payload, serverName, badge in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                            routeHandoffItem = MacRouteHandoffSheetItem(
+                                payload: payload,
+                                serverName: serverName,
+                                colorBadge: badge
+                            )
+                        }
+                    },
+                    onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
+                        notesBrowserStore.bumpOpenNoteRequestNonce()
+                        notesBrowserSheetRequest = MacNotesOpenRequest(
+                            vaultID: draftVaultID,
+                            hostID: draftHostID,
+                            vaultName: draftVaultName,
+                            notePath: draftNotePath
+                        )
+                    },
+                    onDismissSheet: {
+                        notesBrowserSheetRequest = nil
+                    }
+                )
+                .frame(minWidth: 960, idealWidth: 1180, minHeight: 620, idealHeight: 760)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
             if let profile = activeProfile {
@@ -2241,6 +2355,18 @@ public struct MacShellWindowView: View {
                         }
                         if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
                             await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                        }
+                        if notesBrowserStore.isOfflineMode,
+                           let vault = notesBrowserStore.activeVault,
+                           !noteEditorStore.hasUnsavedChanges {
+                            await notesBrowserStore.openVault(
+                                profile: profile,
+                                vaultID: vault.vaultID,
+                                vaultName: vault.name,
+                                hostID: vault.hostID,
+                                initialNotePath: notesBrowserStore.activeDocument?.path,
+                                isOnline: true
+                            )
                         }
                     }
                 }
@@ -2312,6 +2438,36 @@ public struct MacShellWindowView: View {
                 : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
             presentOpsConsole(MacOpsConsoleRequest(tab: .cron, hostID: hostID))
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenNotesActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                  AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else { return }
+            presentNotes(MacNotesOpenRequest())
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacQuickCaptureCommitted)) { note in
+            guard let event = note.object as? MacQuickCaptureCommittedEvent,
+                  let profile = activeProfile,
+                  let vault = notesBrowserStore.activeVault,
+                  MacNotesPolicy.shouldRefreshAfterQuickCapture(
+                      committedProfileID: event.profileID,
+                      committedHostID: event.hostID,
+                      committedVaultID: event.vaultID,
+                      destination: event.destination,
+                      activeProfileID: profile.id,
+                      activeVault: vault,
+                      isLocked: appState.isLocked
+                  ) else { return }
+            let reopenPath = noteEditorStore.isEditing ? nil : notesBrowserStore.activeDocument?.path
+            Task { @MainActor in
+                await notesBrowserStore.openVault(
+                    profile: profile,
+                    vaultID: vault.vaultID,
+                    vaultName: vault.name,
+                    hostID: vault.hostID,
+                    initialNotePath: reopenPath,
+                    isOnline: appState.networkObserver.isOnline
+                )
+            }
+        }
         .onChange(of: activeProfile?.id) { _, newID in
             dismissTransientOverlaysAndClearInspector()
             bridgeController.pendingNavigation = nil
@@ -2328,6 +2484,9 @@ public struct MacShellWindowView: View {
                 fileBrowserStore.handleServerDeleted()
                 ciLogStore.handleServerDeleted()
                 opsConsoleStore.handleServerDeleted()
+                notesBrowserStore.handleServerDeleted()
+                noteEditorStore.handleServerDeleted()
+                noteAnnotationsStore.handleServerDeleted()
             } else {
                 fastPathRouter.handleServerSwitched()
                 nativeHomeStore.handleServerSwitched()
@@ -2340,6 +2499,9 @@ public struct MacShellWindowView: View {
                 fileBrowserStore.handleServerSwitched()
                 ciLogStore.handleServerSwitched()
                 opsConsoleStore.handleServerSwitched()
+                notesBrowserStore.handleServerSwitched()
+                noteEditorStore.handleServerSwitched()
+                noteAnnotationsStore.handleServerSwitched()
             }
             syncFastPathBridgeAndTitle()
         }
@@ -2357,6 +2519,9 @@ public struct MacShellWindowView: View {
             fileBrowserStore.handleServerSwitched()
             ciLogStore.handleServerSwitched()
             opsConsoleStore.handleServerSwitched()
+            notesBrowserStore.handleServerSwitched()
+            noteEditorStore.handleServerSwitched()
+            noteAnnotationsStore.handleServerSwitched()
             dismissTransientOverlaysAndClearInspector()
             syncFastPathBridgeAndTitle()
         }
@@ -2369,6 +2534,9 @@ public struct MacShellWindowView: View {
                 nativeTerminalStore.disconnectAndWipe()
                 missionControlStore.clearAll()
                 usageStore.clearAll()
+                notesBrowserStore.clearAll()
+                noteEditorStore.clearAll()
+                noteAnnotationsStore.clearAll()
                 bridgeController.nativeTargetURL = nil
                 inspectedMissionCardURL = nil
             }
@@ -2386,6 +2554,9 @@ public struct MacShellWindowView: View {
         }
         .onChange(of: fastPathRouter.selectedTarget) { _, _ in
             inspectedMissionCardURL = nil
+            syncFastPathBridgeAndTitle()
+        }
+        .onChange(of: notesBrowserStore.activeDocument?.path) { _, _ in
             syncFastPathBridgeAndTitle()
         }
         .onChange(of: fastPathRouter.isShowingMissionControl) { _, showing in
@@ -2420,6 +2591,9 @@ public struct MacShellWindowView: View {
             fileBrowserStore.setAuthenticated(true)
             ciLogStore.setAuthenticated(true)
             opsConsoleStore.setAuthenticated(true)
+            notesBrowserStore.setAuthenticated(true)
+            noteEditorStore.setAuthenticated(true)
+            noteAnnotationsStore.setAuthenticated(true)
             fastPathRouter.handleAuthenticatedChanged(true)
             syncFastPathBridgeAndTitle()
         }
@@ -2436,6 +2610,9 @@ public struct MacShellWindowView: View {
             fileBrowserStore.clearAll()
             ciLogStore.clearAll()
             opsConsoleStore.clearAll()
+            notesBrowserStore.clearAll()
+            noteEditorStore.clearAll()
+            noteAnnotationsStore.clearAll()
             if appState.isLocked {
                 nativeChatStore.setLocked(true)
                 nativeTerminalStore.setLocked(true)
@@ -2446,6 +2623,9 @@ public struct MacShellWindowView: View {
                 fileBrowserStore.setLocked(true)
                 ciLogStore.setLocked(true)
                 opsConsoleStore.setLocked(true)
+                notesBrowserStore.setLocked(true)
+                noteEditorStore.setLocked(true)
+                noteAnnotationsStore.setLocked(true)
             } else {
                 nativeChatStore.clearAll()
                 nativeChatStore.promptQueueStore.clearAll()
@@ -2465,6 +2645,9 @@ public struct MacShellWindowView: View {
             fileBrowserStore.setLocked(locked)
             ciLogStore.setLocked(locked)
             opsConsoleStore.setLocked(locked)
+            notesBrowserStore.setLocked(locked)
+            noteEditorStore.setLocked(locked)
+            noteAnnotationsStore.setLocked(locked)
             if locked {
                 dismissTransientOverlaysAndClearInspector()
                 bridgeController.pendingNavigation = nil
@@ -2492,6 +2675,9 @@ public struct MacShellWindowView: View {
             fileBrowserStore.clearAll()
             ciLogStore.clearAll()
             opsConsoleStore.clearAll()
+            notesBrowserStore.clearAll()
+            noteEditorStore.clearAll()
+            noteAnnotationsStore.clearAll()
             bridgeController.nativeDiffAskAgentHandler = nil
             bridgeController.pendingNavigation = nil
         }
@@ -2557,6 +2743,15 @@ public struct MacShellWindowView: View {
         usageStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
+        notesBrowserStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        noteEditorStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        noteAnnotationsStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
         bridgeController.nativeDiffAskAgentHandler = { payload in
             deliverAskAgentToNativeChat(payload)
         }
@@ -2590,6 +2785,9 @@ public struct MacShellWindowView: View {
         fileBrowserStore.setAuthenticated(false)
         ciLogStore.setAuthenticated(false)
         opsConsoleStore.setAuthenticated(false)
+        notesBrowserStore.setAuthenticated(false)
+        noteEditorStore.setAuthenticated(false)
+        noteAnnotationsStore.setAuthenticated(false)
         if fastPathRouter.isFastPathEnabled {
             fastPathRouter.handleUnauthorizedHandoff()
             if shouldReloadWeb && profile != nil {
@@ -2638,6 +2836,17 @@ public struct MacShellWindowView: View {
             fastPathRouter.closeMissionControl()
             fastPathRouter.returnToNativeHome()
             syncFastPathBridgeAndTitle()
+            return
+        }
+        if fastPathRouter.isFastPathEnabled,
+           AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked),
+           let parsedNote = MacNotesPolicy.parseNotesHashRoute(normalized),
+           parsedNote.canOpenNatively {
+            presentNotes(MacNotesOpenRequest(
+                vaultID: parsedNote.vaultID,
+                hostID: parsedNote.hostID,
+                notePath: parsedNote.notePath
+            ))
             return
         }
         if fastPathRouter.shouldShowNativeSurface {
@@ -2715,6 +2924,103 @@ public struct MacShellWindowView: View {
         opsConsoleRequest = request
     }
 
+    private func presentNotes(_ request: MacNotesOpenRequest) {
+        guard !appState.isLocked,
+              let profile = activeProfile,
+              AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        let offlineEnabled = appState.offlineNotesCache.isEnabled
+        let cachedNotes = offlineEnabled
+            ? appState.offlineNotesCache.notes(forServerID: profile.id.uuidString)
+            : []
+        let hints = appState.hintsStore.load(forProfileID: profile.id)
+        let currentHostID = isShowingNativeFastPath
+            ? nativeHomeStore.selectedHostID
+            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+
+        let resolvedVaultID: String
+        let resolvedHostID: String?
+        let resolvedVaultName: String
+        if let explicitVaultID = request.vaultID {
+            resolvedVaultID = explicitVaultID
+            resolvedHostID = request.hostID
+            resolvedVaultName = request.vaultName
+                ?? nativeHomeStore.vaults.first(where: { $0.vaultID == explicitVaultID && $0.hostID == request.hostID })?.name
+                ?? cachedNotes.first(where: { $0.vaultId == explicitVaultID && $0.hostId == request.hostID })?.vaultName
+                ?? explicitVaultID
+        } else if let fallback = MacNotesPolicy.resolveDefaultVault(
+            onlineVaults: nativeHomeStore.vaults,
+            offlineNotes: cachedNotes,
+            isOfflineCacheEnabled: offlineEnabled,
+            hints: hints,
+            selectedHostID: currentHostID,
+            isHub: profile.kind == .hub,
+            isLocked: appState.isLocked
+        ) {
+            resolvedVaultID = fallback.vaultID
+            resolvedHostID = fallback.hostID
+            resolvedVaultName = fallback.name
+        } else {
+            showToast(NativeToastPayload(kind: .info, message: "No Notes vault available yet. Refresh or open Full Web."))
+            return
+        }
+
+        if fastPathRouter.isFastPathEnabled {
+            if profile.kind == .hub, let resolvedHostID, resolvedHostID != nativeHomeStore.selectedHostID {
+                Task { @MainActor in
+                    await nativeHomeStore.selectHost(resolvedHostID, profile: profile)
+                }
+            }
+            notesBrowserStore.bumpOpenNoteRequestNonce()
+            fastPathRouter.selectNativeTarget(.notesVault(
+                vaultID: resolvedVaultID,
+                hostID: resolvedHostID,
+                name: resolvedVaultName,
+                initialNotePath: request.notePath
+            ))
+            syncFastPathBridgeAndTitle()
+        } else {
+            notesBrowserStore.bumpOpenNoteRequestNonce()
+            notesBrowserSheetRequest = MacNotesOpenRequest(
+                vaultID: resolvedVaultID,
+                hostID: resolvedHostID,
+                vaultName: resolvedVaultName,
+                notePath: request.notePath
+            )
+        }
+    }
+
+    private func handleAskVaultAI(
+        vaultID: String,
+        promptText: String,
+        hostID: String?,
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked else { return }
+        if fastPathRouter.isFastPathEnabled,
+           let planner = MacNotesPolicy.resolveAskVaultAITarget(
+               vaultID: vaultID,
+               hostID: hostID,
+               plannerChats: nativeHomeStore.plannerChats,
+               isLocked: appState.isLocked
+           ) {
+            let target = planner.nativeChatTarget
+            nativeChatStore.prefillDraftInMemory(
+                promptText,
+                profileID: profile.id,
+                targetID: target.id
+            )
+            fastPathRouter.selectNativeTarget(target)
+            showToast(NativeToastPayload(kind: .success, message: "Pre-filled Vault AI composer (not sent)"))
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(promptText, forType: .string)
+            presentNewSessionSheet(kind: .pocketAgent, hostID: hostID, prefillCwd: nil)
+            showToast(NativeToastPayload(kind: .info, message: "Copied quoted anchor — start a Pocket Agent chat"))
+        }
+    }
+
     private func scheduleSheetTransition(
         delayMs: Int = 180,
         _ action: @escaping @MainActor () -> Void
@@ -2765,6 +3071,14 @@ public struct MacShellWindowView: View {
             let nextURL: URL?
             if fastPathRouter.isShowingMissionControl, inspectorStore.isInspectorOpen, let inspectedMissionCardURL {
                 nextURL = inspectedMissionCardURL
+            } else if case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget,
+                      let doc = notesBrowserStore.activeDocument,
+                      doc.vaultID == vaultID,
+                      doc.hostID == hostID {
+                nextURL = DeepLinkRouter.buildURL(
+                    baseURLString: profile.urlString,
+                    hashOrPath: doc.fullWebHashRoute
+                )
             } else {
                 nextURL = fastPathRouter.selectedTarget.flatMap { target in
                     DeepLinkRouter.buildURL(
@@ -2777,12 +3091,27 @@ public struct MacShellWindowView: View {
                 bridgeController.nativeTargetURL = nextURL
             }
             if let window = bridgeController.attachedWindow {
-                let effective = MacFastPathPolicy.effectiveNativeWindowTitle(
-                    profileName: profile.name,
-                    selectedTarget: fastPathRouter.selectedTarget,
-                    isLocked: appState.isLocked,
-                    isShowingMissionControl: fastPathRouter.isShowingMissionControl
-                )
+                let effective: WindowTitlePayload
+                if !fastPathRouter.isShowingMissionControl,
+                   case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget,
+                   let doc = notesBrowserStore.activeDocument,
+                   doc.vaultID == vaultID,
+                   doc.hostID == hostID {
+                    effective = AppLockPolicy.effectiveWindowTitle(
+                        WindowTitlePayload(
+                            title: doc.title,
+                            subtitle: "\(profile.name) · \(fastPathRouter.selectedTarget?.displayTitle ?? "Notes")"
+                        ),
+                        isLocked: appState.isLocked
+                    )
+                } else {
+                    effective = MacFastPathPolicy.effectiveNativeWindowTitle(
+                        profileName: profile.name,
+                        selectedTarget: fastPathRouter.selectedTarget,
+                        isLocked: appState.isLocked,
+                        isShowingMissionControl: fastPathRouter.isShowingMissionControl
+                    )
+                }
                 window.title = effective.title
                 window.subtitle = effective.subtitle ?? ""
                 window.appearance = nil
@@ -2896,6 +3225,8 @@ public struct MacShellWindowView: View {
                 ? nativeHomeStore.selectedHostID
                 : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
             presentOpsConsole(MacOpsConsoleRequest(tab: request.tab, hostID: effectiveHost))
+        case .notes(let request):
+            presentNotes(request)
         }
     }
 
@@ -3049,6 +3380,7 @@ public struct MacShellWindowView: View {
         fileBrowserRequest = nil
         ciLogViewerRequest = nil
         opsConsoleRequest = nil
+        notesBrowserSheetRequest = nil
         inspectedMissionCardURL = nil
         routeHandoffItem = nil
     }

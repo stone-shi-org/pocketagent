@@ -80,6 +80,8 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .quickAction(.meetingRecorder, hostID: hostParam)
         case "diff", "diff-viewer":
             return parseDiffViewer(queryItems: queryItems, hostID: hostParam)
+        case "note", "notes":
+            return parseNote(components: components, queryItems: queryItems, hostID: hostParam)
         case "pair":
             guard case .success(let payload) = QRPairingParser.parse(url) else {
                 return nil
@@ -168,6 +170,57 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             initialTab: initialTab,
             transport: transport
         ))
+    }
+
+    private static func parseNote(
+        components: URLComponents,
+        queryItems: [URLQueryItem],
+        hostID: String?
+    ) -> PocketAgentDeepLink? {
+        var safeHost: String?
+        if let hostID {
+            guard NativeChromeValidator.isValidOpaqueID(hostID) else { return nil }
+            safeHost = hostID
+        }
+
+        let rawPathSegments = components.path
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+
+        let rawVault = trimmedQueryValue("vault", in: queryItems)
+            ?? trimmedQueryValue("vaultId", in: queryItems)
+            ?? rawPathSegments.first
+        guard let vaultID = rawVault?.trimmingCharacters(in: .whitespacesAndNewlines),
+              OfflineNoteRequestValidator.isValidOpaqueID(vaultID) else {
+            return nil
+        }
+
+        let queryPath = trimmedQueryValue("path", in: queryItems)
+        let trailingPath: String?
+        if let queryPath {
+            trailingPath = queryPath
+        } else if trimmedQueryValue("vault", in: queryItems) == nil
+                    && trimmedQueryValue("vaultId", in: queryItems) == nil
+                    && rawPathSegments.count > 1 {
+            trailingPath = rawPathSegments.dropFirst().joined(separator: "/")
+        } else {
+            trailingPath = nil
+        }
+
+        if let trailingPath {
+            guard let cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(trailingPath) else {
+                return nil
+            }
+            let route = FastPathRouteBuilder.notesDocumentHash(
+                vaultID: vaultID,
+                notePath: cleanPath,
+                hostID: nil
+            )
+            return .openRoute(rawRoute: route, hostID: safeHost)
+        }
+
+        let route = FastPathRouteBuilder.notesVaultHash(vaultID: vaultID, hostID: nil)
+        return .openRoute(rawRoute: route, hostID: safeHost)
     }
 
     private static func parseQuickActionShorthand(_ raw: String) -> QuickAction? {

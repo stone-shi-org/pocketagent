@@ -81,6 +81,17 @@ extension Notification.Name {
     static let pocketAgentMacOpenDiffActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openDiff")
     static let pocketAgentMacOpenFilesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openFiles")
     static let pocketAgentMacOpenOpsConsoleActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openOpsConsole")
+    static let pocketAgentMacOpenNotesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openNotes")
+    static let pocketAgentMacQuickCaptureCommitted = Notification.Name("com.shifamily.pocketagent.macos.quickCaptureCommitted")
+}
+
+/// Profile/vault-scoped notification payload posted when Quick Capture delivers a note
+/// directly to the server so an open matching Notes browser refreshes (PA-422).
+struct MacQuickCaptureCommittedEvent: Sendable {
+    let profileID: UUID
+    let hostID: String?
+    let vaultID: String?
+    let destination: CaptureDestination
 }
 
 /// Deferred sheet or native surface presentation queued when a menu-bar, shortcut,
@@ -94,6 +105,7 @@ enum MacPendingShellPresentation: Equatable, Sendable {
     case fileBrowser(FileBrowserOpenRequest)
     case ciLogViewer(CiLogViewerRequest)
     case opsConsole(MacOpsConsoleRequest)
+    case notes(MacNotesOpenRequest)
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -174,6 +186,9 @@ public final class MacAppState: ObservableObject {
     public let queueStore: OfflineCaptureQueueStore
     public let hintsStore: SharedCaptureHintsStore
     public let voiceMemoStagingStore: VoiceMemoStagingStore
+    /// Read-fallback integration with `OfflineNotesCache` (strictly OFF by default until
+    /// M2B's opt-in toggle enables it; M2A never enables caching, PA-422).
+    public let offlineNotesCache: OfflineNotesCache
     public let keychain: SharedSessionKeychain
     public let cookieProvider: MacSessionCookieProvider
     public let attentionInboxStore: AttentionInboxStore
@@ -231,6 +246,8 @@ public final class MacAppState: ObservableObject {
     public var openWindowAction: ((WindowLaunchRequest?) -> Void)?
     /// Injected from `PocketAgentMacApp` to present the floating Quick Capture `NSPanel`.
     public var openQuickCaptureAction: (() -> Void)?
+    /// Injected from `PocketAgentMacApp` to present Quick Capture pre-targeted to a vault/host (PA-422).
+    public var openQuickCaptureForVaultAction: ((String?, String?, CaptureDestination?) -> Void)?
     /// Injected from `PocketAgentMacApp` to present the floating Command Palette `NSPanel`.
     public var openCommandPaletteAction: (() -> Void)?
     /// Injected from `PocketAgentMacApp` to immediately dismiss and wipe floating panels on lock.
@@ -285,6 +302,7 @@ public final class MacAppState: ObservableObject {
         self.queueStore = OfflineCaptureQueueStore(paths: resolvedContainer.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: resolvedContainer.paths)
         self.voiceMemoStagingStore = VoiceMemoStagingStore(paths: resolvedContainer.paths)
+        self.offlineNotesCache = OfflineNotesCache()
         self.keychain = localKeychain
         self.cookieProvider = provider
         self.attentionInboxStore = inboxStore
@@ -690,6 +708,7 @@ public final class MacAppState: ObservableObject {
             diagnosticsHealthTracker.remove(for: profile.id)
             attentionInboxStore.setAuthenticated(false)
             commandPaletteState.handleLogout(serverID: profile.id.uuidString)
+            offlineNotesCache.wipeServer(serverID: profile.id.uuidString)
             hubHosts = []
             summarySnapshot = isLocked
                 ? WidgetSummaryMapper.locked()
@@ -779,6 +798,7 @@ public final class MacAppState: ObservableObject {
             }
             if plan.clearReadOnlyCaches {
                 hintsStore.remove(forProfileID: id)
+                offlineNotesCache.wipeServer(serverID: id.uuidString)
                 commandPaletteState.handleServerSwitched(fromServerID: id.uuidString)
                 attentionInboxStore.handleServerSwitched()
                 diagnosticsHealthTracker.remove(for: id)
@@ -832,6 +852,7 @@ public final class MacAppState: ObservableObject {
             reason: detachReason
         )
         hintsStore.remove(forProfileID: id)
+        offlineNotesCache.wipeServer(serverID: id.uuidString)
         diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()
@@ -1300,6 +1321,12 @@ public final class MacAppState: ObservableObject {
         guard !isLocked,
               AppLockPolicy.allowsOpsConsolePresentation(isLocked: isLocked) else { return }
         presentInMainShellWindow(.opsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID)))
+    }
+
+    public func openNotesInWindow(_ request: MacNotesOpenRequest = MacNotesOpenRequest()) {
+        guard !isLocked,
+              AppLockPolicy.allowsNativeNotesPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.notes(request))
     }
 
     private func presentInMainShellWindow(_ presentation: MacPendingShellPresentation) {

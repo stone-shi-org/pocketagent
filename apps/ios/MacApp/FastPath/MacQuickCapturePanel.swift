@@ -198,6 +198,13 @@ final class MacVoiceMemoRecorder: ObservableObject {
         return try stagingStore.readAttachmentPayload(for: memo)
     }
 
+    func cleanupCommittedMemo(id: UUID) {
+        if let memo = recordedMemo, memo.id == id {
+            stagingStore.cleanup(memo: memo)
+            recordedMemo = nil
+        }
+    }
+
     func discardRecording() {
         meterTask?.cancel()
         meterTask = nil
@@ -474,15 +481,38 @@ final class MacQuickCaptureViewModel: ObservableObject {
         return vaultsByHost[key] ?? []
     }
 
-    func prepareForPresentation() {
+    func prepareForPresentation(
+        prefillHostID: String? = nil,
+        prefillVaultID: String? = nil,
+        prefillDestination: CaptureDestination? = nil
+    ) {
         errorMessage = nil
         statusBanner = nil
         loadCachedHints()
+        applyPrefill(hostID: prefillHostID, vaultID: prefillVaultID, destination: prefillDestination)
         Task { @MainActor in
             if let profile = appState.serverStore.activeProfile {
                 await appState.refreshCaptureHints(for: profile)
                 loadCachedHints()
+                applyPrefill(hostID: prefillHostID, vaultID: prefillVaultID, destination: prefillDestination)
             }
+        }
+    }
+
+    private func applyPrefill(
+        hostID: String?,
+        vaultID: String?,
+        destination: CaptureDestination?
+    ) {
+        if let destination {
+            self.destination = destination
+        }
+        if let hostID, appState.serverStore.activeProfile?.kind == .hub,
+           hosts.contains(where: { $0.id == hostID }) {
+            selectedHostID = hostID
+        }
+        if let vaultID, availableVaults.contains(where: { $0.id == vaultID }) {
+            selectedVaultID = vaultID
         }
     }
 
@@ -712,6 +742,17 @@ final class MacQuickCaptureViewModel: ObservableObject {
         switch result {
         case .succeeded, .deduplicated:
             applyCleanup(CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .delivered))
+            if plan.destination.requiresVault {
+                NotificationCenter.default.post(
+                    name: .pocketAgentMacQuickCaptureCommitted,
+                    object: MacQuickCaptureCommittedEvent(
+                        profileID: profile.id,
+                        hostID: hostID,
+                        vaultID: vaultID,
+                        destination: plan.destination
+                    )
+                )
+            }
             statusBanner = plan.destination.shortSuccessToast
             return true
 
@@ -807,13 +848,21 @@ public final class MacQuickCapturePanelController {
         }
     }
 
-    public func show() {
+    public func show(
+        prefillHostID: String? = nil,
+        prefillVaultID: String? = nil,
+        prefillDestination: CaptureDestination? = nil
+    ) {
         guard !appState.isLocked else {
             dismiss()
             return
         }
         let panel = ensurePanel()
-        viewModel.prepareForPresentation()
+        viewModel.prepareForPresentation(
+            prefillHostID: prefillHostID,
+            prefillVaultID: prefillVaultID,
+            prefillDestination: prefillDestination
+        )
         centerPanelUpperThird(panel)
         panel.makeKeyAndOrderFront(nil)
     }

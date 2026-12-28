@@ -23,6 +23,10 @@ struct PocketAgentMacApp: App {
             guard state?.isLocked != true else { return }
             qc.toggle()
         }
+        state.openQuickCaptureForVaultAction = { [weak state] hostID, vaultID, destination in
+            guard state?.isLocked != true else { return }
+            qc.show(prefillHostID: hostID, prefillVaultID: vaultID, prefillDestination: destination)
+        }
         state.openCommandPaletteAction = { [weak state] in
             guard state?.isLocked != true else { return }
             cp.toggle()
@@ -100,6 +104,24 @@ struct PocketAgentMacApp: App {
                 quickCaptureController.show()
             case .openInbox:
                 appState.openAttentionInboxInWindow()
+            case .openDailyNote:
+                let profile = appState.serverStore.activeProfile
+                let hints = profile.flatMap { appState.hintsStore.load(forProfileID: $0.id) }
+                let resolvedHost = hostID ?? hints?.lastHostID
+                let hostKey = (profile?.kind == .hub ? resolvedHost : nil) ?? SharedCaptureHints.defaultHostKey
+                let hostVaults = hints?.vaultsByHost[hostKey] ?? []
+                let defaultVaultID = hints?.lastVaultID.flatMap { last in
+                    hostVaults.contains(where: { $0.id == last }) ? last : nil
+                } ?? hostVaults.first?.id
+                let ctx = DeepLinkContext(
+                    serverKind: profile?.kind ?? .unknown,
+                    defaultHostID: resolvedHost,
+                    defaultVaultID: defaultVaultID
+                )
+                let resolved = DeepLinkRouter.resolve(action: .openDailyNote, context: ctx, hostID: hostID)
+                if !resolved.hashRoute.isEmpty {
+                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                }
             case .openAgents:
                 if appState.fastPathRouter.isFastPathEnabled && hostID == nil {
                     appState.openMissionControlInWindow()
@@ -121,7 +143,17 @@ struct PocketAgentMacApp: App {
             let ctx = DeepLinkContext(serverKind: appState.serverStore.activeProfile?.kind ?? .unknown)
             if let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: ctx, hostID: hostID),
                !resolved.hashRoute.isEmpty {
-                appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
+                if appState.fastPathRouter.isFastPathEnabled,
+                   let parsedNote = MacNotesPolicy.parseNotesHashRoute(resolved.hashRoute),
+                   parsedNote.canOpenNatively {
+                    appState.openNotesInWindow(MacNotesOpenRequest(
+                        vaultID: parsedNote.vaultID,
+                        hostID: parsedNote.hostID,
+                        notePath: parsedNote.notePath
+                    ))
+                } else {
+                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
+                }
             }
         case .openSwitcher:
             appState.openServerSwitcherInWindow()
@@ -268,6 +300,13 @@ struct MacMenuCommands: Commands {
                 appState.openMissionControlInWindow()
             }
             .keyboardShortcut("m", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Notes") {
+                wireWindowOpenerIfNeeded()
+                appState.openNotesInWindow()
+            }
+            .keyboardShortcut("b", modifiers: [.command, .shift])
             .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
             Button("Agents & Approvals") {

@@ -559,6 +559,12 @@ public struct MacMenuBarView: View {
             }
             .disabled(appState.serverStore.activeProfile == nil)
 
+            menuRow(title: "Notes", systemImage: "book.closed", shortcut: "⌘⇧B") {
+                wireWindowOpener()
+                appState.openNotesInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
             menuRow(title: "Ops Console…", systemImage: "clock.badge.checkmark", shortcut: "⌘⌥O") {
                 wireWindowOpener()
                 appState.openOpsConsoleInWindow()

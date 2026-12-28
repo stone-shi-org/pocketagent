@@ -26,6 +26,9 @@ public struct MacNativeHomeView: View {
     @ObservedObject var terminalStore: NativeTerminalStore
     @ObservedObject var missionControlStore: NativeMissionControlStore
     @ObservedObject var usageStore: NativeUsageStore
+    @ObservedObject var notesStore: NativeNotesBrowserStore
+    @ObservedObject var noteEditorStore: NativeNoteEditorStore
+    @ObservedObject var annotationsStore: NativeAnnotationsStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
 
     public let profile: ServerProfile
@@ -43,6 +46,8 @@ public struct MacNativeHomeView: View {
     public let onOpenGlobalSearch: () -> Void
     public let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
     public let onOpenNewSession: (NativeSessionLaunchKind, String?, String?) -> Void
+    public let onAskVaultAI: (String, String, String?) -> Void
+    public let onShareRouteQR: (RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void
     public let onToast: (NativeToastPayload) -> Void
     public let onTurnCompleted: () -> Void
 
@@ -50,6 +55,7 @@ public struct MacNativeHomeView: View {
     @State private var sessionPendingStop: FleetSessionItem?
     @State private var expandedProjectIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
+    @State private var showingDiscardNoteDraftAlert = false
 
     public init(
         appState: MacAppState,
@@ -59,6 +65,9 @@ public struct MacNativeHomeView: View {
         terminalStore: NativeTerminalStore,
         missionControlStore: NativeMissionControlStore,
         usageStore: NativeUsageStore,
+        notesStore: NativeNotesBrowserStore,
+        noteEditorStore: NativeNoteEditorStore,
+        annotationsStore: NativeAnnotationsStore,
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         isInspectorOpen: Bool,
@@ -75,6 +84,8 @@ public struct MacNativeHomeView: View {
         onOpenGlobalSearch: @escaping () -> Void,
         onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
         onOpenNewSession: @escaping (NativeSessionLaunchKind, String?, String?) -> Void,
+        onAskVaultAI: @escaping (String, String, String?) -> Void,
+        onShareRouteQR: @escaping (RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void,
         onToast: @escaping (NativeToastPayload) -> Void,
         onTurnCompleted: @escaping () -> Void
     ) {
@@ -85,6 +96,9 @@ public struct MacNativeHomeView: View {
         self.terminalStore = terminalStore
         self.missionControlStore = missionControlStore
         self.usageStore = usageStore
+        self.notesStore = notesStore
+        self.noteEditorStore = noteEditorStore
+        self.annotationsStore = annotationsStore
         self.bridgeController = bridgeController
         self.profile = profile
         self.isInspectorOpen = isInspectorOpen
@@ -101,6 +115,8 @@ public struct MacNativeHomeView: View {
         self.onOpenGlobalSearch = onOpenGlobalSearch
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenNewSession = onOpenNewSession
+        self.onAskVaultAI = onAskVaultAI
+        self.onShareRouteQR = onShareRouteQR
         self.onToast = onToast
         self.onTurnCompleted = onTurnCompleted
     }
@@ -202,6 +218,27 @@ public struct MacNativeHomeView: View {
                 }
             }
         }
+        .onChange(of: homeStore.selectedHostID) { _, newHostID in
+            noteEditorStore.handleHostChanged(newHostID)
+        }
+        .alert(
+            "Discard Unsaved Note Draft?",
+            isPresented: Binding(
+                get: { showingDiscardNoteDraftAlert && !appState.isLocked },
+                set: { if !$0 { showingDiscardNoteDraftAlert = false } }
+            )
+        ) {
+            Button("Discard Draft", role: .destructive) {
+                showingDiscardNoteDraftAlert = false
+                noteEditorStore.exitEditMode()
+            }
+            Button("Cancel", role: .cancel) {
+                showingDiscardNoteDraftAlert = false
+            }
+        } message: {
+            let summary = noteEditorStore.unsavedDraftSummary ?? "your open note"
+            Text("Discard unsaved edits in \"\(summary)\"?")
+        }
         .onChange(of: appState.isLocked) { _, locked in
             if locked {
                 clearTransientSidebarState()
@@ -219,6 +256,7 @@ public struct MacNativeHomeView: View {
         sessionPendingStop = nil
         expandedProjectIDs.removeAll()
         expandedApprovalIDs.removeAll()
+        showingDiscardNoteDraftAlert = false
     }
 
     // MARK: - Sidebar
@@ -228,6 +266,10 @@ public struct MacNativeHomeView: View {
             List(selection: selectionBinding) {
                 sidebarHeaderSection
                 overviewSection
+
+                if !appState.isLocked && noteEditorStore.hasUnsavedChanges {
+                    unsavedNoteDraftBannerSection
+                }
 
                 if let error = homeStore.errorMessage, !homeStore.requiresWebLogin {
                     Section {
@@ -285,7 +327,7 @@ public struct MacNativeHomeView: View {
                     pocketAgentsSection
                 }
 
-                if !homeStore.filteredVaults.isEmpty {
+                if !effectiveVaults.isEmpty {
                     notesVaultsSection
                 }
 
@@ -1286,12 +1328,103 @@ public struct MacNativeHomeView: View {
         }
     }
 
+    private var effectiveVaults: [FleetVaultItem] {
+        let offlineEnabled = appState.offlineNotesCache.isEnabled
+        let cached = (offlineEnabled && !appState.isLocked)
+            ? appState.offlineNotesCache.notes(forServerID: profile.id.uuidString)
+            : []
+        return MacNotesPolicy.effectiveVaults(
+            onlineVaults: homeStore.filteredVaults,
+            offlineNotes: cached,
+            isOfflineCacheEnabled: offlineEnabled,
+            isLocked: appState.isLocked,
+            searchQuery: homeStore.searchQuery
+        )
+    }
+
+    private var unsavedNoteDraftBannerSection: some View {
+        let draftSummary = noteEditorStore.unsavedDraftSummary ?? "an open note"
+        let hasConflict = noteEditorStore.parkedConflict != nil
+        let draftVaultID = noteEditorStore.vaultID
+        let draftHostID = noteEditorStore.hostID
+        let draftVaultName = noteEditorStore.vaultName ?? draftVaultID ?? "Notes"
+        let draftPath = noteEditorStore.notePath
+
+        return Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: hasConflict ? "exclamationmark.triangle.fill" : "pencil.and.ellipsis.rectangle")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(hasConflict ? "Unsaved Note Conflict" : "Unsaved Note Draft")
+                            .font(.caption.weight(.semibold))
+                        Text(draftSummary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 4)
+                }
+
+                HStack(spacing: 6) {
+                    if let draftVaultID, let draftPath {
+                        Button("Resume") {
+                            resumeUnsavedNoteDraft(
+                                vaultID: draftVaultID,
+                                hostID: draftHostID,
+                                vaultName: draftVaultName,
+                                notePath: draftPath
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .accessibilityIdentifier("macNativeHome.resumeNoteDraftButton")
+                    }
+
+                    Button("Discard", role: .destructive) {
+                        showingDiscardNoteDraftAlert = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .accessibilityIdentifier("macNativeHome.discardNoteDraftButton")
+                }
+            }
+            .padding(.vertical, 3)
+        }
+        .accessibilityIdentifier("macNativeHome.unsavedNoteDraftBanner")
+    }
+
+    private func resumeUnsavedNoteDraft(
+        vaultID: String,
+        hostID: String?,
+        vaultName: String,
+        notePath: String
+    ) {
+        guard !appState.isLocked else { return }
+        if profile.kind == .hub, let hostID, hostID != homeStore.selectedHostID {
+            Task { @MainActor in
+                await homeStore.selectHost(hostID, profile: profile)
+            }
+        }
+        notesStore.bumpOpenNoteRequestNonce()
+        router.selectNativeTarget(.notesVault(
+            vaultID: vaultID,
+            hostID: hostID,
+            name: vaultName,
+            initialNotePath: notePath
+        ))
+    }
+
     private var notesVaultsSection: some View {
         Section("Notes Vaults") {
-            ForEach(homeStore.filteredVaults) { vault in
-                Button {
-                    onOpenWebRoute(vault.hashRoute, .notes)
-                } label: {
+            ForEach(effectiveVaults) { vault in
+                let target = FastPathTargetSelection.notesVault(
+                    vaultID: vault.vaultID,
+                    hostID: vault.hostID,
+                    name: vault.name
+                )
+                NavigationLink(value: target) {
                     HStack(spacing: 8) {
                         Image(systemName: "book.closed.fill")
                             .font(.caption)
@@ -1301,15 +1434,27 @@ public struct MacNativeHomeView: View {
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        Image(systemName: "arrow.up.right.square")
+                        Text("Reader")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .contextMenu {
+                    Button {
+                        router.selectNativeTarget(target)
+                    } label: {
+                        Label("Open Native Notes", systemImage: "book.pages")
+                    }
+                    Button {
+                        let inkRoute = MacNotesPolicy.resolveInkBreakoutHashRoute(
+                            vaultID: vault.vaultID,
+                            hostID: vault.hostID
+                        )
+                        onOpenWebRoute(inkRoute, .notes)
+                    } label: {
+                        Label("Open Ink Breakout", systemImage: "pencil.and.scribble")
+                    }
                     Button {
                         onOpenWebRoute(vault.hashRoute, .notes)
                     } label: {
@@ -1615,7 +1760,37 @@ public struct MacNativeHomeView: View {
                 )
                 .id(target.id)
 
-            case .notesVault, .docWorkspace:
+            case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
+                MacNotesBrowserView(
+                    appState: appState,
+                    notesStore: notesStore,
+                    editorStore: noteEditorStore,
+                    annotationsStore: annotationsStore,
+                    bridgeController: bridgeController,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: name,
+                    hostID: hostID,
+                    initialNotePath: initialNotePath,
+                    isPresentedAsSheet: false,
+                    onOpenFullWebView: { hashRoute in
+                        onOpenWebRoute(hashRoute, .notes)
+                    },
+                    onOpenInNewWindow: onOpenInNewWindow,
+                    onAskVaultAI: onAskVaultAI,
+                    onShareRouteQR: onShareRouteQR,
+                    onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
+                        resumeUnsavedNoteDraft(
+                            vaultID: draftVaultID,
+                            hostID: draftHostID,
+                            vaultName: draftVaultName,
+                            notePath: draftNotePath
+                        )
+                    }
+                )
+                .id(target.id)
+
+            case .docWorkspace:
                 VStack(spacing: 12) {
                     Image(systemName: "safari")
                         .font(.system(size: 32, weight: .semibold))
@@ -1626,8 +1801,7 @@ public struct MacNativeHomeView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button {
-                        let reason: WebViewHandoffReason = target.isNotesVault ? .notes : .fullWebView
-                        onOpenWebRoute(target.fullWebHashRoute, reason)
+                        onOpenWebRoute(target.fullWebHashRoute, .fullWebView)
                     } label: {
                         Label("Open Full Web", systemImage: "safari")
                     }
@@ -1662,7 +1836,7 @@ public struct MacNativeHomeView: View {
                 .foregroundStyle(approvalCount > 0 ? .orange : .secondary)
             }
 
-            Text("Select a Pocket Agent chat, structured coding session, or PTY terminal from the sidebar, or switch to Full Web anytime.")
+            Text("Select a Pocket Agent chat, coding session, PTY terminal, or Notes vault from the sidebar, or switch to Full Web anytime.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
