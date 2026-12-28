@@ -9,6 +9,7 @@ import {
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
   formatLocalIsoDate,
+  generateUlid,
   isInkNotebookPageJsonPath,
   isInkNotebookPath,
   normalizeVaultDashboardsConfig,
@@ -323,6 +324,16 @@ import { ProseInkOverlay } from '../components/annotations/ProseInkOverlay.js';
 import { SketchCalloutCard } from '../components/annotations/SketchCalloutCard.js';
 import { usePencilHighlight } from '../components/annotations/usePencilHighlight.js';
 import { toNoteSelectionAnchor, type NoteSelectionAnchor } from '../components/annotations/helpers.js';
+import {
+  buildNativePdfAskAiPrompt,
+  describeNativePdfInkCancelReason,
+  ensureVerifiedStandalonePdfCompanion,
+  findVerifiedStandalonePdfCompanion,
+  inkNotebookPageToNativePdfSeed,
+  nativePdfCropToPngFile,
+  saveNativePdfPagesToNotebook,
+  saveNativePdfResultToAnnotations,
+} from '../notes/native-pdf-ink.js';
 import {
   collectArticleBlockElements,
   computeElementBlockFingerprint,
@@ -5836,6 +5847,186 @@ export function NotesVaultPage({
     setChatPanelOpen(true);
   }, []);
 
+  const handleOpenPdfNativeInk = useCallback(
+    (relPath: string) => {
+      if (!nativeBridge.capabilities.pdfInk) return;
+
+      void (async () => {
+        try {
+          // Verify any existing same-stem / suffixed `.ink.md` manifest actually has
+          // `background.kind === 'pdf'` pointing to this exact PDF (using its exact
+          // on-disk path casing) before seeding or passing `notebookPath`.
+          const lookup = await findVerifiedStandalonePdfCompanion(api, {
+            vaultId,
+            pdfRelPath: relPath,
+            entries,
+          });
+          const { companion, verifiedNotebookPath } = lookup;
+          const pdfUrl = api.docWorkspaceFileDownloadUrl(vaultId, companion.cleanPdfPath, true);
+
+          // Pre-seed page 1 best-effort ONLY when a verified PDF-backed companion exists.
+          let inlineSeeds;
+          if (verifiedNotebookPath) {
+            try {
+              const p1 = await api.readInkNotebookPage(vaultId, verifiedNotebookPath, 1);
+              if (p1.state === 'ok' && p1.exists && p1.data && p1.data.strokes.length > 0) {
+                inlineSeeds = [
+                  inkNotebookPageToNativePdfSeed(
+                    1,
+                    p1.data.widthPt,
+                    p1.data.heightPt,
+                    p1.data.strokes,
+                  ),
+                ];
+              }
+            } catch {
+              // Non-fatal: NativePdfInkView will fetch page seeds lazily and merge safely.
+            }
+          }
+
+          const result = await nativeBridge.openNativePdfInk({
+            pdfUrl,
+            title: companion.title,
+            initialPage: 1,
+            drawingPolicy: 'pencilOnly',
+            allowAnnotations: true,
+            vaultId,
+            ...(hubHostId ? { hostId: hubHostId } : {}),
+            ...(verifiedNotebookPath
+              ? { notebookPath: verifiedNotebookPath, notePath: verifiedNotebookPath }
+              : {}),
+            ...(inlineSeeds ? { pages: inlineSeeds } : {}),
+          });
+
+          if (result.status !== 'done') {
+            const msg = describeNativePdfInkCancelReason(result.reason);
+            if (msg) setNoteError(msg);
+            return;
+          }
+
+          const needsSidecar =
+            result.pages.length > 0 || result.action?.kind === 'highlight-annotate';
+          let notebookPath: string | null = verifiedNotebookPath;
+          if (needsSidecar && !notebookPath) {
+            try {
+              const ensured = await ensureVerifiedStandalonePdfCompanion(api, {
+                vaultId,
+                lookup,
+              });
+              notebookPath = ensured.notebookPath;
+              scheduleTreeRefresh();
+            } catch (err) {
+              onApiError(err);
+              const detail =
+                err instanceof Error
+                  ? err.message
+                  : 'Could not create non-destructive ink sidecar for PDF.';
+              setNoteError(
+                `${detail} Your annotations from this session were not saved.`,
+              );
+              nativeBridge.haptic('error');
+              return;
+            }
+          }
+
+          let savedPageCount = 0;
+          const failureMessages: string[] = [];
+
+          if (notebookPath && result.pages.length > 0) {
+            const saveRes = await saveNativePdfPagesToNotebook(api, {
+              vaultId,
+              notebookPath,
+              pages: result.pages,
+              idFactory: generateUlid,
+            });
+            savedPageCount = saveRes.savedPages.length;
+            for (const f of saveRes.failedPages) {
+              failureMessages.push(`Page ${f.page} (unsaved): ${f.error}`);
+            }
+          }
+
+          let highlightSaved = false;
+          if (notebookPath && result.action?.kind === 'highlight-annotate') {
+            try {
+              await saveNativePdfResultToAnnotations(api, {
+                vaultId,
+                notePath: notebookPath,
+                highlightAction: result.action,
+              });
+              highlightSaved = true;
+            } catch (err) {
+              onApiError(err);
+              failureMessages.push(
+                err instanceof Error
+                  ? `Annotation (unsaved): ${err.message}`
+                  : 'Annotation (unsaved): failed to save highlight.',
+              );
+            }
+          }
+
+          if (failureMessages.length > 0) {
+            const summary = `Could not save some PDF annotations — ${failureMessages.join('; ')}`;
+            setNoteError(summary);
+            nativeBridge.haptic('error');
+            const totalAttempted =
+              result.pages.length + (result.action?.kind === 'highlight-annotate' ? 1 : 0);
+            const totalSucceeded = savedPageCount + (highlightSaved ? 1 : 0);
+            if (totalSucceeded > 0) {
+              nativeBridge.showToast({
+                kind: 'info',
+                message: `Saved ${totalSucceeded} of ${totalAttempted} PDF items (${failureMessages.length} failed)`,
+              });
+            }
+          } else if (savedPageCount > 0 || highlightSaved) {
+            const detail =
+              savedPageCount > 0
+                ? `${savedPageCount} ${savedPageCount === 1 ? 'page' : 'pages'}`
+                : `page ${result.action?.page ?? 1} highlight`;
+            nativeBridge.showToast({
+              kind: 'success',
+              message: `Saved PDF annotations (${detail})`,
+            });
+          }
+
+          if (result.action?.kind === 'ask-ai-region') {
+            const cropFile = nativePdfCropToPngFile(result.action, companion.title);
+            if (cropFile) {
+              handleAskAiWithImage(
+                cropFile,
+                buildNativePdfAskAiPrompt(result.action, companion.title),
+              );
+            }
+          } else if (
+            result.action?.kind === 'fast-translate' &&
+            result.action.selectedText?.trim()
+          ) {
+            setTranslateRequest({
+              text: result.action.selectedText.trim(),
+              context: {
+                articleTitle: companion.title,
+                sectionHeading: `Page ${result.action.page}`,
+              },
+            });
+          }
+        } catch (err) {
+          onApiError(err);
+          const detail = err instanceof Error ? err.message : 'Failed to save PDF annotations.';
+          setNoteError(`${detail} Your annotations from this session were not saved.`);
+          nativeBridge.haptic('error');
+        }
+      })();
+    },
+    [
+      api,
+      entries,
+      handleAskAiWithImage,
+      hubHostId,
+      onApiError,
+      scheduleTreeRefresh,
+      vaultId,
+    ],
+  );
+
   const handleConsumePendingInkImage = useCallback((seq: number) => {
     setPendingInkImage((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
@@ -8825,6 +9016,15 @@ export function NotesVaultPage({
                             : undefined,
                         onNotebookPageContextChange: setNotebookPageContext,
                         onAskAiWithImage: handleAskAiWithImage,
+                        onTranslateText: (text, opts) => {
+                          setTranslateRequest({
+                            text,
+                            context: {
+                              articleTitle: opts?.title ?? doc.path,
+                              sectionHeading: opts?.heading ?? null,
+                            },
+                          });
+                        },
                         statusBarLeftSlot:
                           customStatusBarLeftActive && showStatusBar ? statusBarLeftSlot : null,
                         ...(inkBreakout
@@ -9451,17 +9651,6 @@ export function NotesVaultPage({
                   onCancel={noteAnnotations.cancelComposer}
                 />
               )}
-              {doc && translateRequest && (
-                <TranslatePopover
-                  vaultId={vaultId}
-                  request={translateRequest}
-                  readOnly={noteAnnotations.sidecarState === 'invalid'}
-                  onSaveAnnotation={(kind, anchor, body, anchorRect) => {
-                    noteAnnotations.startCompose(kind, anchor, anchorRect ?? undefined, body);
-                  }}
-                  onClose={() => setTranslateRequest(null)}
-                />
-              )}
             </>
           ) : isImagePath(notePath) ? (
               <div className="notes-attachment-view">
@@ -9505,6 +9694,17 @@ export function NotesVaultPage({
                   <p className="project-empty">Preview not available for this file type.</p>
                 )}
                 <div className="notes-attachment-actions">
+                  {attachmentPreview.previewKind === 'pdf' && nativeBridge.capabilities.pdfInk && (
+                    <button
+                      type="button"
+                      className="notes-btn small primary"
+                      data-testid="notes-pdf-native-ink-btn"
+                      onClick={() => handleOpenPdfNativeInk(notePath)}
+                    >
+                      <Icon name="pen-tool" size={14} />
+                      <span>Annotate PDF (Apple Pencil)</span>
+                    </button>
+                  )}
                   {nativeBridge.capabilities.quickLook &&
                     inferQuickLookMimeType(
                       attachmentPreview.name || notePath,
@@ -9535,6 +9735,22 @@ export function NotesVaultPage({
                 </div>
               </div>
             ) : null}
+
+            {translateRequest && (
+              <TranslatePopover
+                vaultId={vaultId}
+                request={translateRequest}
+                readOnly={!doc || noteAnnotations.sidecarState === 'invalid'}
+                onSaveAnnotation={
+                  doc
+                    ? (kind, anchor, body, anchorRect) => {
+                        noteAnnotations.startCompose(kind, anchor, anchorRect ?? undefined, body);
+                      }
+                    : undefined
+                }
+                onClose={() => setTranslateRequest(null)}
+              />
+            )}
 
             {!isDesktop && notePath && !loadingNote && (
               <VaultBacklinksPanel

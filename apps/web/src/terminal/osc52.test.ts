@@ -62,6 +62,7 @@ describe('handleOsc52ClipboardWrite (PA-350)', () => {
           multiWindow: false,
           audioSession: true,
           pencilKit: false,
+          pdfInk: false,
           liveActivities: false,
           documentScanner: false,
           spotlight: false,

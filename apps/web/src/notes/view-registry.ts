@@ -52,6 +52,8 @@ export interface NoteViewComponentProps {
   onNotebookPageContextChange?: (ctx: NotebookPagePromptContext | null) => void;
   /** PA-297: Opens Vault Ask AI panel with a cropped lasso image staged cleanly. */
   onAskAiWithImage?: (file: File, promptHint: string) => void;
+  /** PA-355: Opens Fast AI Translate popover with extracted text from a PDF/ink region. */
+  onTranslateText?: (text: string, opts?: { title?: string; heading?: string }) => void;
   /**
    * PA-302: Optional portal mount target inside `.notes-status-bar-left` when
    * the registered view declares `ownsStatusBarLeft: true` (replaces breadcrumbs).

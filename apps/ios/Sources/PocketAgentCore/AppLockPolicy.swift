@@ -196,6 +196,7 @@ public enum AppLockPolicy {
         case .openWindow,
              .openServerSwitcher,
              .openNativeInkSheet,
+             .openNativePdfInk,
              .openDocumentScanner,
              .openLiveTextScanner,
              .openQuickLook,
@@ -213,6 +214,24 @@ public enum AppLockPolicy {
     /// content while App Lock is active (PA-362).
     public static func allowsDiffViewerPresentation(isLocked: Bool) -> Bool {
         allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Native PDFView + PencilKit annotator (`PA-355`) may never present or retain
+    /// transient PDF files or in-memory strokes while App Lock is active.
+    public static func allowsNativePdfInkPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Downloading authenticated vault PDFs for native PencilKit annotation is strictly
+    /// refused while App Lock is active (`PA-355`).
+    public static func allowsNativePdfInkDownload(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Apple Pencil Pro squeeze palette and double-tap tool gestures (`PA-355`) are
+    /// strictly denied while App Lock is active.
+    public static func allowsPencilProSqueezeAction(isLocked: Bool) -> Bool {
+        !isLocked && allows(.bridgeAction, isLocked: isLocked)
     }
 
     /// Native SwiftUI Fast-Path Home/Fleet & Streaming Chat views must stay hidden

@@ -83,6 +83,7 @@ public final class SharedContainerCoordinator: ObservableObject {
         _ = queueStore.pruneOrphanedAttachmentFiles()
         _ = VoiceMemoStagingStore(paths: container.paths).pruneStaleFiles()
         QuickLookPresenter.pruneStalePreviews()
+        NativePdfInkPresenter.pruneStaleFiles()
         self.activeProfileID = serverSnapshotStore.load()?.activeProfileID
         refreshPendingCounts()
     }

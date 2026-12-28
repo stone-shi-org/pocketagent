@@ -1956,4 +1956,62 @@ final class BridgeMessageTests: XCTestCase {
         )
         XCTAssertEqual(structuredFleetItem.diffViewerRequest?.transport, .structured)
     }
+
+    func testOpenNativePdfInkValidationAndOriginGuardPA355() throws {
+        let originGuard = try XCTUnwrap(OriginGuard(allowedURLString: "https://hub.example.com"))
+        let mainFrame = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: true,
+            frameURL: URL(string: "https://hub.example.com/#/notes/v1")
+        )
+        let subFrame = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/embed")
+        )
+
+        let decoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openNativePdfInk","requestId":"pdfink_42","pdfUrl":"/api/doc-workspaces/v1/files/download?path=raw%2Fpaper.pdf&inline=1","title":"arXiv Paper","initialPage":2,"drawingPolicy":"pencilOnly","vaultId":"v1","notebookPath":"Papers/Paper.ink.md"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(decoded.kind, .openNativePdfInk)
+        XCTAssertEqual(
+            decoded,
+            .openNativePdfInk(NativePdfInkRequest(
+                requestId: "pdfink_42",
+                pdfUrl: "https://hub.example.com/api/doc-workspaces/v1/files/download?path=raw%2Fpaper.pdf&inline=1",
+                title: "arXiv Paper",
+                initialPage: 2,
+                drawingPolicy: .pencilOnly,
+                allowAnnotations: true,
+                vaultId: "v1",
+                notebookPath: "Papers/Paper.ink.md"
+            ))
+        )
+
+        // Subframe and cross-origin pdfUrl are rejected.
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openNativePdfInk","requestId":"pdfink_43","pdfUrl":"/paper.pdf"}"#,
+                frame: subFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .subframeRejected)
+        }
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openNativePdfInk","requestId":"pdfink_44","pdfUrl":"https://attacker.example/paper.pdf"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { err in
+            XCTAssertEqual(err as? BridgeMessageError, .unauthorizedOrigin)
+        }
+    }
 }

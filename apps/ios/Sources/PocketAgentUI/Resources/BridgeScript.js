@@ -64,14 +64,17 @@
   }
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+  const NATIVE_PDF_INK_RESULT_EVENT = 'pocketagent:native-pdf-ink-result';
   const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
   const NATIVE_LIVE_TEXT_RESULT_EVENT = 'pocketagent:native-live-text-result';
   const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
   const pendingInkRequests = new Map();
+  const pendingPdfInkRequests = new Map();
   const pendingScanRequests = new Map();
   const pendingLiveTextRequests = new Map();
   const pendingQuickLookRequests = new Map();
   let inkRequestSeq = 0;
+  let pdfInkRequestSeq = 0;
   let scanRequestSeq = 0;
   let liveTextRequestSeq = 0;
   let quickLookRequestSeq = 0;
@@ -84,6 +87,18 @@
     pendingInkRequests.delete(detail.requestId);
     if (pendingInkRequests.size === 0) {
       window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+    }
+    resolver(detail);
+  }
+
+  function handleNativePdfInkResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingPdfInkRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingPdfInkRequests.delete(detail.requestId);
+    if (pendingPdfInkRequests.size === 0) {
+      window.removeEventListener(NATIVE_PDF_INK_RESULT_EVENT, handleNativePdfInkResult);
     }
     resolver(detail);
   }
@@ -128,6 +143,12 @@
     inkRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
     return 'ink_' + Date.now().toString(36) + '_' + inkRequestSeq + '_' + rand;
+  }
+
+  function nextPdfInkRequestId() {
+    pdfInkRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'pdfink_' + Date.now().toString(36) + '_' + pdfInkRequestSeq + '_' + rand;
   }
 
   function nextScanRequestId() {
@@ -330,6 +351,7 @@
     multiWindow: Boolean(rawCaps.multiWindow),
     audioSession: Boolean(rawCaps.audioSession),
     pencilKit: Boolean(rawCaps.pencilKit),
+    pdfInk: Boolean(rawCaps.pdfInk),
     liveActivities: Boolean(rawCaps.liveActivities),
     documentScanner: Boolean(rawCaps.documentScanner),
     spotlight: Boolean(rawCaps.spotlight),
@@ -497,6 +519,135 @@
             window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
           }
           resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
+        }
+      });
+    },
+    openNativePdfInk: function openNativePdfInk(options) {
+      if (!capabilities.pdfInk) {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          reason: 'unavailable',
+          pages: [],
+        });
+      }
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) {
+          return Promise.resolve({
+            requestId: '',
+            status: 'cancelled',
+            reason: 'unauthorized_origin',
+            pages: [],
+          });
+        }
+      } catch {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          reason: 'unavailable',
+          pages: [],
+        });
+      }
+      const opts = options && typeof options === 'object' ? options : null;
+      if (!opts) {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          reason: 'failed',
+          pages: [],
+        });
+      }
+      const requestId =
+        typeof opts.requestId === 'string' && OPAQUE_ID_RE.test(opts.requestId)
+          ? opts.requestId
+          : nextPdfInkRequestId();
+      const rawUrl = typeof opts.pdfUrl === 'string' ? opts.pdfUrl.trim() : '';
+      if (!rawUrl || rawUrl.length > 4096) {
+        return Promise.resolve({
+          requestId,
+          status: 'cancelled',
+          reason: 'failed',
+          pages: [],
+        });
+      }
+      const payload = {
+        type: 'openNativePdfInk',
+        requestId,
+        pdfUrl: rawUrl,
+        allowAnnotations: opts.allowAnnotations !== false,
+      };
+      if (typeof opts.title === 'string') {
+        const cleanTitle = truncateSafeUnicode(
+          opts.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+          160
+        ).trim();
+        if (cleanTitle.length > 0) {
+          payload.title = cleanTitle;
+        }
+      }
+      if (
+        typeof opts.initialPage === 'number' &&
+        Number.isInteger(opts.initialPage) &&
+        opts.initialPage >= 1 &&
+        opts.initialPage <= 2000
+      ) {
+        payload.initialPage = opts.initialPage;
+      }
+      if (opts.drawingPolicy === 'anyInput' || opts.drawingPolicy === 'pencilOnly') {
+        payload.drawingPolicy = opts.drawingPolicy;
+      }
+      if (typeof opts.vaultId === 'string') {
+        const vid = opts.vaultId.trim();
+        if (vid && OPAQUE_ID_RE.test(vid) && !vid.includes('..')) {
+          payload.vaultId = vid;
+        }
+      }
+      if (typeof opts.hostId === 'string') {
+        const hid = opts.hostId.trim();
+        if (hid && OPAQUE_ID_RE.test(hid) && !hid.includes('..')) {
+          payload.hostId = hid;
+        }
+      }
+      if (typeof opts.notebookPath === 'string') {
+        const nbp = opts.notebookPath.trim().replace(/\\/g, '/');
+        if (nbp && !nbp.startsWith('/') && !nbp.includes('..') && utf8ByteLength(nbp) <= 1024) {
+          payload.notebookPath = nbp;
+        }
+      }
+      if (typeof opts.notePath === 'string') {
+        const np = opts.notePath.trim().replace(/\\/g, '/');
+        if (np && !np.startsWith('/') && !np.includes('..') && utf8ByteLength(np) <= 1024) {
+          payload.notePath = np;
+        }
+      }
+      // Include inline page seeds only while serialized payload fits under the 64 KB bridge cap;
+      // larger multi-page notebooks fetch additional pages directly via same-origin authenticated API.
+      if (Array.isArray(opts.pages) && opts.pages.length > 0) {
+        const fitPages = [];
+        for (let i = 0; i < opts.pages.length && fitPages.length < 32; i += 1) {
+          const candidate = fitPages.concat([opts.pages[i]]);
+          const probe = Object.assign({}, payload, { pages: candidate });
+          if (utf8ByteLength(JSON.stringify(probe)) > SPOTLIGHT_MAX_PAYLOAD_BYTES) {
+            break;
+          }
+          fitPages.push(opts.pages[i]);
+        }
+        if (fitPages.length > 0) {
+          payload.pages = fitPages;
+        }
+      }
+
+      return new Promise(function (resolve) {
+        if (pendingPdfInkRequests.size === 0) {
+          window.addEventListener(NATIVE_PDF_INK_RESULT_EVENT, handleNativePdfInkResult);
+        }
+        pendingPdfInkRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingPdfInkRequests.delete(requestId);
+          if (pendingPdfInkRequests.size === 0) {
+            window.removeEventListener(NATIVE_PDF_INK_RESULT_EVENT, handleNativePdfInkResult);
+          }
+          resolve({ requestId, status: 'cancelled', reason: 'unavailable', pages: [] });
         }
       });
     },

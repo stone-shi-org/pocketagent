@@ -118,6 +118,10 @@ final class AppLockPolicyTests: XCTestCase {
             kind: .approval
         )
         let inkReq = NativeInkRequest(requestId: "req-1")
+        let pdfInkReq = NativePdfInkRequest(
+            requestId: "pdfink-1",
+            pdfUrl: "https://hub.example.com/api/doc-workspaces/v1/files/download?path=paper.pdf&inline=1"
+        )
         let scanReq = DocumentScanRequest(requestId: "scan-1", outputFormat: .pdf, maxPages: 6)
         let spotlightReq = SpotlightSyncRequest(
             serverId: "srv-1",
@@ -170,6 +174,7 @@ final class AppLockPolicyTests: XCTestCase {
             (.openWindow, .openWindow(hashOrUrl: "#/breakout/notes/n1"), .deny),
             (.openServerSwitcher, .openServerSwitcher, .deny),
             (.openNativeInkSheet, .openNativeInkSheet(inkReq), .deny),
+            (.openNativePdfInk, .openNativePdfInk(pdfInkReq), .deny),
             (.openDocumentScanner, .openDocumentScanner(scanReq), .deny),
             (.syncSpotlightItems, .syncSpotlightItems(spotlightReq), .deferUntilUnlocked),
             (.haptic, .haptic(.medium), .deny),
@@ -242,10 +247,20 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openLiveTextScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .openAttentionInbox, .openDiffViewer, .haptic, .showToast:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openNativePdfInk, .openDocumentScanner, .openLiveTextScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .openAttentionInbox, .openDiffViewer, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
+    }
+
+    func testNativePdfInkAndPencilProGesturesStrictlyRefusedWhileLockedPA355() {
+        XCTAssertTrue(AppLockPolicy.allowsNativePdfInkPresentation(isLocked: false))
+        XCTAssertTrue(AppLockPolicy.allowsNativePdfInkDownload(isLocked: false))
+        XCTAssertTrue(AppLockPolicy.allowsPencilProSqueezeAction(isLocked: false))
+
+        XCTAssertFalse(AppLockPolicy.allowsNativePdfInkPresentation(isLocked: true))
+        XCTAssertFalse(AppLockPolicy.allowsNativePdfInkDownload(isLocked: true))
+        XCTAssertFalse(AppLockPolicy.allowsPencilProSqueezeAction(isLocked: true))
     }
 
     func testRequiresAuthenticationForBothEnableAndDisable() {

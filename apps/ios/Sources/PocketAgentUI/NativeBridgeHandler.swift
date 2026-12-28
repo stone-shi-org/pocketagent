@@ -15,6 +15,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeKeyEventName = "pocketagent:native-key"
     public static let navigateEventName = "pocketagent:navigate"
     public static let nativeInkResultEventName = "pocketagent:native-ink-result"
+    public static let nativePdfInkResultEventName = "pocketagent:native-pdf-ink-result"
     public static let nativeScanResultEventName = "pocketagent:native-scan-result"
     public static let nativeLiveTextResultEventName = "pocketagent:native-live-text-result"
     public static let nativeSpotlightResyncEventName = "pocketagent:native-spotlight-resync"
@@ -98,6 +99,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 multiWindow: isPad,
                 audioSession: true,
                 pencilKit: NativeInkSheetPresenter.isSupportedOnCurrentDevice,
+                pdfInk: NativePdfInkPresenter.isSupportedOnCurrentDevice,
                 liveActivities: LiveActivityManager.isSupportedOnCurrentBuild,
                 documentScanner: DocumentScannerPresenter.isSupportedOnCurrentDevice,
                 spotlight: SpotlightIndexManager.isSupportedOnCurrentDevice,
@@ -149,6 +151,37 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeInkResultEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    /// Hands off multi-page normalized PDF strokes + optional cropped region PNG via
+    /// `callAsyncJavaScript` (same-origin verified in Swift and JS; zero inline literal bloat).
+    public static func dispatchNativePdfInkResult(
+        _ payload: NativePdfInkResultPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        guard let originGuard,
+              originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(payload),
+              let payloadJSON = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let arguments: [String: Any] = [
+            "eventName": nativePdfInkResultEventName,
+            "allowedOrigin": originGuard.allowedOrigin.serialized,
+            "payloadJSON": payloadJSON,
+        ]
+        webView.callAsyncJavaScript(
+            BridgeJSON.safeAsyncDispatchScriptBody,
+            arguments: arguments,
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
     }
 
     public static func dispatchNativeScanResult(

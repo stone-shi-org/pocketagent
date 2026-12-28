@@ -38,6 +38,7 @@ function makeWindow(pencilKit: boolean | 'none') {
             multiWindow: pencilKit,
             audioSession: true,
             pencilKit,
+            pdfInk: false,
             liveActivities: false,
             documentScanner: false,
             spotlight: false,
