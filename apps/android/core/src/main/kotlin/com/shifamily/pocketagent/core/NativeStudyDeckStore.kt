@@ -169,12 +169,23 @@ data class StudyFlashcard(
     /** Back-of-card rendered Markdown excerpt/body. */
     val answerMarkdown: String? = null,
     val isContentLoaded: Boolean = false,
+    val isLoadingContent: Boolean = false,
+    val contentLoadError: String? = null,
     val isOfflineCard: Boolean = false,
 ) {
     val id: String = "${hostId ?: "local"}:$vaultId:$path"
     val clampedMastery: Int = mastery.coerceIn(OfflineNotesLimits.MIN_MASTERY_LEVEL, OfflineNotesLimits.MAX_MASTERY_LEVEL)
     val safeOverdueDays: Int = maxOf(0, overdueDays)
     val displayTrackTitle: String = trackTitle.ifBlank { track.ifBlank { "Knowledge Studio" } }
+
+    /**
+     * True strictly when this card carries a validated SHA-256 note `version` suitable for
+     * `baseVersion` optimistic concurrency on `PATCH /learning/mastery`. Rating is refused
+     * and disabled in the UI until a version is loaded so newer server edits are never
+     * silently overwritten without a 409 conflict.
+     */
+    val canRate: Boolean
+        get() = NativeNotesTextUtils.sanitizeVersion(version) != null
 
     val fullWebHashRoute: String
         get() = AttentionInboxRequestBuilder.buildNoteHashRoute(
@@ -731,11 +742,14 @@ class NativeStudyDeckStore(
                 for (i in deck.indices) {
                     val hit = cachedByPath[deck[i].path] ?: continue
                     val (cues, answer) = StudyFlashcardExtractor.extract(hit.markdown, deck[i].prereqs)
+                    val safeVersion = NativeNotesTextUtils.sanitizeVersion(hit.version)
                     deck[i] = deck[i].copy(
-                        version = hit.version,
+                        version = safeVersion,
                         promptCues = cues,
                         answerMarkdown = answer,
                         isContentLoaded = true,
+                        isLoadingContent = false,
+                        contentLoadError = null,
                     )
                 }
             }
@@ -817,10 +831,29 @@ class NativeStudyDeckStore(
         val today = asOfDate ?: StudyCardScheduler.formatLocalIsoDate()
         val schedule = StudyCardScheduler.schedule(card.clampedMastery, rating, today)
         val serverId = resolvedProfile.id.trim().lowercase()
-        val effectiveBaseVersion = card.version ?: if (offlineCache?.isEnabled == true) {
-            offlineCache.cachedVersion(serverId, card.hostId, card.vaultId, card.path)
+        val effectiveBaseVersion = NativeNotesTextUtils.sanitizeVersion(card.version) ?: if (offlineCache?.isEnabled == true) {
+            NativeNotesTextUtils.sanitizeVersion(
+                offlineCache.cachedVersion(serverId, card.hostId, card.vaultId, card.path),
+            )
         } else {
             null
+        }
+        if (effectiveBaseVersion == null) {
+            val message = "Cannot rate until the latest note version is loaded."
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    val updatedCards = cur.cards.mapIndexed { idx, c ->
+                        if (idx == cur.currentIndex && c.id == card.id && !c.isLoadingContent) {
+                            c.copy(contentLoadError = c.contentLoadError ?: "Note version unavailable — tap Retry before rating.")
+                        } else {
+                            c
+                        }
+                    }
+                    _state.value = cur.copy(cards = updatedCards, errorMessage = message)
+                }
+            }
+            return StudyCardRateOutcome.Failed(message)
         }
         val now = clockMs()
         val update = QueuedMasteryUpdate(
@@ -841,11 +874,12 @@ class NativeStudyDeckStore(
 
         if (!effectiveOnline) {
             val persisted = enqueueOfflineRating(update, card, resolvedProfile)
+            val diskPendingAfter = if (isOfflineCacheEnabled) studyQueue?.pendingCount(serverId) ?: 0 else 0
             synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != startGen) return StudyCardRateOutcome.DeniedWhileLocked
-                val nextQueued = if (persisted) cur.queuedOfflineCount + 1 else cur.queuedOfflineCount
-                val advanced = advanceDeckState(cur, rating, schedule, card.version)
+                val nextQueued = if (persisted) diskPendingAfter else cur.queuedOfflineCount
+                val advanced = advanceDeckState(cur, rating, schedule, effectiveBaseVersion)
                 val banner = if (persisted) {
                     "Saved offline ($nextQueued queued on disk for sync)."
                 } else {
@@ -883,6 +917,11 @@ class NativeStudyDeckStore(
 
         return when (outcome) {
             is StudyMasterySyncOutcome.Succeeded -> {
+                // Remove any superseded disk-queued update (including parked 409 conflicts) for
+                // this note BEFORE flushing remaining pending items so an older offline rating
+                // can never trigger a spurious conflict or overwrite this newer mastery.
+                pruneDiskQueueForNote(serverId, card.hostId, card.vaultId, card.path)
+                val diskPendingAfter = if (isOfflineCacheEnabled) studyQueue?.pendingCount(serverId) ?: 0 else 0
                 if (offlineCache?.isEnabled == true) {
                     offlineCache.updateLessonMetadata(
                         serverId = serverId,
@@ -912,6 +951,7 @@ class NativeStudyDeckStore(
                         memoryOnlyUnsyncedUpdates = prunedMem,
                         isOfflineMode = false,
                         syncedOnlineCount = cur.syncedOnlineCount + 1,
+                        queuedOfflineCount = diskPendingAfter,
                         statusBanner = "Synced L${outcome.mastery} · Next review ${confirmedSchedule.nextReview}",
                     )
                     val advanced = advanceDeckState(base, rating, confirmedSchedule, outcome.newVersion)
@@ -985,11 +1025,12 @@ class NativeStudyDeckStore(
             is StudyMasterySyncOutcome.RetryableFailure,
             -> {
                 val persisted = enqueueOfflineRating(update, card, resolvedProfile)
+                val diskPendingAfter = if (isOfflineCacheEnabled) studyQueue?.pendingCount(serverId) ?: 0 else 0
                 synchronized(lock) {
                     val cur = _state.value
                     if (cur.isLocked || stateGeneration != startGen) return StudyCardRateOutcome.DeniedWhileLocked
-                    val nextQueued = if (persisted) cur.queuedOfflineCount + 1 else cur.queuedOfflineCount
-                    val advanced = advanceDeckState(cur, rating, schedule, card.version)
+                    val nextQueued = if (persisted) diskPendingAfter else cur.queuedOfflineCount
+                    val advanced = advanceDeckState(cur, rating, schedule, effectiveBaseVersion)
                     val banner = if (persisted) {
                         "Connection lost — queued rating offline ($nextQueued pending on disk)."
                     } else {
@@ -1026,6 +1067,12 @@ class NativeStudyDeckStore(
             }
             val activeConflict = cur.pendingConflict
                 ?: return StudyCardRateOutcome.Failed("No active mastery conflict to resolve.")
+            val confirmedVersion = NativeNotesTextUtils.sanitizeVersion(activeConflict.serverVersion)
+            if (confirmedVersion == null) {
+                val msg = "Server did not return a current note version. Tap Keep Server to reload before retrying."
+                _state.value = cur.copy(errorMessage = msg)
+                return StudyCardRateOutcome.Failed(msg)
+            }
             _state.value = cur.copy(isSubmittingRating = true, errorMessage = null)
             stateGeneration to activeConflict
         }
@@ -1042,7 +1089,7 @@ class NativeStudyDeckStore(
             mastery = conflict.schedule.clampedMastery,
             lastReviewed = conflict.schedule.lastReviewed,
             nextReview = conflict.schedule.nextReview,
-            baseVersion = conflict.serverVersion,
+            baseVersion = NativeNotesTextUtils.sanitizeVersion(conflict.serverVersion),
             createdAtEpochMs = now,
             updatedAtEpochMs = now,
             originSerialized = resolvedProfile.origin?.serialized?.lowercase(),
@@ -1066,6 +1113,8 @@ class NativeStudyDeckStore(
         return when (outcome) {
             is StudyMasterySyncOutcome.Succeeded -> {
                 conflict.queuedUpdateId?.let { studyQueue?.remove(it) }
+                pruneDiskQueueForNote(serverId, conflict.card.hostId, conflict.card.vaultId, conflict.card.path)
+                val diskPendingAfter = if (isOfflineCacheEnabled) studyQueue?.pendingCount(serverId) ?: 0 else 0
                 if (offlineCache?.isEnabled == true) {
                     offlineCache.updateLessonMetadata(
                         serverId = serverId,
@@ -1086,18 +1135,13 @@ class NativeStudyDeckStore(
                             it.noteKey == retryUpdate.noteKey
                     }
                     val updatedCards = updateCardVersionInList(cur.cards, retryUpdate.noteKey, serverId, outcome.newVersion)
-                    val nextQueued = if (conflict.queuedUpdateId != null && !conflict.advanceDeckOnResolve) {
-                        maxOf(0, cur.queuedOfflineCount - 1)
-                    } else {
-                        cur.queuedOfflineCount
-                    }
                     val base = cur.copy(
                         cards = updatedCards,
                         memoryOnlyUnsyncedUpdates = prunedMem,
                         isOfflineMode = false,
                         pendingConflict = null,
                         syncedOnlineCount = cur.syncedOnlineCount + 1,
-                        queuedOfflineCount = nextQueued,
+                        queuedOfflineCount = diskPendingAfter,
                         statusBanner = "Resolved conflict — saved L${outcome.mastery}.",
                     )
                     val finalState = if (conflict.advanceDeckOnResolve) {
@@ -1144,7 +1188,7 @@ class NativeStudyDeckStore(
                             mastery = retryUpdate.mastery,
                             lastReviewed = retryUpdate.lastReviewed,
                             nextReview = retryUpdate.nextReview,
-                            baseVersion = conflict.serverVersion,
+                            baseVersion = NativeNotesTextUtils.sanitizeVersion(conflict.serverVersion),
                             originSerialized = retryUpdate.originSerialized,
                             serverLabel = retryUpdate.serverLabel,
                         ) != null
@@ -1327,6 +1371,17 @@ class NativeStudyDeckStore(
                     continue
                 }
 
+                if (NativeNotesTextUtils.sanitizeVersion(sentItem.baseVersion) == null) {
+                    synchronized(lock) {
+                        _state.value = _state.value.copy(
+                            memoryOnlyUnsyncedUpdates = _state.value.memoryOnlyUnsyncedUpdates.filterNot { it.id == itemId },
+                            errorMessage = "Skipped unsynced rating missing a note version.",
+                        )
+                    }
+                    permanentFailures += 1
+                    continue
+                }
+
                 val sentRevision = sentItem.revision
                 attempted += 1
                 val outcome = service.syncMastery(resolvedProfile, sentItem)
@@ -1335,6 +1390,7 @@ class NativeStudyDeckStore(
 
                 when (outcome) {
                     is StudyMasterySyncOutcome.Succeeded -> {
+                        pruneDiskQueueForNote(serverId, sentItem.hostId, sentItem.vaultId, sentItem.path)
                         succeeded += 1
                         synchronized(lock) {
                             val cur = _state.value
@@ -1440,8 +1496,17 @@ class NativeStudyDeckStore(
             if (canFlushDisk) {
                 val queue = studyQueue!!
                 val adapter = object : StudyMasteryTransport {
-                    override suspend fun sync(update: QueuedMasteryUpdate, profile: ServerProfile) =
-                        service.syncMastery(profile, update)
+                    override suspend fun sync(
+                        update: QueuedMasteryUpdate,
+                        profile: ServerProfile,
+                    ): StudyMasterySyncOutcome {
+                        if (NativeNotesTextUtils.sanitizeVersion(update.baseVersion) == null) {
+                            return StudyMasterySyncOutcome.PermanentFailure(
+                                "Skipped queued rating missing a note version.",
+                            )
+                        }
+                        return service.syncMastery(profile, update)
+                    }
                 }
                 val diskReport = queue.flush(resolvedProfile, adapter, offlineCache)
                 val stillValid = synchronized(lock) { !_state.value.isLocked && stateGeneration == startGen }
@@ -1451,13 +1516,14 @@ class NativeStudyDeckStore(
                     conflicts += diskReport.conflicts
                     retryableFailures += diskReport.retryableFailures
                     permanentFailures += diskReport.permanentFailures
-                    if (diskReport.succeeded > 0) {
+                    if (diskReport.succeeded > 0 || diskReport.permanentFailures > 0 || diskReport.conflicts > 0) {
+                        val remainingPending = queue.pendingCount(serverId)
                         synchronized(lock) {
                             val cur = _state.value
                             _state.value = cur.copy(
                                 syncedOnlineCount = cur.syncedOnlineCount + diskReport.succeeded,
-                                queuedOfflineCount = maxOf(0, cur.queuedOfflineCount - diskReport.succeeded),
-                                isOfflineMode = false,
+                                queuedOfflineCount = remainingPending,
+                                isOfflineMode = if (diskReport.succeeded > 0) false else cur.isOfflineMode,
                             )
                         }
                     }
@@ -1574,10 +1640,11 @@ class NativeStudyDeckStore(
             val cur = _state.value
             if (cur.isLocked || !isOnline || profile == null) return
             val pending = cur.memoryOnlyUnsyncedUpdates.isNotEmpty() || (isOfflineCacheEnabled && cur.queuedOfflineCount > 0)
+            val currentNeedsVersion = cur.currentCard?.canRate == false
             if (pending) {
-                Quad(true, false, stateGeneration, cur.currentIndex)
-            } else if (cur.isOfflineMode) {
-                val banner = if (cur.statusBanner?.contains("offline", ignoreCase = true) == true) {
+                Quad(true, currentNeedsVersion, stateGeneration, cur.currentIndex)
+            } else if (cur.isOfflineMode || currentNeedsVersion) {
+                val banner = if (cur.isOfflineMode && cur.statusBanner?.contains("offline", ignoreCase = true) == true) {
                     "Back online — ratings will sync immediately."
                 } else {
                     cur.statusBanner
@@ -1590,9 +1657,43 @@ class NativeStudyDeckStore(
         }
         if (shouldFlush && profile != null) {
             flushPendingUpdates(profile)
-        } else if (shouldPrefetch && profile != null) {
-            prefetchCardContents(idx, profile, startGen)
         }
+        if (shouldPrefetch && profile != null) {
+            prefetchCardContents(idx, profile, startGen, retryFailed = true)
+        }
+    }
+
+    /**
+     * Retries fetching the current flashcard's note body and `baseVersion` after a slow or
+     * failed load (or when an offline-cached note was missing a version).
+     */
+    suspend fun retryCurrentCardLoad(profile: ServerProfile?) {
+        val resolvedProfile = profile ?: return
+        val (startGen, idx) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || cur.currentIndex !in cur.cards.indices) return
+            val updated = cur.cards.toMutableList()
+            updated[cur.currentIndex] = updated[cur.currentIndex].copy(
+                contentLoadError = null,
+            )
+            _state.value = cur.copy(cards = updated, errorMessage = null)
+            stateGeneration to cur.currentIndex
+        }
+        hydrateCard(idx, resolvedProfile, startGen)
+    }
+
+    private fun pruneDiskQueueForNote(
+        serverId: String,
+        hostId: String?,
+        vaultId: String,
+        path: String,
+    ) {
+        studyQueue?.removeForNote(
+            serverId = serverId,
+            hostId = hostId,
+            vaultId = vaultId,
+            path = path,
+        )
     }
 
     private fun clearAllLocked(authenticated: Boolean = _state.value.isAuthenticated, errorMessage: String? = null) {
@@ -1813,10 +1914,16 @@ class NativeStudyDeckStore(
                 due = isDue,
                 overdueDays = 0,
                 unlocked = true,
-                version = note.version,
+                version = NativeNotesTextUtils.sanitizeVersion(note.version),
                 promptCues = cues,
                 answerMarkdown = answer,
                 isContentLoaded = true,
+                isLoadingContent = false,
+                contentLoadError = if (NativeNotesTextUtils.sanitizeVersion(note.version) == null) {
+                    "Cached lesson is missing a note version. Reconnect and retry before rating."
+                } else {
+                    null
+                },
                 isOfflineCard = true,
             )
         }.sortedWith { lhs, rhs ->
@@ -1842,11 +1949,20 @@ class NativeStudyDeckStore(
         }
     }
 
-    private suspend fun prefetchCardContents(index: Int, profile: ServerProfile, startGen: Long) {
+    private suspend fun prefetchCardContents(
+        index: Int,
+        profile: ServerProfile,
+        startGen: Long,
+        retryFailed: Boolean = false,
+    ) {
         val indicesToLoad = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked || cur.isOfflineMode || stateGeneration != startGen) return
-            listOf(index, index + 1).filter { i -> i in cur.cards.indices && !cur.cards[i].isContentLoaded }
+            listOf(index, index + 1).filter { i ->
+                if (i !in cur.cards.indices) return@filter false
+                val c = cur.cards[i]
+                (!c.isContentLoaded || !c.canRate) && !c.isLoadingContent && (retryFailed || c.contentLoadError == null)
+            }
         }
         for (i in indicesToLoad) {
             hydrateCard(i, profile, startGen)
@@ -1857,23 +1973,41 @@ class NativeStudyDeckStore(
         val card = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked || stateGeneration != startGen || index !in cur.cards.indices) return
-            cur.cards[index]
+            val target = cur.cards[index]
+            if (target.isLoadingContent) return
+            val updated = cur.cards.toMutableList()
+            updated[index] = target.copy(isLoadingContent = true, contentLoadError = null)
+            _state.value = cur.copy(cards = updated)
+            target
         }
         try {
             val doc = service.fetchLessonNote(profile, card.vaultId, card.vaultName, card.path, card.hostId)
             val (cues, answer) = StudyFlashcardExtractor.extract(doc.content, card.prereqs)
+            val safeVersion = NativeNotesTextUtils.sanitizeVersion(doc.version)
+            val versionError = if (safeVersion == null) {
+                "Server returned no version for this lesson. Retry before rating."
+            } else {
+                null
+            }
             val shouldPersist = synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != startGen || index !in cur.cards.indices || cur.cards[index].id != card.id) {
                     return
                 }
-                val updated = cur.cards.toMutableList()
-                updated[index] = updated[index].copy(
-                    version = doc.version,
-                    promptCues = cues,
-                    answerMarkdown = answer,
-                    isContentLoaded = true,
-                )
+                val updated = cur.cards.mapIndexed { idx, c ->
+                    if (idx == index || c.id == card.id) {
+                        c.copy(
+                            version = safeVersion,
+                            promptCues = cues,
+                            answerMarkdown = answer,
+                            isContentLoaded = true,
+                            isLoadingContent = false,
+                            contentLoadError = versionError,
+                        )
+                    } else {
+                        c
+                    }
+                }
                 _state.value = cur.copy(cards = updated)
                 cur.isAuthenticated
             }
@@ -1909,9 +2043,49 @@ class NativeStudyDeckStore(
                 cache.upsert(req, serverId = serverId)
             }
         } catch (ce: CancellationException) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (stateGeneration == startGen && index in cur.cards.indices && cur.cards[index].id == card.id) {
+                    val updated = cur.cards.toMutableList()
+                    updated[index] = updated[index].copy(isLoadingContent = false)
+                    _state.value = cur.copy(cards = updated)
+                }
+            }
             throw ce
-        } catch (_: Exception) {
-            // Leave card playable with its metadata & prompt cues even if note body fetch fails.
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                val notify = synchronized(lock) {
+                    if (_state.value.isLocked || stateGeneration != startGen) return
+                    clearAllLocked(authenticated = false, errorMessage = err.userMessage)
+                    true
+                }
+                if (notify) onUnauthorized?.invoke()
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen && index in cur.cards.indices && cur.cards[index].id == card.id) {
+                        val updated = cur.cards.toMutableList()
+                        updated[index] = updated[index].copy(
+                            isLoadingContent = false,
+                            contentLoadError = "Could not load note version (${err.userMessage}).",
+                        )
+                        _state.value = cur.copy(cards = updated)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen && index in cur.cards.indices && cur.cards[index].id == card.id) {
+                    val reason = err.message?.takeIf { it.isNotBlank() } ?: "network error"
+                    val updated = cur.cards.toMutableList()
+                    updated[index] = updated[index].copy(
+                        isLoadingContent = false,
+                        contentLoadError = "Could not load note version ($reason).",
+                    )
+                    _state.value = cur.copy(cards = updated)
+                }
+            }
         }
     }
 

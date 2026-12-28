@@ -97,6 +97,11 @@ import com.shifamily.pocketagent.ui.theme.PocketColors
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+private sealed class FlashcardExitAction {
+    data object Close : FlashcardExitAction()
+    data class OpenFullEditor(val hashRoute: String) : FlashcardExitAction()
+}
+
 /**
  * 120 Hz swipeable Anki-style Knowledge Studio Flashcard Study Mode (`PA-409`, mirroring iOS PA-396).
  *
@@ -126,7 +131,14 @@ fun NativeFlashcardStudyScreen(
     val uiState by studyStore.state.collectAsState()
     val scope = rememberCoroutineScope()
     val reducedMotion = rememberReducedMotionEnabled()
-    var confirmingDiscardUnsynced by remember { mutableStateOf(false) }
+    var pendingExitAction by remember { mutableStateOf<FlashcardExitAction?>(null) }
+
+    LaunchedEffect(uiState.isAuthenticated) {
+        if (!uiState.isAuthenticated) {
+            pendingExitAction = null
+            onDismiss()
+        }
+    }
 
     LaunchedEffect(profile.id, request.vaultId, request.hostId, request.focusPath, isLocked) {
         if (!isLocked) {
@@ -141,14 +153,30 @@ fun NativeFlashcardStudyScreen(
         }
     }
 
-    fun requestClose() {
-        if (uiState.hasUnsyncedMemoryUpdates) {
-            confirmingDiscardUnsynced = true
-        } else {
-            studyStore.clearAll()
-            onDismiss()
+    fun executeExit(action: FlashcardExitAction) {
+        pendingExitAction = null
+        when (action) {
+            FlashcardExitAction.Close -> {
+                studyStore.clearAll()
+                onDismiss()
+            }
+            is FlashcardExitAction.OpenFullEditor -> {
+                studyStore.clearAll()
+                onOpenFullEditor(action.hashRoute)
+                onDismiss()
+            }
         }
     }
+
+    fun requestExit(action: FlashcardExitAction) {
+        if (uiState.hasUnsyncedMemoryUpdates) {
+            pendingExitAction = action
+        } else {
+            executeExit(action)
+        }
+    }
+
+    fun requestClose() = requestExit(FlashcardExitAction.Close)
 
     BackHandler { requestClose() }
 
@@ -214,8 +242,7 @@ fun NativeFlashcardStudyScreen(
                     IconButton(
                         onClick = {
                             onHaptic(NativeHapticStyle.LIGHT)
-                            onOpenFullEditor(activeCard.fullWebHashRoute)
-                            onDismiss()
+                            requestExit(FlashcardExitAction.OpenFullEditor(activeCard.fullWebHashRoute))
                         },
                         modifier = Modifier.testTag("flashcards.openFullEditorButton"),
                     ) {
@@ -338,25 +365,32 @@ fun NativeFlashcardStudyScreen(
 
                     else -> {
                         val currentCard = uiState.currentCard!!
-                        val canInteract = uiState.pendingConflict == null && !uiState.isSubmittingRating
+                        val canFlip = uiState.pendingConflict == null && !uiState.isSubmittingRating
+                        val canRate = canFlip && currentCard.canRate && !currentCard.isLoadingContent
                         FlashcardStack(
                             currentCard = currentCard,
                             nextCard = uiState.nextCard,
                             cardKey = "${uiState.currentIndex}:${currentCard.id}",
                             isFlipped = uiState.isCardFlipped,
-                            canInteract = canInteract,
+                            canFlip = canFlip,
+                            canSwipeRate = canRate,
                             reducedMotion = reducedMotion,
                             onFlip = {
-                                if (canInteract) {
+                                if (canFlip) {
                                     onHaptic(NativeHapticStyle.SELECTION)
                                     studyStore.flipCurrentCard()
                                 }
                             },
                             onSwipeRate = { rating ->
+                                if (!canRate) return@FlashcardStack
                                 onHaptic(if (rating == StudyCardRating.AGAIN) NativeHapticStyle.WARNING else NativeHapticStyle.SUCCESS)
                                 scope.launch {
                                     studyStore.rateCurrentCard(rating = rating, profile = profile, isOnline = isOnline)
                                 }
+                            },
+                            onRetryLoad = {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                scope.launch { studyStore.retryCurrentCardLoad(profile) }
                             },
                             onHaptic = onHaptic,
                         )
@@ -367,13 +401,52 @@ fun NativeFlashcardStudyScreen(
             // ---- Bottom Rating Controls ----
             val activeCard = uiState.currentCard
             if (activeCard != null && !uiState.isLoading && !uiState.isDeckComplete) {
-                val canInteract = uiState.pendingConflict == null && !uiState.isSubmittingRating
+                val canFlip = uiState.pendingConflict == null && !uiState.isSubmittingRating
+                val canRate = canFlip && activeCard.canRate && !activeCard.isLoadingContent
                 Surface(
                     color = PocketColors.Background,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column {
                         HorizontalDivider(color = PocketColors.Border)
+                        if (!activeCard.canRate) {
+                            if (activeCard.isLoadingContent) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(PocketColors.Elevated)
+                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                                        .testTag("flashcards.loadingVersionBanner"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = PocketColors.Accent,
+                                    )
+                                    Text(
+                                        text = "Loading note version before rating…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PocketColors.TextDim,
+                                    )
+                                }
+                            } else {
+                                NotesStatusBanner(
+                                    icon = Icons.Rounded.WarningAmber,
+                                    tint = PocketColors.Warn,
+                                    background = PocketColors.Warn.copy(alpha = 0.12f),
+                                    text = activeCard.contentLoadError
+                                        ?: "Note version unavailable — retry loading before rating.",
+                                    actionLabel = "Retry",
+                                    onAction = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        scope.launch { studyStore.retryCurrentCardLoad(profile) }
+                                    },
+                                    tag = "flashcards.retryLoadBanner",
+                                )
+                            }
+                        }
                         if (!uiState.isCardFlipped) {
                             Box(
                                 modifier = Modifier
@@ -386,7 +459,7 @@ fun NativeFlashcardStudyScreen(
                                         onHaptic(NativeHapticStyle.SELECTION)
                                         studyStore.flipCurrentCard()
                                     },
-                                    enabled = canInteract,
+                                    enabled = canFlip,
                                     shape = RoundedCornerShape(14.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
                                     modifier = Modifier
@@ -420,7 +493,7 @@ fun NativeFlashcardStudyScreen(
                                                 activeCard.clampedMastery,
                                                 rating,
                                             ),
-                                            enabled = canInteract,
+                                            enabled = canRate,
                                             onClick = {
                                                 val haptic = when (rating) {
                                                     StudyCardRating.AGAIN -> NativeHapticStyle.WARNING
@@ -449,25 +522,30 @@ fun NativeFlashcardStudyScreen(
         }
     }
 
-    if (confirmingDiscardUnsynced) {
+    val exitAction = pendingExitAction
+    if (exitAction != null) {
         val count = uiState.unsyncedMemoryCount
+        val discardLabel = if (exitAction is FlashcardExitAction.OpenFullEditor) {
+            "Discard & Open Editor"
+        } else {
+            "Discard & Close"
+        }
         AlertDialog(
-            onDismissRequest = { confirmingDiscardUnsynced = false },
+            onDismissRequest = { pendingExitAction = null },
             title = { Text("Unsynced Ratings in Memory") },
             text = {
                 Text(
-                    "$count rating${if (count == 1) "" else "s"} could not sync yet and are kept in memory only because \"Cache Recent Notes Offline\" is OFF. Closing now will discard them.",
+                    "$count rating${if (count == 1) "" else "s"} could not sync yet and are kept in memory only because \"Cache Recent Notes Offline\" is OFF. Leaving now will discard them.",
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        confirmingDiscardUnsynced = false
+                        pendingExitAction = null
                         scope.launch {
                             val report = studyStore.flushPendingUpdates(profile)
                             if (report.remainingMemoryUnsynced == 0 && report.conflicts == 0) {
-                                studyStore.clearAll()
-                                onDismiss()
+                                executeExit(exitAction)
                             }
                         }
                     },
@@ -477,13 +555,9 @@ fun NativeFlashcardStudyScreen(
             },
             dismissButton = {
                 TextButton(
-                    onClick = {
-                        confirmingDiscardUnsynced = false
-                        studyStore.clearAll()
-                        onDismiss()
-                    },
+                    onClick = { executeExit(exitAction) },
                 ) {
-                    Text("Discard & Close", color = PocketColors.Danger)
+                    Text(discardLabel, color = PocketColors.Danger)
                 }
             },
         )
@@ -496,10 +570,12 @@ private fun FlashcardStack(
     nextCard: StudyFlashcard?,
     cardKey: String,
     isFlipped: Boolean,
-    canInteract: Boolean,
+    canFlip: Boolean,
+    canSwipeRate: Boolean,
     reducedMotion: Boolean,
     onFlip: () -> Unit,
     onSwipeRate: (StudyCardRating) -> Unit,
+    onRetryLoad: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -570,8 +646,8 @@ private fun FlashcardStack(
                     rotationY = flipAngle
                     cameraDistance = 14f * density.density
                 }
-                .pointerInput(cardKey, canInteract) {
-                    if (!canInteract) return@pointerInput
+                .pointerInput(cardKey, canSwipeRate) {
+                    if (!canSwipeRate) return@pointerInput
                     detectHorizontalDragGestures(
                         onDragEnd = {
                             val currentX = offsetX.value
@@ -610,7 +686,7 @@ private fun FlashcardStack(
                         },
                     )
                 }
-                .clickable(enabled = canInteract, onClick = onFlip)
+                .clickable(enabled = canFlip, onClick = onFlip)
                 .testTag("flashcards.activeCard"),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
@@ -622,7 +698,7 @@ private fun FlashcardStack(
                             .fillMaxSize()
                             .graphicsLayer { rotationY = 180f },
                     ) {
-                        CardBackFace(card = currentCard, onHaptic = onHaptic)
+                        CardBackFace(card = currentCard, onRetryLoad = onRetryLoad, onHaptic = onHaptic)
                     }
                 }
 
@@ -733,7 +809,11 @@ private fun CardFrontFace(card: StudyFlashcard) {
             Icon(Icons.Rounded.Flip, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(14.dp))
             Spacer(Modifier.width(6.dp))
             Text(
-                text = "Tap to flip · Swipe left Again / right Good",
+                text = when {
+                    card.canRate -> "Tap to flip · Swipe left Again / right Good"
+                    card.isLoadingContent -> "Tap to flip · Loading note version…"
+                    else -> "Tap to flip · Retry loading version to rate"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = PocketColors.TextDim,
             )
@@ -744,6 +824,7 @@ private fun CardFrontFace(card: StudyFlashcard) {
 @Composable
 private fun CardBackFace(
     card: StudyFlashcard,
+    onRetryLoad: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
     Column(
@@ -778,10 +859,35 @@ private fun CardBackFace(
         HorizontalDivider(color = PocketColors.Border)
 
         val answer = card.answerMarkdown
+        val loadError = card.contentLoadError
         when {
-            !card.isContentLoaded && answer == null -> {
+            (card.isLoadingContent || (!card.isContentLoaded && loadError == null)) && answer == null -> {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(modifier = Modifier.size(24.dp), color = PocketColors.Accent)
+                }
+            }
+            loadError != null && answer == null -> {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = PocketColors.Warn, modifier = Modifier.size(28.dp))
+                    Text(
+                        text = loadError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PocketColors.TextDim,
+                        textAlign = TextAlign.Center,
+                    )
+                    OutlinedButton(
+                        onClick = onRetryLoad,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.testTag("flashcards.retryLoadButton"),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry Load", color = PocketColors.Accent)
+                    }
                 }
             }
             answer.isNullOrBlank() -> {
@@ -904,7 +1010,7 @@ private fun StudyConflictBanner(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = onApplyMine,
-                    enabled = !isBusy,
+                    enabled = !isBusy && !conflict.serverVersion.isNullOrBlank(),
                     shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Warn),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

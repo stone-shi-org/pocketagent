@@ -66,6 +66,7 @@ class NativeNotesClientTest {
 
         val readPaths = mutableListOf<String>()
         val capturedIds = mutableListOf<String>()
+        val capturedTexts = mutableListOf<String>()
         val toggledCalls = mutableListOf<Triple<String, Int, String>>()
 
         override suspend fun fetchVaults(profile: ServerProfile, hostId: String?): List<NativeNoteVault> = emptyList()
@@ -105,6 +106,7 @@ class NativeNotesClientTest {
             hostId: String?,
         ): NativeQuickAppendOutcome {
             capturedIds.add(captureId)
+            capturedTexts.add(text)
             return captureHandler(vaultId, text, captureId, hostId)
         }
 
@@ -424,10 +426,77 @@ class NativeNotesClientTest {
         assertTrue(store.currentState.isOfflineMode)
         assertEquals("Top secret body", store.currentState.activeDocument!!.content)
 
-        // Logout wipes in-memory state
+        // Logout wipes in-memory state including drafts and search query
+        store.updateQuickAppendDraft("secret draft")
+        store.updateSearchQuery("secret")
         store.setAuthenticated(false)
+        assertFalse(store.currentState.isAuthenticated)
         assertNull(store.currentState.activeDocument)
         assertTrue(store.currentState.entries.isEmpty())
+        assertEquals("", store.currentState.quickAppendDraft)
+        assertEquals("", store.currentState.searchQuery)
+    }
+
+    @Test
+    fun quickAppendFormatsResolvableWikilinksForTitleMismatchAndDuplicateBasenames() = runBlocking {
+        val entries = listOf(
+            NativeVaultTreeEntry("concepts/attention.md", isDir = false),
+            NativeVaultTreeEntry("a/note.md", isDir = false),
+            NativeVaultTreeEntry("b/note.md", isDir = false),
+            NativeVaultTreeEntry("plain.md", isDir = false),
+            NativeVaultTreeEntry("daily/2026-12-27.md", isDir = false),
+        )
+        val service = FakeNotesService()
+        service.treeHandler = { vId, hId ->
+            NativeVaultTreeSnapshot(NativeNoteVault(vId, "Main", hId), entries)
+        }
+        service.readHandler = { vId, path, hId ->
+            val content = when (path) {
+                "concepts/attention.md" -> "---\ntitle: Scaled Dot-Product Attention\n---\nBody"
+                "b/note.md" -> "# Beta"
+                else -> "# Plain"
+            }
+            NativeNoteDocument.fromRaw(vId, "Main", hId, path, content = content, version = "sha_v1_00000001")
+        }
+
+        val captureQueue = OfflineCaptureQueueStore(tempFolder.newFolder("capture-wikilinks"))
+        val store = NativeNotesBrowserStore(service = service)
+        store.openVault(profile, "v1", "Main", null, initialNotePath = "concepts/attention.md", isOnline = true)
+        store.appendQuickNote(text = "Follow up", profile = profile, captureQueue = captureQueue, isOnline = true)
+
+        store.openNote(profile, "b/note.md", isOnline = true)
+        store.appendQuickNote(text = "Check beta", profile = profile, captureQueue = captureQueue, isOnline = true)
+
+        store.openNote(profile, "plain.md", isOnline = true)
+        store.appendQuickNote(text = "Short", profile = profile, captureQueue = captureQueue, isOnline = true)
+
+        assertEquals(
+            listOf(
+                "- [[concepts/attention|Scaled Dot-Product Attention]]: Follow up",
+                "- [[b/note|note]]: Check beta",
+                "- [[plain]]: Short",
+            ),
+            service.capturedTexts,
+        )
+
+        val wikilinkRegex = Regex("""\[\[(.+?)]]""")
+        val expectedPaths = listOf("concepts/attention.md", "b/note.md", "plain.md")
+        service.capturedTexts.zip(expectedPaths).forEach { (bullet, expectedPath) ->
+            val rawTarget = wikilinkRegex.find(bullet)!!.groupValues[1]
+            val resolved = NativeWikilinkResolver.resolve(rawTarget, entries, sourcePath = "daily/2026-12-27.md")
+            assertTrue("Expected $rawTarget to resolve", resolved is ResolvedNativeWikilink.Resolved)
+            assertEquals(expectedPath, (resolved as ResolvedNativeWikilink.Resolved).path)
+        }
+
+        val specialTitleDoc = NativeNoteDocument.fromRaw(
+            "v1", "Main", null, "dir/spec.md", content = "---\ntitle: A | [B]\n---\nBody", version = "sha_v1_00000001",
+        )
+        assertEquals("[[dir/spec|A - (B)]]", NativeNotesBrowserStore.formatWikilinkForDocument(specialTitleDoc))
+
+        val specialPathDoc = NativeNoteDocument.fromRaw(
+            "v1", "Main", null, "dir/[bad].md", content = "---\ntitle: Safe Title\n---\nBody", version = "sha_v1_00000001",
+        )
+        assertEquals("Safe Title", NativeNotesBrowserStore.formatWikilinkForDocument(specialPathDoc))
     }
 
     @Test

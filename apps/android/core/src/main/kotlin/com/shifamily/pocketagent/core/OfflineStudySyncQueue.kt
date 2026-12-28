@@ -483,6 +483,34 @@ class OfflineStudySyncQueue(
     }
 
     /**
+     * Removes all non-detached queued updates (including parked [OfflineStudySyncStatus.CONFLICT]
+     * items) belonging to `(serverId, hostId, vaultId, path)`. Returns the number removed.
+     * Writes nothing to disk when no matching entry exists.
+     */
+    fun removeForNote(
+        serverId: String,
+        hostId: String?,
+        vaultId: String,
+        path: String,
+    ): Int = synchronized(lock) {
+        if (!queueFile.exists()) return@synchronized 0
+        val cleanPath = OfflineNoteRequestValidator.normalizeMarkdownPath(path) ?: path.trim()
+        val targetKey = "${serverId.trim().lowercase()}|${hostId.orEmpty()}|$vaultId|$cleanPath"
+        val envelope = loadEnvelopeLocked()
+        val before = envelope.items.size
+        envelope.items.removeAll { !it.isDetachedFromServer && it.noteKey == targetKey }
+        val removed = before - envelope.items.size
+        if (removed > 0) {
+            if (envelope.items.isEmpty()) {
+                queueFile.delete()
+            } else {
+                saveEnvelopeLocked(envelope)
+            }
+        }
+        removed
+    }
+
+    /**
      * Detaches unsent study updates bound to [serverId] when the server is deleted or its
      * normalized origin changes, preserving unsent progress without ever flushing to a new origin.
      */

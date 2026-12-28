@@ -1,6 +1,9 @@
 package com.shifamily.pocketagent.core
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -269,5 +272,249 @@ class NativeStudyDeckStoreTest {
         store.loadDeck(profile, "v1", "Learn", focusPath = "focus.md", isOnline = false, asOfDate = "2026-12-27")
         assertTrue(store.currentState.isOfflineMode)
         assertEquals(listOf("focus.md", "first.md"), store.currentState.cards.map { it.path })
+    }
+
+    @Test
+    fun ratingIsRefusedWithoutBaseVersionUntilHydratedOrRetried() = runBlocking {
+        val root = tempFolder.newFolder("study-require-version")
+        val cipher = XorTestCipher()
+        val cache = OfflineNotesCache(root, cipher, InMemoryOfflineNotesToggleStore(true))
+        val queue = OfflineStudySyncQueue(root, cipher)
+        val service = FakeStudyService()
+
+        val card = StudyFlashcard(
+            vaultId = "v1",
+            vaultName = "Learn",
+            path = "ml/attention.md",
+            title = "Attention",
+            mastery = 1,
+            due = true,
+        )
+        service.statusHandler = {
+            StudyLearningStatusSnapshot("v1", "2026-12-27", dueForReview = listOf(card))
+        }
+
+        val fetchStarted = CompletableDeferred<Unit>()
+        var fetchGate: CompletableDeferred<Unit>? = CompletableDeferred()
+        var shouldFail = true
+        service.noteHandler = { path ->
+            fetchStarted.complete(Unit)
+            fetchGate?.await()
+            if (shouldFail) throw IOException("timeout")
+            NativeNoteDocument.fromRaw(
+                vaultId = "v1",
+                vaultName = "Learn",
+                path = path,
+                content = "---\ntitle: Attention\n---\n## Idea\nScaled dot-product.",
+                version = "sha_ok_12345678",
+            )
+        }
+
+        val store = NativeStudyDeckStore(service, cache, queue)
+        val loadJob = async {
+            store.loadDeck(profile, "v1", "Learn", isOnline = true, asOfDate = "2026-12-27")
+        }
+        fetchStarted.await()
+
+        // While note fetch is in flight, card cannot be rated online or offline.
+        assertTrue(store.currentState.currentCard!!.isLoadingContent)
+        assertFalse(store.currentState.currentCard!!.canRate)
+        assertTrue(store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = true) is StudyCardRateOutcome.Failed)
+        assertTrue(store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = false) is StudyCardRateOutcome.Failed)
+        assertTrue(service.sentUpdates.isEmpty())
+        assertTrue(queue.allItems(profile.id).isEmpty())
+        assertFalse(queue.queueFile.exists())
+        assertEquals(0, store.currentState.unsyncedMemoryCount)
+        assertEquals(0, store.currentState.currentIndex)
+
+        // After note fetch fails, error is surfaced and rating stays refused.
+        fetchGate!!.complete(Unit)
+        loadJob.await()
+        val failedCard = store.currentState.currentCard!!
+        assertFalse(failedCard.isLoadingContent)
+        assertFalse(failedCard.canRate)
+        assertTrue(failedCard.contentLoadError.orEmpty().contains("timeout"))
+        assertTrue(store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = true) is StudyCardRateOutcome.Failed)
+        assertTrue(store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = false) is StudyCardRateOutcome.Failed)
+        assertTrue(service.sentUpdates.isEmpty())
+        assertTrue(queue.allItems(profile.id).isEmpty())
+        assertEquals(0, store.currentState.currentIndex)
+
+        // Retrying succeeds and populates baseVersion, enabling rating.
+        shouldFail = false
+        fetchGate = null
+        store.retryCurrentCardLoad(profile)
+        val readyCard = store.currentState.currentCard!!
+        assertTrue(readyCard.canRate)
+        assertEquals("sha_ok_12345678", readyCard.version)
+        assertNull(readyCard.contentLoadError)
+        val ok = store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = true)
+        assertTrue(ok is StudyCardRateOutcome.SyncedOnline)
+        assertEquals("sha_ok_12345678", service.sentUpdates.single().baseVersion)
+
+        // Conflict apply-mine must also refuse when server omitted a current version.
+        val conflictStore = NativeStudyDeckStore(service, cache, queue)
+        service.syncHandler = { StudyMasterySyncOutcome.VersionConflict(null, "Web", "No version returned") }
+        conflictStore.loadDeck(profile, "v1", "Learn", isOnline = true, asOfDate = "2026-12-27")
+        val conflictOutcome = conflictStore.rateCurrentCard(StudyCardRating.HARD, profile, "2026-12-27", isOnline = true)
+        assertTrue(conflictOutcome is StudyCardRateOutcome.Conflict)
+        val sentBeforeApply = service.sentUpdates.size
+        val applyOutcome = conflictStore.resolveConflictApplyMine(profile)
+        assertTrue(applyOutcome is StudyCardRateOutcome.Failed)
+        assertEquals(sentBeforeApply, service.sentUpdates.size)
+        assertTrue(queue.allItems(profile.id).none { it.status == OfflineStudySyncStatus.PENDING })
+
+        // Pre-existing legacy disk-queued item missing baseVersion must never be sent during flush.
+        queue.enqueue(
+            serverId = profile.id,
+            hostId = null,
+            vaultId = "v1",
+            path = "ml/legacy.md",
+            noteTitle = "Legacy",
+            mastery = 2,
+            lastReviewed = "2026-12-27",
+            nextReview = "2027-01-03",
+            baseVersion = null,
+        )
+        val flushReport = store.flushPendingUpdates(profile)
+        assertEquals(1, flushReport.permanentFailures)
+        assertTrue(service.sentUpdates.none { it.path == "ml/legacy.md" })
+        assertEquals(
+            OfflineStudySyncStatus.FAILED_PERMANENT,
+            queue.allItems(profile.id).single { it.path == "ml/legacy.md" }.status,
+        )
+    }
+
+    @Test
+    fun successfulOnlineRatingPrunesStaleDiskQueuedAndConflictedUpdatesBeforeFlush() = runBlocking {
+        val root = tempFolder.newFolder("study-prune-disk")
+        val cipher = XorTestCipher()
+        val cache = OfflineNotesCache(root, cipher, InMemoryOfflineNotesToggleStore(true))
+        val queue = OfflineStudySyncQueue(root, cipher)
+        assertEquals(0, queue.removeForNote(profile.id, null, "v1", "a.md"))
+        assertFalse(queue.queueFile.exists())
+
+        val service = FakeStudyService()
+        val cardA = StudyFlashcard("v1", "Learn", path = "a.md", title = "A", mastery = 2, due = true)
+        val cardB = StudyFlashcard("v1", "Learn", path = "b.md", title = "B", mastery = 1, due = true)
+        service.statusHandler = {
+            StudyLearningStatusSnapshot("v1", "2026-12-27", dueForReview = listOf(cardA, cardB))
+        }
+        service.noteHandler = { path ->
+            val ver = when (path) {
+                "a.md" -> "sha_a1_00000001"
+                "b.md" -> "sha_b1_00000001"
+                else -> "sha_c1_00000001"
+            }
+            NativeNoteDocument.fromRaw("v1", "Learn", null, path, content = "# $path\nBody", version = ver)
+        }
+
+        val store = NativeStudyDeckStore(service, cache, queue)
+        store.loadDeck(profile, "v1", "Learn", focusPath = "a.md", isOnline = true, asOfDate = "2026-12-27")
+        assertEquals("a.md", store.currentState.currentCard!!.path)
+
+        // 1. AGAIN on a.md fails with 503 -> queued on disk (mastery 1) and re-queued in session.
+        service.syncHandler = { StudyMasterySyncOutcome.RetryableFailure("HTTP 503") }
+        val rA1 = store.rateCurrentCard(StudyCardRating.AGAIN, profile, "2026-12-27", isOnline = true)
+        assertTrue(rA1 is StudyCardRateOutcome.QueuedOffline)
+        assertEquals(1, queue.allItems(profile.id).size)
+        assertEquals(1, queue.allItems(profile.id).single().mastery)
+
+        // 2. GOOD on b.md while offline -> also queued on disk (must still flush later).
+        val rB = store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = false)
+        assertTrue(rB is StudyCardRateOutcome.QueuedOffline)
+        assertEquals(2, queue.pendingCount(profile.id))
+
+        // 3. Re-queued a.md is now active and keeps its validated baseVersion.
+        assertEquals("a.md", store.currentState.currentCard!!.path)
+        assertEquals("sha_a1_00000001", store.currentState.currentCard!!.version)
+        assertTrue(store.currentState.currentCard!!.canRate)
+
+        service.sentUpdates.clear()
+        service.syncHandler = { u ->
+            val nextVer = if (u.path == "a.md") "sha_a2_00000002" else "sha_b2_00000002"
+            StudyMasterySyncOutcome.Succeeded(nextVer, u.mastery, u.lastReviewed, u.nextReview)
+        }
+
+        // 4. GOOD on a.md succeeds online -> stale AGAIN on disk is pruned BEFORE b.md flushes.
+        val rA2 = store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = true)
+        assertTrue(rA2 is StudyCardRateOutcome.SyncedOnline)
+        assertTrue(queue.allItems(profile.id).isEmpty())
+        assertFalse(queue.queueFile.exists())
+        assertNull(store.currentState.pendingConflict)
+        assertEquals(0, store.currentState.queuedOfflineCount)
+        assertEquals(listOf(2), service.sentUpdates.filter { it.path == "a.md" }.map { it.mastery })
+        assertEquals(1, service.sentUpdates.count { it.path == "b.md" })
+
+        // 5. A parked CONFLICT for c.md is also removed when a newer online rating succeeds.
+        val staleC = queue.enqueue(
+            serverId = profile.id,
+            hostId = null,
+            vaultId = "v1",
+            path = "c.md",
+            noteTitle = "C",
+            mastery = 1,
+            lastReviewed = "2026-12-26",
+            nextReview = "2026-12-27",
+            baseVersion = "sha_c0_00000000",
+        )!!
+        queue.parkConflict(staleC.id, "sha_c1_00000001", "Web", "Stale")
+        assertEquals(OfflineStudySyncStatus.CONFLICT, queue.allItems(profile.id).single().status)
+
+        val cardC = StudyFlashcard("v1", "Learn", path = "c.md", title = "C", mastery = 2, due = true)
+        service.statusHandler = {
+            StudyLearningStatusSnapshot("v1", "2026-12-27", dueForReview = listOf(cardC))
+        }
+        store.loadDeck(profile, "v1", "Learn", isOnline = true, asOfDate = "2026-12-27")
+        val rC = store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = true)
+        assertTrue(rC is StudyCardRateOutcome.SyncedOnline)
+        assertTrue(queue.allItems(profile.id).isEmpty())
+    }
+
+    @Test
+    fun logoutSetAuthenticatedFalseWipesStudyDeckPendingStateAndDiscardsInFlightLoad() = runBlocking {
+        val root = tempFolder.newFolder("study-logout")
+        val cipher = XorTestCipher()
+        val cache = OfflineNotesCache(root, cipher, InMemoryOfflineNotesToggleStore(false))
+        val queue = OfflineStudySyncQueue(root, cipher)
+        val service = FakeStudyService()
+
+        val cardA = StudyFlashcard("v1", "Learn", path = "a.md", title = "A", mastery = 1, due = true)
+        val cardB = StudyFlashcard("v1", "Learn", path = "b.md", title = "B", mastery = 1, due = true)
+        service.statusHandler = {
+            StudyLearningStatusSnapshot("v1", "2026-12-27", dueForReview = listOf(cardA, cardB))
+        }
+        service.syncHandler = {
+            StudyMasterySyncOutcome.VersionConflict("sha_srv_22222222", "Web", "Conflict")
+        }
+
+        val store = NativeStudyDeckStore(service, cache, queue)
+        store.loadDeck(profile, "v1", "Learn", isOnline = true, asOfDate = "2026-12-27")
+        store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = false)
+        store.rateCurrentCard(StudyCardRating.GOOD, profile, "2026-12-27", isOnline = true)
+        assertEquals(1, store.currentState.unsyncedMemoryCount)
+        assertNotNull(store.currentState.pendingConflict)
+
+        val statusStarted = CompletableDeferred<Unit>()
+        val statusGate = CompletableDeferred<Unit>()
+        service.statusHandler = {
+            statusStarted.complete(Unit)
+            statusGate.await()
+            StudyLearningStatusSnapshot("v1", "2026-12-27", dueForReview = listOf(cardA))
+        }
+        val inflight = async { store.loadDeck(profile, "v1", "Learn", isOnline = true) }
+        statusStarted.await()
+
+        store.setAuthenticated(false)
+        assertFalse(store.currentState.isAuthenticated)
+        assertTrue(store.currentState.cards.isEmpty())
+        assertEquals(0, store.currentState.unsyncedMemoryCount)
+        assertNull(store.currentState.pendingConflict)
+        assertEquals(0, store.currentState.unsyncedMemoryDiscardCountOnLastLock)
+
+        statusGate.complete(Unit)
+        inflight.await()
+        assertFalse(store.currentState.isAuthenticated)
+        assertTrue(store.currentState.cards.isEmpty())
     }
 }

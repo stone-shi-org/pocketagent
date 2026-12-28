@@ -3009,7 +3009,7 @@ class NativeNotesBrowserStore(
             return NativeQuickAppendOutcome.Failed("Enter a bullet or record a voice note first.")
         }
 
-        val (startGen, vault, isStoreOffline, openTitle) = synchronized(lock) {
+        val (startGen, vault, isStoreOffline, openDoc) = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsNativeNotesPresentation(isLocked = cur.isLocked)) {
                 return NativeQuickAppendOutcome.Failed(NativeNotesError.AppLocked.userMessage)
@@ -3017,13 +3017,13 @@ class NativeNotesBrowserStore(
             val activeVault = cur.activeVault
                 ?: return NativeQuickAppendOutcome.Failed("Select a Notes vault first.")
             _state.value = cur.copy(isAppendingQuickNote = true, errorMessage = null)
-            Quadruple(stateGeneration, activeVault, cur.isOfflineMode, cur.activeDocument?.title)
+            Quadruple(stateGeneration, activeVault, cur.isOfflineMode, cur.activeDocument)
         }
 
         val formattedBullet = when {
             trimmed.isEmpty() -> ""
             trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("- [") -> trimmed
-            !openTitle.isNullOrBlank() -> "- [[$openTitle]]: $trimmed"
+            openDoc != null -> "- ${formatWikilinkForDocument(openDoc)}: $trimmed"
             else -> "- $trimmed"
         }
 
@@ -3364,4 +3364,36 @@ class NativeNotesBrowserStore(
     }
 
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    companion object {
+        /**
+         * Formats an Obsidian wikilink pointing unambiguously to [doc]'s vault-relative path
+         * (without Markdown extension), using [doc.title] as the display alias when it differs.
+         * Falls back to plain text if the path contains wikilink delimiter characters.
+         */
+        fun formatWikilinkForDocument(doc: NativeNoteDocument): String {
+            val targetNoExt = NativeNotesPathPolicy.stripMarkdownExtension(doc.path).trim()
+            val display = doc.title
+                .replace('\n', ' ')
+                .replace('\r', ' ')
+                .replace('[', '(')
+                .replace(']', ')')
+                .replace('|', '-')
+                .trim()
+            if (targetNoExt.isEmpty() ||
+                targetNoExt.contains('[') ||
+                targetNoExt.contains(']') ||
+                targetNoExt.contains('|') ||
+                targetNoExt.contains('\n') ||
+                targetNoExt.contains('\r')
+            ) {
+                return display.ifEmpty { NativeNotesPathPolicy.displayTitle(doc.path) }
+            }
+            return if (display.isNotEmpty() && !display.equals(targetNoExt, ignoreCase = true)) {
+                "[[$targetNoExt|$display]]"
+            } else {
+                "[[$targetNoExt]]"
+            }
+        }
+    }
 }
