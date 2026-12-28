@@ -4458,6 +4458,20 @@ export function openDatabase(databasePath: string): Db {
   );
   // Frontend crash & unhandled error logs: ensure table exists on existing DBs.
   db.exec(CLIENT_ERRORS_DDL);
+  // Distinguish explicitly saved user memories from automatically folded/consolidated ones.
+  // Existing rows lack separate provenance (`source_chat_id` is NULL for both legacy
+  // `memory_save` and consolidated long-term rows), so backfill them as `'auto'`.
+  const memoryColsOrigin = new Set(
+    (db.prepare('PRAGMA table_info(planner_memories)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (memoryColsOrigin.size > 0 && !memoryColsOrigin.has('origin')) {
+    db.exec(
+      "ALTER TABLE planner_memories ADD COLUMN origin TEXT NOT NULL DEFAULT 'auto' CHECK (origin IN ('user', 'auto'))",
+    );
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_planner_memories_workspace_origin ON planner_memories (workspace_id, origin, tier)',
+  );
   // PA-337 / PA-338: ensure native APNs device, Live Activity token, and server metadata tables exist on existing DBs.
   db.exec(NATIVE_PUSH_DEVICES_DDL);
   db.exec(NATIVE_LIVE_ACTIVITY_TOKENS_DDL);
@@ -5670,6 +5684,16 @@ export function readWebhookDelivery(db: Db, id: string): WebhookDeliveryRow | nu
     (db.prepare('SELECT * FROM webhook_deliveries WHERE id = ?').get(id) as
       | WebhookDeliveryRow
       | undefined) ?? null
+  );
+}
+
+export function readLatestWebhookDeliveryForChat(db: Db, chatId: string): WebhookDeliveryRow | null {
+  return (
+    (db
+      .prepare(
+        'SELECT * FROM webhook_deliveries WHERE planner_chat_id = ? ORDER BY received_at DESC LIMIT 1',
+      )
+      .get(chatId) as WebhookDeliveryRow | undefined) ?? null
   );
 }
 

@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import type { PlannerMemory, PlannerMemoryTier } from '@pocketagent/protocol';
+import type { PlannerMemory, PlannerMemoryOrigin, PlannerMemoryTier } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import {
   decodeEmbedding,
+  deletePlannerMemoriesByOrigin,
   deletePlannerMemory,
   encodeEmbedding,
   insertPlannerMemory,
@@ -179,12 +180,14 @@ export class PlannerMemoryService {
     importance = 3,
     sourceChatId: string | null = null,
     tier: PlannerMemoryTier = 'short',
+    origin: PlannerMemoryOrigin = 'auto',
   ): Promise<PlannerMemory> {
     const now = this.now();
     const memory: PlannerMemory = {
       id: crypto.randomUUID(),
       workspaceId,
       tier,
+      origin,
       content,
       importance,
       sourceChatId,
@@ -193,7 +196,7 @@ export class PlannerMemoryService {
     };
     insertPlannerMemory(this.db, memory);
     await this.embedIfConfigured(memory.id, content);
-    this.enforceBudget(workspaceId, tier);
+    this.enforceBudget(workspaceId, tier, origin);
     return memory;
   }
 
@@ -221,9 +224,16 @@ export class PlannerMemoryService {
     }
   }
 
-  private enforceBudget(workspaceId: string, tier: PlannerMemoryTier): void {
+  private enforceBudget(
+    workspaceId: string,
+    tier: PlannerMemoryTier,
+    origin: PlannerMemoryOrigin,
+  ): void {
+    // Explicitly saved user memories are never silently evicted by automatic
+    // memory traffic or the 3-day decay formula.
+    if (origin === 'user') return;
     const cap = tier === 'short' ? MAX_SHORT_TERM_MEMORIES : MAX_LONG_TERM_MEMORIES;
-    const rows = readPlannerMemoriesForTier(this.db, workspaceId, tier);
+    const rows = readPlannerMemoriesForTier(this.db, workspaceId, tier, 'auto');
     const overflow = rows.length - cap;
     if (overflow <= 0) return;
     // Read-only ranking, never touching `last_accessed_at` — checking
@@ -261,7 +271,12 @@ export class PlannerMemoryService {
   async search(
     workspaceId: string,
     queryText: string,
-    opts: { tier?: PlannerMemoryTier; limit?: number; dryRun?: boolean } = {},
+    opts: {
+      tier?: PlannerMemoryTier;
+      origin?: PlannerMemoryOrigin;
+      limit?: number;
+      dryRun?: boolean;
+    } = {},
   ): Promise<PlannerMemoryScoredResult[]> {
     const limit = opts.limit ?? 5;
     // Pull a wider candidate set than `limit` from FTS5 (ordered by textual
@@ -269,7 +284,14 @@ export class PlannerMemoryService {
     // the 30th-best textual match but by far the most important/freshest
     // should still be able to win the final cut.
     const candidateLimit = Math.max(limit * 6, 30);
-    const hits = searchPlannerMemoriesFts(this.db, workspaceId, queryText, opts.tier, candidateLimit);
+    const hits = searchPlannerMemoriesFts(
+      this.db,
+      workspaceId,
+      queryText,
+      opts.tier,
+      candidateLimit,
+      opts.origin,
+    );
     const now = this.now();
     const embed = this.getEmbedConfig();
     const queryVector = await this.embedQueryIfConfigured(queryText, embed);
@@ -334,7 +356,10 @@ export class PlannerMemoryService {
     embed: PlannerMemoryEmbedConfig | null,
     now: number,
   ): number {
-    const importanceRecency = score(hit.memory, now);
+    // Explicit user memories keep their full importance without the 3-day
+    // working-memory decay so an older saved rule isn't buried by fresh auto notes.
+    const importanceRecency =
+      hit.memory.origin === 'user' ? hit.memory.importance : score(hit.memory, now);
     const textual = -hit.bm25;
     if (queryVector && embed && hit.embedding && hit.embeddingModel === embed.modelId) {
       const cosine = cosineSimilarity(queryVector, decodeEmbedding(hit.embedding));
@@ -345,8 +370,12 @@ export class PlannerMemoryService {
   }
 
   /** Plain listing for a settings UI (PA-29 phase 4) — most-recent-first, no scoring. */
-  list(workspaceId: string, tier?: PlannerMemoryTier): PlannerMemory[] {
-    return readPlannerMemories(this.db, workspaceId, tier);
+  list(
+    workspaceId: string,
+    tier?: PlannerMemoryTier,
+    origin?: PlannerMemoryOrigin,
+  ): PlannerMemory[] {
+    return readPlannerMemories(this.db, workspaceId, tier, origin);
   }
 
   get(id: string): PlannerMemory | null {
@@ -358,8 +387,25 @@ export class PlannerMemoryService {
     return deletePlannerMemory(this.db, id);
   }
 
-  update(id: string, patch: { content?: string; importance?: number }): PlannerMemory | null {
-    updatePlannerMemory(this.db, id, patch);
+  removeByOrigin(
+    workspaceId: string,
+    origin: PlannerMemoryOrigin,
+    tier?: PlannerMemoryTier,
+  ): number {
+    return deletePlannerMemoriesByOrigin(this.db, workspaceId, origin, tier);
+  }
+
+  update(
+    id: string,
+    patch: { content?: string; importance?: number; origin?: PlannerMemoryOrigin },
+  ): PlannerMemory | null {
+    // Promoting an automatic short-term memory to user-saved also moves it
+    // to the durable `long` tier so it is grouped with other saved memories.
+    const tier: PlannerMemoryTier | undefined = patch.origin === 'user' ? 'long' : undefined;
+    updatePlannerMemory(this.db, id, {
+      ...patch,
+      ...(tier !== undefined ? { tier } : {}),
+    });
     return this.get(id);
   }
 }

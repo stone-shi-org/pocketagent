@@ -276,6 +276,11 @@ export interface PlannerToolDeps {
   shell: string;
   /** PA-29: the memory service, for `memory_save`/`memory_search`. */
   memory: PlannerMemoryService;
+  /** True when the calling chat was started by a cron job or inbound webhook
+      (including review-loop / epic-orchestration runs and descendant subagents).
+      Used to keep `memory_search` scoped to `'user'` memories and prevent
+      unattended runs from writing global `'user'` memories via `memory_save`. */
+  isAutomatedChat?: boolean;
   /**
    * PA-29: the workspace the calling chat belongs to right now.
    *
@@ -4773,7 +4778,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const query = String(args.query ?? '').trim();
       if (!query) return 'No search query provided.';
       const limit = typeof args.limit === 'number' ? args.limit : 5;
-      const results = await deps.memory.search(deps.workspaceId, query, { limit });
+      const results = await deps.memory.search(deps.workspaceId, query, {
+        limit,
+        ...(deps.isAutomatedChat ? { origin: 'user' as const } : {}),
+      });
       return truncate(
         JSON.stringify(
           results.map((r) => ({
@@ -4781,6 +4789,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             content: r.memory.content,
             importance: r.memory.importance,
             tier: r.memory.tier,
+            origin: r.memory.origin,
             createdAt: r.memory.createdAt,
             score: r.score,
           })),
@@ -6955,11 +6964,21 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (deps.workspaceId === null) {
         return 'This chat has no agent to save a memory for (its workspace was removed).';
       }
+      if (deps.isAutomatedChat) {
+        return 'Cannot save global user memories from an automated (cron/webhook/orchestration) chat.';
+      }
       const content = String(args.content ?? '').trim();
       if (!content) return 'No memory content provided.';
       const rawImportance = typeof args.importance === 'number' ? Math.round(args.importance) : 3;
       const importance = Math.min(5, Math.max(1, rawImportance));
-      const memory = await deps.memory.save(deps.workspaceId, content, importance, null);
+      const memory = await deps.memory.save(
+        deps.workspaceId,
+        content,
+        importance,
+        deps.plannerChatId ?? null,
+        'long',
+        'user',
+      );
       return `Saved memory ${memory.id} (importance ${memory.importance}).`;
     },
   },

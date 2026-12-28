@@ -7,6 +7,7 @@ import {
   type PlannerAgentSkillInfo,
   type PlannerAgentToolInfo,
   type PlannerMemory,
+  type PlannerMemoryOrigin,
   type PlannerMemoryTier,
   type PlannerModel,
   type PlannerProvider,
@@ -70,8 +71,11 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
   const [identityInput, setIdentityInput] = useState('');
   const [showDirectoryPicker, setShowDirectoryPicker] = useState(false);
   const [pendingDirectory, setPendingDirectory] = useState<{ path: string; create: boolean } | null>(null);
-  const [memoryTier, setMemoryTier] = useState<PlannerMemoryTier>('short');
+  const [memoryTab, setMemoryTab] = useState<'user' | 'auto-long' | 'auto-short'>('user');
   const [memories, setMemories] = useState<PlannerMemory[] | null>(null);
+  const [newMemoryContent, setNewMemoryContent] = useState('');
+  const [newMemoryImportance, setNewMemoryImportance] = useState(4);
+  const [confirmClearAuto, setConfirmClearAuto] = useState(false);
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
   const [editContent, setEditContent] = useState('');
   const [editImportance, setEditImportance] = useState(3);
@@ -149,26 +153,28 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
     void withBusy(() => api.updatePlannerWorkspace(agentId, { liveProvider }));
   };
 
-  /** PA-29 phase 4: this agent's own memories, one tier at a time — kept
-      separate from `load` above so switching tiers doesn't re-fetch the
-      model/tool catalogs, and so a memory edit/delete can refresh just this
-      list without re-fetching everything else on the page. */
+  /** PA-29 phase 4: this agent's own memories, partitioned by origin and tier
+      so user-saved memories stay distinct from automatically extracted ones,
+      and switching tabs doesn't re-fetch the model/tool catalogs. */
   const loadMemories = useCallback(
-    async (tier: PlannerMemoryTier) => {
+    async (tab: 'user' | 'auto-long' | 'auto-short') => {
+      const origin: PlannerMemoryOrigin = tab === 'user' ? 'user' : 'auto';
+      const tier: PlannerMemoryTier | undefined =
+        tab === 'auto-short' ? 'short' : tab === 'auto-long' ? 'long' : undefined;
       try {
-        const { memories: list } = await api.listPlannerMemories(agentId, tier);
+        const { memories: list } = await api.listPlannerMemories(agentId, tier, origin);
         setMemories(list);
       } catch (err) {
         onApiError(err);
         setError(err instanceof ApiError ? err.message : 'Could not load memories.');
       }
     },
-    [agentId, onApiError],
+    [agentId, api, onApiError],
   );
 
   useEffect(() => {
-    void loadMemories(memoryTier);
-  }, [loadMemories, memoryTier]);
+    void loadMemories(memoryTab);
+  }, [loadMemories, memoryTab]);
 
   const withBusy = useCallback(
     async (action: () => Promise<unknown>) => {
@@ -278,6 +284,60 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
     setEditingMemoryId(null);
   };
 
+  const addUserMemory = (): void => {
+    const trimmed = newMemoryContent.trim();
+    if (!trimmed) return;
+    void (async () => {
+      setBusy(true);
+      try {
+        await api.createPlannerMemory(agentId, { content: trimmed, importance: newMemoryImportance });
+        setNewMemoryContent('');
+        setNewMemoryImportance(4);
+        await loadMemories(memoryTab);
+      } catch (err) {
+        onApiError(err);
+        setError(err instanceof ApiError ? err.message : 'Could not save that memory.');
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  const promoteMemory = (id: string): void => {
+    void (async () => {
+      setBusy(true);
+      try {
+        await api.updatePlannerMemory(id, { origin: 'user' });
+        if (editingMemoryId === id) setEditingMemoryId(null);
+        await loadMemories(memoryTab);
+      } catch (err) {
+        onApiError(err);
+        setError(err instanceof ApiError ? err.message : 'Could not promote that memory.');
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  const clearAutoMemories = (): void => {
+    const tier: PlannerMemoryTier | undefined =
+      memoryTab === 'auto-short' ? 'short' : memoryTab === 'auto-long' ? 'long' : undefined;
+    setConfirmClearAuto(false);
+    void (async () => {
+      setBusy(true);
+      try {
+        await api.clearPlannerMemories(agentId, 'auto', tier);
+        setEditingMemoryId(null);
+        await loadMemories(memoryTab);
+      } catch (err) {
+        onApiError(err);
+        setError(err instanceof ApiError ? err.message : 'Could not clear automatic memories.');
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
   const saveEditMemory = (): void => {
     const id = editingMemoryId;
     if (!id) return;
@@ -286,7 +346,7 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
       try {
         await api.updatePlannerMemory(id, { content: editContent, importance: editImportance });
         setEditingMemoryId(null);
-        await loadMemories(memoryTier);
+        await loadMemories(memoryTab);
       } catch (err) {
         onApiError(err);
         setError(err instanceof ApiError ? err.message : 'Could not save that memory.');
@@ -302,7 +362,7 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
       try {
         await api.deletePlannerMemory(id);
         if (editingMemoryId === id) setEditingMemoryId(null);
-        await loadMemories(memoryTier);
+        await loadMemories(memoryTab);
       } catch (err) {
         onApiError(err);
         setError(err instanceof ApiError ? err.message : 'Could not delete that memory.');
@@ -771,91 +831,177 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
           {agent.lastConsolidatedAt ? formatRelative(agent.lastConsolidatedAt) : 'never yet'}
         </p>
 
-        <div className="segmented" style={{ maxWidth: 220 }}>
-          <button
-            type="button"
-            className={memoryTier === 'short' ? 'active' : ''}
-            onClick={() => setMemoryTier('short')}
-          >
-            Short-term
-          </button>
-          <button
-            type="button"
-            className={memoryTier === 'long' ? 'active' : ''}
-            onClick={() => setMemoryTier('long')}
-          >
-            Long-term
-          </button>
+        <div className="planner-inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div className="segmented" style={{ maxWidth: 420 }}>
+            <button
+              type="button"
+              className={memoryTab === 'user' ? 'active' : ''}
+              onClick={() => setMemoryTab('user')}
+            >
+              Saved
+            </button>
+            <button
+              type="button"
+              className={memoryTab === 'auto-long' ? 'active' : ''}
+              onClick={() => setMemoryTab('auto-long')}
+            >
+              Auto (long)
+            </button>
+            <button
+              type="button"
+              className={memoryTab === 'auto-short' ? 'active' : ''}
+              onClick={() => setMemoryTab('auto-short')}
+            >
+              Auto (short)
+            </button>
+          </div>
+          {memoryTab !== 'user' && memories && memories.length > 0 && (
+            <button
+              type="button"
+              className="planner-btn danger"
+              disabled={busy}
+              onClick={() => setConfirmClearAuto(true)}
+            >
+              Clear {memoryTab === 'auto-long' ? 'auto (long)' : 'auto (short)'}
+            </button>
+          )}
         </div>
+        <p className="planner-row-meta" style={{ margin: '6px 0 10px' }}>
+          {memoryTab === 'user'
+            ? 'Saved by you or via memory_save in an interactive chat. Kept verbatim, never rewritten or evicted by consolidation, and recalled in both interactive and automated runs.'
+            : 'Extracted automatically from interactive chats. Never injected into cron, webhook, or orchestration runs.'}
+        </p>
+
+        {memoryTab === 'user' && (
+          <div className="planner-model-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+            <textarea
+              placeholder="Add a memory to save verbatim for this agent…"
+              value={newMemoryContent}
+              disabled={busy}
+              onChange={(e) => setNewMemoryContent(e.target.value)}
+              rows={2}
+              style={{ width: '100%', resize: 'vertical' }}
+            />
+            <div className="planner-inline">
+              <label className="planner-row-meta" htmlFor="new-memory-importance">
+                Importance
+              </label>
+              <select
+                id="new-memory-importance"
+                value={newMemoryImportance}
+                disabled={busy}
+                onChange={(e) => setNewMemoryImportance(Number(e.target.value))}
+              >
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="planner-btn"
+                disabled={busy || newMemoryContent.trim().length === 0}
+                onClick={addUserMemory}
+              >
+                Add memory
+              </button>
+            </div>
+          </div>
+        )}
 
         {memories === null ? (
           <div className="spinner">Loading…</div>
         ) : memories.length === 0 ? (
-          <p className="planner-row-meta">No {memoryTier === 'short' ? 'short-term' : 'long-term'} memories yet.</p>
+          <p className="planner-row-meta">
+            No{' '}
+            {memoryTab === 'user'
+              ? 'saved'
+              : memoryTab === 'auto-long'
+                ? 'long-term automatic'
+                : 'short-term automatic'}{' '}
+            memories yet.
+          </p>
         ) : (
-          memories.map((memory) => (
-            <div key={memory.id} className="planner-model-row" style={{ alignItems: 'flex-start' }}>
-              {editingMemoryId === memory.id ? (
-                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <textarea
-                    value={editContent}
-                    disabled={busy}
-                    onChange={(e) => setEditContent(e.target.value)}
-                    rows={3}
-                    style={{ width: '100%', resize: 'vertical' }}
-                  />
-                  <div className="planner-inline">
-                    <label className="planner-row-meta" htmlFor={`memory-importance-${memory.id}`}>
-                      Importance
-                    </label>
-                    <select
-                      id={`memory-importance-${memory.id}`}
-                      value={editImportance}
+          memories.map((memory) => {
+            const isUser = (memory.origin ?? 'auto') === 'user';
+            return (
+              <div key={memory.id} className="planner-model-row" style={{ alignItems: 'flex-start' }}>
+                {editingMemoryId === memory.id ? (
+                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <textarea
+                      value={editContent}
                       disabled={busy}
-                      onChange={(e) => setEditImportance(Number(e.target.value))}
-                    >
-                      {[1, 2, 3, 4, 5].map((n) => (
-                        <option key={n} value={n}>
-                          {n}
-                        </option>
-                      ))}
-                    </select>
-                    <button type="button" className="planner-btn" disabled={busy} onClick={saveEditMemory}>
-                      Save
-                    </button>
-                    <button type="button" className="planner-btn" disabled={busy} onClick={cancelEditMemory}>
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ overflowWrap: 'anywhere' }}>
-                      {memory.content.length > 240 ? `${memory.content.slice(0, 240)}…` : memory.content}
+                      onChange={(e) => setEditContent(e.target.value)}
+                      rows={3}
+                      style={{ width: '100%', resize: 'vertical' }}
+                    />
+                    <div className="planner-inline">
+                      <label className="planner-row-meta" htmlFor={`memory-importance-${memory.id}`}>
+                        Importance
+                      </label>
+                      <select
+                        id={`memory-importance-${memory.id}`}
+                        value={editImportance}
+                        disabled={busy}
+                        onChange={(e) => setEditImportance(Number(e.target.value))}
+                      >
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <option key={n} value={n}>
+                            {n}
+                          </option>
+                        ))}
+                      </select>
+                      <button type="button" className="planner-btn" disabled={busy} onClick={saveEditMemory}>
+                        Save
+                      </button>
+                      <button type="button" className="planner-btn" disabled={busy} onClick={cancelEditMemory}>
+                        Cancel
+                      </button>
                     </div>
-                    <p className="planner-row-meta" style={{ margin: '4px 0 0' }}>
-                      Importance {memory.importance} · created {formatRelative(memory.createdAt)} · last
-                      accessed {formatRelative(memory.lastAccessedAt)}
-                    </p>
                   </div>
-                  <div className="planner-row-actions">
-                    <button type="button" className="planner-btn" disabled={busy} onClick={() => startEditMemory(memory)}>
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      className="planner-btn danger"
-                      disabled={busy}
-                      onClick={() => deleteMemory(memory.id)}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          ))
+                ) : (
+                  <>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ overflowWrap: 'anywhere' }}>
+                        {memory.content.length > 240 ? `${memory.content.slice(0, 240)}…` : memory.content}
+                      </div>
+                      <p className="planner-row-meta" style={{ margin: '4px 0 0' }}>
+                        <span className={`settings-badge ${isUser ? 'badge-ok' : 'badge-neutral'}`} style={{ marginRight: 6 }}>
+                          {isUser ? 'Saved' : 'Auto'}
+                        </span>
+                        Importance {memory.importance} · created {formatRelative(memory.createdAt)} · last
+                        accessed {formatRelative(memory.lastAccessedAt)}
+                      </p>
+                    </div>
+                    <div className="planner-row-actions">
+                      {!isUser && (
+                        <button
+                          type="button"
+                          className="planner-btn"
+                          disabled={busy}
+                          onClick={() => promoteMemory(memory.id)}
+                        >
+                          Keep as saved
+                        </button>
+                      )}
+                      <button type="button" className="planner-btn" disabled={busy} onClick={() => startEditMemory(memory)}>
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="planner-btn danger"
+                        disabled={busy}
+                        onClick={() => deleteMemory(memory.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })
         )}
       </div>
 
@@ -872,6 +1018,17 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
           skill={exportingSkill}
           onApiError={onApiError}
           onClose={() => setExportingSkill(null)}
+        />
+      )}
+
+      {confirmClearAuto && (
+        <ConfirmDialog
+          title={`Clear ${memoryTab === 'auto-long' ? 'long-term' : 'short-term'} automatic memories?`}
+          body="This permanently deletes all automatic memories in this tab for this agent. Your saved user memories are not affected."
+          confirmLabel={busy ? 'Clearing…' : 'Clear automatic memories'}
+          busy={busy}
+          onConfirm={clearAutoMemories}
+          onCancel={() => setConfirmClearAuto(false)}
         />
       )}
 

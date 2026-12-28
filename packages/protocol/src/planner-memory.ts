@@ -25,10 +25,24 @@ import { z } from 'zod';
 export const PlannerMemoryTier = z.enum(['short', 'long']);
 export type PlannerMemoryTier = z.infer<typeof PlannerMemoryTier>;
 
+/**
+ * Provenance of a memory row:
+ * - `'user'`: explicitly saved or promoted by the operator (via interactive
+ *   `memory_save` or Settings). Kept verbatim, exempt from automatic
+ *   consolidation and decay eviction, and recalled in both interactive and
+ *   automated (cron/webhook/orchestration) chats.
+ * - `'auto'`: automatically folded out of a rolling window/compaction or
+ *   distilled by nightly consolidation. Recalled only in interactive chats —
+ *   never injected into automated runs so inferred habits cannot hijack them.
+ */
+export const PlannerMemoryOrigin = z.enum(['user', 'auto']);
+export type PlannerMemoryOrigin = z.infer<typeof PlannerMemoryOrigin>;
+
 export const PlannerMemory = z.object({
   id: z.string(),
   workspaceId: z.string(),
   tier: PlannerMemoryTier,
+  origin: PlannerMemoryOrigin,
   content: z.string(),
   /** 1 (trivial) to 5 (critical) — feeds `score()` alongside recency. */
   importance: z.number().int().min(1).max(5),
@@ -47,9 +61,16 @@ export const PlannerMemoryListResponse = z.object({
 });
 export type PlannerMemoryListResponse = z.infer<typeof PlannerMemoryListResponse>;
 
+export const CreatePlannerMemoryRequest = z.object({
+  content: z.string().trim().min(1).max(20_000),
+  importance: z.number().int().min(1).max(5).optional(),
+});
+export type CreatePlannerMemoryRequest = z.infer<typeof CreatePlannerMemoryRequest>;
+
 export const UpdatePlannerMemoryRequest = z.object({
   content: z.string().min(1).max(20_000).optional(),
   importance: z.number().int().min(1).max(5).optional(),
+  origin: PlannerMemoryOrigin.optional(),
 });
 export type UpdatePlannerMemoryRequest = z.infer<typeof UpdatePlannerMemoryRequest>;
 
@@ -111,6 +132,9 @@ export type PlannerSystemPromptSection = z.infer<typeof PlannerSystemPromptSecti
 
 export const PlannerContextPreviewResponse = z.object({
   memoryEnabled: z.boolean(),
+  /** Set to `'user'` on automated (cron/webhook/orchestration) chats where
+      automatic memories are excluded from retrieval; `null` otherwise. */
+  memoryOriginFilter: PlannerMemoryOrigin.nullable().optional(),
   candidates: z.array(PlannerMemoryPreviewEntry),
   window: PlannerContextWindowStats,
   /** PA-59: system-prompt sections that would actually be sent for this

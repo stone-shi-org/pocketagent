@@ -464,7 +464,11 @@ child tickets of an Epic:
   (`Promise.all`) from racing into duplicate chats. Forwarded human updates are sanitized via
   `sanitizeUntrustedText`, fully fenced inside `<<<JIRA …>>>` blocks, and delivered via the durable
   idle `planner_mailbox` (`kind: 'jira_event'`) rather than steering `planner_prompt_queue`
-  (preserving PA-122).
+  (preserving PA-122). While an epic orchestration or review loop is live,
+  `buildWorkflowAuthorizationNote` (`planner/chats.ts`) injects a server-authored authorization note
+  strictly from server-owned DB rows into the `system` prompt (and `context-preview`), so the model
+  never confuses server-verified pre-authorization with untrusted `<<<JIRA …>>>` content in the
+  `user` turn or lets general interactive-chat confirmation preferences pause a bot-reported ticket.
 - **Server-side Jira prefetch (`prefetchMode: 'verified'`) vs. visible unverified fallback:** when
   a Jira MCP registry exposing `jira_search` is available to the orchestrator workspace (bound via
   `jiraMcpRegistryId`, or the sole enabled Jira MCP registry when unset),

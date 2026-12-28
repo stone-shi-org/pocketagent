@@ -11,6 +11,7 @@ import {
   CodexDeviceCodeExchangeRequest,
   CodexDeviceCodePollRequest,
   CreatePlannerChatRequest,
+  CreatePlannerMemoryRequest,
   CreatePlannerModelRequest,
   CreatePlannerProviderRequest,
   CreatePlannerWorkspaceRequest,
@@ -29,6 +30,7 @@ import {
   plannerModelHasCapability,
   plannerModelSupportsImages,
   LIST_MCP_TOOLS_NAME,
+  PlannerMemoryOrigin,
   PlannerMemoryTier,
   ExportPlannerSkillRequest,
   ImportPlannerSkillRequest,
@@ -2377,14 +2379,58 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/planner/workspaces/:id/memories', async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!app.pocket.plannerWorkspaces.get(id)) return notFound(reply, 'Workspace not found.');
-    const { tier } = request.query as { tier?: string };
+    const { tier, origin } = request.query as { tier?: string; origin?: string };
     if (tier !== undefined && !PlannerMemoryTier.safeParse(tier).success) {
       return badRequest(reply, 'tier must be "short" or "long".');
     }
+    if (origin !== undefined && !PlannerMemoryOrigin.safeParse(origin).success) {
+      return badRequest(reply, 'origin must be "user" or "auto".');
+    }
     const response: PlannerMemoryListResponse = {
-      memories: app.pocket.plannerMemory.list(id, tier as 'short' | 'long' | undefined),
+      memories: app.pocket.plannerMemory.list(
+        id,
+        tier as 'short' | 'long' | undefined,
+        origin as 'user' | 'auto' | undefined,
+      ),
     };
     return noStore(reply).send(response);
+  });
+
+  app.post('/api/planner/workspaces/:id/memories', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!app.pocket.plannerWorkspaces.get(id)) return notFound(reply, 'Workspace not found.');
+    const parsed = CreatePlannerMemoryRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
+    }
+    const created = await app.pocket.plannerMemory.save(
+      id,
+      parsed.data.content,
+      parsed.data.importance ?? 3,
+      null,
+      'long',
+      'user',
+    );
+    return reply.code(201).send(created);
+  });
+
+  app.delete('/api/planner/workspaces/:id/memories', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!app.pocket.plannerWorkspaces.get(id)) return notFound(reply, 'Workspace not found.');
+    const { origin, tier } = request.query as { origin?: string; tier?: string };
+    const parsedOrigin = PlannerMemoryOrigin.safeParse(origin);
+    if (!parsedOrigin.success) {
+      return badRequest(reply, 'origin query parameter must be "user" or "auto".');
+    }
+    if (tier !== undefined && !PlannerMemoryTier.safeParse(tier).success) {
+      return badRequest(reply, 'tier must be "short" or "long".');
+    }
+    const deleted = app.pocket.plannerMemory.removeByOrigin(
+      id,
+      parsedOrigin.data,
+      tier as 'short' | 'long' | undefined,
+    );
+    return reply.send({ deleted });
   });
 
   app.patch('/api/planner/memories/:id', async (request, reply) => {

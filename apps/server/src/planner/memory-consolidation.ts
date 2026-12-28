@@ -161,9 +161,10 @@ export class MemoryConsolidationService {
     // "execute strictly sequentially: ONE tool call per step" in an email
     // cron job — are never promoted into global standing preferences for
     // unrelated interactive or orchestration chats on the same agent.
-    // Explicit `memory_save` calls store `sourceChatId: null` and are kept.
+    // Only `'auto'` short-term rows participate; `'user'` memories are never
+    // read, rewritten, or deleted by consolidation.
     const automatedChatIds = readAutomatedPlannerChatIds(this.opts.db);
-    const allShortTermMemories = this.opts.memory.list(workspace.id, 'short');
+    const allShortTermMemories = this.opts.memory.list(workspace.id, 'short', 'auto');
     const automatedShortTermMemories = allShortTermMemories.filter(
       (m) => m.sourceChatId !== null && automatedChatIds.has(m.sourceChatId),
     );
@@ -256,7 +257,7 @@ export class MemoryConsolidationService {
 
     const facts = parseConsolidationFacts(completion.content);
     for (const fact of facts) {
-      await this.opts.memory.save(workspace.id, fact.content, fact.importance, null, 'long');
+      await this.opts.memory.save(workspace.id, fact.content, fact.importance, null, 'long', 'auto');
     }
     // Prune exactly the short-term rows this pass considered — not a fresh
     // re-read of the tier — so a memory saved by a live turn *during* this

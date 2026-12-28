@@ -3394,21 +3394,39 @@ export function PlannerChatPane({
                 <p className="planner-context-preview-group-title">Memory</p>
                 {!contextPreview.memoryEnabled ? (
                   <p className="planner-context-preview-empty">Memory is turned off for this agent.</p>
-                ) : contextPreview.candidates.length === 0 ? (
-                  <p className="planner-context-preview-empty">No saved memories matched this conversation.</p>
                 ) : (
-                  <ul className="planner-context-preview-list">
-                    {contextPreview.candidates.map((c) => (
-                      <li
-                        key={c.memory.id}
-                        className={`planner-context-preview-item${c.selected ? ' selected' : ''}`}
-                      >
-                        <span className="planner-context-preview-score">{c.score.toFixed(2)}</span>
-                        <span className="planner-context-preview-content">{c.memory.content}</span>
-                        <span className="planner-context-preview-tokens">~{c.tokens} tokens</span>
-                      </li>
-                    ))}
-                  </ul>
+                  <>
+                    {contextPreview.memoryOriginFilter === 'user' && (
+                      <p className="planner-context-preview-window">
+                        Automated chat: only saved user memories are recalled; automatic memories are excluded.
+                      </p>
+                    )}
+                    {contextPreview.candidates.length === 0 ? (
+                      <p className="planner-context-preview-empty">No saved memories matched this conversation.</p>
+                    ) : (
+                      <ul className="planner-context-preview-list">
+                        {contextPreview.candidates.map((c) => {
+                          const isUser = (c.memory.origin ?? 'auto') === 'user';
+                          return (
+                            <li
+                              key={c.memory.id}
+                              className={`planner-context-preview-item${c.selected ? ' selected' : ''}`}
+                            >
+                              <span className="planner-context-preview-score">{c.score.toFixed(2)}</span>
+                              <span
+                                className={`settings-badge ${isUser ? 'badge-ok' : 'badge-neutral'}`}
+                                style={{ flex: 'none' }}
+                              >
+                                {isUser ? 'Saved' : 'Auto'}
+                              </span>
+                              <span className="planner-context-preview-content">{c.memory.content}</span>
+                              <span className="planner-context-preview-tokens">~{c.tokens} tokens</span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </>
                 )}
               </div>
 

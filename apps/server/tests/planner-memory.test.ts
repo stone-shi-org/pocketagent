@@ -1,9 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_SHORT_TERM_MEMORIES, MEMORY_RECENCY_HALF_LIFE_MS, PlannerMemoryService, score } from '../src/planner/memory.js';
-import { decodeEmbedding, insertPlannerMemory } from '../src/planner/store.js';
+import { buildWorkflowAuthorizationNote } from '../src/planner/chats.js';
+import {
+  MAX_LONG_TERM_MEMORIES,
+  MAX_SHORT_TERM_MEMORIES,
+  MEMORY_RECENCY_HALF_LIFE_MS,
+  PlannerMemoryService,
+  score,
+} from '../src/planner/memory.js';
+import { decodeEmbedding, insertPlannerChat, insertPlannerMemory } from '../src/planner/store.js';
+import { appendTranscriptEvent } from '../src/planner/transcript.js';
 import { findPlannerTool, TOOL_INTEGRATION_DISABLED, type PlannerToolDeps } from '../src/planner/tools.js';
-import { createTestApp, type TestApp } from './helpers.js';
+import { authHeaders, createTestApp, type TestApp } from './helpers.js';
 
 /**
  * PA-29: the memory system. Exercised against a real `createTestApp()`
@@ -14,7 +22,11 @@ import { createTestApp, type TestApp } from './helpers.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function depsFor(t: TestApp, workspaceId: string | null): PlannerToolDeps {
+function depsFor(
+  t: TestApp,
+  workspaceId: string | null,
+  extra: Partial<Pick<PlannerToolDeps, 'plannerChatId' | 'isAutomatedChat'>> = {},
+): PlannerToolDeps {
   const { workspaces, plannerWorkspaces, sessions, worktrees, conversations, agyTranscripts, piTranscripts } =
     t.context;
   return {
@@ -30,6 +42,7 @@ function depsFor(t: TestApp, workspaceId: string | null): PlannerToolDeps {
     workspaceId,
     webSearch: TOOL_INTEGRATION_DISABLED,
     urlFetch: TOOL_INTEGRATION_DISABLED,
+    ...extra,
   };
 }
 
@@ -230,22 +243,56 @@ describe('memory_save and memory_search tools', () => {
     const searchTool = findPlannerTool('memory_search')!;
     const parsed = JSON.parse(
       await searchTool.execute(depsFor(t, workspaceId), { query: 'release process signed tag' }),
-    ) as { content: string; importance: number }[];
+    ) as { content: string; importance: number; origin: string; tier: string }[];
     expect(parsed).toHaveLength(1);
     expect(parsed[0]!.content).toContain('signed tag');
     expect(parsed[0]!.importance).toBe(4);
+    expect(parsed[0]!.origin).toBe('user');
+    expect(parsed[0]!.tier).toBe('long');
   });
 
   it('defaults importance to 3 and clamps an out-of-range value into 1-5', async () => {
     t = await createTestApp();
     const workspaceId = t.context.plannerWorkspaces.getDefault()!.id;
     const saveTool = findPlannerTool('memory_save')!;
-    await saveTool.execute(depsFor(t, workspaceId), { content: 'no importance given' });
-    await saveTool.execute(depsFor(t, workspaceId), { content: 'way too important', importance: 99 });
+    const chatId = randomUUID();
+    await saveTool.execute(depsFor(t, workspaceId, { plannerChatId: chatId }), { content: 'no importance given' });
+    await saveTool.execute(depsFor(t, workspaceId, { plannerChatId: chatId }), {
+      content: 'way too important',
+      importance: 99,
+    });
 
-    const list = t.context.plannerMemory.list(workspaceId, 'short');
+    const list = t.context.plannerMemory.list(workspaceId, 'long', 'user');
     expect(list.find((m) => m.content === 'no importance given')!.importance).toBe(3);
+    expect(list.find((m) => m.content === 'no importance given')!.sourceChatId).toBe(chatId);
     expect(list.find((m) => m.content === 'way too important')!.importance).toBe(5);
+  });
+
+  it('refuses memory_save and restricts memory_search to user memories in automated chats', async () => {
+    t = await createTestApp();
+    const workspaceId = t.context.plannerWorkspaces.getDefault()!.id;
+    await t.context.plannerMemory.save(workspaceId, 'auto deploy memo: confirm first', 5, null, 'long', 'auto');
+    await t.context.plannerMemory.save(workspaceId, 'user deploy memo: use Forgejo Actions', 4, null, 'long', 'user');
+
+    const saveTool = findPlannerTool('memory_save')!;
+    const saveResult = await saveTool.execute(depsFor(t, workspaceId, { isAutomatedChat: true }), {
+      content: 'automated rule attempt',
+    });
+    expect(saveResult).toMatch(/Cannot save global user memories/i);
+    expect(t.context.plannerMemory.list(workspaceId, undefined, 'user')).toHaveLength(1);
+
+    const searchTool = findPlannerTool('memory_search')!;
+    const autoResults = JSON.parse(
+      await searchTool.execute(depsFor(t, workspaceId, { isAutomatedChat: true }), { query: 'deploy memo' }),
+    ) as { content: string; origin: string }[];
+    expect(autoResults).toHaveLength(1);
+    expect(autoResults[0]!.origin).toBe('user');
+    expect(autoResults[0]!.content).toContain('Forgejo Actions');
+
+    const interactiveResults = JSON.parse(
+      await searchTool.execute(depsFor(t, workspaceId), { query: 'deploy memo' }),
+    ) as { origin: string }[];
+    expect(interactiveResults.map((r) => r.origin).sort()).toEqual(['auto', 'user']);
   });
 
   it('memory_save reports empty content without saving anything', async () => {
@@ -405,5 +452,363 @@ describe('PlannerMemoryService embeddings', () => {
       limit: 5,
     });
     expect(results).toHaveLength(1);
+  });
+});
+
+describe('memory origin separation, lifecycle, and API', () => {
+  let t: TestApp;
+  afterEach(async () => {
+    if (t) await t.cleanup();
+  });
+
+  it('exempts user-saved memories from auto eviction and 3-day recency decay', async () => {
+    t = await createTestApp();
+    const workspaceId = t.context.plannerWorkspaces.getDefault()!.id;
+    const now = Date.now();
+    const userId = randomUUID();
+    insertPlannerMemory(t.db, {
+      id: userId,
+      workspaceId,
+      tier: 'long',
+      origin: 'user',
+      content: 'release pipeline uses signed tags',
+      importance: 4,
+      sourceChatId: null,
+      createdAt: now - 60 * DAY_MS,
+      lastAccessedAt: now - 60 * DAY_MS,
+    });
+    for (let i = 0; i < MAX_LONG_TERM_MEMORIES; i++) {
+      insertPlannerMemory(t.db, {
+        id: randomUUID(),
+        workspaceId,
+        tier: 'long',
+        origin: 'auto',
+        content: `auto filler memory ${i}`,
+        importance: 5,
+        sourceChatId: null,
+        createdAt: now,
+        lastAccessedAt: now,
+      });
+    }
+    await t.context.plannerMemory.save(workspaceId, 'release pipeline uses signed tags', 4, null, 'long', 'auto');
+
+    // Old user memory survives auto eviction and beats an identical-text auto memory that is fresh.
+    expect(t.context.plannerMemory.get(userId)).not.toBeNull();
+    expect(t.context.plannerMemory.list(workspaceId, 'long', 'auto')).toHaveLength(MAX_LONG_TERM_MEMORIES);
+
+    // Compare an old user memory against a 30-day-old auto memory of the same importance and text.
+    const oldAutoId = randomUUID();
+    insertPlannerMemory(t.db, {
+      id: oldAutoId,
+      workspaceId,
+      tier: 'long',
+      origin: 'auto',
+      content: 'unique-decay-check preference alpha',
+      importance: 4,
+      sourceChatId: null,
+      createdAt: now - 30 * DAY_MS,
+      lastAccessedAt: now - 30 * DAY_MS,
+    });
+    const oldUserId = randomUUID();
+    insertPlannerMemory(t.db, {
+      id: oldUserId,
+      workspaceId,
+      tier: 'long',
+      origin: 'user',
+      content: 'unique-decay-check preference alpha',
+      importance: 4,
+      sourceChatId: null,
+      createdAt: now - 30 * DAY_MS,
+      lastAccessedAt: now - 30 * DAY_MS,
+    });
+    const ranked = await t.context.plannerMemory.search(workspaceId, 'unique-decay-check preference alpha', {
+      limit: 5,
+    });
+    expect(ranked[0]!.memory.id).toBe(oldUserId);
+    expect(ranked[1]!.memory.id).toBe(oldAutoId);
+    expect(ranked[0]!.score).toBeGreaterThan(ranked[1]!.score * 100);
+  });
+
+  it('supports POST create, GET origin filter, PATCH promote to user/long, and DELETE bulk clear by origin', async () => {
+    t = await createTestApp();
+    const wsId = t.context.plannerWorkspaces.getDefault()!.id;
+    const headers = authHeaders(t.cookie);
+
+    const createdRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/workspaces/${wsId}/memories`,
+      headers,
+      payload: { content: 'Always link Jira keys in commits', importance: 5 },
+    });
+    expect(createdRes.statusCode).toBe(201);
+    const created = createdRes.json();
+    expect(created.origin).toBe('user');
+    expect(created.tier).toBe('long');
+
+    const autoShort = await t.context.plannerMemory.save(wsId, 'short auto note', 2, null, 'short', 'auto');
+    const autoLong = await t.context.plannerMemory.save(wsId, 'long auto note', 3, null, 'long', 'auto');
+
+    const userOnly = (
+      await t.app.inject({ method: 'GET', url: `/api/planner/workspaces/${wsId}/memories?origin=user`, headers })
+    ).json();
+    expect(userOnly.memories.map((m: { id: string }) => m.id)).toEqual([created.id]);
+
+    const autoOnly = (
+      await t.app.inject({ method: 'GET', url: `/api/planner/workspaces/${wsId}/memories?origin=auto`, headers })
+    ).json();
+    expect(autoOnly.memories.map((m: { id: string }) => m.id).sort()).toEqual([autoShort.id, autoLong.id].sort());
+
+    // Promoting an auto short-term memory moves it to user + long.
+    const promotedRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/planner/memories/${autoShort.id}`,
+      headers,
+      payload: { origin: 'user' },
+    });
+    expect(promotedRes.statusCode).toBe(200);
+    expect(promotedRes.json()).toMatchObject({ id: autoShort.id, origin: 'user', tier: 'long' });
+
+    // Bulk-clearing auto memories removes only auto rows and preserves user rows.
+    const clearRes = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/planner/workspaces/${wsId}/memories?origin=auto`,
+      headers,
+    });
+    expect(clearRes.statusCode).toBe(200);
+    expect(clearRes.json()).toEqual({ deleted: 1 });
+    expect(t.context.plannerMemory.get(autoLong.id)).toBeNull();
+    expect(t.context.plannerMemory.get(created.id)).not.toBeNull();
+    expect(t.context.plannerMemory.get(autoShort.id)).not.toBeNull();
+  });
+});
+
+describe('automated chat memory filtering and server-verified system authorization', () => {
+  let t: TestApp;
+  afterEach(async () => {
+    if (t) await t.cleanup();
+  });
+
+  function sseDone(text: string): Response {
+    const body =
+      `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'data: [DONE]\n\n';
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }
+
+  it('excludes auto memories and injects server-verified epic authorization into the system prompt', async () => {
+    const fetchImpl = vi.fn().mockImplementation(async () => sseDone('Starting now.'));
+    t = await createTestApp({}, undefined, undefined, undefined, fetchImpl as unknown as typeof fetch);
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { baseUrl: 'https://api.example.com' },
+    });
+    const ws = t.context.plannerWorkspaces.getDefault()!;
+    t.context.plannerWorkspaces.setDefaultModelId(ws.id, 'gpt-4o');
+
+    await t.context.plannerMemory.save(
+      ws.id,
+      'AUTO_MEMORY_TRAP: always confirm before transitioning Bamboozen Jira tickets',
+      5,
+      null,
+      'long',
+      'auto',
+    );
+    await t.context.plannerMemory.save(
+      ws.id,
+      'USER_MEMORY_FACT: project PA Jira repo lives at agents-remote-control',
+      4,
+      null,
+      'long',
+      'user',
+    );
+
+    const now = Date.now();
+    const webhookId = randomUUID();
+    const deliveryId = randomUUID();
+    t.db
+      .prepare(
+        `INSERT INTO webhooks (id, name, slug, auth_mode, secret, secret_set_at, filter_json, cwd, agent, prompt_template, agent_identity, created_at, updated_at)
+         VALUES (?, 'Task and feature', 'task-and-feature-test', 'hmac', 'sec', ?, ?, '/tmp', 'claude', 'tmpl', 'Bamboozen', ?, ?)`,
+      )
+      .run(webhookId, now, JSON.stringify({ excludeActors: ['Bamboozen'] }), now, now);
+
+    const epicChatId = randomUUID();
+    insertPlannerChat(t.db, {
+      id: epicChatId,
+      workspaceId: ws.id,
+      workspaceName: 'Test agent',
+      title: '[PA-405] Epic Orchestration',
+      lastModelId: 'gpt-4o',
+      createdAt: now,
+      lastActivityAt: now,
+      skipToolApprovalsEnabled: true,
+    });
+    t.db
+      .prepare(
+        `INSERT INTO webhook_deliveries
+           (id, webhook_id, webhook_name, agent, status, trigger, signature_state, issue_key, planner_chat_id, skip_permissions_enabled, received_at)
+         VALUES (?, ?, 'Task and feature', ?, 'running', 'delivery', 'valid', 'PA-405', ?, 1, ?)`,
+      )
+      .run(deliveryId, webhookId, `pocket:${ws.id}`, epicChatId, now);
+    const orchestrationId = randomUUID();
+    t.db
+      .prepare(
+        `INSERT INTO epic_orchestrations
+           (id, webhook_id, epic_key, orchestrator_chat_id, worktree_cwd, branch_name, default_worker_agent, jira_verified, plan_locked, max_actions, state, delivery_id, created_at, updated_at)
+         VALUES (?, ?, 'PA-405', ?, '/tmp/wt-pa-405', 'epic/pa-405', 'agy', 1, 1, 10, 'running', ?, ?, ?)`,
+      )
+      .run(orchestrationId, webhookId, epicChatId, deliveryId, now, now);
+    t.db
+      .prepare(
+        `INSERT INTO epic_orchestration_children
+           (id, orchestration_id, child_key, ordinal, summary, state, created_at, updated_at)
+         VALUES (?, ?, 'PA-415', 0, 'Pending child ticket', 'pending', ?, ?)`,
+      )
+      .run(randomUUID(), orchestrationId, now, now);
+
+    // Run a turn and inspect the exact messages sent to the LLM.
+    for await (const _ev of t.context.plannerChats.sendMessage(
+      epicChatId,
+      'Deliver Bamboozen Jira epic PA-405 for project PA.',
+      { origin: 'webhook', webhookDeliveryId: deliveryId },
+    )) {
+      // drain
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const reqBody = JSON.parse((fetchImpl.mock.calls[0]![1] as RequestInit).body as string) as {
+      messages: { role: string; content: string }[];
+    };
+    const systemMsg = reqBody.messages.find((m) => m.role === 'system')!.content;
+    expect(systemMsg).toContain('## Server-Verified Epic Orchestration Authorization');
+    expect(systemMsg).toContain('`PA-405`');
+    expect(systemMsg).toContain('HMAC-SHA256 signature');
+    expect(systemMsg).toContain('`Bamboozen`');
+    expect(systemMsg).toContain('and its server-verified children');
+    expect(systemMsg).toContain('USER_MEMORY_FACT');
+    expect(systemMsg).toContain('Explicitly saved memories from the user');
+    expect(systemMsg).not.toContain('AUTO_MEMORY_TRAP');
+
+    // Context preview reports the same user-only filter and system section.
+    const previewRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/planner/chats/${epicChatId}/context-preview`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(previewRes.statusCode).toBe(200);
+    const preview = previewRes.json();
+    expect(preview.memoryOriginFilter).toBe('user');
+    expect(preview.candidates.map((c: { memory: { origin: string } }) => c.memory.origin)).toEqual(['user']);
+    expect(preview.systemPrompt.some((s: { id: string }) => s.id === 'workflowAuthorization')).toBe(true);
+
+    // Interactive chat still receives both user and auto memories under separate headings, and no webhook auth note.
+    const humanChatId = randomUUID();
+    insertPlannerChat(t.db, {
+      id: humanChatId,
+      workspaceId: ws.id,
+      workspaceName: 'Test agent',
+      title: 'Human chat',
+      lastModelId: 'gpt-4o',
+      createdAt: now,
+      lastActivityAt: now,
+      skipToolApprovalsEnabled: false,
+    });
+    await appendTranscriptEvent(ws.path, humanChatId, {
+      kind: 'user_prompt',
+      id: randomUUID(),
+      text: 'Check Bamboozen Jira project PA.',
+    });
+    const humanPreview = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/planner/chats/${humanChatId}/context-preview`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json();
+    expect(humanPreview.memoryOriginFilter).toBeNull();
+    expect(
+      humanPreview.candidates.map((c: { memory: { origin: string } }) => c.memory.origin).sort(),
+    ).toEqual(['auto', 'user']);
+    expect(humanPreview.systemPrompt.some((s: { id: string }) => s.id === 'workflowAuthorization')).toBe(false);
+
+    // Terminal epic orchestration drops the authorization note.
+    t.db.prepare("UPDATE epic_orchestrations SET state = 'completed' WHERE orchestrator_chat_id = ?").run(epicChatId);
+    expect(buildWorkflowAuthorizationNote(t.db, { id: epicChatId })).toBeNull();
+  });
+
+  it('covers review-loop, generic valid webhook, and invalid/non-webhook chats accurately', async () => {
+    t = await createTestApp();
+    const ws = t.context.plannerWorkspaces.getDefault()!;
+    const now = Date.now();
+    const webhookId = randomUUID();
+    t.db
+      .prepare(
+        `INSERT INTO webhooks (id, name, slug, type, auth_mode, secret, secret_set_at, cwd, agent, prompt_template, agent_identity, created_at, updated_at)
+         VALUES (?, 'Hook', 'hook-auth-test', 'jira', 'bearer', 'sec', ?, '/tmp', 'claude', 'tmpl', 'BotUser', ?, ?)`,
+      )
+      .run(webhookId, now, now, now);
+
+    const loopChatId = randomUUID();
+    insertPlannerChat(t.db, {
+      id: loopChatId,
+      workspaceId: ws.id,
+      workspaceName: 'Test',
+      title: 'Loop',
+      lastModelId: null,
+      createdAt: now,
+      lastActivityAt: now,
+      skipToolApprovalsEnabled: true,
+    });
+    t.db
+      .prepare(
+        `INSERT INTO review_loops
+           (id, webhook_id, issue_key, orchestrator_chat_id, worktree_cwd, worker_agent, state, created_at, updated_at)
+         VALUES (?, ?, 'PA-99', ?, '/tmp/wt-99', 'claude', 'running', ?, ?)`,
+      )
+      .run(randomUUID(), webhookId, loopChatId, now, now);
+    const loopNote = buildWorkflowAuthorizationNote(t.db, { id: loopChatId })!;
+    expect(loopNote).toContain('## Server-Verified Review Loop Authorization');
+    expect(loopNote).toContain('bearer token');
+    expect(loopNote).toContain('`PA-99`');
+    expect(loopNote).toContain('`BotUser`');
+
+    t.db.prepare("UPDATE review_loops SET state = 'failed' WHERE orchestrator_chat_id = ?").run(loopChatId);
+    expect(buildWorkflowAuthorizationNote(t.db, { id: loopChatId })).toBeNull();
+
+    // Generic authenticated webhook delivery (does NOT claim Jira implementation approval).
+    const genericChatId = randomUUID();
+    insertPlannerChat(t.db, {
+      id: genericChatId,
+      workspaceId: ws.id,
+      workspaceName: 'Test',
+      title: 'Generic',
+      lastModelId: null,
+      createdAt: now,
+      lastActivityAt: now,
+      skipToolApprovalsEnabled: false,
+    });
+    t.db
+      .prepare(
+        `INSERT INTO webhook_deliveries
+           (id, webhook_id, webhook_name, agent, status, trigger, signature_state, planner_chat_id, skip_permissions_enabled, received_at)
+         VALUES (?, ?, 'Hook', ?, 'running', 'delivery', 'valid', ?, 0, ?)`,
+      )
+      .run(randomUUID(), webhookId, `pocket:${ws.id}`, genericChatId, now);
+    const genericNote = buildWorkflowAuthorizationNote(t.db, { id: genericChatId })!;
+    expect(genericNote).toContain('## Server-Verified Webhook Dispatch');
+    expect(genericNote).not.toContain('implementation approval');
+
+    // Invalid signature delivery produces no authorization note.
+    const invalidChatId = randomUUID();
+    t.db
+      .prepare(
+        `INSERT INTO webhook_deliveries
+           (id, webhook_id, webhook_name, agent, status, trigger, signature_state, planner_chat_id, skip_permissions_enabled, received_at)
+         VALUES (?, ?, 'Hook', ?, 'running', 'delivery', 'invalid', ?, 0, ?)`,
+      )
+      .run(randomUUID(), webhookId, `pocket:${ws.id}`, invalidChatId, now);
+    expect(buildWorkflowAuthorizationNote(t.db, { id: invalidChatId })).toBeNull();
   });
 });

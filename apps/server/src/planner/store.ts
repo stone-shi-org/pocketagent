@@ -8,6 +8,7 @@ import type {
   PlannerChat,
   PlannerLiveProvider,
   PlannerMemory,
+  PlannerMemoryOrigin,
   PlannerMemoryTier,
   PlannerModelCapability,
   PlannerProvider,
@@ -2959,6 +2960,7 @@ interface PlannerMemoryDbRow {
   id: string;
   workspace_id: string;
   tier: PlannerMemoryTier;
+  origin: PlannerMemoryOrigin;
   content: string;
   importance: number;
   source_chat_id: string | null;
@@ -2977,6 +2979,7 @@ function memoryFromDbRow(row: PlannerMemoryDbRow): PlannerMemory {
     id: row.id,
     workspaceId: row.workspace_id,
     tier: row.tier,
+    origin: row.origin === 'user' ? 'user' : 'auto',
     content: row.content,
     importance: row.importance,
     sourceChatId: row.source_chat_id,
@@ -2985,12 +2988,15 @@ function memoryFromDbRow(row: PlannerMemoryDbRow): PlannerMemory {
   };
 }
 
-export function insertPlannerMemory(db: Db, memory: PlannerMemory): void {
+export function insertPlannerMemory(
+  db: Db,
+  memory: Omit<PlannerMemory, 'origin'> & { origin?: PlannerMemoryOrigin },
+): void {
   db.prepare(
     `INSERT INTO planner_memories
-       (id, workspace_id, tier, content, importance, source_chat_id, created_at, last_accessed_at)
-     VALUES (@id, @workspaceId, @tier, @content, @importance, @sourceChatId, @createdAt, @lastAccessedAt)`,
-  ).run(memory);
+       (id, workspace_id, tier, origin, content, importance, source_chat_id, created_at, last_accessed_at)
+     VALUES (@id, @workspaceId, @tier, @origin, @content, @importance, @sourceChatId, @createdAt, @lastAccessedAt)`,
+  ).run({ ...memory, origin: memory.origin ?? 'auto' });
 }
 
 export function readPlannerMemory(db: Db, id: string): PlannerMemory | null {
@@ -3007,36 +3013,61 @@ export function readPlannerMemoriesForTier(
   db: Db,
   workspaceId: string,
   tier: PlannerMemoryTier,
+  origin?: PlannerMemoryOrigin,
 ): PlannerMemory[] {
-  const rows = db
-    .prepare('SELECT * FROM planner_memories WHERE workspace_id = ? AND tier = ?')
-    .all(workspaceId, tier) as PlannerMemoryDbRow[];
+  const rows = (
+    origin
+      ? db
+          .prepare('SELECT * FROM planner_memories WHERE workspace_id = ? AND tier = ? AND origin = ?')
+          .all(workspaceId, tier, origin)
+      : db
+          .prepare('SELECT * FROM planner_memories WHERE workspace_id = ? AND tier = ?')
+          .all(workspaceId, tier)
+  ) as PlannerMemoryDbRow[];
   return rows.map(memoryFromDbRow);
 }
 
 /** Plain listing for a settings UI (PA-29 phase 4) — most-recent-first, no
-    relevance scoring. `tier` omitted lists every tier for the workspace. */
+    relevance scoring. `tier`/`origin` omitted lists all rows for the workspace. */
 export function readPlannerMemories(
   db: Db,
   workspaceId: string,
   tier?: PlannerMemoryTier,
+  origin?: PlannerMemoryOrigin,
 ): PlannerMemory[] {
-  const rows = (
-    tier
-      ? db
-          .prepare(
-            'SELECT * FROM planner_memories WHERE workspace_id = ? AND tier = ? ORDER BY created_at DESC',
-          )
-          .all(workspaceId, tier)
-      : db
-          .prepare('SELECT * FROM planner_memories WHERE workspace_id = ? ORDER BY created_at DESC')
-          .all(workspaceId)
-  ) as PlannerMemoryDbRow[];
+  const clauses = ['workspace_id = ?'];
+  const params: unknown[] = [workspaceId];
+  if (tier) {
+    clauses.push('tier = ?');
+    params.push(tier);
+  }
+  if (origin) {
+    clauses.push('origin = ?');
+    params.push(origin);
+  }
+  const rows = db
+    .prepare(`SELECT * FROM planner_memories WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC`)
+    .all(...params) as PlannerMemoryDbRow[];
   return rows.map(memoryFromDbRow);
 }
 
 export function deletePlannerMemory(db: Db, id: string): boolean {
   return db.prepare('DELETE FROM planner_memories WHERE id = ?').run(id).changes > 0;
+}
+
+export function deletePlannerMemoriesByOrigin(
+  db: Db,
+  workspaceId: string,
+  origin: PlannerMemoryOrigin,
+  tier?: PlannerMemoryTier,
+): number {
+  const clauses = ['workspace_id = ?', 'origin = ?'];
+  const params: unknown[] = [workspaceId, origin];
+  if (tier) {
+    clauses.push('tier = ?');
+    params.push(tier);
+  }
+  return db.prepare(`DELETE FROM planner_memories WHERE ${clauses.join(' AND ')}`).run(...params).changes;
 }
 
 /**
@@ -3052,7 +3083,12 @@ export function deletePlannerMemory(db: Db, id: string): boolean {
 export function updatePlannerMemory(
   db: Db,
   id: string,
-  patch: { content?: string; importance?: number },
+  patch: {
+    content?: string;
+    importance?: number;
+    origin?: PlannerMemoryOrigin;
+    tier?: PlannerMemoryTier;
+  },
 ): void {
   const assignments: string[] = [];
   const params: Record<string, unknown> = { id };
@@ -3063,6 +3099,14 @@ export function updatePlannerMemory(
   if (patch.importance !== undefined) {
     assignments.push('importance = @importance');
     params.importance = patch.importance;
+  }
+  if (patch.origin !== undefined) {
+    assignments.push('origin = @origin');
+    params.origin = patch.origin;
+  }
+  if (patch.tier !== undefined) {
+    assignments.push('tier = @tier');
+    params.tier = patch.tier;
   }
   if (assignments.length === 0) return;
   db.prepare(`UPDATE planner_memories SET ${assignments.join(', ')} WHERE id = @id`).run(params);
@@ -3161,32 +3205,31 @@ export function searchPlannerMemoriesFts(
   queryText: string,
   tier: PlannerMemoryTier | undefined,
   candidateLimit: number,
+  origin?: PlannerMemoryOrigin,
 ): PlannerMemoryFtsHit[] {
   const matchQuery = buildFtsMatchQuery(queryText);
   if (matchQuery === null) return [];
-  const rows = (
-    tier
-      ? db
-          .prepare(
-            `SELECT m.*, bm25(planner_memories_fts) AS rank
-             FROM planner_memories_fts
-             JOIN planner_memories m ON m.rowid = planner_memories_fts.rowid
-             WHERE planner_memories_fts.content MATCH ? AND m.workspace_id = ? AND m.tier = ?
-             ORDER BY rank
-             LIMIT ?`,
-          )
-          .all(matchQuery, workspaceId, tier, candidateLimit)
-      : db
-          .prepare(
-            `SELECT m.*, bm25(planner_memories_fts) AS rank
-             FROM planner_memories_fts
-             JOIN planner_memories m ON m.rowid = planner_memories_fts.rowid
-             WHERE planner_memories_fts.content MATCH ? AND m.workspace_id = ?
-             ORDER BY rank
-             LIMIT ?`,
-          )
-          .all(matchQuery, workspaceId, candidateLimit)
-  ) as (PlannerMemoryDbRow & { rank: number })[];
+  const clauses = ['planner_memories_fts.content MATCH ?', 'm.workspace_id = ?'];
+  const params: unknown[] = [matchQuery, workspaceId];
+  if (tier) {
+    clauses.push('m.tier = ?');
+    params.push(tier);
+  }
+  if (origin) {
+    clauses.push('m.origin = ?');
+    params.push(origin);
+  }
+  params.push(candidateLimit);
+  const rows = db
+    .prepare(
+      `SELECT m.*, bm25(planner_memories_fts) AS rank
+       FROM planner_memories_fts
+       JOIN planner_memories m ON m.rowid = planner_memories_fts.rowid
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY rank
+       LIMIT ?`,
+    )
+    .all(...params) as (PlannerMemoryDbRow & { rank: number })[];
   return rows.map((row) => ({
     memory: memoryFromDbRow(row),
     bm25: row.rank,

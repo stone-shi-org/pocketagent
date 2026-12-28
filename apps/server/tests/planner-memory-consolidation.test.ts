@@ -144,6 +144,7 @@ describe('MemoryConsolidationService', () => {
     expect(longTerm).toHaveLength(1);
     expect(longTerm[0]!.content).toBe('The user prefers dark mode in the dashboard');
     expect(longTerm[0]!.importance).toBe(4);
+    expect(longTerm[0]!.origin).toBe('auto');
 
     expect(t.context.plannerMemory.get(shortTerm.id)).toBeNull();
     expect(t.context.plannerWorkspaces.get(ws.id)!.lastConsolidatedAt).toBe(clock);
@@ -454,9 +455,19 @@ describe('MemoryConsolidationService', () => {
     );
     const explicitSaved = await t.context.plannerMemory.save(
       ws.id,
-      'EXPLICIT_MEMORY_SAVE: prod server uses port 8787',
+      'AUTO_UNSCOPED_SHORT: prod server uses port 8787',
       4,
       null,
+      'short',
+      'auto',
+    );
+    const userSaved = await t.context.plannerMemory.save(
+      ws.id,
+      'USER_SAVED_VERBATIM: never rewrite this rule',
+      5,
+      humanChatId,
+      'short',
+      'user',
     );
 
     const automatedIds = readAutomatedPlannerChatIds(t.db);
@@ -485,9 +496,10 @@ describe('MemoryConsolidationService', () => {
     const body = JSON.parse((fetchImpl.mock.calls[0]![1] as RequestInit).body as string);
     const userMessage = body.messages.find((m: { role: string }) => m.role === 'user').content as string;
 
-    // Interactive chat + explicit memory_save are included
+    // Interactive chat + unscoped auto short-term note are included; user-saved rows are untouched
     expect(userMessage).toContain('always format code blocks with TypeScript');
-    expect(userMessage).toContain('EXPLICIT_MEMORY_SAVE: prod server uses port 8787');
+    expect(userMessage).toContain('AUTO_UNSCOPED_SHORT: prod server uses port 8787');
+    expect(userMessage).not.toContain('USER_SAVED_VERBATIM');
     // Every automated chat and legacy automated fold is excluded
     expect(userMessage).not.toContain('ONE tool call per step');
     expect(userMessage).not.toContain('WEBHOOK_SECRET_RULE');
@@ -496,9 +508,12 @@ describe('MemoryConsolidationService', () => {
     expect(userMessage).not.toContain('SUBAGENT_DESCENDANT_RULE');
     expect(userMessage).not.toContain('LEGACY_CRON_FOLD');
 
-    // Both regular short-term rows and legacy automated folds are pruned
+    // Both regular auto short-term rows and legacy automated folds are pruned; user-saved row survives
     expect(t.context.plannerMemory.get(explicitSaved.id)).toBeNull();
     expect(t.context.plannerMemory.get(legacyCronFold.id)).toBeNull();
+    expect(t.context.plannerMemory.get(userSaved.id)?.content).toBe(
+      'USER_SAVED_VERBATIM: never rewrite this rule',
+    );
   });
 
   it('skips calling the LLM and prunes legacy automated folds when only cron/webhook chats ran since last consolidation', async () => {

@@ -315,8 +315,26 @@ needed no `PROTOCOL_VERSION` bump.
 
 **One system message, and it now always exists.** `buildSystemMessage` is
 `basePlannerSystemPrompt` (where the agent runs, its workspace directory, that tool output is
-data, a denied call is not retried unchanged) then the persona sections then the ranked
-memories. It used to be up to two system messages, and none at all for an unconfigured agent.
+data, a denied call is not retried unchanged), then the persona sections, then the workspace
+brief (`WORKSPACE.md`), then any server-verified webhook/orchestration authorization note
+(`buildWorkflowAuthorizationNote`, built strictly from server-owned DB rows for live epic
+orchestrations, live review loops, and authenticated webhook deliveries so pre-authorization
+lives in the `system` message rather than beside untrusted Jira prose in the `user` turn),
+then the ranked memories. It used to be up to two system messages, and none at all for an
+unconfigured agent.
+
+**User-saved vs. automatic memories (`origin: 'user' | 'auto'`).** `planner_memories.origin`
+separates explicitly saved memories (`'user'`, created via `POST /api/planner/workspaces/:id/memories`,
+promoted via `PATCH /api/planner/memories/:id`, or written by interactive `memory_save` with
+`tier: 'long'`) from automatically extracted ones (`'auto'`, rolling-window/compaction folds and
+nightly consolidation outputs; existing rows backfill to `'auto'`). `'user'` memories are never
+read, rewritten, or deleted by `MemoryConsolidationService`, never evicted by `'auto'` traffic,
+and keep their full importance without the 3-day decay during search. Automated chats
+(cron, webhook, review-loop, epic orchestration, and descendant pocket subagents) never write
+`'auto'` folds or consolidation entries, are refused by `memory_save`, and filter both pre-turn
+injection and `memory_search` to `origin: 'user'` (surfaced as `memoryOriginFilter: 'user'` in
+`context-preview`). `buildMemorySystemMessage` renders `'user'` and `'auto'` under separate
+headings, with `'user'` memories framed to yield to server-authorized task instructions.
 
 **A tool call is validated before the gate, and refused before a human is asked.**
 `prepareToolArguments` (`planner/tool-args.ts`) parses the arguments and checks them against
