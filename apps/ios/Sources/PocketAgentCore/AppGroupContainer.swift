@@ -227,6 +227,14 @@ public struct SharedKeychainQuerySpec: Equatable, Hashable, Sendable {
     public let accessGroup: String?
     public let accessibleAfterFirstUnlockThisDeviceOnly: Bool
 
+    /// On macOS, `kSecAttrAccessGroup` is honored strictly by the modern Data Protection
+    /// Keychain (`kSecUseDataProtectionKeychain = true`), which requires a provisioned
+    /// `keychain-access-groups` entitlement (`PaidRelease` only). Free/ad-hoc macOS builds
+    /// leave `accessGroup == nil` and stay on the app-private legacy Keychain.
+    public var usesDataProtectionKeychainOnMacOS: Bool {
+        accessGroup != nil
+    }
+
     public init(
         originSerialized: String,
         service: String = AppGroupConfig.sharedSessionKeychainService,

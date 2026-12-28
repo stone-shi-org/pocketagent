@@ -40,14 +40,14 @@ import AppIntents
 /// Security & privacy invariants:
 /// - Reads the active `ServerProfile` directly from `ServerStore.loadPersistedActiveProfile()`
 ///   (zero `WKWebView` boot).
-/// - Reads strictly matching session cookies from the app-private macOS Keychain
-///   (`accessGroup: nil`).
+/// - Reads strictly matching session cookies from macOS Keychain (`MacSharedSessionKeychain.shared`:
+///   app-private on `FreeDev`/`FreeRelease`, shared Keychain access group on `PaidRelease`).
 /// - Evaluates live App Lock state via `MacAppLockRuntimeTracker.shared` (fail-closed).
 /// - Refuses cross-origin redirects via `URLSessionHeadlessTransport` + `SameOriginRedirectDelegate`.
 /// - Never auto-approves tool calls.
 enum MacHeadlessIntentRuntime {
     static func resolveActiveProfile() -> (profile: ServerProfile?, container: ResolvedAppGroupContainer) {
-        let container = AppGroupContainerResolver.resolve(preferAppGroup: false)
+        let container = AppGroupContainerResolver.resolve()
         let active = ServerStore.loadPersistedActiveProfile()
         return (active, container)
     }
@@ -55,7 +55,7 @@ enum MacHeadlessIntentRuntime {
     static func makeClient(container: ResolvedAppGroupContainer) -> HeadlessClient {
         HeadlessClient(
             transport: URLSessionHeadlessTransport(),
-            cookieProvider: SharedSessionKeychain(isEnabled: true, accessGroup: nil),
+            cookieProvider: MacSharedSessionKeychain.shared,
             lockChecker: MacAppLockRuntimeTracker.shared,
             queueStore: OfflineCaptureQueueStore(paths: container.paths),
             hintsStore: SharedCaptureHintsStore(paths: container.paths)
@@ -63,7 +63,7 @@ enum MacHeadlessIntentRuntime {
     }
 
     static func makeEntityQueryEngine() -> PocketAgentEntityQueryEngine {
-        let container = AppGroupContainerResolver.resolve(preferAppGroup: false)
+        let container = AppGroupContainerResolver.resolve()
         let store = PocketAgentEntityCacheStore(paths: container.paths)
         return PocketAgentEntityQueryEngine(
             store: store,

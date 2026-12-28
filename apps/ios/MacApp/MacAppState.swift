@@ -9,12 +9,12 @@ import UserNotifications
 import WebKit
 
 /// Reads strictly matching PocketAgent session cookies (`pocketagent_sid` / `pocketagent_hub_sid`)
-/// from the app-private macOS Keychain first (zero WebKit boot) and falls back to
-/// `WKWebsiteDataStore.default().httpCookieStore`.
+/// from macOS Keychain first (app-private on `FreeDev`/`FreeRelease`, shared Keychain access group
+/// on `PaidRelease`, zero WebKit boot) and falls back to `WKWebsiteDataStore.default().httpCookieStore`.
 public struct MacSessionCookieProvider: SessionCookieProvider, Sendable {
-    private let keychain: SharedSessionKeychain
+    private let keychain: MacSharedSessionKeychain
 
-    public init(keychain: SharedSessionKeychain = SharedSessionKeychain(isEnabled: true, accessGroup: nil)) {
+    public init(keychain: MacSharedSessionKeychain = .shared) {
         self.keychain = keychain
     }
 
@@ -190,7 +190,9 @@ final class MacLocalNotificationManager: NSObject, UNUserNotificationCenterDeleg
 /// Privacy & safety invariants:
 /// - Never auto-approves: every approval resolution requires explicit human click (`explicitUserAction == true`).
 /// - Never persists terminal output, raw chat transcripts, or secrets to disk/iCloud/Spotlight/logs.
-/// - Zero paid entitlements: uses local Application Support fallback + app-private Keychain (`accessGroup == nil`).
+/// - Free/ad-hoc (`FreeDev`/`FreeRelease`): uses local Application Support fallback + app-private Keychain.
+/// - Paid distribution (`PaidRelease`, PA-427): uses App Group `group.com.shifamily.pocketagent`
+///   (with safe fallback) + shared Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`.
 @MainActor
 public final class MacAppState: ObservableObject {
     public let serverStore: ServerStore
@@ -217,7 +219,7 @@ public final class MacAppState: ObservableObject {
     public let offlineStudySyncQueue: OfflineStudySyncQueue
     /// Coordinator exposing published offline cache notes/stats, toggle, sync & wipes (PA-423).
     public let offlineNotesStore: MacOfflineNotesStore
-    public let keychain: SharedSessionKeychain
+    public let keychain: MacSharedSessionKeychain
     public let cookieProvider: MacSessionCookieProvider
     public let attentionInboxStore: AttentionInboxStore
     public let loginItemManager: MacLoginItemManager
@@ -314,10 +316,13 @@ public final class MacAppState: ObservableObject {
     private var pendingShellPresentation: MacPendingShellPresentation?
 
     public init() {
-        // Zero paid entitlements: always use local Application Support fallback & app-private Keychain.
-        let resolvedContainer = AppGroupContainerResolver.resolve(preferAppGroup: false)
-        let localKeychain = SharedSessionKeychain(isEnabled: true, accessGroup: nil)
-        let provider = MacSessionCookieProvider(keychain: localKeychain)
+        // FreeDev / FreeRelease (`AppGroupConfig.isPaidRelease == false`): always resolves to the
+        // local Application Support fallback & app-private Keychain (zero paid entitlements).
+        // PaidRelease (`PocketAgentMacPaid`, PA-427): resolves App Group `group.com.shifamily.pocketagent`
+        // (with safe fallback) & shared Keychain access group via macOS Data Protection Keychain.
+        let resolvedContainer = AppGroupContainerResolver.resolve()
+        let sessionKeychain = MacSharedSessionKeychain.shared
+        let provider = MacSessionCookieProvider(keychain: sessionKeychain)
         let httpTransport = URLSessionHeadlessTransport()
         let inboxClient = AttentionInboxClient(transport: httpTransport, cookieProvider: provider)
         let lockManager = MacAppLockManager()
@@ -364,7 +369,7 @@ public final class MacAppState: ObservableObject {
         self.offlineNotesCache = notesCache
         self.offlineStudySyncQueue = studyQueue
         self.offlineNotesStore = macOfflineStore
-        self.keychain = localKeychain
+        self.keychain = sessionKeychain
         self.cookieProvider = provider
         self.attentionInboxStore = inboxStore
         self.loginItemManager = MacLoginItemManager()

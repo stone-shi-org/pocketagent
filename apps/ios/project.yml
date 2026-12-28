@@ -372,6 +372,9 @@ targets:
       - path: MacApp
         excludes:
           - Info.plist
+          - Info-PaidRelease.plist
+          - PocketAgentMac-PaidRelease.entitlements
+          - PrivacyInfo.xcprivacy
           - Assets.xcassets
           - Assets.xcassets/**
           - "**/.gitkeep"
@@ -429,6 +432,88 @@ targets:
           DEVELOPMENT_TEAM: ""
         PaidRelease:
           DEVELOPMENT_TEAM: ""
+
+  # PaidRelease macOS 14+ distribution target (PA-427, requires a $99/yr Apple
+  # Developer Program membership). Mirrors iOS `PocketAgentPaid` isolation:
+  # enables Hardened Runtime, App Sandbox, App Group `group.com.shifamily.pocketagent`,
+  # shared Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`,
+  # and `MacApp/PrivacyInfo.xcprivacy` strictly under `PaidRelease`, leaving free
+  # `PocketAgentMac` (`FreeDev` / `FreeRelease`) unsandboxed with zero paid entitlements.
+  PocketAgentMacPaid:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: MacApp
+        excludes:
+          - Info.plist
+          - Info-PaidRelease.plist
+          - PocketAgentMac-PaidRelease.entitlements
+          - PrivacyInfo.xcprivacy
+          - Assets.xcassets
+          - Assets.xcassets/**
+          - "**/.gitkeep"
+          - "**/README.md"
+      - path: MacApp/Assets.xcassets
+      - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
+      - path: MacApp/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/BridgeScript.js
+        buildPhase: resources
+    dependencies:
+      - target: PocketAgentCoreMac
+      - sdk: AppIntents.framework
+      - sdk: AppKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: Carbon.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreImage.framework
+      - sdk: CoreSpotlight.framework
+      - sdk: CoreText.framework
+      - sdk: LocalAuthentication.framework
+      - sdk: MediaPlayer.framework
+      - sdk: Network.framework
+      - sdk: QuartzCore.framework
+      - sdk: QuickLook.framework
+      - sdk: QuickLookUI.framework
+      - sdk: Security.framework
+      - sdk: ServiceManagement.framework
+      - sdk: Speech.framework
+      - sdk: SwiftUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: UserNotifications.framework
+      - sdk: WebKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: PocketAgent
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.macos
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: MacApp/Info-PaidRelease.plist
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        SDKROOT: macosx
+        SUPPORTED_PLATFORMS: macosx
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+        SKIP_INSTALL: NO
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        FreeDev:
+          DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
+        PaidRelease:
+          # Set your paid Apple Developer Team ID in Xcode Signing & Capabilities
+          # or pass `DEVELOPMENT_TEAM=<TEAM_ID>` to `xcodebuild` / `scripts/archive-macos-release.sh`.
+          # Never commit a Team ID, signing identity, notary profile, or `.p8` key.
+          DEVELOPMENT_TEAM: ""
+          ENABLE_HARDENED_RUNTIME: YES
+          ENABLE_APP_SANDBOX: YES
+          CODE_SIGN_ENTITLEMENTS: MacApp/PocketAgentMac-PaidRelease.entitlements
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
 
   PocketAgentCoreMacTests:
     type: bundle.unit-test
@@ -534,3 +619,21 @@ schemes:
       config: FreeDev
     archive:
       config: FreeRelease
+
+  PocketAgentMacPaid:
+    build:
+      targets:
+        PocketAgentMacPaid: all
+        PocketAgentCoreMacTests: [test]
+    run:
+      config: PaidRelease
+    test:
+      config: FreeDev
+      targets:
+        - PocketAgentCoreMacTests
+    profile:
+      config: PaidRelease
+    analyze:
+      config: PaidRelease
+    archive:
+      config: PaidRelease

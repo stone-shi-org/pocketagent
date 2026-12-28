@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- PaidRelease macOS entitlements (PA-427, `PocketAgentMacPaid` only).
+	     `PocketAgentMac` (`FreeDev` / `FreeRelease`) intentionally omits entitlements
+	     and keeps `ENABLE_APP_SANDBOX: NO` and `ENABLE_HARDENED_RUNTIME: NO`.
+	     iCloud KVS (`com.apple.developer.ubiquity-kvstore-identifier`) and APNs
+	     (`aps-environment`) are isolated to PA-429. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.device.microphone</key>
+	<true/>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.shifamily.pocketagent</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.shifamily.pocketagent.shared</string>
+	</array>
+</dict>
+</plist>

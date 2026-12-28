@@ -288,6 +288,14 @@ public struct MacDiagnosticsView: View {
 
                     Section("Platform & Security") {
                         row("Build Tier", snapshot.push.buildTier.rawValue)
+                        row(
+                            "App Group",
+                            appState.container.isUsingAppGroup ? AppGroupConfig.suiteName : "Local Fallback"
+                        )
+                        row(
+                            "Keychain Scope",
+                            appState.keychain.isUsingSharedAccessGroup ? "Shared Access Group" : "App-Private"
+                        )
                         row("Notifications", snapshot.push.notificationAuthorization.rawValue)
                         row("App Lock", appState.appLock.isEnabled ? "Enabled (\(appState.appLock.biometryDisplayName))" : "Off")
                         row("Keep Awake", keepAwake.isAssertionActive ? "Active (\(keepAwake.activeLeaseCount) lease\(keepAwake.activeLeaseCount == 1 ? "" : "s"))" : "Inactive")
